@@ -14,30 +14,27 @@ part of a reload.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import sys
 import time
+from pathlib import Path
 from typing import Any, Mapping
+
+try:  # Production launches with app/ on sys.path; package imports use the fallback.
+    from plugins.host import _CrossLoopAsyncLock
+except ImportError:  # pragma: no cover - import style depends on the launcher
+    from .plugins.host import _CrossLoopAsyncLock
 
 logger = logging.getLogger(__name__)
 
-_LOCK: "asyncio.Lock | None" = None
-_LOCK_LOOP: "asyncio.AbstractEventLoop | None" = None
+_LOCK: _CrossLoopAsyncLock = _CrossLoopAsyncLock()
 
 
-def _reload_lock() -> asyncio.Lock:
-    """Return one reload lock per running loop.
+def _reload_lock() -> _CrossLoopAsyncLock:
+    """Return the process-wide reload lock safe across event loops and threads."""
 
-    ``asyncio.Lock`` binds to the loop that first awaits it, while tests and
-    the desktop shell may create more than one loop in a single process.
-    """
-
-    global _LOCK, _LOCK_LOOP
-    loop = asyncio.get_running_loop()
-    if _LOCK is None or _LOCK_LOOP is not loop:
-        _LOCK = asyncio.Lock()
-        _LOCK_LOOP = loop
     return _LOCK
 
 
@@ -80,46 +77,116 @@ def _web_context() -> tuple[Any, dict[str, Any]]:
     }
 
 
+def _forget_host_module(forget_fn: Any, plugin_id: str, plugin_root: Path | None) -> None:
+    """Invoke ``forget_bundled_host_extension``, tolerating 1-arg test stubs."""
+
+    try:
+        sig = inspect.signature(forget_fn)
+        if "plugin_root" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        ):
+            forget_fn(plugin_id, plugin_root=plugin_root)
+            return
+    except (TypeError, ValueError):
+        pass
+    forget_fn(plugin_id)
+
+
+def _refresh_bundled_providers(active: Any) -> None:
+    """Re-register bundled LLM/search providers if their registries are already live."""
+
+    try:
+        from plugins.host import activate_bundled_provider_extensions
+    except ImportError:  # pragma: no cover - import style depends on the launcher
+        from .plugins.host import activate_bundled_provider_extensions
+
+    transport_mod = sys.modules.get("llm.transport")
+    provider_registry = getattr(transport_mod, "provider_registry", None) if transport_mod is not None else None
+    if provider_registry is not None:
+        try:
+            activate_bundled_provider_extensions([active], provider_registry)
+        except Exception:
+            logger.debug("LLM provider refresh failed during plugin reload", exc_info=True)
+
+    search_mod = sys.modules.get("search_provider_registry")
+    search_registry = getattr(search_mod, "search_provider_registry", None) if search_mod is not None else None
+    if search_registry is not None:
+        try:
+            activate_bundled_provider_extensions(
+                [active],
+                search_registry,
+                registration_method="register_search_providers",
+            )
+        except Exception:
+            logger.debug("Search provider refresh failed during plugin reload", exc_info=True)
+
+
 async def reload_plugin(plugin_id: str, *, reason: str = "") -> dict[str, Any]:
     """Reload one plugin's definition, workers, routes and MCP connections."""
 
-    from agent_extensions import (
-        invalidate_extension_caches,
-        plugin_manager,
-        start_plugin_background_services,
-    )
+    import agent_extensions
+
+    invalidate_extension_caches = agent_extensions.invalidate_extension_caches
+    plugin_manager = agent_extensions.plugin_manager
+    start_plugin_background_services = agent_extensions.start_plugin_background_services
 
     try:  # Production launches with app/ on sys.path; package imports use the fallback.
         from plugins import PluginValidationError, normalize_namespace
+        from plugins.security import error_matches_plugin
     except ImportError:  # pragma: no cover - import style depends on the launcher
         from .plugins import PluginValidationError, normalize_namespace
+        from .plugins.security import error_matches_plugin
 
     started = time.monotonic()
     namespace = normalize_namespace(plugin_id)
     manager = plugin_manager()
-    known = {plugin.plugin_id for plugin in manager.discover()}
-    if namespace not in known:
-        raise PluginValidationError(f"Unknown plugin: {plugin_id}")
 
     async with _reload_lock():
         # discover() always reflects the current tree; the recorded baseline is
         # the only honest "before" once files have already been edited.
         recorded = getattr(manager, "loaded_signature", None)
         signature_before = recorded(namespace) if callable(recorded) else ""
-        # 签名缓存按 (目录指纹) 命中，编辑后同一秒内可能读到旧值；
-        # 热重载必须看到磁盘现状，先清掉再重新计算。
-        try:
+
+        last_load = getattr(manager, "last_load", None)
+        previous_plugins = getattr(last_load, "plugins", ()) if last_load is not None else ()
+        previous_plugin = next(
+            (plugin for plugin in previous_plugins if getattr(plugin, "plugin_id", "") == namespace),
+            None,
+        )
+        had_mcp_before = bool(previous_plugin is not None and getattr(previous_plugin, "mcp_servers", None))
+        if not had_mcp_before:
+            mcp_mod = sys.modules.get("agent_mcp")
+            has_servers = getattr(mcp_mod, "has_plugin_servers", None) if mcp_mod is not None else None
+            if callable(has_servers):
+                try:
+                    had_mcp_before = bool(has_servers(namespace))
+                except Exception:
+                    logger.debug("MCP server probe failed during plugin reload", exc_info=True)
+
+        previous_root = getattr(previous_plugin, "root", None) if previous_plugin is not None else None
+        root_lookup = getattr(manager, "plugin_root", None)
+        if previous_root is None and callable(root_lookup):
             try:
-                from plugins.security import clear_signature_cache
-            except ImportError:
-                from .plugins.security import clear_signature_cache
-            clear_signature_cache()
-        except Exception:
-            logger.debug("Plugin signature cache reset failed", exc_info=True)
-        reloaded = await asyncio.to_thread(manager.reload_changed)
+                previous_root = await asyncio.to_thread(root_lookup, namespace)
+            except Exception:
+                previous_root = None
+
+        targeted_reload = getattr(manager, "reload_plugin", None)
+        if callable(targeted_reload):
+            reloaded = await asyncio.to_thread(targeted_reload, namespace)
+        else:
+            discovered = await asyncio.to_thread(manager.discover)
+            known = {plugin.plugin_id for plugin in discovered}
+            if namespace not in known and not signature_before:
+                raise PluginValidationError(f"Unknown plugin: {plugin_id}")
+            reloaded = await asyncio.to_thread(manager.reload_changed)
+
         changes = reloaded.changes
         loaded = reloaded.loaded
         still_enabled = bool(manager.is_enabled(namespace))
+        active = next((plugin for plugin in loaded.plugins if plugin.plugin_id == namespace), None)
+        target_root = getattr(active, "root", None) or previous_root
+
         # Targeted invalidation: only this plugin's workers, monitors and catalog
         # entries are dropped; enabled reloads keep host_sources and active/queued
         # operations intact instead of treating reload as plugin disable.
@@ -128,6 +195,16 @@ async def reload_plugin(plugin_id: str, *, reason: str = "") -> dict[str, Any]:
             plugin_id=namespace,
             for_reload=still_enabled,
         )
+        if (
+            callable(targeted_reload)
+            and hasattr(manager, "discovery_dirs")
+            and hasattr(manager, "state")
+            and callable(getattr(agent_extensions, "publish_plugin_cache", None))
+        ):
+            try:
+                await asyncio.to_thread(agent_extensions.publish_plugin_cache, manager, loaded)
+            except Exception:
+                logger.debug("Targeted plugin cache publish failed", exc_info=True)
         try:
             from agent_tools import invalidate_skills_cache
 
@@ -135,16 +212,15 @@ async def reload_plugin(plugin_id: str, *, reason: str = "") -> dict[str, Any]:
         except Exception:  # pragma: no cover - cache invalidation is best effort
             logger.debug("Skill cache invalidation failed during plugin reload", exc_info=True)
 
-        active = next((plugin for plugin in loaded.plugins if plugin.plugin_id == namespace), None)
         warnings: list[str] = []
         services: list[dict[str, Any]] = []
         routes_reinstalled = False
         mcp_refreshed = False
+        app, context = _web_context()
 
         if active is not None:
             rows = await start_plugin_background_services(loaded=loaded)
             services = [dict(row) for row in rows if row.get("plugin_id") == namespace]
-            app, context = _web_context()
             if app is not None:
                 try:
                     from plugins.host import (
@@ -160,48 +236,97 @@ async def reload_plugin(plugin_id: str, *, reason: str = "") -> dict[str, Any]:
                     await stop_bundled_host_extension(
                         namespace, context, release_leases=False
                     )
-                    forget_bundled_host_extension(namespace)
+                    _forget_host_module(forget_bundled_host_extension, namespace, target_root)
                     forget_bundled_host_install(namespace)
-                    await asyncio.to_thread(
-                        install_bundled_host_extensions, app, loaded.plugins, context
-                    )
-                    agent_loop_mod = sys.modules.get("agent_loop")
-                    if agent_loop_mod is not None:
-                        try:
-                            from workflow_extensions import activate_bundled_workflow_callbacks
-
-                            await asyncio.to_thread(
-                                activate_bundled_workflow_callbacks, agent_loop_mod, force=True
-                            )
-                        except Exception:
-                            logger.debug("Workflow callback refresh failed during plugin reload", exc_info=True)
+                    # Run route mutation on the event loop thread (matching
+                    # webui.refresh_web_plugin_lifecycle) so live HTTP dispatch
+                    # never races with a worker thread rewriting app.routes.
+                    install_bundled_host_extensions(app, loaded.plugins, context)
                     await start_bundled_host_extensions(loaded.plugins, context)
                     routes_reinstalled = True
                 except Exception as exc:
                     warnings.append("Host 路由/生命周期重装失败：" + str(exc))
             else:
-                warnings.append("当前进程没有 FastAPI 应用，已跳过分发路由与生命周期回调")
-            if getattr(active, "mcp_servers", None):
                 try:
-                    import agent_mcp
+                    from plugins.host import (
+                        forget_bundled_host_extension,
+                        forget_bundled_host_install,
+                    )
 
-                    await agent_mcp.reload_plugin(namespace)
-                    mcp_refreshed = True
-                except Exception as exc:
-                    warnings.append("MCP 重新发现失败：" + str(exc))
+                    _forget_host_module(forget_bundled_host_extension, namespace, target_root)
+                    forget_bundled_host_install(namespace)
+                except Exception:
+                    logger.debug("Host module cache cleanup failed", exc_info=True)
+                warnings.append("当前进程没有 FastAPI 应用，已跳过分发路由与生命周期回调")
+            await asyncio.to_thread(_refresh_bundled_providers, active)
         else:
+            # Disabled, deleted, or broken plugins must still tear down any
+            # lingering host adapter, routes, and cached Python modules.
+            try:
+                from plugins.host import (
+                    drop_bundled_host_routes,
+                    forget_bundled_host_extension,
+                    forget_bundled_host_install,
+                    stop_bundled_host_extension,
+                )
+
+                if app is not None:
+                    await stop_bundled_host_extension(
+                        namespace, context, release_leases=not still_enabled
+                    )
+                _forget_host_module(forget_bundled_host_extension, namespace, target_root)
+                forget_bundled_host_install(namespace)
+                if app is not None:
+                    drop_bundled_host_routes(app, namespace)
+            except Exception as exc:
+                warnings.append("Host 路由/生命周期清理失败：" + str(exc))
             warnings.append(
                 "插件当前未启用或装载失败：已清理该插件缓存与 worker，但没有重新装载"
-                if not manager.is_enabled(namespace)
+                if not still_enabled
                 else "插件重新装载失败，请查看 errors"
             )
 
-        errors = [str(error) for error in loaded.errors if namespace in str(error)]
+        # invalidate_extension_caches() clears bundled workflow callbacks
+        # process-wide; always rebuild them for remaining active plugins even
+        # when the target plugin became inactive or no FastAPI app is mounted.
+        agent_loop_mod = sys.modules.get("agent_loop")
+        if agent_loop_mod is not None:
+            try:
+                from workflow_extensions import activate_bundled_workflow_callbacks
+
+                wf_kwargs: dict[str, Any] = {"force": True}
+                try:
+                    wf_sig = inspect.signature(activate_bundled_workflow_callbacks)
+                    if "loaded_plugins" in wf_sig.parameters:
+                        wf_kwargs["loaded_plugins"] = loaded.plugins
+                except (TypeError, ValueError):
+                    pass
+                await asyncio.to_thread(
+                    activate_bundled_workflow_callbacks, agent_loop_mod, **wf_kwargs
+                )
+            except Exception:
+                logger.debug("Workflow callback refresh failed during plugin reload", exc_info=True)
+
+        has_mcp_after = bool(getattr(active, "mcp_servers", None))
+        if had_mcp_before or has_mcp_after:
+            try:
+                import agent_mcp
+
+                await agent_mcp.reload_plugin(namespace)
+                mcp_refreshed = True
+            except Exception as exc:
+                warnings.append("MCP 重新发现失败：" + str(exc))
+
+        errors = [
+            str(error)
+            for error in loaded.errors
+            if error_matches_plugin(error, namespace, target_root)
+        ]
         payload = {
             "ok": True,
             "plugin_id": namespace,
             "reason": str(reason or "").strip()[:500],
-            "enabled": manager.is_enabled(namespace),
+            "enabled": still_enabled,
             "active": active is not None,
             "changed": namespace in (*changes.added, *changes.changed, *changes.removed),
             "signature_before": signature_before,
@@ -328,6 +453,16 @@ async def invoke_reload_plugin(context, arguments):
                 "plugin_self_reload_denied",
                 _self_reload_denied_message(namespace),
             )
+        try:
+            from agent_subagent import subagent_registry
+
+            if session_id and subagent_registry.is_running(session_id):
+                return ToolOutcome.failed(
+                    "reload_requires_parent",
+                    "请由主 Agent 热重载插件，子 Agent 不能热重载宿主插件",
+                )
+        except Exception:  # pragma: no cover - subagent registry is optional in tests
+            logger.debug("Subagent guard unavailable", exc_info=True)
     try:
         payload = await reload_plugin(plugin_id, reason=str(args.get("reason") or ""))
     except Exception as exc:

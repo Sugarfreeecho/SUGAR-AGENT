@@ -328,11 +328,25 @@ def _save_signature_cache() -> None:
         pass  # The cache only saves work; never fail a load because of it.
 
 
-def clear_signature_cache() -> None:
-    """Drop in-memory and on-disk signature caches so reloads inspect live files."""
+def clear_signature_cache(root: Path | None = None) -> None:
+    """Drop signature cache entries so reloads inspect live files.
+
+    When ``root`` is supplied, only that plugin directory's entry is evicted so
+    unrelated asset-heavy plugins keep their cached signatures.
+    """
 
     global _signature_cache_loaded
     with _SIGNATURE_CACHE_LOCK:
+        if root is not None:
+            _load_signature_cache()
+            try:
+                resolved = Path(root).expanduser().resolve()
+            except OSError:
+                resolved = Path(os.path.abspath(Path(root).expanduser()))
+            cache_key = os.path.normcase(str(resolved))
+            if _SIGNATURE_CACHE.pop(cache_key, None) is not None:
+                _save_signature_cache()
+            return
         _SIGNATURE_CACHE.clear()
         _signature_cache_loaded = False
         path = _signature_cache_path()
@@ -341,6 +355,32 @@ def clear_signature_cache() -> None:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def error_matches_plugin(
+    message: object,
+    plugin_id: str,
+    plugin_root: Path | None = None,
+) -> bool:
+    """Return whether a loader/manager error string refers to ``plugin_id``.
+
+    Uses namespace-character boundaries so ``foo`` never matches ``foo-bar`` or
+    ``demo.foo``, while still matching manifest errors prefixed by the plugin's
+    directory path.
+    """
+
+    text = str(message or "")
+    if not text:
+        return False
+    if plugin_root is not None:
+        root_str = str(plugin_root).casefold()
+        if root_str and root_str in text.casefold():
+            return True
+    namespace = str(plugin_id or "").strip().lower()
+    if not namespace:
+        return False
+    pattern = rf"(?<![a-z0-9._-]){re.escape(namespace)}(?![a-z0-9._-])"
+    return re.search(pattern, text.lower()) is not None
 
 
 def plugin_content_signature(root: Path) -> str:

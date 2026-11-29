@@ -117,7 +117,12 @@ def invalidate_bundled_workflow_callbacks() -> None:
         _ACTIVATED = False
 
 
-def activate_bundled_workflow_callbacks(host_module: Any, *, force: bool = False) -> None:
+def activate_bundled_workflow_callbacks(
+    host_module: Any,
+    *,
+    force: bool = False,
+    loaded_plugins: Any = None,
+) -> None:
     """Load callback modules declared by enabled, physically bundled plugins."""
 
     global _ACTIVATED
@@ -136,7 +141,8 @@ def activate_bundled_workflow_callbacks(host_module: Any, *, force: bool = False
         from plugins.host import is_bundled_trusted_host_plugin
 
         bundled_root = Path(__file__).resolve().parents[1] / "plugins"
-        for plugin in load_plugins().plugins:
+        plugins = load_plugins().plugins if loaded_plugins is None else tuple(loaded_plugins)
+        for plugin in plugins:
             capabilities = plugin.raw_manifest.get("capabilities")
             trusted = capabilities.get("trusted_host") if isinstance(capabilities, Mapping) else None
             entry = str(trusted.get("workflow_runtime") or "").strip() if isinstance(trusted, Mapping) else ""

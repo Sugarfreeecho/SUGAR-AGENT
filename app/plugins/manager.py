@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
+import re
 import shutil
 import stat
 import threading
@@ -13,7 +15,16 @@ from typing import Dict, Iterable, List, Mapping, Optional
 from config_paths import config_path
 from agent_local_timing import local_step
 
-from .loader import discover_plugins, path_resources, skill_resources
+from .loader import (
+    HERMES_MANIFEST_NAMES,
+    MANIFEST_MARKERS,
+    OPENCODE_MANIFEST_NAME,
+    _manifest_candidates,
+    discover_plugins,
+    load_plugin,
+    path_resources,
+    skill_resources,
+)
 from . import tiers
 from .models import (
     PluginChangeSet,
@@ -27,6 +38,8 @@ from .security import (
     PluginError,
     PluginSecurityError,
     PluginValidationError,
+    clear_signature_cache,
+    error_matches_plugin,
     iter_safe_plugin_files,
     normalize_namespace,
     safe_plugin_path,
@@ -150,6 +163,7 @@ class PluginManager:
         self._loaded_signatures: Dict[str, str] = {}
         self._last_discovery = PluginDiscoveryResult()
         self._last_load = PluginLoadResult(globally_enabled=self._is_globally_enabled())
+        self._has_loaded = False
 
     def _is_globally_enabled(self) -> bool:
         return plugins_enabled() if self._enabled_override is None else bool(self._enabled_override)
@@ -186,6 +200,76 @@ class PluginManager:
 
         with self._lock:
             return self._loaded_signatures.get(normalize_namespace(plugin_id), "")
+
+    def plugin_root(self, plugin_id: str) -> Optional[Path]:
+        """Return the known on-disk root directory for ``plugin_id``, if any."""
+
+        namespace = normalize_namespace(plugin_id)
+        with self._lock:
+            return self._find_target_root(namespace)
+
+    @staticmethod
+    def _candidate_matches_namespace(candidate: Path, namespace: str) -> bool:
+        """Identify whether ``candidate`` represents ``namespace`` without hashing its tree."""
+
+        try:
+            if normalize_namespace(candidate.name) == namespace:
+                return True
+        except PluginValidationError:
+            pass
+        json_manifests = [
+            candidate / marker / "plugin.json" for marker, _ in MANIFEST_MARKERS
+        ] + [candidate / OPENCODE_MANIFEST_NAME]
+        for manifest_path in json_manifests:
+            if not manifest_path.is_file():
+                continue
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, dict):
+                declared = raw.get("name") or raw.get("id")
+                if declared:
+                    try:
+                        if normalize_namespace(declared) == namespace:
+                            return True
+                    except PluginValidationError:
+                        pass
+        for yaml_name in HERMES_MANIFEST_NAMES:
+            yaml_path = candidate / yaml_name
+            if not yaml_path.is_file():
+                continue
+            try:
+                text = yaml_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            for match in re.finditer(
+                r"^\s*(?:name|id)\s*:\s*['\"]?([^'\"#\r\n]+?)['\"]?\s*(?:#.*)?$",
+                text,
+                flags=re.MULTILINE,
+            ):
+                try:
+                    if normalize_namespace(match.group(1)) == namespace:
+                        return True
+                except PluginValidationError:
+                    pass
+        return False
+
+    def _find_target_root(self, namespace: str) -> Optional[Path]:
+        for collection in (self._last_load.plugins, self._last_discovery.plugins):
+            for plugin in collection:
+                if plugin.plugin_id == namespace and plugin.root.exists():
+                    return plugin.root
+        seen: set[str] = set()
+        for discovery_dir in self.discovery_dirs:
+            for candidate in _manifest_candidates(Path(discovery_dir)):
+                key = str(candidate).casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                if self._candidate_matches_namespace(candidate, namespace):
+                    return candidate
+        return None
 
     def is_enabled(self, plugin_id: str) -> bool:
         namespace = normalize_namespace(plugin_id)
@@ -276,16 +360,13 @@ class PluginManager:
                 candidates.append(candidate)
         return path_resources(plugin, kind, candidates)
 
-    def _assemble(self, update_signatures: bool) -> PluginLoadResult:
-        if not self._is_globally_enabled():
-            result = PluginLoadResult(globally_enabled=False)
-            if update_signatures:
-                self._loaded_signatures = {}
-                self._last_load = result
-            return result
-
-        report = self.discover_report()
-        enabled_plugins, state_errors = self._enabled_definitions(report)
+    def _assemble_from_plugins(
+        self,
+        enabled_plugins: Iterable[PluginDefinition],
+        *,
+        base_errors: Iterable[str] = (),
+        base_warnings: Iterable[str] = (),
+    ) -> PluginLoadResult:
         loaded_plugins: List[PluginDefinition] = []
         skill_dirs: Dict[str, Path] = {}
         hook_sources: List[PluginResource] = []
@@ -293,8 +374,8 @@ class PluginManager:
         agent_dirs: Dict[str, Path] = {}
         prompt_dirs: Dict[str, Path] = {}
         commands = {}
-        errors = list(report.errors) + state_errors
-        warnings = list(report.warnings)
+        errors = list(base_errors)
+        warnings = list(base_warnings)
 
         for plugin in enabled_plugins:
             # Build each plugin off to the side so a resource changed into an
@@ -337,7 +418,7 @@ class PluginManager:
                     continue
                 commands[name] = command
 
-        result = PluginLoadResult(
+        return PluginLoadResult(
             plugins=tuple(loaded_plugins),
             skill_directories=skill_dirs,
             hook_sources=tuple(hook_sources),
@@ -349,11 +430,29 @@ class PluginManager:
             warnings=tuple(dict.fromkeys(warnings)),
             globally_enabled=True,
         )
+
+    def _assemble(self, update_signatures: bool) -> PluginLoadResult:
+        if not self._is_globally_enabled():
+            result = PluginLoadResult(globally_enabled=False)
+            if update_signatures:
+                self._loaded_signatures = {}
+                self._last_load = result
+                self._has_loaded = True
+            return result
+
+        report = self.discover_report()
+        enabled_plugins, state_errors = self._enabled_definitions(report)
+        result = self._assemble_from_plugins(
+            enabled_plugins,
+            base_errors=list(report.errors) + state_errors,
+            base_warnings=list(report.warnings),
+        )
         if update_signatures:
             self._loaded_signatures = {
-                plugin.plugin_id: plugin.content_signature for plugin in loaded_plugins
+                plugin.plugin_id: plugin.content_signature for plugin in result.plugins
             }
             self._last_load = result
+            self._has_loaded = True
         return result
 
     def load_enabled(self) -> PluginLoadResult:
@@ -397,6 +496,142 @@ class PluginManager:
                 plugin.plugin_id: plugin.content_signature for plugin in loaded.plugins
             }
             self._last_load = loaded
+            self._has_loaded = True
+            return PluginReloadResult(changes=changes, loaded=loaded)
+
+    def reload_plugin(self, plugin_id: str) -> PluginReloadResult:
+        """Re-read and update only ``plugin_id``, preserving every other plugin's baseline.
+
+        Unrelated plugins keep their existing ``PluginDefinition`` and recorded
+        content signature so editing two plugins and reloading one neither
+        restarts the other nor erases its pending change baseline.
+        """
+
+        namespace = normalize_namespace(plugin_id)
+        with self._lock:
+            known_previously = (
+                namespace in self._loaded_signatures
+                or any(p.plugin_id == namespace for p in self._last_load.plugins)
+                or any(p.plugin_id == namespace for p in self._last_discovery.plugins)
+            )
+            target_root = self._find_target_root(namespace)
+            if target_root is None and not known_previously:
+                raise PluginValidationError(f"Unknown plugin: {plugin_id}")
+
+            if target_root is not None:
+                clear_signature_cache(target_root)
+
+            previous_sig = self._loaded_signatures.get(namespace, "")
+
+            if not self._has_loaded or self._last_load.globally_enabled != self._is_globally_enabled():
+                loaded = self._assemble(update_signatures=False)
+                active = next((p for p in loaded.plugins if p.plugin_id == namespace), None)
+                new_sig = active.content_signature if active is not None else ""
+                self._loaded_signatures = {
+                    plugin.plugin_id: plugin.content_signature for plugin in loaded.plugins
+                }
+                self._last_load = loaded
+                self._has_loaded = True
+                changes = PluginChangeSet(
+                    added=(namespace,) if (not previous_sig and new_sig) else (),
+                    changed=(namespace,) if (previous_sig and new_sig and previous_sig != new_sig) else (),
+                    removed=(namespace,) if (previous_sig and not new_sig) else (),
+                )
+                return PluginReloadResult(changes=changes, loaded=loaded)
+
+            if not self._is_globally_enabled():
+                result = PluginLoadResult(globally_enabled=False)
+                self._loaded_signatures = {}
+                self._last_load = result
+                changes = PluginChangeSet(removed=(namespace,) if previous_sig else ())
+                return PluginReloadResult(changes=changes, loaded=result)
+
+            target_plugin: Optional[PluginDefinition] = None
+            target_errors: List[str] = []
+            if target_root is not None:
+                try:
+                    candidate_plugin = load_plugin(target_root)
+                    if candidate_plugin.plugin_id == namespace:
+                        target_plugin = candidate_plugin
+                    else:
+                        target_errors.append(
+                            f"{target_root}: Plugin namespace changed from "
+                            f"{namespace!r} to {candidate_plugin.plugin_id!r}"
+                        )
+                except (PluginValidationError, PluginSecurityError) as exc:
+                    target_errors.append(f"{target_root}: {exc}")
+
+            enabled_target: Optional[PluginDefinition] = None
+            if target_plugin is not None:
+                try:
+                    states = self.state.read().get("plugins", {})
+                except PluginError as exc:
+                    target_errors.append(str(exc))
+                else:
+                    state = states.get(namespace)
+                    override = tiers.env_override(namespace)
+                    if override is not None:
+                        target_enabled = override
+                    elif isinstance(state, dict):
+                        target_enabled = bool(state.get("enabled"))
+                    else:
+                        target_enabled = tiers.default_enabled(namespace)
+                    if target_enabled:
+                        if target_plugin.compatibility.status == "unsupported":
+                            target_errors.append(
+                                f"Plugin {namespace!r} is unsupported and was not loaded"
+                            )
+                        else:
+                            enabled_target = target_plugin
+
+            preserved = [p for p in self._last_load.plugins if p.plugin_id != namespace]
+            combined = list(preserved)
+            if enabled_target is not None:
+                combined.append(enabled_target)
+            combined.sort(key=lambda item: (item.plugin_id, str(item.root).casefold()))
+
+            base_errors = [
+                err for err in self._last_load.errors
+                if not error_matches_plugin(err, namespace, target_root)
+            ] + target_errors
+            base_warnings = [
+                warn for warn in self._last_load.warnings
+                if not error_matches_plugin(warn, namespace, target_root)
+            ]
+
+            loaded = self._assemble_from_plugins(
+                combined,
+                base_errors=base_errors,
+                base_warnings=base_warnings,
+            )
+
+            active = next((p for p in loaded.plugins if p.plugin_id == namespace), None)
+            new_sig = active.content_signature if active is not None else ""
+            if active is not None:
+                self._loaded_signatures[namespace] = new_sig
+            else:
+                self._loaded_signatures.pop(namespace, None)
+            self._last_load = loaded
+
+            disc_plugins = [p for p in self._last_discovery.plugins if p.plugin_id != namespace]
+            if target_plugin is not None:
+                disc_plugins.append(target_plugin)
+                disc_plugins.sort(key=lambda item: (item.plugin_id, str(item.root).casefold()))
+            disc_errors = [
+                err for err in self._last_discovery.errors
+                if not error_matches_plugin(err, namespace, target_root)
+            ] + target_errors
+            self._last_discovery = PluginDiscoveryResult(
+                plugins=tuple(disc_plugins),
+                errors=tuple(dict.fromkeys(disc_errors)),
+                warnings=self._last_discovery.warnings,
+            )
+
+            changes = PluginChangeSet(
+                added=(namespace,) if (not previous_sig and new_sig) else (),
+                changed=(namespace,) if (previous_sig and new_sig and previous_sig != new_sig) else (),
+                removed=(namespace,) if (previous_sig and not new_sig) else (),
+            )
             return PluginReloadResult(changes=changes, loaded=loaded)
 
 

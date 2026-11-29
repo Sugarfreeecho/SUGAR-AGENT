@@ -1213,6 +1213,22 @@ async def _reload_plugin_impl(plugin_id: str) -> None:
                     logger.warning("Plugin MCP stop failed id=%s: %s", plugin_id, result)
 
 
+def has_plugin_servers(plugin_id: str) -> bool:
+    """Return whether MCP runtime currently tracks any server for ``plugin_id``."""
+    prefix = str(plugin_id or "").strip() + "/"
+    if prefix == "/":
+        return False
+    with _mcp_tool_state_lock:
+        tool_aliases = {pair[0] for pair in tuple(_fname_to_tool.values())}
+    aliases = (
+        set(tuple(_servers))
+        | set(tuple(_server_config_signatures))
+        | set(tuple(_server_start_errors))
+        | tool_aliases
+    )
+    return any(alias.startswith(prefix) for alias in aliases)
+
+
 async def reload_plugin(plugin_id: str) -> None:
     await _run_on_mcp_loop(_reload_plugin_impl(plugin_id))
 

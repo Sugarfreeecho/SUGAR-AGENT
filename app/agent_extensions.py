@@ -1166,6 +1166,26 @@ def _invalidate_skills_cache_best_effort() -> None:
         logger.debug("Unable to invalidate the skill cache", exc_info=True)
 
 
+def publish_plugin_cache(manager: PluginManager, loaded: PluginLoadResult) -> None:
+    """Publish a targeted reload snapshot into the hot-path plugin cache.
+
+    Targeted single-plugin reloads invalidate catalog generations and caches
+    for the target plugin without scanning unrelated plugins; publishing the
+    updated snapshot keeps subsequent ``load_plugins()`` calls aligned with the
+    targeted baseline instead of immediately dragging unrelated disk edits in.
+    """
+
+    global _plugin_cache
+    cache_key = (
+        id(manager),
+        plugins_enabled(),
+        tuple(str(path) for path in manager.discovery_dirs),
+        str(manager.state.path),
+    )
+    with _lock:
+        _plugin_cache = (time.monotonic(), cache_key, loaded)
+
+
 def invalidate_extension_caches(
     *,
     plugin_id: str | None = None,
