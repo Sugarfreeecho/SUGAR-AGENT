@@ -240,6 +240,9 @@ class ExecutionService:
             notify = getattr(self.manager, "_notify_session_state_changed", None)
             if callable(notify):
                 notify(job.owner, {"background_jobs_running"})
+        if job.notice_pending:
+            from .notifications import wake_runner
+            wake_runner()
 
     async def recover(self, owner):
         if owner in self._recovered:

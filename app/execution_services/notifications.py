@@ -4,11 +4,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-import uuid
 
 log = logging.getLogger(__name__)
 _runner = None
-_workers = {}
+
+
+def wake_runner():
+    """Wake the job-continuation monitor immediately when a job records a pending notice."""
+    if _runner:
+        _runner.wake()
 
 # 会话面板只有在对应扩展命名空间存在后才会被投影（见 app/plugins/ui.py），
 # 新会话因此需要一次初始化写入。初始化以「命名空间状态」为准，而不是「每次宿主
@@ -89,14 +93,15 @@ async def start_runner(service):
             state["offset"] += 32
         for owner in owners[:32]:
             await _continue(service, owner, wait=False)
+        if (state["owners"] or len(owners) > 32) and _runner:
+            _runner.wake_in(.5)
     _runner = hub.subscribe(MonitorKey.make("job-results", str(service.manager.sessions_dir), namespace="execution-tools"),
-        "execution-tools", tick, interval=.5, events=("extension_state_changed", "run_finished", "run_failed", "interaction_resolved"))
+        "execution-tools", tick, interval=30., events=("extension_state_changed", "run_finished", "run_failed", "interaction_resolved", "lifecycle_changed"))
 
 
 async def stop_runner():
     global _runner
     subscription = _runner
     _runner = None
-    _workers.clear()
     if subscription:
         await subscription.close()
