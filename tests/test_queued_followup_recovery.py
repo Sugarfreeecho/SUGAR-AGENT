@@ -19,7 +19,8 @@ def queue_start(monkeypatch):
     monkeypatch.setattr(webui, "_runtime_v2_snapshot", lambda _sid, **kwargs: {"runs": state["runs"]})
     monkeypatch.setattr(webui, "_session_pending_human_count", lambda _sid: state["human"])
     monkeypatch.setattr(webui, "_session_was_manually_stopped", lambda _sid: state["stopped"])
-    monkeypatch.setattr(webui, "_has_local_worker_activity", lambda _sid: state["local"])
+    monkeypatch.setattr(webui, "is_run_live", lambda _sid: state["local"])
+    monkeypatch.setattr(webui, "_is_subagent_execution_active", lambda _sid: False)
     monkeypatch.setattr(webui, "_react_recovery_workers", {})
     monkeypatch.setattr(webui, "_human_interaction_recovery_workers", {})
     monkeypatch.setattr(webui, "session_manager", SimpleNamespace(

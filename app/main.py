@@ -122,11 +122,10 @@ if __name__ == "__main__":
                 return False
 
         def runtime_run_has_foreign_owner(session_id: str, run_id: str) -> bool:
-            from run_ownership import inspect_run_fence
+            from run_ownership import inspect_session_run_fence
 
             try:
-                path = Path(session_manager._resolve_session_path(session_id)) / "active_run_fence.json"
-                owner = inspect_run_fence(path)
+                owner = inspect_session_run_fence(session_manager._resolve_session_path(session_id))
             except Exception:
                 return False
             return owner.run_id == run_id and (

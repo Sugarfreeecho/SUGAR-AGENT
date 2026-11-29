@@ -48,7 +48,7 @@ def test_discover_recoverable_react_sessions_finds_background_sessions(monkeypat
         lambda sid, **_: sid != "complete",
     )
 
-    assert sorted(webui._discover_recoverable_react_sessions()) == ["background", "current"]
+    assert sorted(webui._iter_recoverable_react_sessions()) == ["background", "current"]
     assert cleaned
     assert all(reason == "no_local_activity" and respect_grace is True for _, reason, respect_grace in cleaned)
 
@@ -206,7 +206,7 @@ def test_recovery_scan_does_not_take_over_a_fresh_cross_process_run(monkeypatch,
         lambda _sid, **_: (_ for _ in ()).throw(AssertionError("fresh foreign run must not be resumed")),
     )
 
-    assert webui._discover_recoverable_react_sessions() == []
+    assert list(webui._iter_recoverable_react_sessions()) == []
 
 
 def test_cross_process_run_lease_reads_the_uncached_observability_heartbeat(monkeypatch, tmp_path):

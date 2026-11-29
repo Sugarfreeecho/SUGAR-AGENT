@@ -16,6 +16,30 @@ _run_tasks: Dict[str, Set[asyncio.Task]] = {}
 _run_started_at: Dict[str, str] = {}
 _run_info_by_task: Dict[asyncio.Task, Dict[str, Any]] = {}
 
+MANUAL_STOP_INTERRUPT_REASONS = frozenset(
+    {
+        "user",
+        "user_button",
+        "user_cancelled",
+        "manual",
+        "manual_stop",
+        "stop_button",
+        "remote_user",
+        "control_stop",
+        "user_stop",
+    }
+)
+SESSION_STOP_CANCEL_REASONS = MANUAL_STOP_INTERRUPT_REASONS | frozenset({"session_deleted"})
+AUTO_RESUME_INTERRUPT_REASONS = frozenset(
+    {
+        "no_local_activity",
+        "orphaned",
+        "process_restart",
+        "cancelled",
+        "unspecified",
+    }
+)
+
 
 def mark_session_deleted(session_id: str) -> None:
     sid = (session_id or "").strip()
@@ -87,6 +111,35 @@ def is_run_active(session_id: str, run_id: str = "") -> bool:
                 if str((_run_info_by_task.get(task) or {}).get("run_id") or "").strip() == rid
             ]
     return any(t and not t.done() for t in tasks)
+
+
+def is_run_live(session_id: str, run_id: str = "") -> bool:
+    """True only while a locally owned run is task-alive and not terminal.
+
+    ``mark_run_terminal`` flips ``run_active`` to False as soon as the durable
+    terminal event is committed. Admission, queued follow-ups and history
+    mutation must follow that flag; task-drain paths keep using
+    ``is_run_active``.
+    """
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    rid = str(run_id or "").strip()
+    with _lock:
+        pairs = [
+            (task, dict(_run_info_by_task.get(task) or {}))
+            for task in _run_tasks.get(sid, ())
+        ]
+    if rid:
+        pairs = [
+            (task, info)
+            for task, info in pairs
+            if str(info.get("run_id") or "").strip() == rid
+        ]
+    return any(
+        task is not None and not task.done() and bool(info.get("run_active", True))
+        for task, info in pairs
+    )
 
 
 def get_run_started_at(session_id: str) -> Optional[str]:

@@ -66,7 +66,14 @@ from agent_loop import (
     sync_session_followup_queue,
     transition_session_steer,
 )
-from session_lifecycle import get_active_run_info, get_run_started_at, is_run_active
+from session_lifecycle import (
+    AUTO_RESUME_INTERRUPT_REASONS,
+    MANUAL_STOP_INTERRUPT_REASONS,
+    get_active_run_info,
+    get_run_started_at,
+    is_run_active,
+    is_run_live,
+)
 from session_search import install_session_search
 from session_activity import attach_background_work, background_work_snapshot
 from session_event_bus import (
@@ -213,6 +220,10 @@ _active_chat_last_seen: dict[str, float] = {}
 _observer_streams_by_session: dict[str, int] = {}
 
 _CHAT_ACTIVE_TIMEOUT_SEC = int(os.getenv("CHAT_ACTIVE_TIMEOUT_SEC", "300"))
+# A chat-start reservation is a short-lived admission lock, not a lifecycle
+# fact. If no live run owns it after this window it is stale and must not keep
+# a session "busy" (queued follow-ups would otherwise wait for the 300s sweep).
+_CHAT_START_TIMEOUT_SEC = int(os.getenv("CHAT_START_TIMEOUT_SEC", "30"))
 _RUNTIME_V2_ORPHAN_GRACE_SEC = max(
     0,
     int(os.getenv("RUNTIME_V2_ORPHAN_GRACE_SEC", "30")),
@@ -323,14 +334,17 @@ def _history_mutation_run_active(sid: str) -> bool:
     session_id = str(sid or "").strip()
     if not session_id:
         return False
-    if bool(is_run_active(session_id)):
+    if bool(is_run_live(session_id)):
         return True
     try:
         if _runtime_v2_active_run_info(session_id):
             return True
     except Exception:
         logger.debug("active run probe failed for %s", session_id, exc_info=True)
-    return int(_active_chat_by_session.get(session_id, 0) or 0) > 0
+    # Transport connections are observers, not lifecycle facts. Treating a
+    # lingering SSE socket as "running" made every history rewrite fail with
+    # 409 after the run had already committed its terminal event.
+    return False
 
 
 def _runtime_sync_file_sig(path: Path) -> dict:
@@ -684,9 +698,31 @@ def _clear_active_chat_connections(sid: str) -> None:
         _active_chat_last_seen.pop(sid, None)
 
 
-def _cleanup_stale_active_chat():
-    import time as _t
-    now = _t.time()
+def _chat_start_timestamp_unlocked(entry: Any) -> float:
+    ts = entry[0] if isinstance(entry, tuple) else entry
+    return float(ts or 0.0)
+
+
+def _chat_start_is_expired_unlocked(
+    sid: str,
+    entry: Any,
+    now: float,
+    *,
+    ttl_sec: Optional[float] = None,
+    inclusive: bool = False,
+) -> bool:
+    age = now - _chat_start_timestamp_unlocked(entry)
+    limit = float(_CHAT_START_TIMEOUT_SEC if ttl_sec is None else ttl_sec)
+    if (age < limit) if inclusive else (age <= limit):
+        return False
+    # A live transport connection is not evidence of a live run: a finished run
+    # can leave its SSE socket open for minutes. Expire the start reservation on
+    # its own TTL unless a live run actually owns the session.
+    return not is_run_live(sid)
+
+
+def _cleanup_stale_active_chat() -> bool:
+    now = time.time()
     with _chat_start_lock:
         stale = [sid for sid, ts in list(_active_chat_last_seen.items()) if now - ts > _CHAT_ACTIVE_TIMEOUT_SEC]
         for sid in stale:
@@ -697,25 +733,22 @@ def _cleanup_stale_active_chat():
                 _active_chat_last_seen[sid] = now
             else:
                 _clear_active_chat_connections(sid)
-        stale_starting = []
-        for sid, entry in list(_chat_starting_by_session.items()):
-            ts = entry[0] if isinstance(entry, tuple) else entry
-            if now - float(ts or 0.0) > _CHAT_ACTIVE_TIMEOUT_SEC:
-                if not is_run_active(sid) and not any(
-                    not task.done() for task in _active_chat_tasks_by_session.get(sid, ())
-                ):
-                    stale_starting.append(sid)
+        stale_starting = [
+            sid
+            for sid, entry in list(_chat_starting_by_session.items())
+            if _chat_start_is_expired_unlocked(sid, entry, now)
+        ]
         for sid in stale_starting:
             _chat_starting_by_session.pop(sid, None)
+    return bool(stale_starting)
 
 
 def _is_session_stream_active(sid: str) -> bool:
     x = str(sid or "").strip()
     if not x:
         return False
-    with _chat_start_lock:
-        if x in _chat_starting_by_session:
-            return True
+    if _has_fresh_chat_start(x):
+        return True
     return bool(_session_run_state_fields(x).get("stream_active"))
 
 
@@ -725,6 +758,80 @@ def _is_subagent_execution_active(sid: str) -> bool:
         return subagent_registry.is_running(sid)
     except Exception:
         return False
+
+
+def _has_chat_start_reservation(sid: str) -> bool:
+    x = str(sid or "").strip()
+    if not x:
+        return False
+    with _chat_start_lock:
+        return x in _chat_starting_by_session
+
+
+def _owns_session_chat_start(sid: str, token: str) -> bool:
+    x = str(sid or "").strip()
+    expected = str(token or "").strip()
+    if not x or not expected:
+        return False
+    with _chat_start_lock:
+        current = _chat_starting_by_session.get(x)
+        return isinstance(current, tuple) and len(current) >= 2 and str(current[1] or "").strip() == expected
+
+
+def _prune_stale_chat_start(sid: str) -> bool:
+    """Drop an expired start reservation that no live run owns.
+
+    Runs on the read/dispatch paths used by follow-up adoption and control
+    operations, so recovery does not depend on a browser opening the session
+    detail page.
+    """
+    x = str(sid or "").strip()
+    if not x:
+        return False
+    now = time.time()
+    pruned = False
+    with _chat_start_lock:
+        entry = _chat_starting_by_session.get(x)
+        if entry is None or not _chat_start_is_expired_unlocked(x, entry, now):
+            return False
+        _chat_starting_by_session.pop(x, None)
+        pruned = True
+    if pruned:
+        _invalidate_sessions_state_cache()
+    return pruned
+
+
+def _has_fresh_chat_start(sid: str) -> bool:
+    """True only when a non-expired (or live-run-owned) start reservation exists."""
+    x = str(sid or "").strip()
+    if not x:
+        return False
+    _prune_stale_chat_start(x)
+    with _chat_start_lock:
+        return x in _chat_starting_by_session
+
+
+def _clear_stale_chat_start_if_ready(sid: str, *, min_age_sec: float = 10.0) -> bool:
+    """Release a residual start reservation when admission says the session is idle.
+
+    Only call this after ``_queued_followup_start_state`` returned ``ready``:
+    that already proved there is no live local run, no running subagent and no
+    unfinished continuation. The minimum age keeps a real in-flight startup
+    (attachments, prompt hooks) from being cleared by a concurrent request.
+    """
+    x = str(sid or "").strip()
+    if not x:
+        return False
+    now = time.time()
+    with _chat_start_lock:
+        entry = _chat_starting_by_session.get(x)
+        if entry is None or not _chat_start_is_expired_unlocked(
+            x, entry, now, ttl_sec=min_age_sec, inclusive=True
+        ):
+            return False
+        _chat_starting_by_session.pop(x, None)
+    _invalidate_sessions_state_cache()
+    return True
 
 
 def _reserve_session_chat_start(sid: str, run_id: str = "") -> Optional[str]:
@@ -739,6 +846,7 @@ def _reserve_session_chat_start(sid: str, run_id: str = "") -> Optional[str]:
     # interrupt_reason=followup behind. Never start a competing /chat writer.
     if _is_subagent_execution_active(x):
         return None
+    _prune_stale_chat_start(x)
     with _chat_start_lock:
         if x in _chat_starting_by_session:
             return None
@@ -753,9 +861,8 @@ def _reserve_session_chat_start(sid: str, run_id: str = "") -> Optional[str]:
     with _chat_start_lock:
         if x in _chat_starting_by_session:
             return None
-        import time as _t
         token = str(run_id or "").strip() or str(uuid.uuid4())
-        _chat_starting_by_session[x] = (_t.time(), token)
+        _chat_starting_by_session[x] = (time.time(), token)
     # 新 run 已经开始：立刻作废 /sessions/state 的缓存快照，避免前端 15s 对账
     # 读到“run 注册之前”的旧快照 active_runs 而误判本轮已结束。
     _invalidate_sessions_state_cache()
@@ -781,31 +888,24 @@ def _release_session_chat_start(sid: str, token: str = "") -> None:
 
 
 async def _reserve_session_chat_start_off_loop(sid: str, run_id: str = "") -> Optional[str]:
+    from session_control.coordinator import reserve_start_async
+
     # A durable busy check may rebuild a snapshot or wait for a session lock.
-    def reserve():
-        trace = LocalOperationTrace("chat_admission", session_id=sid, run_id=run_id)
+    def reserve(session_id: str, rid: str) -> Optional[str]:
+        trace = LocalOperationTrace("chat_admission", session_id=session_id, run_id=rid)
         try:
             with trace.bind(), trace.step("reserve_chat_start"):
-                return _reserve_session_chat_start(sid, run_id)
+                return _reserve_session_chat_start(session_id, rid)
         finally:
             if time.perf_counter() - trace.started >= 0.05:
                 trace.log()
 
-    reservation = asyncio.create_task(asyncio.to_thread(reserve))
-    try:
-        return await asyncio.shield(reservation)
-    except asyncio.CancelledError:
-        # The thread can finish after its HTTP caller disconnects. Release only
-        # its own token so it cannot leave a phantom busy session behind.
-        def release_late_result(task):
-            try:
-                token = task.result()
-                if token:
-                    _release_session_chat_start(sid, token)
-            except (asyncio.CancelledError, Exception):
-                logger.debug("Cancelled chat reservation cleanup failed: %s", sid, exc_info=True)
-        reservation.add_done_callback(release_late_result)
-        raise
+    return await reserve_start_async(
+        reserve,
+        lambda session_id, token: _release_session_chat_start(session_id, token),
+        sid,
+        run_id,
+    )
 
 
 def _runtime_v2_active_run_info(sid: str) -> dict:
@@ -834,27 +934,19 @@ def _runtime_v2_active_run_info(sid: str) -> dict:
 
 
 def _has_local_run_activity(sid: str) -> bool:
-    sid = str(sid or "").strip()
-    if not sid:
-        return False
-    if bool(is_run_active(sid)):
-        return True
-    if int(_active_chat_by_session.get(sid, 0) or 0) > 0:
-        return True
-    with _chat_start_lock:
-        return sid in _chat_starting_by_session
+    """Unified local execution liveness check; excludes lingering transport sockets."""
+    return _has_local_worker_activity(sid)
 
 
 def _has_local_worker_activity(sid: str) -> bool:
     sid = str(sid or "").strip()
     if not sid:
         return False
-    if bool(is_run_active(sid)):
+    if bool(is_run_live(sid)):
         return True
     if _is_subagent_execution_active(sid):
         return True
-    with _chat_start_lock:
-        return sid in _chat_starting_by_session
+    return _has_fresh_chat_start(sid)
 
 
 def _session_pending_human_counts(session_id: str) -> dict[str, int]:
@@ -895,7 +987,7 @@ def _session_was_manually_stopped(session_id: str) -> bool:
         reason = str(session_manager.get_interrupt_reason(sid) or "").strip().lower()
     except Exception:
         return False
-    return reason in {"user", "user_button", "manual", "manual_stop", "stop_button", "remote_user", "control_stop", "user_stop"}
+    return reason in MANUAL_STOP_INTERRUPT_REASONS
 
 
 def _append_recovered_question_tool_result(record: dict) -> bool:
@@ -1021,13 +1113,13 @@ def _schedule_human_interaction_recovery(session_id: str) -> bool:
 
 
 def _react_run_fence_owner(sid: str):
-    from run_ownership import RunFenceOwner, inspect_run_fence
+    from run_ownership import RunFenceOwner, inspect_session_run_fence
 
     try:
-        path = Path(session_manager._resolve_session_path(sid)) / "active_run_fence.json"
+        session_path = session_manager._resolve_session_path(sid)
     except (AttributeError, OSError, TypeError, ValueError):
         return RunFenceOwner("unknown")
-    return inspect_run_fence(path)
+    return inspect_session_run_fence(session_path)
 
 
 def run_has_live_owner(session_id: str, run_id: str = "") -> bool:
@@ -1170,11 +1262,6 @@ def _iter_recoverable_react_sessions():
                 yield sid
         except Exception:
             logger.debug("ReAct recovery discovery failed for %s", sid, exc_info=True)
-
-
-def _discover_recoverable_react_sessions() -> list[str]:
-    """Compatibility helper for callers that need the complete candidate set."""
-    return list(_iter_recoverable_react_sessions())
 
 
 async def _run_react_recovery_background(session_id: str) -> None:
@@ -1808,23 +1895,23 @@ def _runtime_v2_auto_resume_pending(sid: str, *, snapshot: Optional[dict] = None
     latest = max(rows, key=lambda run: int(run.get("finished_seq") or run.get("heartbeat_seq") or run.get("started_seq") or 0))
     return (
         str(latest.get("status") or "") == "interrupted"
-        and str(latest.get("reason") or "") in {
-            "no_local_activity",
-            "orphaned",
-            "process_restart",
-            "cancelled",
-            "unspecified",
-        }
+        and str(latest.get("reason") or "") in AUTO_RESUME_INTERRUPT_REASONS
     )
 
 
-def _queued_followup_start_state(sid: str, *, allow_paused: bool = False) -> str:
+def _queued_followup_start_state(
+    sid: str,
+    *,
+    allow_paused: bool = False,
+    ignore_chat_start: bool = False,
+) -> str:
     """Require a completed turn before the idle /chat queue fallback may start.
 
     Liveness can disappear before orphan reconciliation or recovery registration.
     Read the durable run boundary as well; an absent worker is not completion.
     """
     try:
+        _prune_stale_chat_start(sid)
         if _session_pending_human_count(sid):
             return "paused"
         paused = _session_was_manually_stopped(sid)
@@ -1832,14 +1919,38 @@ def _queued_followup_start_state(sid: str, *, allow_paused: bool = False) -> str
             worker = workers.get(sid)
             if worker is not None and not worker.done():
                 return "recovering"
-        if _has_local_worker_activity(sid):
+        if is_run_live(sid) or _is_subagent_execution_active(sid):
             return "busy"
+        with _chat_start_lock:
+            start_entry = _chat_starting_by_session.get(str(sid or "").strip())
+        has_start = start_entry is not None
+        start_token = (
+            str(start_entry[1] or "").strip()
+            if isinstance(start_entry, tuple) and len(start_entry) >= 2
+            else ""
+        )
         unfinished = session_manager.can_continue_react_session(sid)
         from runtime_v2 import runtime_v2_primary
 
         if runtime_v2_primary():
             snapshot = _runtime_v2_snapshot(sid, fail_closed=True)
             runs = snapshot.get("runs") or {}
+            if has_start and start_token:
+                reserved_run = runs.get(start_token)
+                if isinstance(reserved_run, dict) and str(reserved_run.get("status") or "") in {
+                    "finished",
+                    "failed",
+                    "interrupted",
+                }:
+                    # This exact reservation belongs to a run that already
+                    # committed its durable terminal event; drop it immediately
+                    # without waiting for the 30s start TTL.
+                    _release_session_chat_start(sid, start_token)
+                    has_start = False
+            if has_start and not ignore_chat_start:
+                # Preserve a genuinely fresh startup reservation so concurrent
+                # follow-up adoption does not race with attachment/prompt setup.
+                return "busy"
             rows = [run for run in runs.values() if isinstance(run, dict)]
             if rows:
                 latest = max(rows, key=lambda run: int(
@@ -1854,6 +1965,8 @@ def _queued_followup_start_state(sid: str, *, allow_paused: bool = False) -> str
                         # died. In that case no original answer remains to resume.
                         return "recovering" if unfinished else "ready"
                     paused = True
+        elif has_start and not ignore_chat_start:
+            return "busy"
         if paused:
             # An explicit Send now may start a stopped/failed queue entry;
             # automatic drains must keep that intentional pause intact.
@@ -1911,89 +2024,6 @@ def _runtime_v2_event_dicts(session_id: str, *, after_seq: int = 0, before_seq: 
     else:
         events = log.read_latest(session_id, lim)
     return [ev.to_dict() for ev in events]
-
-
-def _runtime_v2_chat_sse_payload(session_id: str, event_dict: dict) -> Optional[dict]:
-    try:
-        from runtime_v2.event_schema import RuntimeEvent
-        from runtime_v2.ui_projection import RuntimeUiProjection
-
-        event = RuntimeEvent.from_dict(event_dict)
-        runtime_seq = int(event.seq)
-        run_id = event.run_id or str((event.payload or {}).get("run_id") or "")
-        ui_event: Optional[dict] = None
-        skip_ui = False
-        if event.type == "run_started":
-            ui_event = {"type": "run_started", "run_id": run_id, "ephemeral": True}
-        elif event.type == "run_finished":
-            ui_event = {"type": "run_finished", "run_id": run_id, "ephemeral": True}
-        elif event.type == "run_interrupted":
-            ui_event = {"type": "run_interrupted", "run_id": run_id, "ephemeral": True}
-        elif event.type == "run_failed":
-            payload = dict(event.payload or {})
-            ui_event = {
-                "type": "run_failed",
-                "run_id": run_id,
-                "error": payload.get("error") or "",
-                "ephemeral": True,
-            }
-        elif event.type == "runtime_resumed":
-            resume_payload = dict(event.payload or {})
-            seconds = max(0.0, float(resume_payload.get("suspended_seconds") or 0.0))
-            cause = str(resume_payload.get("cause") or "process_suspended")
-            ui_event = {
-                "type": "runtime_resumed",
-                "run_id": run_id,
-                "content": (
-                    "检测到系统睡眠约 %.0f 秒，任务已恢复"
-                    if cause == "system_sleep"
-                    else "检测到 Agent 进程暂停约 %.0f 秒，任务已恢复"
-                ) % seconds,
-                "ephemeral": True,
-                **resume_payload,
-            }
-        elif event.type in {"message_user", "user_turn_committed"}:
-            # Regular /chat user messages are rendered optimistically in the
-            # browser. Steer messages are intentionally not, so they must be
-            # projected through this live Runtime V2 stream.
-            if (str((event.payload or {}).get("ui_type") or "") == "user_steer"
-                    or (event.payload or {}).get("queued_followup")):
-                projection = RuntimeUiProjection(
-                    session_manager.repository.sessions_dir,
-                    path_resolver=session_manager._resolve_session_path,
-                )
-                ui_event = projection._event_to_ui(session_id, event)
-            else:
-                skip_ui = True
-        else:
-            projection = RuntimeUiProjection(
-                session_manager.repository.sessions_dir,
-                path_resolver=session_manager._resolve_session_path,
-            )
-            ui_event = projection._event_to_ui(session_id, event)
-        payload = {
-            "protocol": "runtime_v2",
-            "type": "runtime_v2_event",
-            "session_id": session_id,
-            "seq": runtime_seq,
-            "runtime_seq": runtime_seq,
-            "runtime_event": event_dict,
-        }
-        if skip_ui:
-            payload["skip_ui"] = True
-        if ui_event is not None:
-            ui_event = dict(ui_event)
-            ui_event.setdefault("session_id", session_id)
-            if run_id:
-                ui_event.setdefault("run_id", run_id)
-            ui_event["runtime_seq"] = runtime_seq
-            payload["ui_event"] = ui_event
-        return payload
-    except Exception as exc:
-        logger.debug("Runtime V2 chat SSE payload mapping failed for %s: %s", session_id, exc)
-        return None
-
-
 
 
 def _runtime_v2_chat_protocol_enabled(requested: str, sid: Optional[str]) -> bool:
@@ -2157,7 +2187,9 @@ def _session_run_state_fields_light(sid: str) -> dict:
     )
     starting = False
     with _chat_start_lock:
-        starting = sid in _chat_starting_by_session and not local_task_exists
+        entry = _chat_starting_by_session.get(sid)
+        if entry is not None and not local_task_exists:
+            starting = (time.time() - _chat_start_timestamp_unlocked(entry)) <= _CHAT_START_TIMEOUT_SEC
     # Transport connections are health/observation data, not lifecycle state.
     # A socket that is still draining after a durable terminal must never
     # reopen the run in /sessions/state.
@@ -3827,7 +3859,9 @@ def _protect_accepted_chat_uploads(paths: list[Path]) -> None:
 @fastapi_app.post("/api/upload-chat-files")
 async def upload_chat_files(files: list[UploadFile] = File(...), request: Request = None):
     from attachments.access import principal_for_request
+    from attachments.local import AsyncFileWriter
     from attachments.registry import AttachmentRegistry
+    from attachments.types import ADMISSIBLE_IMAGE_SUFFIXES
     actor = principal_for_request(request, globals().get("_remote_control_gateway"), "write")
     if not files:
         return JSONResponse({"ok": False, "error": "no files"}, status_code=400)
@@ -3849,47 +3883,53 @@ async def upload_chat_files(files: list[UploadFile] = File(...), request: Reques
         )
     import datetime
     upload_root = (WORK_DIR / "uploads" / "chat" / datetime.datetime.now().strftime("%Y%m%d")).resolve()
-    upload_root.mkdir(parents=True, exist_ok=True)
+    await run_in_threadpool(upload_root.mkdir, parents=True, exist_ok=True)
+    store = get_attachment_store(WORK_DIR)
+    work_dir_resolved = WORK_DIR.resolve()
     saved = []
     image_items = []
     created_paths: list[Path] = []
     actual_total = 0
+
+    def _cleanup_paths(paths: list[Path]) -> None:
+        for path in paths:
+            path.unlink(missing_ok=True)
+
     try:
         for uf in files:
             filename = _safe_upload_filename(uf.filename or "")
             declared_media_type = str(uf.content_type or "").split(";", 1)[0].strip().lower()
             image_upload = (declared_media_type.startswith("image/") or
-                            Path(filename).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
-            dest = _dedupe_upload_path((upload_root / filename).resolve())
+                            Path(filename).suffix.lower() in ADMISSIBLE_IMAGE_SUFFIXES)
+            dest = await run_in_threadpool(_dedupe_upload_path, (upload_root / filename).resolve())
             try:
                 dest.relative_to(upload_root)
             except ValueError:
                 return JSONResponse({"ok": False, "error": "invalid filename"}, status_code=400)
             created_paths.append(dest)
             actual_file_size = 0
-            with dest.open("wb") as out:
+            async with AsyncFileWriter(dest) as out:
                 while True:
                     chunk = await uf.read(1024 * 1024)
                     if not chunk:
                         break
                     actual_file_size += len(chunk)
                     actual_total += len(chunk)
-                    if image_upload and actual_file_size > get_attachment_store(WORK_DIR).limits.max_image_bytes:
+                    if image_upload and actual_file_size > store.limits.max_image_bytes:
                         raise AttachmentError("Image exceeds byte limit", "IMAGES_TOO_LARGE")
                     if actual_file_size > CHAT_UPLOAD_MAX_FILE_BYTES:
                         raise _ChatUploadLimitError(f"文件“{filename}”超过 100 MB 限制。")
                     if actual_total > CHAT_UPLOAD_MAX_TOTAL_BYTES:
                         raise _ChatUploadLimitError("本次上传总大小超过 200 MB 限制。")
-                    await run_in_threadpool(out.write, chunk)
+                    await out.write(chunk)
             saved.append({
                 "name": filename,
                 "path": str(dest),
-                "rel": str(dest.relative_to(WORK_DIR.resolve())).replace("\\", "/"),
-                "size": dest.stat().st_size,
+                "rel": str(dest.relative_to(work_dir_resolved)).replace("\\", "/"),
+                "size": actual_file_size,
             })
             if image_upload:
                 image_items.append((saved[-1], declared_media_type if declared_media_type.startswith("image/") else mimetypes.guess_type(filename)[0]))
-        store = get_attachment_store(WORK_DIR)
         inputs = []
         for item, media_type in image_items:
             source = Path(item["path"])
@@ -3901,22 +3941,21 @@ async def upload_chat_files(files: list[UploadFile] = File(...), request: Reques
                 inputs.append(SaveImageAttachment(data, media_type, item["name"]))
         refs = await store.save_images(inputs)
         await run_in_threadpool(AttachmentRegistry(store).grant, actor.device_id, [ref["attachmentId"] for ref in refs])
+        staged_image_paths = [Path(item["path"]) for item, _ in image_items]
+        if staged_image_paths:
+            await run_in_threadpool(_cleanup_paths, staged_image_paths)
         for (item, _), ref in zip(image_items, refs):
-            Path(item["path"]).unlink()
             item.update({"attachment": ref, "path": store.image_host_path(ref),
                          "size": ref["bytes"], "url": "/api/attachments/" + ref["attachmentId"]})
-            item["rel"] = str(Path(item["path"]).relative_to(WORK_DIR.resolve())).replace("\\", "/")
+            item["rel"] = str(Path(item["path"]).relative_to(work_dir_resolved)).replace("\\", "/")
     except AttachmentError as exc:
-        for path in created_paths:
-            path.unlink(missing_ok=True)
+        await asyncio.shield(run_in_threadpool(_cleanup_paths, created_paths))
         return JSONResponse({"ok": False, "error": str(exc), "code": exc.code}, status_code=400)
     except _ChatUploadLimitError as exc:
-        for path in created_paths:
-            path.unlink(missing_ok=True)
+        await asyncio.shield(run_in_threadpool(_cleanup_paths, created_paths))
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=413)
-    except Exception:
-        for path in created_paths:
-            path.unlink(missing_ok=True)
+    except BaseException:
+        await asyncio.shield(run_in_threadpool(_cleanup_paths, created_paths))
         raise
     finally:
         for uf in files:
@@ -4091,7 +4130,8 @@ async def list_sessions(
         if offset or limit is not None:
             end = None if limit is None else offset + limit
             sessions = sessions[offset:end]
-        _cleanup_stale_active_chat()
+        if _cleanup_stale_active_chat():
+            _invalidate_sessions_state_cache()
         try:
             from human_interaction import get_human_interaction_service
 
@@ -4310,7 +4350,8 @@ async def get_session_detail(
                 meta = {}
             if meta.get("is_subagent") and meta.get("parent_session_id"):
                 s = dict(meta, id=session_id)
-        _cleanup_stale_active_chat()
+        if _cleanup_stale_active_chat():
+            _invalidate_sessions_state_cache()
         if not s:
             return JSONResponse(content={"error": "not found"}, status_code=404)
         sid = s.get("id")
@@ -5596,6 +5637,57 @@ async def delete_session(session_id: str):
     return JSONResponse(content={"status": "ok", "state_revision": state_revision})
 
 
+async def _interrupt_session_runtime(sid: str, run_id: str = "", reason: str = "unspecified") -> list[str]:
+    """Single canonical interrupt path shared by HTTP /interrupt and session_control."""
+    session_manager.request_interrupt(sid, run_id, reason=reason)
+    if reason != "followup":
+        session_manager.mark_session_unread_result(sid, status="failed", run_id=run_id)
+    _clear_active_chat_connections(sid)
+    _release_session_chat_start(sid)
+    interrupted_run_ids = _interrupt_runtime_v2_active_runs(sid, run_id, reason=reason)
+    try:
+        from session_event_bus import publish_session_event
+
+        if interrupted_run_ids:
+            for rid in interrupted_run_ids:
+                await publish_session_event(
+                    sid,
+                    {"type": "run_interrupted", "run_id": rid, "reason": reason, "ephemeral": True},
+                )
+        else:
+            await publish_session_event(
+                sid,
+                {"type": "run_interrupted", "run_id": run_id, "reason": reason, "ephemeral": True},
+            )
+    except Exception as e:
+        logger.debug("publish interrupt failed for %s: %s", sid, e)
+    try:
+        from agent_subagent import subagent_registry
+        from session_lifecycle import cancel_run_tasks
+
+        descendants = session_manager.list_subagent_descendants(sid)
+        all_ids = [sid, *descendants]
+        from execution_services.integration import stop_execution
+        if reason != "followup":
+            try:
+                await stop_execution(all_ids, reason=reason)
+            except Exception as e:
+                logger.warning("execution cleanup on interrupt failed: %s", e)
+        for child_sid in descendants:
+            try:
+                session_manager.request_interrupt(child_sid, reason=reason)
+            except Exception:
+                pass
+        try:
+            await subagent_registry.cancel_for_parent(sid, also_ids=set(descendants))
+        except Exception as e:
+            logger.warning("cancel subagents on interrupt failed: %s", e)
+        await cancel_run_tasks(all_ids)
+    except Exception as e:
+        logger.warning("cancel run tasks on interrupt failed: %s", e)
+    return interrupted_run_ids
+
+
 @fastapi_app.post("/sessions/{session_id}/interrupt")
 async def interrupt_session(session_id: str, request: Request):
     sid = (session_id or "").strip()
@@ -5616,45 +5708,7 @@ async def interrupt_session(session_id: str, request: Request):
     except Exception:
         run_id = ""
         reason = "unspecified"
-    session_manager.request_interrupt(sid, run_id, reason=reason)
-    if reason != "followup":
-        session_manager.mark_session_unread_result(sid, status="failed", run_id=run_id)
-    _clear_active_chat_connections(sid)
-    interrupted_run_ids = _interrupt_runtime_v2_active_runs(sid, run_id, reason=reason)
-    try:
-        from session_event_bus import publish_session_event
-
-        if interrupted_run_ids:
-            for rid in interrupted_run_ids:
-                await publish_session_event(sid, {"type": "run_interrupted", "run_id": rid, "reason": reason, "ephemeral": True})
-        else:
-            await publish_session_event(sid, {"type": "run_interrupted", "run_id": run_id, "reason": reason, "ephemeral": True})
-    except Exception as e:
-        logger.debug("publish interrupt failed for %s: %s", sid, e)
-    try:
-        from agent_subagent import subagent_registry
-        from session_lifecycle import cancel_run_tasks
-
-        descendants = session_manager.list_subagent_descendants(sid)
-        all_ids = [sid, *descendants]
-        from execution_services.integration import stop_execution
-        if reason != "followup":
-            try:
-                await stop_execution(all_ids, reason=reason)
-            except Exception as e:
-                logger.warning("execution cleanup on interrupt failed: %s", e)
-        for child_sid in descendants:
-            try:
-                session_manager.request_interrupt(child_sid)
-            except Exception:
-                pass
-        try:
-            await subagent_registry.cancel_for_parent(sid, also_ids=set(descendants))
-        except Exception as e:
-            logger.warning("cancel subagents on interrupt failed: %s", e)
-        await cancel_run_tasks(all_ids)
-    except Exception as e:
-        logger.warning("cancel run tasks on interrupt failed: %s", e)
+    await _interrupt_session_runtime(sid, run_id, reason=reason)
     return JSONResponse(content={"status": "ok"})
 
 
@@ -6144,7 +6198,7 @@ def _build_ui_message_with_selected_skills(raw_message: str, valid_names: list[s
 
 async def _prepare_followup_content(request: Request, text: str, attachments: Any):
     """Admit attachments once for both queued turns and in-run follow-ups."""
-    from attachments.admission import AdmissionContext, admit_content, text_requires_admission
+    from attachments.admission import AdmissionContext, admit_content_async, text_requires_admission
     from attachments.access import principal_for_request, require_attachment
     from attachments.request_budget import walk_images
 
@@ -6166,9 +6220,11 @@ async def _prepare_followup_content(request: Request, text: str, attachments: An
                 "path": str(Path(attachment["path"]).expanduser().resolve()),
                 "name": str(attachment.get("name") or ""),
             }})
-    content = await run_in_threadpool(
-        admit_content, blocks if len(blocks) > 1 else text,
-        AdmissionContext(store), scan_paths=True, scan_remote=True,
+    content = await admit_content_async(
+        blocks if len(blocks) > 1 else text,
+        AdmissionContext(store),
+        scan_paths=True,
+        scan_remote=True,
     )
     return content, [block["attachment"] for block in walk_images(content)]
 
@@ -7110,78 +7166,207 @@ async def chat(
     prompt_language = normalize_prompt_language(ui_language)
     use_runtime_v2_stream = _runtime_v2_chat_protocol_enabled(stream_protocol, sid)
     start_token = ""
-    if sid:
-        try:
-            from runtime_v2 import runtime_v2_primary
+    steer_claimed = False
+    tracked_reservation = False
+    handed_off_to_stream = False
 
-            migration_gate = (
-                await asyncio.to_thread(_runtime_v2_legacy_only_migration_pending, sid)
-                if runtime_v2_primary()
-                else {"pending": False}
-            )
-        except Exception:
-            migration_gate = {"pending": False}
-        if migration_gate.get("pending"):
-            return JSONResponse(
-                content={
-                    "ok": False,
-                    "reason": "runtime_migration_pending",
-                    "session_id": sid,
-                    **migration_gate,
-                },
-                status_code=425,
-            )
-        if queued_followup:
-            queue_start_state = await asyncio.to_thread(
-                _queued_followup_start_state, sid, allow_paused=queued_followup_manual is True
-            )
-            if queue_start_state != "ready":
-                if queue_start_state == "recovering":
-                    await recover_react_session(sid)
+    def _release_unstarted_start_token() -> None:
+        nonlocal start_token
+        token_to_release = start_token
+        start_token = ""
+        if sid and token_to_release:
+            _release_session_chat_start(sid, token_to_release)
+
+    async def _rollback_unstarted_chat() -> None:
+        nonlocal steer_claimed
+        _release_unstarted_start_token()
+        if steer_claimed and sid and steer_operation_id:
+            steer_claimed = False
+            try:
+                await asyncio.to_thread(
+                    transition_session_steer,
+                    sid,
+                    steer_operation_id,
+                    {"claimed"},
+                    "queued" if queued_followup else "restarting",
+                    claimed_by="",
+                    claimed_at=0,
+                )
+            except Exception:
+                logger.warning("chat early-exit steer rollback failed: session=%s", sid, exc_info=True)
+
+    try:
+        if sid:
+            try:
+                from runtime_v2 import runtime_v2_primary
+
+                migration_gate = (
+                    await asyncio.to_thread(_runtime_v2_legacy_only_migration_pending, sid)
+                    if runtime_v2_primary()
+                    else {"pending": False}
+                )
+            except Exception:
+                migration_gate = {"pending": False}
+            if migration_gate.get("pending"):
                 return JSONResponse(
                     content={
                         "ok": False,
-                        "reason": "queued_followup_blocked",
+                        "reason": "runtime_migration_pending",
                         "session_id": sid,
-                        "queued_followup_state": queue_start_state,
+                        **migration_gate,
+                    },
+                    status_code=425,
+                )
+            if queued_followup:
+                queue_start_state = await asyncio.to_thread(
+                    _queued_followup_start_state, sid, allow_paused=queued_followup_manual is True
+                )
+                if queue_start_state != "ready":
+                    if queue_start_state == "recovering":
+                        await recover_react_session(sid)
+                    return JSONResponse(
+                        content={
+                            "ok": False,
+                            "reason": "queued_followup_blocked",
+                            "session_id": sid,
+                            "queued_followup_state": queue_start_state,
+                        },
+                        status_code=409,
+                    )
+            if (followup_steer or queued_followup) and steer_operation_id:
+                steer_status = await asyncio.to_thread(get_session_steer, sid, steer_id=steer_operation_id)
+                steer_item = steer_status.get("item") if isinstance(steer_status.get("item"), dict) else {}
+                if not steer_status.get("ok"):
+                    return JSONResponse(content={"ok": False, "reason": "unknown_steer"}, status_code=409)
+                if str(steer_item.get("state") or "") == "consumed":
+                    return JSONResponse(content={"ok": False, "reason": "duplicate_steer"}, status_code=409)
+                claimable = {"queued", "interrupting"} if queued_followup else {"restarting"}
+                if queued_followup and not steer_item.get("after_turn"):
+                    return JSONResponse(content={"ok": False, "reason": "not_queued_followup"}, status_code=409)
+                if str(steer_item.get("state") or "") not in claimable:
+                    return JSONResponse(
+                        content={"ok": False, "reason": "steer_already_claimed", "state": steer_item.get("state")},
+                        status_code=409,
+                    )
+                expected_run_id = str(steer_item.get("replacement_run_id") or "").strip()
+                if expected_run_id and run_id and expected_run_id != run_id:
+                    return JSONResponse(content={"ok": False, "reason": "replacement_run_mismatch"}, status_code=409)
+                claimed = await asyncio.to_thread(
+                    transition_session_steer,
+                    sid,
+                    steer_operation_id,
+                    claimable,
+                    "claimed",
+                    claimed_by=run_id,
+                    claimed_at=time.time(),
+                )
+                if not claimed.get("ok"):
+                    return JSONResponse(content={"ok": False, "reason": "steer_already_claimed"}, status_code=409)
+                steer_claimed = True
+            start_token = await _reserve_session_chat_start_off_loop(sid, run_id) or ""
+            if not start_token and _has_chat_start_reservation(sid):
+                # A residual reservation left by an already-terminal run must not
+                # reject a turn that readiness already admitted. Confirm idle
+                # first (honoring explicit user sends on paused sessions), then
+                # drop only the stale reservation and retry once.
+                allow_paused_retry = not queued_followup or (queued_followup_manual is True)
+                idle_state = await asyncio.to_thread(
+                    _queued_followup_start_state,
+                    sid,
+                    allow_paused=allow_paused_retry,
+                    ignore_chat_start=True,
+                )
+                if idle_state == "ready":
+                    cleared = (
+                        not _has_chat_start_reservation(sid)
+                        or await asyncio.to_thread(_clear_stale_chat_start_if_ready, sid)
+                    )
+                    if cleared:
+                        start_token = await _reserve_session_chat_start_off_loop(sid, run_id) or ""
+            if not start_token:
+                await _rollback_unstarted_chat()
+                run_state = await asyncio.to_thread(_session_run_state_fields, sid)
+                return JSONResponse(
+                    content={
+                        "ok": False,
+                        "reason": "busy",
+                        "session_id": sid,
+                        "requested_run_id": run_id,
+                        "active_run": run_state.get("active_run"),
+                        "stream_connections": int(run_state.get("stream_connections") or 0),
                     },
                     status_code=409,
                 )
-        if (followup_steer or queued_followup) and steer_operation_id:
-            steer_status = await asyncio.to_thread(get_session_steer, sid, steer_id=steer_operation_id)
-            steer_item = steer_status.get("item") if isinstance(steer_status.get("item"), dict) else {}
-            if not steer_status.get("ok"):
-                return JSONResponse(content={"ok": False, "reason": "unknown_steer"}, status_code=409)
-            if str(steer_item.get("state") or "") == "consumed":
-                return JSONResponse(content={"ok": False, "reason": "duplicate_steer"}, status_code=409)
-            claimable = {"queued", "interrupting"} if queued_followup else {"restarting"}
-            if queued_followup and not steer_item.get("after_turn"):
-                return JSONResponse(content={"ok": False, "reason": "not_queued_followup"}, status_code=409)
-            if str(steer_item.get("state") or "") not in claimable:
-                return JSONResponse(
-                    content={"ok": False, "reason": "steer_already_claimed", "state": steer_item.get("state")},
-                    status_code=409,
+            tracked_reservation = _owns_session_chat_start(sid, start_token)
+            await asyncio.to_thread(session_manager.clear_interrupt, sid, run_id)
+
+        def should_stop(sid_: str) -> bool:
+            return session_manager.is_interrupt_requested(sid_, run_id)
+
+        valid_selected_skills = await asyncio.to_thread(_valid_selected_skill_names, selected_skills)
+        agent_message = _build_agent_message_with_selected_skills(message, valid_selected_skills)
+        structured_attachments: list[dict[str, Any]] = []
+        try:
+            requested_attachments = json.loads(attachments or "[]")
+        except Exception:
+            requested_attachments = []
+        if isinstance(requested_attachments, list):
+            seen_attachment_paths: set[str] = set()
+            for item in requested_attachments:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("attachment"), dict):
+                    try:
+                        store = get_attachment_store(WORK_DIR)
+                        ref = authorized_image_refs[item["attachment"].get("attachmentId")]
+                        structured_attachments.append({"type": "image", "attachment": ref})
+                    except AttachmentError as exc:
+                        await _rollback_unstarted_chat()
+                        return JSONResponse({"ok": False, "code": exc.code}, status_code=400)
+                    continue
+                raw_path = str(item.get("path") or "").strip()
+                if not raw_path:
+                    continue
+                try:
+                    attachment_path = Path(raw_path).expanduser().resolve()
+                except OSError:
+                    continue
+                path_key = os.path.normcase(str(attachment_path))
+                if path_key in seen_attachment_paths or not attachment_path.is_file():
+                    continue
+                seen_attachment_paths.add(path_key)
+                structured_attachments.append(
+                    {
+                        "type": "local_file",
+                        "local_file": {
+                            "path": str(attachment_path),
+                            "name": str(item.get("name") or attachment_path.name),
+                        },
+                    }
                 )
-            expected_run_id = str(steer_item.get("replacement_run_id") or "").strip()
-            if expected_run_id and run_id and expected_run_id != run_id:
-                return JSONResponse(content={"ok": False, "reason": "replacement_run_mismatch"}, status_code=409)
-            claimed = await asyncio.to_thread(
-                transition_session_steer,
-                sid,
-                steer_operation_id,
-                claimable,
-                "claimed",
-                claimed_by=run_id,
-                claimed_at=time.time(),
-            )
-            if not claimed.get("ok"):
-                return JSONResponse(content={"ok": False, "reason": "steer_already_claimed"}, status_code=409)
-        start_token = await _reserve_session_chat_start_off_loop(sid, run_id) or ""
-        if not start_token:
-            if (followup_steer or queued_followup) and steer_operation_id:
-                await asyncio.to_thread(
-                    transition_session_steer, sid, steer_operation_id, {"claimed"}, "queued" if queued_followup else "restarting", claimed_by="", claimed_at=0
-                )
+        store = get_attachment_store(WORK_DIR)
+        if len(structured_attachments) > store.limits.max_images_per_message:
+            await _rollback_unstarted_chat()
+            return JSONResponse({"ok": False, "code": "TOO_MANY_IMAGES"}, status_code=400)
+        structured_attachments = await run_in_threadpool(durable_content, structured_attachments, store)
+        structured_user_content = (
+            [{"type": "text", "text": agent_message}, *structured_attachments]
+            if structured_attachments
+            else None
+        )
+        ui_base_message = str(ui_message or "").strip() or message
+        ui_message = _build_ui_message_with_selected_skills(ui_base_message, valid_selected_skills)
+        _protect_accepted_chat_uploads([
+            managed_path
+            for block in structured_attachments
+            if isinstance(block, dict) and block.get("type") == "local_file"
+            and isinstance(block.get("local_file"), dict)
+            and (managed_path := _managed_chat_upload_path(str(block["local_file"].get("path") or ""))) is not None
+        ])
+        if tracked_reservation and sid and start_token and not _owns_session_chat_start(sid, start_token):
+            # Another caller superseded or cleared our reservation while we were
+            # preparing attachments/skills. Never start a competing worker.
+            await _rollback_unstarted_chat()
             run_state = await asyncio.to_thread(_session_run_state_fields, sid)
             return JSONResponse(
                 content={
@@ -7194,239 +7379,180 @@ async def chat(
                 },
                 status_code=409,
             )
-        await asyncio.to_thread(session_manager.clear_interrupt, sid, run_id)
 
-    def should_stop(sid_: str) -> bool:
-        return session_manager.is_interrupt_requested(sid_, run_id)
+        async def event_generator():
+            connection_task = _register_active_chat_connection(sid) if sid else None
+            main_loop = asyncio.get_running_loop()
+            event_queue: asyncio.Queue = asyncio.Queue()
+            stop_event = threading.Event()
+            worker_done = threading.Event()
+            worker_started = False
+            client_disconnected = False
 
-    def selected_skill_names(selected_raw: str) -> list[str]:
-        try:
-            requested = json.loads(selected_raw or "[]")
-        except Exception:
-            requested = []
-        if not isinstance(requested, list):
-            requested = []
-        requested_names = [str(item).strip() for item in requested if str(item).strip()]
-        if not requested_names:
-            return []
-        available = {str(skill.get("name") or "") for skill in discover_skills()}
-        valid_names = []
-        seen = set()
-        for name in requested_names:
-            if name in available and name not in seen:
-                seen.add(name)
-                valid_names.append(name)
-        return valid_names
+            def should_stop_worker(sid_: str) -> bool:
+                return stop_event.is_set() or should_stop(sid_)
 
-    def build_agent_message(raw_message: str, valid_names: list[str]) -> str:
-        if not valid_names:
-            return raw_message
-        lines = [
-            raw_message,
-            "",
-            "<selected_skills_for_this_conversation>",
-            "用户已在输入框中选择以下 Skill。请在本次对话中按需使用这些 Skill；需要具体规程时调用 activate_skill 读取对应说明：",
-        ]
-        lines.extend(f"- {name}" for name in valid_names)
-        lines.append("</selected_skills_for_this_conversation>")
-        return "\n".join(lines)
-
-    valid_selected_skills = await asyncio.to_thread(selected_skill_names, selected_skills)
-    agent_message = build_agent_message(message, valid_selected_skills)
-    structured_attachments: list[dict[str, Any]] = []
-    try:
-        requested_attachments = json.loads(attachments or "[]")
-    except Exception:
-        requested_attachments = []
-    if isinstance(requested_attachments, list):
-        seen_attachment_paths: set[str] = set()
-        for item in requested_attachments:
-            if not isinstance(item, dict):
-                continue
-            if isinstance(item.get("attachment"), dict):
+            def put_from_worker(item) -> None:
+                # The terminal sentinel must survive a disconnected client: it is
+                # what lets the generator exit cleanly instead of idling on
+                # keepalive pings.
+                if client_disconnected and item is not None:
+                    return
                 try:
-                    store = get_attachment_store(WORK_DIR)
-                    ref = authorized_image_refs[item["attachment"].get("attachmentId")]
-                    structured_attachments.append({"type": "image", "attachment": ref})
-                except AttachmentError as exc:
-                    return JSONResponse({"ok": False, "code": exc.code}, status_code=400)
-                continue
-            raw_path = str(item.get("path") or "").strip()
-            if not raw_path:
-                continue
+                    main_loop.call_soon_threadsafe(event_queue.put_nowait, item)
+                except Exception:
+                    logger.warning(
+                        "chat SSE event delivery failed: session=%s item=%s client_disconnected=%s",
+                        sid,
+                        type(item).__name__,
+                        client_disconnected,
+                        exc_info=True,
+                    )
+                    if item is None:
+                        worker_done.set()
+
+            async def consume_agent_stream() -> None:
+                try:
+                    async for event in astream_events(
+                        agent_message,
+                        session_id=sid,
+                        should_stop=should_stop_worker,
+                        run_id=run_id,
+                        ui_user_event_type="user_steer" if followup_steer else "user",
+                        ui_user_content=ui_message,
+                        user_operation_id=steer_operation_id,
+                        prompt_language=prompt_language,
+                        user_content=structured_user_content,
+                        preserve_unread_result=preserve_unread_result,
+                    ):
+                        put_from_worker(event)
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    put_from_worker({"type": "error", "content": str(exc), "ephemeral": True})
+                finally:
+                    if queued_followup and sid and steer_operation_id:
+                        try:
+                            release_session_followup_claim(sid, steer_operation_id, run_id)
+                        except Exception:
+                            logger.warning("queued chat claim cleanup failed: session=%s", sid, exc_info=True)
+
+            def worker_main() -> None:
+                try:
+                    asyncio.run(consume_agent_stream())
+                finally:
+                    worker_done.set()
+                    if sid and start_token:
+                        _release_session_chat_start(sid, start_token)
+                    put_from_worker(None)
+
             try:
-                attachment_path = Path(raw_path).expanduser().resolve()
-            except OSError:
-                continue
-            path_key = os.path.normcase(str(attachment_path))
-            if path_key in seen_attachment_paths or not attachment_path.is_file():
-                continue
-            seen_attachment_paths.add(path_key)
-            structured_attachments.append(
-                {
-                    "type": "local_file",
-                    "local_file": {
-                        "path": str(attachment_path),
-                        "name": str(item.get("name") or attachment_path.name),
-                    },
-                }
-            )
-    store = get_attachment_store(WORK_DIR)
-    if len(structured_attachments) > store.limits.max_images_per_message:
-        return JSONResponse({"ok": False, "code": "TOO_MANY_IMAGES"}, status_code=400)
-    structured_attachments = await run_in_threadpool(durable_content, structured_attachments, store)
-    structured_user_content = (
-        [{"type": "text", "text": agent_message}, *structured_attachments]
-        if structured_attachments
-        else None
-    )
-    ui_base_message = str(ui_message or "").strip() or message
-    ui_message = _build_ui_message_with_selected_skills(ui_base_message, valid_selected_skills)
-    _protect_accepted_chat_uploads([
-        managed_path
-        for block in structured_attachments
-        if isinstance(block, dict) and block.get("type") == "local_file"
-        and isinstance(block.get("local_file"), dict)
-        and (managed_path := _managed_chat_upload_path(str(block["local_file"].get("path") or ""))) is not None
-    ])
+                threading.Thread(
+                    target=worker_main,
+                    name=f"chat-stream-{sid or 'new'}",
+                    daemon=True,
+                ).start()
+                worker_started = True
+                try:
+                    skip_worker_run_started = False
+                    skip_worker_start_status = False
+                    if sid and not use_runtime_v2_stream:
+                        yield f"data: {json.dumps({'type': 'run_started', 'run_id': run_id, 'ephemeral': True}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'type': 'status', 'content': 'New Agent Loop Start', 'ephemeral': True}, ensure_ascii=False)}\n\n"
+                        skip_worker_run_started = True
+                        skip_worker_start_status = True
 
-    async def event_generator():
-        if sid:
-            connection_task = _register_active_chat_connection(sid)
-        main_loop = asyncio.get_running_loop()
-        event_queue: asyncio.Queue = asyncio.Queue()
-        stop_event = threading.Event()
-        client_disconnected = False
-        def should_stop_worker(sid_: str) -> bool:
-            return stop_event.is_set() or should_stop(sid_)
-
-        def put_from_worker(item) -> None:
-            # The terminal sentinel must survive a disconnected client: it is
-            # what lets the generator exit and release the chat-start
-            # reservation. Dropping it left the session marked "starting" until
-            # the 300s stale sweep, so new messages queued as pending for
-            # minutes after the run had already finished.
-            if client_disconnected and item is not None:
-                return
-            try:
-                main_loop.call_soon_threadsafe(event_queue.put_nowait, item)
-            except Exception:
-                pass
-
-        async def consume_agent_stream() -> None:
-            try:
-                async for event in astream_events(
-                    agent_message,
-                    session_id=sid,
-                    should_stop=should_stop_worker,
-                    run_id=run_id,
-                    ui_user_event_type="user_steer" if followup_steer else "user",
-                    ui_user_content=ui_message,
-                    user_operation_id=steer_operation_id,
-                    prompt_language=prompt_language,
-                    user_content=structured_user_content,
-                    preserve_unread_result=preserve_unread_result,
-                ):
-                    put_from_worker(event)
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                put_from_worker({"type": "error", "content": str(exc), "ephemeral": True})
-            finally:
-                if queued_followup and sid and steer_operation_id:
-                    try:
-                        release_session_followup_claim(sid, steer_operation_id, run_id)
-                    except Exception:
-                        logger.warning("queued chat claim cleanup failed: session=%s", sid, exc_info=True)
-                put_from_worker(None)
-
-        def worker_main() -> None:
-            asyncio.run(consume_agent_stream())
-
-        threading.Thread(
-            target=worker_main,
-            name=f"chat-stream-{sid or 'new'}",
-            daemon=True,
-        ).start()
-        try:
-            try:
-                skip_worker_run_started = False
-                skip_worker_start_status = False
-                if sid and not use_runtime_v2_stream:
-                    yield f"data: {json.dumps({'type': 'run_started', 'run_id': run_id, 'ephemeral': True}, ensure_ascii=False)}\n\n"
-                    yield f"data: {json.dumps({'type': 'status', 'content': 'New Agent Loop Start', 'ephemeral': True}, ensure_ascii=False)}\n\n"
-                    skip_worker_run_started = True
-                    skip_worker_start_status = True
-
-                while True:
-                    if sid and await request.is_disconnected():
-                        client_disconnected = True
-                        logger.info("Chat stream disconnected for session %s; leaving run active", sid)
+                    while True:
+                        if sid and await request.is_disconnected():
+                            client_disconnected = True
+                            logger.info("Chat stream disconnected for session %s; leaving run active", sid)
+                            try:
+                                await _schedule_ui_closed_notify()
+                            except Exception:
+                                logger.debug("ui-closed notify schedule failed", exc_info=True)
+                            break
+                        if worker_done.is_set() and event_queue.empty():
+                            break
+                        try:
+                            event = await asyncio.wait_for(
+                                event_queue.get(),
+                                timeout=_CHAT_SSE_KEEPALIVE_SEC,
+                            )
+                        except asyncio.TimeoutError:
+                            if worker_done.is_set() and event_queue.empty():
+                                break
+                            yield f"data: {json.dumps({'type': 'sse_keepalive', 'keepalive': True, 'session_id': sid}, ensure_ascii=False)}\n\n"
+                            await asyncio.sleep(0)
+                            continue
+                        if event is None:
+                            break
+                        if skip_worker_run_started and isinstance(event, dict) and event.get("type") == "run_started":
+                            skip_worker_run_started = False
+                            continue
+                        if (
+                            skip_worker_start_status
+                            and isinstance(event, dict)
+                            and event.get("type") == "status"
+                            and str(event.get("content") or "") == "New Agent Loop Start"
+                        ):
+                            skip_worker_start_status = False
+                            continue
+                        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                        await asyncio.sleep(0)  # 让 ASGI/uvicorn 尽快把分块刷到客户端，利于工具/LLM 分条显示
+                    if not await request.is_disconnected():
+                        yield "data: [DONE]\n\n"
+                except GeneratorExit:
+                    # 浏览器 abort/fetch 取消时 ASGI 常以 GeneratorExit 拆除 SSE 生成器
+                    # （而不是 CancelledError）。此刻只是“观察者离开”，绝不能 stop_event
+                    # 误杀仍在后台运行的 run，否则会落盘 run_interrupted(reason=unspecified)，
+                    # 并被前端显示为误导性的“运行中断”终态文案，干扰定位。
+                    client_disconnected = True
+                    if sid:
                         try:
                             await _schedule_ui_closed_notify()
                         except Exception:
                             logger.debug("ui-closed notify schedule failed", exc_info=True)
-                        break
-                    try:
-                        event = await asyncio.wait_for(
-                            event_queue.get(),
-                            timeout=_CHAT_SSE_KEEPALIVE_SEC,
-                        )
-                    except asyncio.TimeoutError:
-                        yield f"data: {json.dumps({'type': 'sse_keepalive', 'keepalive': True, 'session_id': sid}, ensure_ascii=False)}\n\n"
-                        await asyncio.sleep(0)
-                        continue
-                    if event is None:
-                        break
-                    if skip_worker_run_started and isinstance(event, dict) and event.get("type") == "run_started":
-                        skip_worker_run_started = False
-                        continue
-                    if (
-                        skip_worker_start_status
-                        and isinstance(event, dict)
-                        and event.get("type") == "status"
-                        and str(event.get("content") or "") == "New Agent Loop Start"
-                    ):
-                        skip_worker_start_status = False
-                        continue
-                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                    await asyncio.sleep(0)  # 让 ASGI/uvicorn 尽快把分块刷到客户端，利于工具/LLM 分条显示
-                if not await request.is_disconnected():
-                    yield "data: [DONE]\n\n"
-            except GeneratorExit:
-                # 浏览器 abort/fetch 取消时 ASGI 常以 GeneratorExit 拆除 SSE 生成器
-                # （而不是 CancelledError）。此刻只是“观察者离开”，绝不能 stop_event
-                # 误杀仍在后台运行的 run，否则会落盘 run_interrupted(reason=unspecified)，
-                # 并被前端显示为误导性的“运行中断”终态文案，干扰定位。
-                client_disconnected = True
-                if sid:
-                    try:
-                        await _schedule_ui_closed_notify()
-                    except Exception:
-                        logger.debug("ui-closed notify schedule failed", exc_info=True)
-                return
-            except asyncio.CancelledError:
-                # 浏览器主动断开 SSE 连接属于正常情况，避免打印冗长异常栈
-                client_disconnected = True
-                if sid:
-                    try:
-                        await _schedule_ui_closed_notify()
-                    except Exception:
-                        logger.debug("ui-closed notify schedule failed", exc_info=True)
-                return
-        finally:
-            if not client_disconnected:
-                stop_event.set()
-            if sid:
-                _release_session_chat_start(sid, start_token)
-            if sid:
-                _unregister_active_chat_connection(sid, connection_task)
+                    return
+                except asyncio.CancelledError:
+                    # 浏览器主动断开 SSE 连接属于正常情况，避免打印冗长异常栈
+                    client_disconnected = True
+                    if sid:
+                        try:
+                            await _schedule_ui_closed_notify()
+                        except Exception:
+                            logger.debug("ui-closed notify schedule failed", exc_info=True)
+                    return
+            finally:
+                if not client_disconnected:
+                    stop_event.set()
+                if sid and start_token and (not worker_started or not client_disconnected):
+                    _release_session_chat_start(sid, start_token)
+                if sid and connection_task is not None:
+                    _unregister_active_chat_connection(sid, connection_task)
 
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers=_SSE_HEADERS,
-    )
+        handed_off_to_stream = True
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+    except BaseException:
+        if not handed_off_to_stream:
+            _release_unstarted_start_token()
+            if steer_claimed and sid and steer_operation_id:
+                steer_claimed = False
+                try:
+                    transition_session_steer(
+                        sid,
+                        steer_operation_id,
+                        {"claimed"},
+                        "queued" if queued_followup else "restarting",
+                        claimed_by="",
+                        claimed_at=0,
+                    )
+                except BaseException:
+                    logger.warning("chat exception steer rollback failed: session=%s", sid, exc_info=True)
+        raise
 
 
 @fastapi_app.get("/sessions/{session_id}/stream")
@@ -10536,7 +10662,7 @@ async def reload_extensions_api(request: Request):
         from agent_extensions import reload_extensions
 
         result = await asyncio.to_thread(reload_extensions)
-        await refresh_web_plugin_lifecycle()
+        await refresh_web_plugin_lifecycle(loaded=result.loaded)
         await agent_mcp.force_reload()
         try:
             data = await request.json()
@@ -10965,6 +11091,7 @@ async def save_env_snapshot(req: _Request):
 
             invalidate_extension_caches()
             invalidate_skills_cache()
+            await refresh_web_plugin_lifecycle()
             await agent_mcp.force_reload()
         except Exception:
             logger.exception("Failed to refresh extension registries after env update")
@@ -11120,6 +11247,7 @@ _session_control_application = _install_session_control(
      "pending_human": _session_pending_human_count,
      "followup_state": _queued_followup_start_state, "manually_stopped": _session_was_manually_stopped,
      "has_local_activity": _has_local_worker_activity,
+     "interrupt_session": _interrupt_session_runtime,
      "notify_automation": _control_notify_automation,
      "notification_ready": lambda: bool(notification_provider_ids()),
      "model_profile_id": _control_update_model, "reasoning_effort": _control_update_effort,
@@ -11133,9 +11261,8 @@ _remote_control_gateway = _register_remote_control(
     fastapi_app,
     _remote_control_config,
     _control_dependencies,
+    service=_session_control_application.service,
 )
-if _remote_control_gateway is not None:
-    _remote_control_gateway.service = _session_control_application.service
 
 from vision_api import register_vision_api as _register_vision_api
 
@@ -11527,7 +11654,7 @@ async def start_webui_lifecycle() -> None:
     await start_react_recovery_runner()
 
 
-async def refresh_web_plugin_lifecycle() -> None:
+async def refresh_web_plugin_lifecycle(*, loaded: Any = None) -> None:
     """Reconcile generic plugin routes, workers, and trusted lifecycles."""
 
     from agent_extensions import load_plugins, start_plugin_background_services
@@ -11536,7 +11663,8 @@ async def refresh_web_plugin_lifecycle() -> None:
         start_bundled_host_extensions,
     )
 
-    loaded = await asyncio.to_thread(load_plugins, force=True)
+    if loaded is None:
+        loaded = await asyncio.to_thread(load_plugins, force=True)
     context = {"session_manager": session_manager, "project_root": PROJECT_ROOT, "work_dir": WORK_DIR, "app": fastapi_app}
     install_bundled_host_extensions(fastapi_app, loaded.plugins, context)
     from workflow_extensions import activate_bundled_workflow_callbacks

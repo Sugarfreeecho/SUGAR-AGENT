@@ -5126,9 +5126,9 @@ class SessionManager:
         if not rid:
             return False
         try:
-            from session_lifecycle import is_run_active
+            from session_lifecycle import is_run_live
 
-            return bool(is_run_active(session_id, rid))
+            return bool(is_run_live(session_id, rid))
         except Exception:
             return False
 

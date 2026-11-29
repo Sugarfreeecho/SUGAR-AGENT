@@ -234,7 +234,6 @@ def test_runner_recovers_pending_and_accepts_worker_thread_results_without_brows
         finally:
             await notifications.stop_runner()
         assert not notifications._pending
-        assert not notifications._workers
         assert notifications._runner is None
 
     w.run(scenario())

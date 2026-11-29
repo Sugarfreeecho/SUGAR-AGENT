@@ -30,7 +30,7 @@ import inspect
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TypedDict, List, Dict, Any, AsyncGenerator, Callable, Mapping, Optional, Tuple
+from typing import TypedDict, List, Dict, Any, AsyncGenerator, Awaitable, Callable, Mapping, Optional, Tuple
 from agent_local_timing import flush_local_operation_summary, local_operation, local_step, mark_local
 
 from agent_harness import (
@@ -2670,19 +2670,28 @@ def _runtime_v2_append_model_message(state: State, msg: Any) -> Any:
         raise
 
 
-_EXPLICIT_USER_INTERRUPT_REASONS = {"user", "user_button", "user_cancelled"}
+from session_lifecycle import (
+    AUTO_RESUME_INTERRUPT_REASONS,
+    MANUAL_STOP_INTERRUPT_REASONS,
+)
+
+_EXPLICIT_USER_INTERRUPT_REASONS = MANUAL_STOP_INTERRUPT_REASONS
 
 
 def _interrupt_terminal_text(session_id: str, *, parent: bool = False) -> str:
     try:
-        reason = str(session_manager.get_interrupt_reason(session_id) or "unspecified").strip()
+        reason = str(session_manager.get_interrupt_reason(session_id) or "unspecified").strip().lower()
     except Exception:
         reason = "unspecified"
-    if reason in _EXPLICIT_USER_INTERRUPT_REASONS:
+    if reason in MANUAL_STOP_INTERRUPT_REASONS:
         return "任务已由用户中断（父会话）。" if parent else "任务已由用户中断。"
-    # 非用户中断不一定是进程停止/重启（连接断开同样会走到这里），文案不得误导归因；
-    # 这类 run 命中 _runtime_v2_auto_resume_pending，服务恢复后确实会自动继续。
-    return "任务因运行中断而暂停，服务恢复后会自动继续；若长时间未恢复，可重新发送消息继续。"
+    if reason == "plugin_disabled":
+        return "发起本次任务的插件已停用，任务已中止；请重新启用插件后重发消息继续。"
+    if reason in AUTO_RESUME_INTERRUPT_REASONS:
+        # 非用户中断不一定是进程停止/重启（连接断开同样会走到这里），文案不得误导归因；
+        # 仅当 reason 命中 _runtime_v2_auto_resume_pending 白名单时，服务恢复后才会自动继续。
+        return "任务因运行中断而暂停，服务恢复后会自动继续；若长时间未恢复，可重新发送消息继续。"
+    return "任务因运行中断而中止，不会自动继续；请重新发送消息继续。"
 
 
 def _mark_run_terminal_unread(session_id: str, event_type: str, run_id: str = "") -> None:
@@ -3338,6 +3347,355 @@ async def _finalize_agent_run_lifecycle(
             await close_session_stream(session_id)
         if consumer_attached:
             await queue.put(None)
+
+
+def _build_stream_event_emitter(
+    *,
+    get_state: Callable[[], State],
+    session_id: str,
+    run_id: str,
+    mode: str,
+    runtime_lifecycle: _RuntimeV2RunLifecycle,
+    queue: asyncio.Queue,
+    is_consumer_attached: Callable[[], bool],
+    process_timing: UiProcessTiming,
+) -> Callable[[Dict[str, Any]], Awaitable[None]]:
+    """Build the shared event emitter for ``chat`` and ``continuation`` runs."""
+
+    async def emit_event(ev: Dict[str, Any]) -> None:
+        # 与浏览器 SSE 一致；ephemeral（如 llm_*_delta）仅实时推送，不写入 ui_events
+        # 子 agent 转发事件仅推 SSE，不写入父会话 ui_events
+        current_state = get_state()
+        ev = dict(ev)
+        ev.setdefault("run_id", run_id)
+        ev.setdefault("stream_seq", current_state.get("_active_stream_seq"))
+        event_type = str(ev.get("type") or "")
+        if not runtime_lifecycle.allows_stream_event(event_type):
+            logger.info(
+                "suppressed post-terminal %s stream event: session=%s run_id=%s type=%s",
+                mode,
+                session_id,
+                run_id,
+                event_type,
+            )
+            return
+        process_timing.annotate(ev)
+        ev = await persist_execution_event(session_manager, session_id, ev, commit_ui=True)
+        runtime_committed = bool(ev.get("_runtime_v2_committed"))
+        if ev.get("type") == "final":
+            model_content = str(ev.get("content") or "")
+            ui_content = await asyncio.to_thread(
+                _snapshot_assistant_ui_content, session_id, model_content
+            )
+            ev["content"] = ui_content
+            if not runtime_committed:
+                runtime_committed = _runtime_v2_commit_assistant_final(
+                    current_state, model_content, ui_content=ui_content
+                )
+            if current_state.get("_runtime_v2_final_seq"):
+                ev.setdefault("runtime_seq", current_state["_runtime_v2_final_seq"])
+        public_event = {k: v for k, v in ev.items() if k != "_runtime_v2_committed"}
+        persist = should_persist_ui_event(ev) and not runtime_committed
+        if persist and ev.get("type") != "tool_call":
+            # Progress/status writes can stall on the filesystem just like
+            # tool results. Keep the caller's loop free (including HTTP-loop
+            # continuations), but settle this selected write
+            # before publishing or allowing cancellation to unwind the run.
+            await run_fact_commit(
+                lambda _state: session_manager.append_ui_event(session_id, ev),
+                current_state,
+            )
+        if persist and ev.get("type") == "tool_call":
+            # A completed tool row is a durable UI claim.  Persist it before
+            # either the originating response or reconnecting observers can
+            # display it, so interrupt/refresh cannot expose an uncommitted
+            # result.
+            await asyncio.to_thread(session_manager.append_ui_event, session_id, ev)
+            await publish_session_event(session_id, public_event)
+            if is_consumer_attached():
+                await queue.put(public_event)
+            return
+        await publish_session_event(session_id, public_event)
+        if is_consumer_attached():
+            await queue.put(public_event)
+
+    async def emit(ev: Dict[str, Any]) -> None:
+        with _runtime_session_path_scope():
+            await emit_event(ev)
+
+    _attach_tool_batch_emitter(
+        emit,
+        get_state(),
+        session_id,
+        run_id,
+        runtime_lifecycle,
+        queue,
+        is_consumer_attached,
+        process_timing,
+    )
+    return emit
+
+
+async def _run_react_and_final_pipeline(
+    state: State,
+    *,
+    set_state: Callable[[State], None],
+    session_id: str,
+    run_id: str,
+    mode: str,
+    emit: Callable[[Dict[str, Any]], Awaitable[None]],
+    should_stop: Optional[Callable[[str], bool]],
+) -> State:
+    """Execute the ReAct → StopHook → validate/prepare/finish loop for a run."""
+
+    while True:
+        state = await _run_react_node_off_loop(state, emit)
+        set_state(state)
+        state = await _apply_stop_hooks(state, emit)
+        set_state(state)
+        final_timings: Dict[str, int] = {}
+        _t_final = time.perf_counter()
+        await emit({"type": "status", "content": "Loop finished"})
+        final_timings["emit_loop_finished"] = _timing_ms(_t_final)
+        _pipeline_step_timing_log(
+            "final_pipeline_step_timing",
+            session_id,
+            "emit_loop_finished",
+            final_timings["emit_loop_finished"],
+            run_id=run_id,
+            mode=mode,
+        )
+        stream_event_count_after_react = len(state["stream_events"])
+        _t_final = time.perf_counter()
+        state = validate_final(state)
+        set_state(state)
+        final_timings["validate_final"] = _timing_ms(_t_final)
+        _pipeline_step_timing_log(
+            "final_pipeline_step_timing",
+            session_id,
+            "validate_final",
+            final_timings["validate_final"],
+            run_id=run_id,
+            mode=mode,
+        )
+        _t_final = time.perf_counter()
+        for evt in state["stream_events"][stream_event_count_after_react:]:
+            if evt.get("type") in ("status", "validate_final", "final"):
+                await emit(evt)
+        final_timings["emit_validate_events"] = _timing_ms(_t_final)
+        _pipeline_step_timing_log(
+            "final_pipeline_step_timing",
+            session_id,
+            "emit_validate_events",
+            final_timings["emit_validate_events"],
+            run_id=run_id,
+            mode=mode,
+        )
+        stream_event_count_after_validate = len(state["stream_events"])
+        _t_final = time.perf_counter()
+        state = prepare_final_event(state)
+        set_state(state)
+        final_timings["prepare_final_event"] = _timing_ms(_t_final)
+        _pipeline_step_timing_log(
+            "final_pipeline_step_timing",
+            session_id,
+            "prepare_final_event",
+            final_timings["prepare_final_event"],
+            run_id=run_id,
+            mode=mode,
+        )
+        _t_final = time.perf_counter()
+        for evt in state["stream_events"][stream_event_count_after_validate:]:
+            if evt.get("type") in ("status", "validate_final", "final"):
+                await emit(evt)
+        final_timings["emit_final_event"] = _timing_ms(_t_final)
+        _pipeline_step_timing_log(
+            "final_pipeline_step_timing",
+            session_id,
+            "emit_final_event",
+            final_timings["emit_final_event"],
+            run_id=run_id,
+            mode=mode,
+        )
+        _t_final = time.perf_counter()
+        await asyncio.sleep(0)
+        final_timings["yield_after_final"] = _timing_ms(_t_final)
+        _pipeline_step_timing_log(
+            "final_pipeline_step_timing",
+            session_id,
+            "yield_after_final",
+            final_timings["yield_after_final"],
+            run_id=run_id,
+            mode=mode,
+        )
+        stream_event_count_after_final = len(state["stream_events"])
+        state = await _finish_after_final_off_loop(state, final_timings)
+        set_state(state)
+        _pipeline_step_timing_log(
+            "final_pipeline_step_timing",
+            session_id,
+            "finish_after_final",
+            final_timings["finish_after_final"],
+            run_id=run_id,
+            mode=mode,
+        )
+        _t_final = time.perf_counter()
+        for evt in state["stream_events"][stream_event_count_after_final:]:
+            if evt.get("type") in ("status", "validate_final", "final"):
+                await emit(evt)
+        final_timings["emit_finish_events"] = _timing_ms(_t_final)
+        _pipeline_step_timing_log(
+            "final_pipeline_step_timing",
+            session_id,
+            "emit_finish_events",
+            final_timings["emit_finish_events"],
+            run_id=run_id,
+            mode=mode,
+        )
+        timing_kwargs: Dict[str, Any] = {
+            "run_id": run_id,
+            "final_chars": len(str(state.get("final_response") or "")),
+        }
+        if mode != "chat":
+            timing_kwargs["mode"] = mode
+        _pipeline_timing_log("final_pipeline_timing", session_id, final_timings, **timing_kwargs)
+        execution_metrics.record_phase(
+            session_id,
+            run_id,
+            max(1, int(state.get("_current_react_iter") or 1)),
+            "final_pipeline",
+            final_timings,
+            total_ms=sum(int(v or 0) for v in final_timings.values()),
+        )
+        if not await _continue_with_queued_turn(state, emit, should_stop):
+            break
+    await _finish_session_end_hooks(state, emit, mode=mode, run_id=run_id)
+    return state
+
+
+async def _stream_managed_agent_run(
+    *,
+    run_body: Callable[[], Awaitable[None]],
+    get_state: Callable[[], State],
+    session_id: str,
+    run_id: str,
+    mode: str,
+    continuation: bool,
+    runtime_lifecycle: _RuntimeV2RunLifecycle,
+    power_guard: AgentRunPowerGuard,
+    steer_control: Any,
+    emit: Callable[[Dict[str, Any]], Awaitable[None]],
+    queue: asyncio.Queue,
+    should_stop: Optional[Callable[[str], bool]],
+    is_consumer_attached: Callable[[], bool],
+    detach_consumer: Callable[[], None],
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """Run an agent body in a registered task and stream its events to the caller."""
+
+    async def runner() -> None:
+        completed = False
+        terminal_event: Dict[str, Any] = {
+            "type": "run_interrupted",
+            "run_id": run_id,
+            "ephemeral": True,
+        }
+        try:
+            await run_body()
+            completed = True
+        except asyncio.CancelledError:
+            current_state = get_state()
+            terminal_event = {
+                "type": "run_interrupted",
+                "run_id": run_id,
+                "ephemeral": True,
+            }
+            cancel_reason = (
+                "superseded_by_new_run"
+                if not _state_run_has_write_fence(current_state)
+                else session_manager.get_interrupt_reason(session_id, run_id)
+                or ("process_restart" if current_state.get("_lifecycle_tool_checkpointed") else "cancelled")
+            )
+            terminal_event["reason"] = cancel_reason
+            raise
+        except Exception as exc:
+            current_state = get_state()
+            try:
+                await _dispatch_state_hook(
+                    "RunFailed",
+                    current_state,
+                    {"matcher_value": mode, "mode": mode, "error": str(exc)},
+                    emit,
+                )
+            except Exception:
+                logger.debug("RunFailed Hook dispatch failed", exc_info=True)
+            logger.exception("Agent run failed: session=%s run=%s mode=%s", session_id, run_id, mode)
+            terminal_event = {
+                "type": "run_failed",
+                "run_id": run_id,
+                "error": str(exc),
+                "ephemeral": True,
+            }
+            raise
+        finally:
+            await _finalize_agent_run_lifecycle(
+                state=get_state(),
+                session_id=session_id,
+                run_id=run_id,
+                mode=mode,
+                continuation=continuation,
+                completed=completed,
+                terminal_event=terminal_event,
+                runtime_lifecycle=runtime_lifecycle,
+                power_guard=power_guard,
+                steer_control=steer_control,
+                emit=emit,
+                queue=queue,
+                consumer_attached=is_consumer_attached(),
+            )
+
+    task = asyncio.create_task(runner())
+    from session_lifecycle import register_run_task
+
+    register_run_task(session_id, task, run_id=run_id, mode=mode)
+    cancel_requested_by_consumer = False
+    try:
+        while True:
+            if should_stop and should_stop(session_id):
+                reason = session_manager.get_interrupt_reason(session_id) or "unspecified"
+                if reason in {"followup", "process_restart"}:
+                    await runtime_lifecycle.commit("run_interrupted", {"reason": reason})
+                    task.cancel()
+                    cancel_requested_by_consumer = True
+                    break
+                terminal_text = _interrupt_terminal_text(session_id)
+                ev1 = {"type": "status", "content": terminal_text.rstrip("。")}
+                ev2 = {"type": "final", "content": terminal_text}
+                await runtime_lifecycle.commit("run_interrupted", {"reason": reason})
+                _mark_run_terminal_unread(session_id, "run_interrupted", run_id)
+                session_manager.append_ui_event(session_id, ev1)
+                session_manager.append_ui_event(session_id, ev2)
+                yield ev1
+                yield ev2
+                task.cancel()
+                cancel_requested_by_consumer = True
+                break
+            item = await queue.get()
+            if item is None:
+                break
+            yield item
+    finally:
+        detach_consumer()
+        if task.done() or cancel_requested_by_consumer:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        else:
+            # A browser refresh/network detach only removes this consumer.  The
+            # registered run keeps publishing through the session event bus so a
+            # replacement observer can attach without converting the disconnect
+            # into a user interruption.
+            task.add_done_callback(_discard_task_result)
 
 
 def _persist_state_with_model_append(state: State, msg: Any) -> None:
@@ -11648,11 +12006,10 @@ async def astream_events(
     prev_work_messages = [_dict_to_message(m) for m in work_messages_dicts]
     prev_llm_history = [_dict_to_message(m) for m in llm_history_dicts]
     _pre_api_timing_mark(pre_run_timings, "decode_histories", _t_pre)
-    from attachments.admission import AdmissionContext, admit_content
+    from attachments.admission import AdmissionContext, admit_content_async
     from attachments import get_attachment_store
     # 内联图片/路径图片的准入要解码并归一化（12MP 约 1.6s），必须离开事件循环。
-    admitted_content = await asyncio.to_thread(
-        admit_content,
+    admitted_content = await admit_content_async(
         user_content if isinstance(user_content, list) else user_input,
         AdmissionContext(get_attachment_store(WORK_DIR)),
         scan_paths=True,
@@ -11717,64 +12074,24 @@ async def astream_events(
 
     process_timing = UiProcessTiming()
 
-    async def emit(ev: Dict[str, Any]) -> None:
-        with _runtime_session_path_scope():
-            await emit_event(ev)
+    def _set_state(new_state: State) -> None:
+        nonlocal state
+        state = new_state
 
-    async def emit_event(ev: Dict[str, Any]) -> None:
-        # 与浏览器 SSE 一致；ephemeral（如 llm_*_delta）仅实时推送，不写入 ui_events
-        # 子 agent 转发事件仅推 SSE，不写入父会话 ui_events
-        ev = dict(ev)
-        ev.setdefault("run_id", runtime_v2_run_id)
-        ev.setdefault("stream_seq", state.get("_active_stream_seq"))
-        event_type = str(ev.get("type") or "")
-        if not runtime_lifecycle.allows_stream_event(event_type):
-            logger.info(
-                "suppressed post-terminal stream event: session=%s run_id=%s type=%s",
-                session_id,
-                runtime_v2_run_id,
-                event_type,
-            )
-            return
-        process_timing.annotate(ev)
-        ev = await persist_execution_event(session_manager, session_id, ev, commit_ui=True)
-        runtime_committed = bool(ev.get("_runtime_v2_committed"))
-        if ev.get("type") == "final":
-            model_content = str(ev.get("content") or "")
-            ui_content = await asyncio.to_thread(
-                _snapshot_assistant_ui_content, session_id, model_content
-            )
-            ev["content"] = ui_content
-            if not runtime_committed:
-                runtime_committed = _runtime_v2_commit_assistant_final(
-                    state, model_content, ui_content=ui_content
-                )
-            if state.get("_runtime_v2_final_seq"):
-                ev.setdefault("runtime_seq", state["_runtime_v2_final_seq"])
-        public_event = {k: v for k, v in ev.items() if k != "_runtime_v2_committed"}
-        persist = should_persist_ui_event(ev) and not runtime_committed
-        if persist and ev.get("type") != "tool_call":
-            # Progress/status writes can stall on the filesystem just like
-            # tool results. Keep the caller's loop free (including HTTP-loop
-            # continuations), but settle this selected write
-            # before publishing or allowing cancellation to unwind the run.
-            await run_fact_commit(lambda _state: session_manager.append_ui_event(session_id, ev), state)
-        if persist and ev.get("type") == "tool_call":
-            # A completed tool row is a durable UI claim.  Persist it before
-            # either the originating response or reconnecting observers can
-            # display it, so interrupt/refresh cannot expose an uncommitted
-            # result.
-            await asyncio.to_thread(session_manager.append_ui_event, session_id, ev)
-            await publish_session_event(session_id, public_event)
-            if consumer_attached:
-                await queue.put(public_event)
-            return
-        await publish_session_event(session_id, public_event)
-        if consumer_attached:
-            await queue.put(public_event)
+    def _detach_consumer() -> None:
+        nonlocal consumer_attached
+        consumer_attached = False
 
-    _attach_tool_batch_emitter(emit, state, session_id, runtime_v2_run_id, runtime_lifecycle,
-                               queue, lambda: consumer_attached, process_timing)
+    emit = _build_stream_event_emitter(
+        get_state=lambda: state,
+        session_id=session_id,
+        run_id=runtime_v2_run_id,
+        mode="chat",
+        runtime_lifecycle=runtime_lifecycle,
+        queue=queue,
+        is_consumer_attached=lambda: consumer_attached,
+        process_timing=process_timing,
+    )
     power_guard = AgentRunPowerGuard()
 
     async def on_runtime_resume(resume: RuntimeResume) -> None:
@@ -11820,295 +12137,168 @@ async def astream_events(
         })
         power_guard.monitor.mark_progress()
 
-    async def runner():
+    async def run_body() -> None:
         nonlocal state
-        completed = False
-        terminal_event = {"type": "run_interrupted", "ephemeral": True}
-        try:
-            await power_guard.start(on_runtime_resume)
-            execution_metrics.start_run(
+        await power_guard.start(on_runtime_resume)
+        execution_metrics.start_run(
+            session_id,
+            runtime_v2_run_id,
+            "chat",
+            user_input,
+        )
+        state["_run_start_perf"] = time.perf_counter()
+        logger.info(
+            "run_phase runner_started session=%s since_entry_ms=%s",
+            session_id,
+            int(max(0.0, (state["_run_start_perf"] - _t_stream_entry) * 1000)),
+        )
+        # 用户气泡由前端已画；此处只写入与流顺序一致的持久化，供刷新与 SSE 同源
+        run_start_timings: Dict[str, int] = {}
+        _t_run_start = time.perf_counter()
+        await runtime_lifecycle.commit("run_started", {"mode": "chat"})
+        from agent_subagent_sync import start_manual_subagent_run
+        await start_manual_subagent_run(session_manager, state)
+        run_start_timings["mirror_run_started"] = _timing_ms(_t_run_start)
+        _pipeline_step_timing_log(
+            "run_start_step_timing",
+            session_id,
+            "mirror_run_started",
+            run_start_timings["mirror_run_started"],
+            run_id=runtime_v2_run_id,
+            mode="chat",
+        )
+        _t_run_start = time.perf_counter()
+        user_ui_type = "user_steer" if str(ui_user_event_type or "") == "user_steer" else "user"
+        user_ui_event = {"type": user_ui_type, "content": ui_user_content if ui_user_content is not None else user_input}
+        if str(user_operation_id or "").strip():
+            user_ui_event["operation_id"] = str(user_operation_id).strip()
+        from attachments.request_budget import walk_images
+        from attachments.content import redact_image_payloads
+        user_ui_event["content"] = redact_image_payloads(user_ui_event["content"])
+        user_attachments = [block["attachment"] for block in walk_images(user_message.content)]
+        if user_attachments:
+            user_ui_event["attachments"] = user_attachments
+        if user_ui_type == "user_steer":
+            user_ui_event["steer"] = True
+        if preserve_unread_result:
+            user_ui_event["preserve_unread_result"] = True
+        atomic_user_turn = _runtime_v2_commit_user_turn(
+            state,
+            user_message,
+            ui_content=str(user_ui_event.get("content") or ""),
+            ui_type=user_ui_type,
+            operation_id=str(user_operation_id or "").strip(),
+            ui_metadata={"preserve_unread_result": True} if preserve_unread_result else None,
+        )
+        if not atomic_user_turn:
+            _runtime_v2_append_model_message(state, user_message)
+        if str(user_operation_id or "").strip():
+            transition_session_steer(
                 session_id,
-                runtime_v2_run_id,
-                "chat",
-                user_input,
+                str(user_operation_id).strip(),
+                {"restarting", "claimed", "interrupting", "queued"},
+                "consumed",
+                consumed_by=runtime_v2_run_id,
+                consumed_at=time.time(),
             )
-            state["_run_start_perf"] = time.perf_counter()
-            logger.info(
-                "run_phase runner_started session=%s since_entry_ms=%s",
-                session_id,
-                int(max(0.0, (state["_run_start_perf"] - _t_stream_entry) * 1000)),
+        run_start_timings["append_user_model"] = _timing_ms(_t_run_start)
+        _pipeline_step_timing_log(
+            "run_start_step_timing",
+            session_id,
+            "append_user_model",
+            run_start_timings["append_user_model"],
+            run_id=runtime_v2_run_id,
+            mode="chat",
+        )
+        _t_run_start = time.perf_counter()
+        await emit({"type": "run_started", "run_id": runtime_v2_run_id, "ephemeral": True})
+        run_start_timings["emit_run_started"] = _timing_ms(_t_run_start)
+        _pipeline_step_timing_log(
+            "run_start_step_timing",
+            session_id,
+            "emit_run_started",
+            run_start_timings["emit_run_started"],
+            run_id=runtime_v2_run_id,
+            mode="chat",
+        )
+        _t_run_start = time.perf_counter()
+        if not atomic_user_turn:
+            session_manager.append_ui_event(session_id, user_ui_event)
+        run_start_timings["append_user_ui"] = _timing_ms(_t_run_start)
+        _pipeline_step_timing_log(
+            "run_start_step_timing",
+            session_id,
+            "append_user_ui",
+            run_start_timings["append_user_ui"],
+            run_id=runtime_v2_run_id,
+            mode="chat",
+            user_event_type=user_ui_type,
+        )
+        session_start_hook = await _dispatch_state_hook(
+            "SessionStart",
+            state,
+            {"matcher_value": "chat", "mode": "chat"},
+            emit,
+        )
+        if session_start_hook.additional_context:
+            _append_hook_context(state, session_start_hook.additional_context, "SessionStart")
+        if (
+            session_start_hook.blocked
+            or session_start_hook.should_pause
+            or session_start_hook.requires_approval
+        ):
+            session_start_reason = _hook_decision_reason(
+                session_start_hook,
+                "SessionStart Hook stopped the run.",
             )
-            # 用户气泡由前端已画；此处只写入与流顺序一致的持久化，供刷新与 SSE 同源
-            run_start_timings: Dict[str, int] = {}
-            _t_run_start = time.perf_counter()
-            await runtime_lifecycle.commit("run_started", {"mode": "chat"})
-            from agent_subagent_sync import start_manual_subagent_run
-            await start_manual_subagent_run(session_manager, state)
-            run_start_timings["mirror_run_started"] = _timing_ms(_t_run_start)
-            _pipeline_step_timing_log(
-                "run_start_step_timing",
-                session_id,
-                "mirror_run_started",
-                run_start_timings["mirror_run_started"],
-                run_id=runtime_v2_run_id,
-                mode="chat",
-            )
-            _t_run_start = time.perf_counter()
-            user_ui_type = "user_steer" if str(ui_user_event_type or "") == "user_steer" else "user"
-            user_ui_event = {"type": user_ui_type, "content": ui_user_content if ui_user_content is not None else user_input}
-            if str(user_operation_id or "").strip():
-                user_ui_event["operation_id"] = str(user_operation_id).strip()
-            from attachments.request_budget import walk_images
-            from attachments.content import redact_image_payloads
-            user_ui_event["content"] = redact_image_payloads(user_ui_event["content"])
-            user_attachments = [block["attachment"] for block in walk_images(user_message.content)]
-            if user_attachments:
-                user_ui_event["attachments"] = user_attachments
-            if user_ui_type == "user_steer":
-                user_ui_event["steer"] = True
-            if preserve_unread_result:
-                user_ui_event["preserve_unread_result"] = True
-            atomic_user_turn = _runtime_v2_commit_user_turn(
-                state,
-                user_message,
-                ui_content=str(user_ui_event.get("content") or ""),
-                ui_type=user_ui_type,
-                operation_id=str(user_operation_id or "").strip(),
-                ui_metadata={"preserve_unread_result": True} if preserve_unread_result else None,
-            )
-            if not atomic_user_turn:
-                _runtime_v2_append_model_message(state, user_message)
-            if str(user_operation_id or "").strip():
-                transition_session_steer(
-                    session_id,
-                    str(user_operation_id).strip(),
-                    {"restarting", "claimed", "interrupting", "queued"},
-                    "consumed",
-                    consumed_by=runtime_v2_run_id,
-                    consumed_at=time.time(),
-                )
-            run_start_timings["append_user_model"] = _timing_ms(_t_run_start)
-            _pipeline_step_timing_log(
-                "run_start_step_timing",
-                session_id,
-                "append_user_model",
-                run_start_timings["append_user_model"],
-                run_id=runtime_v2_run_id,
-                mode="chat",
-            )
-            _t_run_start = time.perf_counter()
-            await emit({"type": "run_started", "run_id": runtime_v2_run_id, "ephemeral": True})
-            run_start_timings["emit_run_started"] = _timing_ms(_t_run_start)
-            _pipeline_step_timing_log(
-                "run_start_step_timing",
-                session_id,
-                "emit_run_started",
-                run_start_timings["emit_run_started"],
-                run_id=runtime_v2_run_id,
-                mode="chat",
-            )
-            _t_run_start = time.perf_counter()
-            if not atomic_user_turn:
-                session_manager.append_ui_event(session_id, user_ui_event)
-            run_start_timings["append_user_ui"] = _timing_ms(_t_run_start)
-            _pipeline_step_timing_log(
-                "run_start_step_timing",
-                session_id,
-                "append_user_ui",
-                run_start_timings["append_user_ui"],
-                run_id=runtime_v2_run_id,
-                mode="chat",
-                user_event_type=user_ui_type,
-            )
-            session_start_hook = await _dispatch_state_hook(
-                "SessionStart",
-                state,
-                {"matcher_value": "chat", "mode": "chat"},
-                emit,
-            )
-            if session_start_hook.additional_context:
-                _append_hook_context(state, session_start_hook.additional_context, "SessionStart")
-            if (
-                session_start_hook.blocked
-                or session_start_hook.should_pause
-                or session_start_hook.requires_approval
-            ):
-                session_start_reason = _hook_decision_reason(
-                    session_start_hook,
-                    "SessionStart Hook stopped the run.",
-                )
-                await _workflow_callbacks().call_async("pause", state, session_start_reason, emit)
-                raise RuntimeError(session_start_reason)
-            await _workflow_callbacks().call_async("completion_boundary", state, emit)
-            _t_run_start = time.perf_counter()
-            await emit({"type": "status", "content": "New Agent Loop Start"})
-            run_start_timings["emit_start_status"] = _timing_ms(_t_run_start)
-            _pipeline_step_timing_log(
-                "run_start_step_timing",
-                session_id,
-                "emit_start_status",
-                run_start_timings["emit_start_status"],
-                run_id=runtime_v2_run_id,
-                mode="chat",
-            )
-            _pipeline_timing_log(
-                "run_start_timing",
-                session_id,
-                run_start_timings,
-                run_id=runtime_v2_run_id,
-                user_event_type=user_ui_type,
-            )
-            while True:
-                state = await _run_react_node_off_loop(state, emit)
-                state = await _apply_stop_hooks(state, emit)
-                final_timings: Dict[str, int] = {}
-                _t_final = time.perf_counter()
-                await emit({"type": "status", "content": "Loop finished"})
-                final_timings["emit_loop_finished"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "emit_loop_finished", final_timings["emit_loop_finished"], run_id=runtime_v2_run_id, mode="chat")
-                stream_event_count_after_react = len(state["stream_events"])
-                _t_final = time.perf_counter()
-                state = validate_final(state)
-                final_timings["validate_final"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "validate_final", final_timings["validate_final"], run_id=runtime_v2_run_id, mode="chat")
-                _t_final = time.perf_counter()
-                for evt in state["stream_events"][stream_event_count_after_react:]:
-                    if evt.get("type") in ("status", "validate_final", "final"):
-                        await emit(evt)
-                final_timings["emit_validate_events"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "emit_validate_events", final_timings["emit_validate_events"], run_id=runtime_v2_run_id, mode="chat")
-                stream_event_count_after_validate = len(state["stream_events"])
-                _t_final = time.perf_counter()
-                state = prepare_final_event(state)
-                final_timings["prepare_final_event"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "prepare_final_event", final_timings["prepare_final_event"], run_id=runtime_v2_run_id, mode="chat")
-                _t_final = time.perf_counter()
-                for evt in state["stream_events"][stream_event_count_after_validate:]:
-                    if evt.get("type") in ("status", "validate_final", "final"):
-                        await emit(evt)
-                final_timings["emit_final_event"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "emit_final_event", final_timings["emit_final_event"], run_id=runtime_v2_run_id, mode="chat")
-                _t_final = time.perf_counter()
-                await asyncio.sleep(0)
-                final_timings["yield_after_final"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "yield_after_final", final_timings["yield_after_final"], run_id=runtime_v2_run_id, mode="chat")
-                stream_event_count_after_final = len(state["stream_events"])
-                state = await _finish_after_final_off_loop(state, final_timings)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "finish_after_final", final_timings["finish_after_final"], run_id=runtime_v2_run_id, mode="chat")
-                _t_final = time.perf_counter()
-                for evt in state["stream_events"][stream_event_count_after_final:]:
-                    if evt.get("type") in ("status", "validate_final", "final"):
-                        await emit(evt)
-                final_timings["emit_finish_events"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "emit_finish_events", final_timings["emit_finish_events"], run_id=runtime_v2_run_id, mode="chat")
-                _pipeline_timing_log(
-                    "final_pipeline_timing",
-                    session_id,
-                    final_timings,
-                    run_id=runtime_v2_run_id,
-                    final_chars=len(str(state.get("final_response") or "")),
-                )
-                execution_metrics.record_phase(
-                    session_id, runtime_v2_run_id, max(1, int(state.get("_current_react_iter") or 1)),
-                    "final_pipeline", final_timings,
-                    total_ms=sum(int(v or 0) for v in final_timings.values()),
-                )
-                if not await _continue_with_queued_turn(state, emit, should_stop):
-                    break
-            await _finish_session_end_hooks(state, emit, mode='chat', run_id=runtime_v2_run_id)
-            completed = True
-        except asyncio.CancelledError:
-            terminal_event = {"type": "run_interrupted", "run_id": runtime_v2_run_id, "ephemeral": True}
-            cancel_reason = (
-                "superseded_by_new_run"
-                if not _state_run_has_write_fence(state)
-                else session_manager.get_interrupt_reason(session_id, runtime_v2_run_id)
-                or ("process_restart" if state.get("_lifecycle_tool_checkpointed") else "cancelled")
-            )
-            terminal_event["reason"] = cancel_reason
-            raise
-        except Exception as exc:
-            try:
-                await _dispatch_state_hook(
-                    "RunFailed",
-                    state,
-                    {"matcher_value": "chat", "mode": "chat", "error": str(exc)},
-                    emit,
-                )
-            except Exception:
-                logger.debug("RunFailed Hook dispatch failed", exc_info=True)
-            logger.exception("Agent run failed: session=%s run=%s mode=chat", session_id, runtime_v2_run_id)
-            terminal_event = {"type": "run_failed", "run_id": runtime_v2_run_id, "error": str(exc), "ephemeral": True}
-            raise
-        finally:
-            await _finalize_agent_run_lifecycle(
-                state=state,
-                session_id=session_id,
-                run_id=runtime_v2_run_id,
-                mode="chat",
-                continuation=False,
-                completed=completed,
-                terminal_event=terminal_event,
-                runtime_lifecycle=runtime_lifecycle,
-                power_guard=power_guard,
-                steer_control=steer_control,
-                emit=emit,
-                queue=queue,
-                consumer_attached=consumer_attached,
-            )
+            await _workflow_callbacks().call_async("pause", state, session_start_reason, emit)
+            raise RuntimeError(session_start_reason)
+        await _workflow_callbacks().call_async("completion_boundary", state, emit)
+        _t_run_start = time.perf_counter()
+        await emit({"type": "status", "content": "New Agent Loop Start"})
+        run_start_timings["emit_start_status"] = _timing_ms(_t_run_start)
+        _pipeline_step_timing_log(
+            "run_start_step_timing",
+            session_id,
+            "emit_start_status",
+            run_start_timings["emit_start_status"],
+            run_id=runtime_v2_run_id,
+            mode="chat",
+        )
+        _pipeline_timing_log(
+            "run_start_timing",
+            session_id,
+            run_start_timings,
+            run_id=runtime_v2_run_id,
+            user_event_type=user_ui_type,
+        )
+        state = await _run_react_and_final_pipeline(
+            state,
+            set_state=_set_state,
+            session_id=session_id,
+            run_id=runtime_v2_run_id,
+            mode="chat",
+            emit=emit,
+            should_stop=should_stop,
+        )
 
-    task = asyncio.create_task(runner())
-    from session_lifecycle import register_run_task
-
-    register_run_task(
-        session_id,
-        task,
+    async for item in _stream_managed_agent_run(
+        run_body=run_body,
+        get_state=lambda: state,
+        session_id=session_id,
         run_id=runtime_v2_run_id,
         mode="chat",
-    )
-    cancel_requested_by_consumer = False
-    try:
-        while True:
-            if should_stop and should_stop(session_id):
-                reason = session_manager.get_interrupt_reason(session_id) or "unspecified"
-                if reason in {"followup", "process_restart"}:
-                    await runtime_lifecycle.commit("run_interrupted", {"reason": reason})
-                    task.cancel()
-                    cancel_requested_by_consumer = True
-                    break
-                terminal_text = _interrupt_terminal_text(session_id)
-                ev1 = {"type": "status", "content": terminal_text.rstrip("。")}
-                ev2 = {"type": "final", "content": terminal_text}
-                await runtime_lifecycle.commit("run_interrupted", {"reason": reason})
-                _mark_run_terminal_unread(
-                    session_id,
-                    "run_interrupted",
-                    runtime_v2_run_id,
-                )
-                session_manager.append_ui_event(session_id, ev1)
-                session_manager.append_ui_event(session_id, ev2)
-                yield ev1
-                yield ev2
-                task.cancel()
-                cancel_requested_by_consumer = True
-                break
-            item = await queue.get()
-            if item is None:
-                break
-            yield item
-    finally:
-        consumer_attached = False
-        if task.done() or cancel_requested_by_consumer:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        else:
-            # A browser refresh/network detach only removes this consumer.  The
-            # registered run keeps publishing through the session event bus so a
-            # replacement observer can attach without converting the disconnect
-            # into a user interruption.
-            task.add_done_callback(_discard_task_result)
+        continuation=False,
+        runtime_lifecycle=runtime_lifecycle,
+        power_guard=power_guard,
+        steer_control=steer_control,
+        emit=emit,
+        queue=queue,
+        should_stop=should_stop,
+        is_consumer_attached=lambda: consumer_attached,
+        detach_consumer=_detach_consumer,
+    ):
+        yield item
 
 
 async def astream_events_continuation(
@@ -12237,54 +12427,24 @@ async def astream_events_continuation(
 
     process_timing = UiProcessTiming()
 
-    async def emit(ev: Dict[str, Any]) -> None:
-        with _runtime_session_path_scope():
-            await emit_event(ev)
+    def _set_state(new_state: State) -> None:
+        nonlocal state
+        state = new_state
 
-    async def emit_event(ev: Dict[str, Any]) -> None:
-        ev = dict(ev)
-        ev.setdefault("run_id", runtime_v2_run_id)
-        ev.setdefault("stream_seq", state.get("_active_stream_seq"))
-        event_type = str(ev.get("type") or "")
-        if not runtime_lifecycle.allows_stream_event(event_type):
-            logger.info(
-                "suppressed post-terminal continuation stream event: session=%s run_id=%s type=%s",
-                session_id,
-                runtime_v2_run_id,
-                event_type,
-            )
-            return
-        process_timing.annotate(ev)
-        ev = await persist_execution_event(session_manager, session_id, ev, commit_ui=True)
-        runtime_committed = bool(ev.get("_runtime_v2_committed"))
-        if ev.get("type") == "final":
-            model_content = str(ev.get("content") or "")
-            ui_content = await asyncio.to_thread(
-                _snapshot_assistant_ui_content, session_id, model_content
-            )
-            ev["content"] = ui_content
-            if not runtime_committed:
-                runtime_committed = _runtime_v2_commit_assistant_final(
-                    state, model_content, ui_content=ui_content
-                )
-            if state.get("_runtime_v2_final_seq"):
-                ev.setdefault("runtime_seq", state["_runtime_v2_final_seq"])
-        public_event = {k: v for k, v in ev.items() if k != "_runtime_v2_committed"}
-        persist = should_persist_ui_event(ev) and not runtime_committed
-        if persist and ev.get("type") != "tool_call":
-            await run_fact_commit(lambda _state: session_manager.append_ui_event(session_id, ev), state)
-        if persist and ev.get("type") == "tool_call":
-            await asyncio.to_thread(session_manager.append_ui_event, session_id, ev)
-            await publish_session_event(session_id, public_event)
-            if consumer_attached:
-                await queue.put(public_event)
-            return
-        await publish_session_event(session_id, public_event)
-        if consumer_attached:
-            await queue.put(public_event)
+    def _detach_consumer() -> None:
+        nonlocal consumer_attached
+        consumer_attached = False
 
-    _attach_tool_batch_emitter(emit, state, session_id, runtime_v2_run_id, runtime_lifecycle,
-                               queue, lambda: consumer_attached, process_timing)
+    emit = _build_stream_event_emitter(
+        get_state=lambda: state,
+        session_id=session_id,
+        run_id=runtime_v2_run_id,
+        mode="continuation",
+        runtime_lifecycle=runtime_lifecycle,
+        queue=queue,
+        is_consumer_attached=lambda: consumer_attached,
+        process_timing=process_timing,
+    )
     power_guard = AgentRunPowerGuard()
 
     async def on_runtime_resume(resume: RuntimeResume) -> None:
@@ -12326,219 +12486,91 @@ async def astream_events_continuation(
         })
         power_guard.monitor.mark_progress()
 
-    async def runner():
+    async def run_body() -> None:
         nonlocal state
-        completed = False
-        terminal_event = {"type": "run_interrupted", "ephemeral": True}
-        try:
-            await power_guard.start(on_runtime_resume)
-            execution_metrics.start_run(
-                session_id,
-                runtime_v2_run_id,
-                "continuation",
-                str(state.get("user_input") or ""),
+        await power_guard.start(on_runtime_resume)
+        execution_metrics.start_run(
+            session_id,
+            runtime_v2_run_id,
+            "continuation",
+            str(state.get("user_input") or ""),
+        )
+        state["_run_start_perf"] = time.perf_counter()
+        run_start_timings: Dict[str, int] = {}
+        _t_run_start = time.perf_counter()
+        await runtime_lifecycle.commit("run_started", {"mode": "continuation"})
+        from agent_subagent_sync import start_manual_subagent_run
+        await start_manual_subagent_run(session_manager, state)
+        run_start_timings["mirror_run_started"] = _timing_ms(_t_run_start)
+        _pipeline_step_timing_log("run_start_step_timing", session_id, "mirror_run_started", run_start_timings["mirror_run_started"], run_id=runtime_v2_run_id, mode="continuation")
+        _t_run_start = time.perf_counter()
+        await emit({"type": "run_started", "ephemeral": True})
+        run_start_timings["emit_run_started"] = _timing_ms(_t_run_start)
+        _pipeline_step_timing_log("run_start_step_timing", session_id, "emit_run_started", run_start_timings["emit_run_started"], run_id=runtime_v2_run_id, mode="continuation")
+        session_start_hook = await _dispatch_state_hook(
+            "SessionStart",
+            state,
+            {"matcher_value": "continuation", "mode": "continuation"},
+            emit,
+        )
+        if session_start_hook.additional_context:
+            _append_hook_context(state, session_start_hook.additional_context, "SessionStart")
+        if (
+            session_start_hook.blocked
+            or session_start_hook.should_pause
+            or session_start_hook.requires_approval
+        ):
+            session_start_reason = _hook_decision_reason(
+                session_start_hook,
+                "SessionStart Hook stopped continuation.",
             )
-            state["_run_start_perf"] = time.perf_counter()
-            run_start_timings: Dict[str, int] = {}
-            _t_run_start = time.perf_counter()
-            await runtime_lifecycle.commit("run_started", {"mode": "continuation"})
-            from agent_subagent_sync import start_manual_subagent_run
-            await start_manual_subagent_run(session_manager, state)
-            run_start_timings["mirror_run_started"] = _timing_ms(_t_run_start)
-            _pipeline_step_timing_log("run_start_step_timing", session_id, "mirror_run_started", run_start_timings["mirror_run_started"], run_id=runtime_v2_run_id, mode="continuation")
-            _t_run_start = time.perf_counter()
-            await emit({"type": "run_started", "ephemeral": True})
-            run_start_timings["emit_run_started"] = _timing_ms(_t_run_start)
-            _pipeline_step_timing_log("run_start_step_timing", session_id, "emit_run_started", run_start_timings["emit_run_started"], run_id=runtime_v2_run_id, mode="continuation")
-            session_start_hook = await _dispatch_state_hook(
-                "SessionStart",
-                state,
-                {"matcher_value": "continuation", "mode": "continuation"},
-                emit,
-            )
-            if session_start_hook.additional_context:
-                _append_hook_context(state, session_start_hook.additional_context, "SessionStart")
-            if (
-                session_start_hook.blocked
-                or session_start_hook.should_pause
-                or session_start_hook.requires_approval
-            ):
-                session_start_reason = _hook_decision_reason(
-                    session_start_hook,
-                    "SessionStart Hook stopped continuation.",
-                )
-                await _workflow_callbacks().call_async("pause", state, session_start_reason, emit)
-                raise RuntimeError(session_start_reason)
+            await _workflow_callbacks().call_async("pause", state, session_start_reason, emit)
+            raise RuntimeError(session_start_reason)
 
-            await _workflow_callbacks().call_async("completion_boundary", state, emit)
-            if is_workflow_continuation:
-                await _workflow_callbacks().call_async("before_continue", state, emit)
-            _t_run_start = time.perf_counter()
-            await emit({
-                "type": "status",
-                "content": "Workflow continuation started" if is_workflow_continuation else (
-                    "任务已恢复，流程重启" if is_recovery_continuation else "Subagent Continuation Start"
-                ),
-                "ephemeral": True,
-            })
-            run_start_timings["emit_start_status"] = _timing_ms(_t_run_start)
-            _pipeline_step_timing_log("run_start_step_timing", session_id, "emit_start_status", run_start_timings["emit_start_status"], run_id=runtime_v2_run_id, mode="continuation")
-            _pipeline_timing_log(
-                "run_start_timing",
-                session_id,
-                run_start_timings,
-                run_id=runtime_v2_run_id,
-                mode="continuation",
-            )
-            while True:
-                state = await _run_react_node_off_loop(state, emit)
-                state = await _apply_stop_hooks(state, emit)
-                final_timings: Dict[str, int] = {}
-                _t_final = time.perf_counter()
-                await emit({"type": "status", "content": "Loop finished"})
-                final_timings["emit_loop_finished"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "emit_loop_finished", final_timings["emit_loop_finished"], run_id=runtime_v2_run_id, mode="continuation")
-                stream_event_count_after_react = len(state["stream_events"])
-                _t_final = time.perf_counter()
-                state = validate_final(state)
-                final_timings["validate_final"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "validate_final", final_timings["validate_final"], run_id=runtime_v2_run_id, mode="continuation")
-                _t_final = time.perf_counter()
-                for evt in state["stream_events"][stream_event_count_after_react:]:
-                    if evt.get("type") in ("status", "validate_final", "final"):
-                        await emit(evt)
-                final_timings["emit_validate_events"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "emit_validate_events", final_timings["emit_validate_events"], run_id=runtime_v2_run_id, mode="continuation")
-                stream_event_count_after_validate = len(state["stream_events"])
-                _t_final = time.perf_counter()
-                state = prepare_final_event(state)
-                final_timings["prepare_final_event"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "prepare_final_event", final_timings["prepare_final_event"], run_id=runtime_v2_run_id, mode="continuation")
-                _t_final = time.perf_counter()
-                for evt in state["stream_events"][stream_event_count_after_validate:]:
-                    if evt.get("type") in ("status", "validate_final", "final"):
-                        await emit(evt)
-                final_timings["emit_final_event"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "emit_final_event", final_timings["emit_final_event"], run_id=runtime_v2_run_id, mode="continuation")
-                _t_final = time.perf_counter()
-                await asyncio.sleep(0)
-                final_timings["yield_after_final"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "yield_after_final", final_timings["yield_after_final"], run_id=runtime_v2_run_id, mode="continuation")
-                stream_event_count_after_final = len(state["stream_events"])
-                state = await _finish_after_final_off_loop(state, final_timings)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "finish_after_final", final_timings["finish_after_final"], run_id=runtime_v2_run_id, mode="continuation")
-                _t_final = time.perf_counter()
-                for evt in state["stream_events"][stream_event_count_after_final:]:
-                    if evt.get("type") in ("status", "validate_final", "final"):
-                        await emit(evt)
-                final_timings["emit_finish_events"] = _timing_ms(_t_final)
-                _pipeline_step_timing_log("final_pipeline_step_timing", session_id, "emit_finish_events", final_timings["emit_finish_events"], run_id=runtime_v2_run_id, mode="continuation")
-                _pipeline_timing_log(
-                    "final_pipeline_timing",
-                    session_id,
-                    final_timings,
-                    run_id=runtime_v2_run_id,
-                    mode="continuation",
-                    final_chars=len(str(state.get("final_response") or "")),
-                )
-                execution_metrics.record_phase(
-                    session_id, runtime_v2_run_id, max(1, int(state.get("_current_react_iter") or 1)),
-                    "final_pipeline", final_timings,
-                    total_ms=sum(int(v or 0) for v in final_timings.values()),
-                )
-                if not await _continue_with_queued_turn(state, emit, should_stop):
-                    break
-            await _finish_session_end_hooks(state, emit, mode='continuation', run_id=runtime_v2_run_id)
-            completed = True
-        except asyncio.CancelledError:
-            terminal_event = {"type": "run_interrupted", "ephemeral": True}
-            cancel_reason = (
-                "superseded_by_new_run"
-                if not _state_run_has_write_fence(state)
-                else session_manager.get_interrupt_reason(session_id, runtime_v2_run_id)
-                or ("process_restart" if state.get("_lifecycle_tool_checkpointed") else "cancelled")
-            )
-            terminal_event["reason"] = cancel_reason
-            raise
-        except Exception as exc:
-            try:
-                await _dispatch_state_hook(
-                    "RunFailed",
-                    state,
-                    {
-                        "matcher_value": "continuation",
-                        "mode": "continuation",
-                        "error": str(exc),
-                    },
-                    emit,
-                )
-            except Exception:
-                logger.debug("RunFailed Hook dispatch failed", exc_info=True)
-            terminal_event = {"type": "run_failed", "error": str(exc), "ephemeral": True}
-            logger.exception("Agent run failed: session=%s run=%s mode=continuation", session_id, runtime_v2_run_id)
-            raise
-        finally:
-            await _finalize_agent_run_lifecycle(
-                state=state,
-                session_id=session_id,
-                run_id=runtime_v2_run_id,
-                mode="continuation",
-                continuation=True,
-                completed=completed,
-                terminal_event=terminal_event,
-                runtime_lifecycle=runtime_lifecycle,
-                power_guard=power_guard,
-                steer_control=steer_control,
-                emit=emit,
-                queue=queue,
-                consumer_attached=consumer_attached,
-            )
+        await _workflow_callbacks().call_async("completion_boundary", state, emit)
+        if is_workflow_continuation:
+            await _workflow_callbacks().call_async("before_continue", state, emit)
+        _t_run_start = time.perf_counter()
+        await emit({
+            "type": "status",
+            "content": "Workflow continuation started" if is_workflow_continuation else (
+                "任务已恢复，流程重启" if is_recovery_continuation else "Subagent Continuation Start"
+            ),
+            "ephemeral": True,
+        })
+        run_start_timings["emit_start_status"] = _timing_ms(_t_run_start)
+        _pipeline_step_timing_log("run_start_step_timing", session_id, "emit_start_status", run_start_timings["emit_start_status"], run_id=runtime_v2_run_id, mode="continuation")
+        _pipeline_timing_log(
+            "run_start_timing",
+            session_id,
+            run_start_timings,
+            run_id=runtime_v2_run_id,
+            mode="continuation",
+        )
+        state = await _run_react_and_final_pipeline(
+            state,
+            set_state=_set_state,
+            session_id=session_id,
+            run_id=runtime_v2_run_id,
+            mode="continuation",
+            emit=emit,
+            should_stop=should_stop,
+        )
 
-    task = asyncio.create_task(runner())
-    from session_lifecycle import register_run_task
-
-    register_run_task(
-        session_id,
-        task,
+    async for item in _stream_managed_agent_run(
+        run_body=run_body,
+        get_state=lambda: state,
+        session_id=session_id,
         run_id=runtime_v2_run_id,
         mode="continuation",
-    )
-    cancel_requested_by_consumer = False
-    try:
-        while True:
-            if should_stop and should_stop(session_id):
-                reason = session_manager.get_interrupt_reason(session_id) or "unspecified"
-                if reason in {"followup", "process_restart"}:
-                    await runtime_lifecycle.commit("run_interrupted", {"reason": reason})
-                    task.cancel()
-                    cancel_requested_by_consumer = True
-                    break
-                terminal_text = _interrupt_terminal_text(session_id)
-                ev1 = {"type": "status", "content": terminal_text.rstrip("。")}
-                ev2 = {"type": "final", "content": terminal_text}
-                await runtime_lifecycle.commit("run_interrupted", {"reason": reason})
-                _mark_run_terminal_unread(
-                    session_id,
-                    "run_interrupted",
-                    runtime_v2_run_id,
-                )
-                session_manager.append_ui_event(session_id, ev1)
-                session_manager.append_ui_event(session_id, ev2)
-                yield ev1
-                yield ev2
-                task.cancel()
-                cancel_requested_by_consumer = True
-                break
-            item = await queue.get()
-            if item is None:
-                break
-            yield item
-    finally:
-        consumer_attached = False
-        if task.done() or cancel_requested_by_consumer:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        else:
-            task.add_done_callback(_discard_task_result)
+        continuation=True,
+        runtime_lifecycle=runtime_lifecycle,
+        power_guard=power_guard,
+        steer_control=steer_control,
+        emit=emit,
+        queue=queue,
+        should_stop=should_stop,
+        is_consumer_attached=lambda: consumer_attached,
+        detach_consumer=_detach_consumer,
+    ):
+        yield item

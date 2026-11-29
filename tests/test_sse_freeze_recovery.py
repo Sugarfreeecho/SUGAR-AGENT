@@ -20,6 +20,7 @@ def transport(monkeypatch):
                  "_active_chat_tasks_by_session", "_chat_starting_by_session"):
         monkeypatch.setattr(webui, name, {})
     monkeypatch.setattr(webui, "is_run_active", lambda _sid: False)
+    monkeypatch.setattr(webui, "is_run_live", lambda _sid: False)
     monkeypatch.setattr(webui, "_invalidate_sessions_state_cache", lambda: None)
     return webui
 
@@ -29,15 +30,27 @@ def expire_connections(webui):
         webui._active_chat_last_seen[sid] = time.time() - webui._CHAT_ACTIVE_TIMEOUT_SEC - 1
 
 
-def test_quiet_live_producer_survives_stale_cleanup(transport):
+def test_quiet_live_producer_survives_stale_cleanup(transport, monkeypatch):
     async def scenario():
         task = transport._register_active_chat_connection("s")
         transport._chat_starting_by_session["s"] = (0, "run")
         expire_connections(transport)
+        monkeypatch.setattr(transport, "is_run_live", lambda _sid: True)
         transport._cleanup_stale_active_chat()
         assert transport._active_chat_by_session == {"s": 1}
         assert "s" in transport._chat_starting_by_session
         assert transport._active_chat_last_seen["s"] > time.time() - 1
+
+        # Once the run has committed its terminal event, a lingering SSE
+        # producer still stays registered for transport accounting, while the
+        # expired start reservation is pruned so follow-ups are not blocked.
+        monkeypatch.setattr(transport, "is_run_live", lambda _sid: False)
+        expire_connections(transport)
+        transport._cleanup_stale_active_chat()
+        assert transport._active_chat_by_session == {"s": 1}
+        assert "s" not in transport._chat_starting_by_session
+        assert transport._active_chat_last_seen["s"] > time.time() - 1
+
         transport._unregister_active_chat_connection("s", task)
         assert transport._active_chat_by_session == {}
         assert transport._active_chat_last_seen == {}

@@ -117,3 +117,12 @@ def inspect_run_fence(path: Path) -> RunFenceOwner:
         return RunFenceOwner(status, pid, run_id)
     # A live process with a reused PID must not be mistaken for the old owner.
     return RunFenceOwner("live" if abs(actual_start - started_at) < 0.01 else "dead", pid, run_id)
+
+
+def inspect_session_run_fence(session_path: Path | str) -> RunFenceOwner:
+    """Inspect a session directory's active_run_fence.json with fail-closed fallback."""
+    try:
+        path = Path(session_path) / "active_run_fence.json"
+    except (OSError, TypeError, ValueError):
+        return RunFenceOwner("unknown")
+    return inspect_run_fence(path)

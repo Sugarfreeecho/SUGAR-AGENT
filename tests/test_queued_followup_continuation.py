@@ -332,35 +332,30 @@ def test_idle_fallback_cannot_claim_a_turn_before_recovery_finishes(queued_runti
     assert recovered == (["recovering"] if start_state == "recovering" else [])
 
 
-def test_queued_user_turn_is_projected_live_without_optimistic_skip(queued_runtime, monkeypatch):
-    agent, _ = queued_runtime
-    import webui
+def test_queued_user_turn_is_projected_live_without_optimistic_skip(queued_runtime):
+    agent, directory = queued_runtime
+    from runtime_v2.ui_projection import RuntimeUiProjection
 
-    monkeypatch.setattr(webui, "session_manager", agent.session_manager)
     event = agent._runtime_v2_react_history_ops().commit_user_turn(
         "live", "next", run_id="shared", operation_id="queued-id",
         model_payload={"queued_followup": True, "client_id": "client", "turn_id": "queued-id"},
     )
-    payload = webui._runtime_v2_chat_sse_payload("live", event.to_dict())
-    assert not payload.get("skip_ui")
-    assert payload["ui_event"]["type"] == "user"
-    assert payload["ui_event"]["queued_followup"] is True
-    assert payload["ui_event"]["turn_id"] == "queued-id"
+    ui_event = RuntimeUiProjection(directory)._event_to_ui("live", event)
+    assert ui_event is not None
+    assert ui_event["type"] == "user"
+    assert ui_event["queued_followup"] is True
+    assert ui_event["turn_id"] == "queued-id"
 
 
-def test_control_adopted_user_turn_preserves_operation_receipt_without_legacy_flags(queued_runtime, monkeypatch):
+def test_control_adopted_user_turn_preserves_operation_receipt_without_legacy_flags(queued_runtime):
     agent, directory = queued_runtime
-    import webui
     from runtime_v2.ui_projection import RuntimeUiProjection
 
-    monkeypatch.setattr(webui, "session_manager", agent.session_manager)
     event = agent._runtime_v2_react_history_ops().commit_user_turn(
         "adopted", "already being executed", run_id="control-run", operation_id="queued-operation",
     )
-    payload = webui._runtime_v2_chat_sse_payload("adopted", event.to_dict())
-    assert payload["skip_ui"] is True  # The direct /chat bubble was already optimistic.
-    assert payload["runtime_event"]["payload"]["operation_id"] == "queued-operation"
-    assert not payload["runtime_event"]["payload"].get("queued_followup")
+    assert event.payload["operation_id"] == "queued-operation"
+    assert not event.payload.get("queued_followup")
     projection = RuntimeUiProjection(directory)
     assert projection.read_ui_events("adopted")[0]["operation_id"] == "queued-operation"
     # The cached row representation must preserve the same receipt too.

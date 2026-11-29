@@ -266,23 +266,20 @@ def test_bounded_tail_keeps_current_uncommitted_execution_started_before_window(
     assert len(recovered) == 1 and recovered[0]['content'] == 'still streaming'
 
 
-@pytest.mark.parametrize("writer_kind", ["mirror", "batch", "gateway"])
+@pytest.mark.parametrize("writer_kind", ["mirror", "batch"])
 def test_visible_commit_catches_up_execution_gap_without_full_replay(tmp_path, monkeypatch, writer_kind):
-    from runtime_v2.gateway import RuntimeGateway
     mirror = RuntimeMirror(tmp_path)
     mirror.mirror_ui_event("s", {"type": "user", "content": "work"})
     published_before_gap = mirror.snapshots.read_for_update("s")
     journal = ExecutionJournal(tmp_path)
     journal.record("s", {"type": "llm_response_delta", "run_id": "r", "delta": "one"})
     journal.record("s", {"type": "llm_response_delta", "run_id": "r", "delta": "two"})
-    writer = RuntimeGateway(tmp_path) if writer_kind == "gateway" else mirror
+    writer = mirror
     monkeypatch.setattr(writer.event_log, "read_all", lambda *a: (_ for _ in ()).throw(
         AssertionError("execution gaps must replay only the suffix, not every old event")))
     monkeypatch.setattr(writer.projector, "project", lambda *a: (_ for _ in ()).throw(
         AssertionError("a valid snapshot with a journal gap must not be rebuilt")))
-    if writer_kind == "gateway":
-        event = asyncio.run(writer.append_event("s", "ui_event", {"type": "status", "content": "next"}))
-    elif writer_kind == "batch":
+    if writer_kind == "batch":
         event = writer.append_batch("s", [{"type": "ui_event", "payload": {"type": "status", "content": "next"}}])[0]
     else:
         event = writer.append("s", "ui_event", {"type": "status", "content": "next"}, raise_on_error=True)

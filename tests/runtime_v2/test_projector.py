@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from app.runtime_v2 import RuntimeGateway, RuntimeHistoryOps, RuntimeModelProjection, RuntimeProjector
+from app.runtime_v2 import RuntimeHistoryOps, RuntimeMirror, RuntimeModelProjection, RuntimeProjector
 from app.runtime_v2.event_schema import RuntimeEvent
 
 
@@ -133,23 +133,22 @@ class RuntimeProjectorTests(unittest.TestCase):
         self.assertNotIn("goal", snapshot)
         self.assertNotIn("goal", snapshot["context"])
 
-    def test_gateway_rebuilds_and_reads_snapshot(self):
-        async def scenario():
-            with tempfile.TemporaryDirectory() as tmp:
-                gateway = RuntimeGateway(tmp)
-                await gateway.append_event("s1", "message_user", {"content": "hello"})
-                await gateway.start_run("s1", run_id="r1")
-                await gateway.finish_run("s1", "r1")
+    def test_mirror_rebuilds_and_reads_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = RuntimeMirror(tmp)
+            mirror.append("s1", "message_user", {"content": "hello"})
+            mirror.append("s1", "run_started", {}, run_id="r1")
+            mirror.append("s1", "run_finished", {}, run_id="r1")
 
-                snapshot = gateway.rebuild_session_state("s1")
-                cached = gateway.read_snapshot("s1")
+            snapshot = mirror.projector.project(mirror.event_log.read_all("s1"))
+            mirror.snapshots.stamp_event_log("s1", snapshot, mirror.event_log.event_path("s1"))
+            mirror.snapshots.write("s1", snapshot)
+            cached = mirror.snapshots.read("s1")
 
-                self.assertEqual(snapshot["last_seq"], 3)
-                self.assertEqual(cached["last_seq"], 3)
-                self.assertEqual(cached["messages"][0]["role"], "user")
-                self.assertEqual(cached["runs"]["r1"]["status"], "finished")
-
-        asyncio.run(scenario())
+            self.assertEqual(snapshot["last_seq"], 3)
+            self.assertEqual(cached["last_seq"], 3)
+            self.assertEqual(cached["messages"][0]["role"], "user")
+            self.assertEqual(cached["runs"]["r1"]["status"], "finished")
 
     def test_projects_native_model_messages_with_tool_order(self):
         projector = RuntimeProjector()

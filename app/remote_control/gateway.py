@@ -83,18 +83,28 @@ class _ConnectionRateLimiter:
 
 
 class RemoteControlGateway:
-    def __init__(self, config: RemoteControlConfig, dependencies: ControlDependencies):
+    def __init__(
+        self,
+        config: RemoteControlConfig,
+        dependencies: ControlDependencies,
+        *,
+        service: Any = None,
+    ):
         self.config = config
         # Disabled means no listener capability and no runtime files created.
         self.store = RemoteControlStore(config.state_dir) if config.enabled else None
         self.service = (
-            SessionControlService(
-                dependencies,
-                self.store,
-                idempotency_ttl_seconds=config.idempotency_ttl_seconds,
+            service
+            if service is not None
+            else (
+                SessionControlService(
+                    dependencies,
+                    self.store,
+                    idempotency_ttl_seconds=config.idempotency_ttl_seconds,
+                )
+                if self.store is not None
+                else None
             )
-            if self.store is not None
-            else None
         )
         self.router = APIRouter(prefix="/api/remote/v1", tags=["remote-control"])
         self.router.add_api_route("/status", self.status, methods=["GET"])
@@ -481,15 +491,20 @@ class RemoteControlGateway:
 
 
 def create_remote_control_gateway(
-    config: RemoteControlConfig, dependencies: ControlDependencies
+    config: RemoteControlConfig,
+    dependencies: ControlDependencies,
+    *,
+    service: Any = None,
 ) -> RemoteControlGateway:
-    return RemoteControlGateway(config, dependencies)
+    return RemoteControlGateway(config, dependencies, service=service)
 
 
 def register_remote_control(
     app: Any,
     config: RemoteControlConfig,
     dependencies: ControlDependencies,
+    *,
+    service: Any = None,
 ) -> RemoteControlGateway | None:
     """Mount Remote Control only when the startup feature flag is enabled.
 
@@ -500,6 +515,6 @@ def register_remote_control(
     """
     if not config.enabled:
         return None
-    gateway = create_remote_control_gateway(config, dependencies)
+    gateway = create_remote_control_gateway(config, dependencies, service=service)
     app.include_router(gateway.router)
     return gateway
