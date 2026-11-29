@@ -3442,21 +3442,37 @@ def _glob_with_windows_index(root: Path, pattern: str, max_matches: int) -> Opti
     if not indexed:
         return None
 
+    from tool_glob import PRUNED_DIR_NAMES
+
+    include_ignored = os.getenv("GLOB_INCLUDE_IGNORED", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    pruned_dirs = set() if include_ignored else {name.lower() for name in PRUNED_DIR_NAMES}
+
     root_resolved = root.resolve()
     matches: List[Path] = []
+    dropped_noise = False
     for candidate in indexed:
         try:
             resolved = candidate.resolve()
-            resolved.relative_to(root_resolved)
+            rel_parts = resolved.relative_to(root_resolved).parts
             if not recursive and resolved.parent != root_resolved:
                 continue
             if not fnmatch.fnmatch(resolved.name, basename_glob):
+                continue
+            lower_parts = [part.lower() for part in rel_parts]
+            if "tempoutput" in lower_parts or (
+                pruned_dirs and any(part in pruned_dirs for part in lower_parts[:-1])
+            ):
+                dropped_noise = True
                 continue
             if not resolved.exists() or _path_is_sensitive_tool_resource(resolved):
                 continue
         except (OSError, ValueError):
             continue
         matches.append(resolved)
+    if dropped_noise and len(indexed) > max_matches and len(matches) <= max_matches:
+        return None
     return matches or None
 
 
@@ -4002,15 +4018,25 @@ def glob(
             from tool_cancel import current_cancel_event
             from tool_glob import GlobScanStopped, recursive_glob
 
+            cancel_event = current_cancel_event()
             candidates = recursive_glob(
-                root_path, use_pattern, cancel_event=current_cancel_event()
+                root_path, use_pattern, cancel_event=cancel_event
             )
             if candidates is None:
                 candidates = root_path.glob(use_pattern)
             raw_matches = []
             try:
                 for candidate in candidates:
+                    if cancel_event is not None and cancel_event.is_set():
+                        stopped_reason = "cancelled"
+                        break
                     if _path_is_sensitive_tool_resource(candidate):
+                        continue
+                    try:
+                        rel_parts = candidate.relative_to(root_path).parts
+                    except ValueError:
+                        rel_parts = candidate.parts
+                    if "tempoutput" in {part.lower() for part in rel_parts}:
                         continue
                     raw_matches.append(candidate)
                     # Stop as soon as the answer is complete enough.  Walking
