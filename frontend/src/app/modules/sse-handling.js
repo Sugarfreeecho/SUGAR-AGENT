@@ -249,11 +249,130 @@ function endRunForClient(sessionId, ctx, opts) {
     }
 }
 
+var backgroundToolSyncInFlight = new Map();
+
+async function syncBackgroundToolCompletion(sessionId) {
+    var sid = String(sessionId || '');
+    if (!sid || sid !== String(currentSessionId || '')) return;
+    if (isStreamConsuming(sid)) return;
+    if (backgroundToolSyncInFlight.has(sid)) {
+        backgroundToolSyncInFlight.set(sid, 'rerun');
+        return;
+    }
+    backgroundToolSyncInFlight.set(sid, 'running');
+    try {
+        while (sid === String(currentSessionId || '') && !isStreamConsuming(sid)) {
+            backgroundToolSyncInFlight.set(sid, 'running');
+            var savedRecovery = typeof executionRecoveryBySession !== 'undefined'
+                ? executionRecoveryBySession.get(sid) : null;
+            var afterRuntimeSeq = savedRecovery ? Number(savedRecovery.lastRuntimeSeq || 0) : 0;
+            if (!afterRuntimeSeq) {
+                if (typeof loadSessionMessages === 'function') {
+                    await loadSessionMessages(sid, 'preserve', { preloadOlderIfShort: false });
+                }
+            } else {
+                var streamUrl = '/sessions/' + encodeURIComponent(sid)
+                    + '/stream?after_runtime_seq=' + encodeURIComponent(String(afterRuntimeSeq))
+                    + (savedRecovery && savedRecovery.projectionVersion
+                        ? '&projection_version=' + encodeURIComponent(String(savedRecovery.projectionVersion)) : '');
+                var ac = new AbortController();
+                var timer = setTimeout(function () { ac.abort(); }, 10000);
+                try {
+                    var response = await fetch(streamUrl, { cache: 'no-store', signal: ac.signal });
+                    if (!response.ok || !response.body) break;
+                    var reader = response.body.getReader();
+                    var decoder = new TextDecoder();
+                    var buffer = '';
+                    var streamEl = getVisibleChatStream();
+                    if (!streamEl) break;
+                    var ctx = newDomContext(streamEl);
+                    ctx.lastRuntimeSeq = afterRuntimeSeq;
+                    var invalidated = false;
+                    while (true) {
+                        var chunk = await reader.read();
+                        if (chunk.done) break;
+                        if (sid !== String(currentSessionId || '') || isStreamConsuming(sid)) {
+                            try { await reader.cancel(); } catch (_e) {}
+                            break;
+                        }
+                        buffer += decoder.decode(chunk.value, { stream: true });
+                        var lines = buffer.split('\n');
+                        buffer = lines.pop() || '';
+                        for (var li = 0; li < lines.length; li += 1) {
+                            var line = lines[li].trim();
+                            if (!line.startsWith('data:')) continue;
+                            var raw = line.slice(5).trim();
+                            if (!raw || raw === '[DONE]') continue;
+                            var parsed = null;
+                            try { parsed = JSON.parse(raw); } catch (_e) { continue; }
+                            if (!parsed || typeof parsed !== 'object') continue;
+                            if (parsed.type === 'history_invalidated') {
+                                invalidated = true;
+                                break;
+                            }
+                            var pos = Number(parsed.runtime_seq || parsed.execution_runtime_seq || 0);
+                            if (pos > 0) {
+                                ctx.lastRuntimeSeq = Math.max(Number(ctx.lastRuntimeSeq || 0), pos);
+                                if (typeof executionRecoveryBySession !== 'undefined') {
+                                    executionRecoveryBySession.set(sid, Object.assign(
+                                        {}, executionRecoveryBySession.get(sid) || {},
+                                        { lastRuntimeSeq: ctx.lastRuntimeSeq }
+                                    ));
+                                }
+                            }
+                            if (parsed.type === 'execution_update' && typeof renderExecutionRecord === 'function') {
+                                var upd = Object.assign({}, parsed.update, { last_runtime_seq: parsed.runtime_seq });
+                                if (!upd.run_id && parsed.run_id) upd.run_id = parsed.run_id;
+                                renderExecutionRecord(ctx, updateExecutionRecord(sid, upd), sid, {
+                                    snapshot: !!parsed.replayed_snapshot,
+                                });
+                            } else if (parsed.type === 'tool_call' && typeof renderExecutionEvent === 'function') {
+                                renderExecutionEvent(ctx, parsed, sid);
+                            }
+                        }
+                        if (invalidated) {
+                            try { await reader.cancel(); } catch (_e) {}
+                            if (typeof loadSessionMessages === 'function') {
+                                await loadSessionMessages(sid, 'preserve', { preloadOlderIfShort: false });
+                            }
+                            break;
+                        }
+                    }
+                } finally {
+                    clearTimeout(timer);
+                }
+            }
+            if (backgroundToolSyncInFlight.get(sid) !== 'rerun') break;
+        }
+    } catch (error) {
+        if (!error || error.name !== 'AbortError') {
+            console.warn('background tool completion sync failed:', error);
+        }
+    } finally {
+        backgroundToolSyncInFlight.delete(sid);
+    }
+}
+
 function applySessionTerminalNotifications(events) {
     (Array.isArray(events) ? events : []).forEach(function (event) {
         var sid = String(event && event.session_id || '');
+        if (!sid) return;
+        if (event.type === 'background_tool_completed') {
+            if (sid !== String(currentSessionId || '') || isStreamConsuming(sid)) return;
+            var savedRecords = typeof executionRecordsBySession !== 'undefined'
+                ? executionRecordsBySession.get(sid) : null;
+            var existing = savedRecords && event.execution_id
+                ? savedRecords.get(String(event.execution_id)) : null;
+            var targetSeq = Number(event.execution_runtime_seq || 0);
+            if (existing && targetSeq > 0 && Number(existing.last_runtime_seq || 0) >= targetSeq
+                && ['completed', 'failed', 'timed_out'].indexOf(existing.status) >= 0) {
+                return;
+            }
+            void syncBackgroundToolCompletion(sid);
+            return;
+        }
         var rid = String(event && event.run_id || '');
-        if (!sid || !rid || !['run_finished', 'run_failed', 'run_interrupted'].includes(event.type)) return;
+        if (!rid || !['run_finished', 'run_failed', 'run_interrupted'].includes(event.type)) return;
         var run = getSessionRunState(sid);
         if (sessionStore.isTerminalRun(sid, rid) && (!run || run.runId !== rid)) return;
         var reduced = applySessionEvent(Object.assign({}, event, {ephemeral: true}), {
@@ -713,10 +832,11 @@ async function consumeAgentSseResponseInner(response, runCtx, runSessionId, stre
                             });
                             if (savedRecords) savedRecords.forEach(function (record) {
                                 if (record.run_id === parsed.run_id && ['completed','failed','timed_out','interrupted','unknown'].indexOf(record.status) < 0) {
-                                    if (movedToolCalls[String(record.tool_call_id || '')]) {
+                                    if (movedToolCalls[String(record.tool_call_id || '')] || record.status === 'background') {
                                         // The tool left this run but keeps
                                         // executing; do not label it as stopped.
                                         record.status = 'background';
+                                        record.background_execution = true;
                                         renderExecutionRecord(runCtx, record, runSessionId);
                                         return;
                                     }
