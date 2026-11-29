@@ -6881,7 +6881,26 @@ _SESSION_STATE_INVALIDATION_EVENT_TYPES = {
 def _on_session_lifecycle_event_invalidate_state(_session_id: str, event: dict) -> None:
     if not isinstance(event, dict):
         return
-    if str(event.get("type") or "") in _SESSION_STATE_INVALIDATION_EVENT_TYPES:
+    event_type = str(event.get("type") or "")
+    if (
+        event_type == "tool_call"
+        and event.get("background_execution")
+        and str(event.get("execution_status") or "") in {"completed", "failed", "timed_out"}
+        and not event.get("_subagent_forward")
+    ):
+        notice = {
+            "type": "background_tool_completed",
+            "session_id": _session_id,
+            "run_id": str(event.get("run_id") or ""),
+            "tool_call_id": str(event.get("tool_call_id") or ""),
+            "execution_id": str(event.get("execution_id") or ""),
+            "execution_status": str(event.get("execution_status") or "completed"),
+            "execution_runtime_seq": int(event.get("execution_runtime_seq") or 0),
+            "ephemeral": True,
+        }
+        _invalidate_sessions_state_cache(terminal_event=notice)
+        return
+    if event_type in _SESSION_STATE_INVALIDATION_EVENT_TYPES:
         if (event.get("type") in {"run_finished", "run_failed", "run_interrupted"}
                 and event.get("run_id") and not event.get("_subagent_forward")):
             # Interrupt/recovery publishers also share the run generation used
@@ -9973,7 +9992,7 @@ _ENV_HINTS: dict[str, str] = {
     "GLOB_MAX_SCAN_ENTRIES": "glob 单次遍历最多检查的目录/文件条目数，默认 200000，防止大仓库或链接环把工具拖死。",
     "GLOB_INCLUDE_IGNORED": "设为 1 时 glob 不再默认跳过 node_modules/.git/.venv 等目录；仅在确实需要搜索依赖时开启。",
     "GLOB_USE_WINDOWS_INDEX": "Windows 文件名索引加速，默认 1；设为 0 关闭。无结果或不可用时回退文件系统。",
-    "READ_TOOL_TIMEOUT_SEC": "只读工具（ls/glob/grep/read_file 等并行安全工具）的单次超时秒数，默认 300；超时返回错误并尽力让后台扫描自行停止。",
+    "READ_TOOL_TIMEOUT_SEC": "只读工具（ls/glob/grep/read_file 等并行安全工具）的单次超时秒数，默认 300；超时返回错误并尽力让后台扫描自行停止，保存后立即生效。",
     "LS_MAX_ENTRIES": "ls/list_dir 单层目录最多列出的条目数。",
     "LS_INCLUDE_LINE_COUNTS": "是否读取可识别的文本/源码文件统计行数；默认 0（轻量目录列表），设为 1 后启用。",
     "LS_LINE_COUNT_MAX_BYTES": "ls 统计单个文本文件行数的大小上限，默认 5242880（5 MiB）；超过后跳过。",

@@ -8,27 +8,100 @@ grant this trust level.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 import asyncio
 import hashlib
+import importlib
 import importlib.util
 import inspect
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Sequence
 
 from .models import PluginDefinition
-from .security import PluginSecurityError
+from .security import PluginSecurityError, is_path_within
+
+
+class _CrossLoopAsyncLock:
+    """Process-wide async mutex safe across multiple event loops and threads."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locked = False
+        self._waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
+
+    async def acquire(self) -> None:
+        loop = asyncio.get_running_loop()
+        with self._guard:
+            if not self._locked:
+                self._locked = True
+                return
+            fut: asyncio.Future[None] = loop.create_future()
+            self._waiters.append((loop, fut))
+        try:
+            await fut
+        except BaseException:
+            with self._guard:
+                try:
+                    self._waiters.remove((loop, fut))
+                except ValueError:
+                    pass
+                handed_off = fut.done() and not fut.cancelled()
+            if handed_off:
+                self.release()
+            raise
+
+    def release(self) -> None:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        while True:
+            with self._guard:
+                if not self._waiters:
+                    self._locked = False
+                    return
+                waiter_loop, fut = self._waiters.popleft()
+            if waiter_loop.is_closed():
+                continue
+            if waiter_loop is running:
+                if not fut.done():
+                    fut.set_result(None)
+                    return
+                continue
+
+            def _wake(target: asyncio.Future[None] = fut) -> None:
+                if not target.done():
+                    target.set_result(None)
+                else:
+                    self.release()
+
+            try:
+                waiter_loop.call_soon_threadsafe(_wake)
+                return
+            except RuntimeError:
+                continue
+
+    async def __aenter__(self) -> "_CrossLoopAsyncLock":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        self.release()
 
 
 _BUNDLED_ROOT = Path(__file__).resolve().parents[2] / "plugins"
+_HOST_STATE_LOCK = threading.RLock()
 _MODULES: dict[tuple[str, str], ModuleType] = {}
+_MODULE_ROOTS: dict[str, Path] = {}
 _INSTALLED: set[tuple[int, str, str]] = set()
 _STARTED: list[tuple[PluginDefinition, ModuleType]] = []
 _INSTALLED_ROUTES: dict[tuple[int, str], list[Any]] = {}
-_LIFECYCLE_LOCK = asyncio.Lock()
+_LIFECYCLE_LOCK: Any = _CrossLoopAsyncLock()
 _AVAILABILITY_SNAPSHOT: ContextVar[dict | None] = ContextVar("bundled_host_availability_snapshot", default=None)
 
 
@@ -99,29 +172,34 @@ def _module(plugin: PluginDefinition) -> ModuleType | None:
     if entry is None:
         return None
     key = (plugin.plugin_id, plugin.content_signature)
-    cached = _MODULES.get(key)
-    if cached is not None:
-        return cached
-    digest = hashlib.sha256(f"{entry}:{plugin.content_signature}".encode()).hexdigest()[:16]
-    name = f"myagent_bundled_host_{digest}"
-    # Give each adapter its own package namespace so implementation modules
-    # can stay inside the plugin without adding its directory to sys.path.
-    spec = importlib.util.spec_from_file_location(
-        name, entry, submodule_search_locations=[str(entry.parent)]
-    )
-    if spec is None or spec.loader is None:
-        raise PluginSecurityError(f"Cannot load trusted host entry: {entry}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        for module_name in list(sys.modules):
-            if module_name == name or module_name.startswith(name + "."):
-                sys.modules.pop(module_name, None)
-        raise
-    _MODULES[key] = module
-    return module
+    with _HOST_STATE_LOCK:
+        cached = _MODULES.get(key)
+        if cached is not None:
+            return cached
+        digest = hashlib.sha256(f"{entry}:{plugin.content_signature}".encode()).hexdigest()[:16]
+        name = f"myagent_bundled_host_{digest}"
+        # Give each adapter its own package namespace so implementation modules
+        # can stay inside the plugin without adding its directory to sys.path.
+        spec = importlib.util.spec_from_file_location(
+            name, entry, submodule_search_locations=[str(entry.parent)]
+        )
+        if spec is None or spec.loader is None:
+            raise PluginSecurityError(f"Cannot load trusted host entry: {entry}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            for module_name in list(sys.modules):
+                if module_name == name or module_name.startswith(name + "."):
+                    sys.modules.pop(module_name, None)
+            raise
+        _MODULES[key] = module
+        try:
+            _MODULE_ROOTS[plugin.plugin_id] = plugin.root.resolve()
+        except OSError:
+            _MODULE_ROOTS[plugin.plugin_id] = plugin.root
+        return module
 
 
 def bundled_host_plugin_enabled(plugin_id: str) -> bool:
@@ -209,23 +287,26 @@ def install_bundled_host_extensions(
 ) -> None:
     """Install enabled bundled routers before the ASGI app starts."""
 
-    for plugin in plugins:
-        module = _module(plugin)
-        install = getattr(module, "install", None) if module is not None else None
-        key = (id(app), plugin.plugin_id, plugin.content_signature)
-        if callable(install) and key not in _INSTALLED:
-            import plugin_bus
+    with _HOST_STATE_LOCK:
+        for plugin in plugins:
+            module = _module(plugin)
+            install = getattr(module, "install", None) if module is not None else None
+            key = (id(app), plugin.plugin_id, plugin.content_signature)
+            if callable(install) and key not in _INSTALLED:
+                import plugin_bus
 
-            plugin_bus.note_plugin(plugin.plugin_id, plugin.permissions)
-            _drop_installed_routes(app, plugin.plugin_id)
-            before_ids = {id(route) for route in app.routes}
-            install(app, dict(context), plugin)
-            _INSTALLED_ROUTES[(id(app), plugin.plugin_id)] = [
-                route for route in app.routes if id(route) not in before_ids
-            ]
-            if hasattr(app, "openapi_schema"):
-                app.openapi_schema = None
-            _INSTALLED.add(key)
+                plugin_bus.note_plugin(plugin.plugin_id, plugin.permissions)
+                _drop_installed_routes(app, plugin.plugin_id)
+                routes = getattr(app, "routes", None)
+                before_ids = {id(route) for route in routes} if routes is not None else set()
+                install(app, dict(context), plugin)
+                if routes is not None:
+                    _INSTALLED_ROUTES[(id(app), plugin.plugin_id)] = [
+                        route for route in app.routes if id(route) not in before_ids
+                    ]
+                if hasattr(app, "openapi_schema"):
+                    app.openapi_schema = None
+                _INSTALLED.add(key)
 
 
 async def start_bundled_host_extensions(
@@ -313,41 +394,99 @@ async def stop_bundled_host_extension(
                 )
 
 
-def forget_bundled_host_extension(plugin_id: str) -> None:
-    """Drop cached adapter modules so the next start re-imports edited code."""
+def _module_loaded_from_root(module: Any, root: Path) -> bool:
+    """Return whether ``module`` came from files physically inside ``root``.
 
-    for key in [k for k in _MODULES if k[0] == plugin_id]:
-        module = _MODULES.pop(key, None)
-        name = getattr(module, "__name__", "")
-        if name:
-            sys.modules.pop(name, None)
-            for child in [n for n in sys.modules if n.startswith(name + ".")]:
-                sys.modules.pop(child, None)
+    Synthetic in-memory state holders (such as ``sugarstate`` with no
+    ``__file__`` or ``__path__``) return False so intentional cross-reload
+    state drawers remain intact while edited Python source modules reload.
+    """
+
+    candidates: list[str] = []
+    mod_file = getattr(module, "__file__", None)
+    if isinstance(mod_file, str) and mod_file:
+        candidates.append(mod_file)
+    mod_path = getattr(module, "__path__", None)
+    if mod_path is not None:
+        try:
+            for item in mod_path:
+                if isinstance(item, str) and item:
+                    candidates.append(item)
+        except TypeError:
+            pass
+    for raw in candidates:
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        if is_path_within(resolved, root):
+            return True
+    return False
+
+
+def forget_bundled_host_extension(
+    plugin_id: str,
+    *,
+    plugin_root: Path | None = None,
+) -> None:
+    """Drop cached adapter modules and plugin-owned Python submodules."""
+
+    with _HOST_STATE_LOCK:
+        for key in [k for k in _MODULES if k[0] == plugin_id]:
+            module = _MODULES.pop(key, None)
+            name = getattr(module, "__name__", "")
+            if name:
+                sys.modules.pop(name, None)
+                for child in [n for n in list(sys.modules) if n.startswith(name + ".")]:
+                    sys.modules.pop(child, None)
+        recorded_root = _MODULE_ROOTS.pop(plugin_id, None)
+        target_root = plugin_root if plugin_root is not None else recorded_root
+        if target_root is not None:
+            try:
+                resolved_root = Path(target_root).resolve()
+            except OSError:
+                resolved_root = None
+            if resolved_root is not None:
+                for mod_name, mod in list(sys.modules.items()):
+                    if mod is not None and _module_loaded_from_root(mod, resolved_root):
+                        sys.modules.pop(mod_name, None)
+        importlib.invalidate_caches()
 
 
 def forget_bundled_host_install(plugin_id: str) -> None:
     """Allow install() to run again for one plugin after a forced reload."""
 
-    for key in [k for k in _INSTALLED if k[1] == plugin_id]:
-        _INSTALLED.discard(key)
+    with _HOST_STATE_LOCK:
+        for key in [k for k in _INSTALLED if k[1] == plugin_id]:
+            _INSTALLED.discard(key)
 
 
-def _drop_installed_routes(app: Any, plugin_id: str) -> None:
+def _drop_installed_routes(app: Any, plugin_id: str) -> bool:
     """Remove routes a previous install() added, so re-install replaces instead of stacking."""
 
-    routes = _INSTALLED_ROUTES.pop((id(app), plugin_id), [])
-    if not routes:
-        return
-    try:
-        app.routes[:] = [route for route in app.routes if route not in routes]
-    except Exception:
-        for route in routes:
+    with _HOST_STATE_LOCK:
+        routes = _INSTALLED_ROUTES.pop((id(app), plugin_id), [])
+        if not routes:
+            return False
+        app_routes = getattr(app, "routes", None)
+        if app_routes is not None:
             try:
-                app.routes.remove(route)
-            except ValueError:
-                pass
-    if hasattr(app, "openapi_schema"):
-        app.openapi_schema = None
+                app_routes[:] = [route for route in app_routes if route not in routes]
+            except Exception:
+                for route in routes:
+                    try:
+                        app_routes.remove(route)
+                    except ValueError:
+                        pass
+        if hasattr(app, "openapi_schema"):
+            app.openapi_schema = None
+        return True
+
+
+def drop_bundled_host_routes(app: Any, plugin_id: str) -> bool:
+    """Public helper to remove previously installed routes for ``plugin_id``."""
+
+    return _drop_installed_routes(app, plugin_id)
 
 
 async def stop_bundled_host_extensions(context: Mapping[str, Any]) -> None:
@@ -367,4 +506,5 @@ __all__ = [
     "stop_bundled_host_extensions",
     "forget_bundled_host_extension",
     "forget_bundled_host_install",
+    "drop_bundled_host_routes",
 ]

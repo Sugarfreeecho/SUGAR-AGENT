@@ -3026,6 +3026,11 @@ def refresh_executor_client_from_env() -> None:
 
     load_app_dotenv()
     refresh_request_recovery_config_from_env()
+    _agent_loop_mod = sys.modules.get("agent_loop")
+    if _agent_loop_mod is not None and callable(
+        getattr(_agent_loop_mod, "refresh_read_tool_timeout_from_env", None)
+    ):
+        _agent_loop_mod.refresh_read_tool_timeout_from_env()
     _register_legacy_dotenv_model_profile()
 
     profile = model_profiles.top_profile(PROJECT_ROOT) or {}
