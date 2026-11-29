@@ -9,6 +9,20 @@ from .types import ImageAttachmentLimits, ImageRequestPolicy
 
 MEDIA_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif"}
 EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
+_PASSTHROUGH_BLOCKED_INFO_KEYS = frozenset({
+    "icc_profile", "exif", "raw_exif", "xmp", "comment", "photoshop", "iptc", "XML:com.adobe.xmp",
+})
+
+
+def has_effective_alpha(image) -> bool:
+    return image.mode == "RGBA" and image.getchannel("A").getextrema()[0] < 255
+
+
+def strip_ineffective_alpha(image):
+    """Drop an all-opaque alpha channel so opaque images normalize to RGB/JPEG."""
+    if image.mode == "RGBA" and image.getchannel("A").getextrema()[0] == 255:
+        return image.convert("RGB"), False
+    return image, image.mode == "RGBA"
 
 
 def decode_image(data, media_type=None, limits=None):
@@ -56,9 +70,8 @@ def normalize_image(data, media_type, limits=None, policy=None, max_dimension=81
         size = dimensions(*image.size, policy.max_pixels, max_dimension)
         if image.size != size:
             image = image.resize(size, Image.Resampling.LANCZOS)
-        if alpha and image.getchannel("A").getextrema()[0] == 255:
-            image = image.convert("RGB")
-            alpha = False
+        if alpha:
+            image, alpha = strip_ineffective_alpha(image)
         image.info.clear()
         encoded, actual = encode_image(image, policy.max_bytes)
         verify_normalized(encoded, actual, size, alpha)
@@ -69,17 +82,38 @@ def normalize_image(data, media_type, limits=None, policy=None, max_dimension=81
         raise AttachmentError("Could not normalize image to 8-bit sRGB", "ATTACHMENT_WRITE_FAILED") from None
 
 
+def _has_extra_metadata(image) -> bool:
+    if image.getexif():
+        return True
+    for key in image.info:
+        if key in _PASSTHROUGH_BLOCKED_INFO_KEYS:
+            return True
+        lowered = str(key).lower()
+        if "exif" in lowered or "xmp" in lowered:
+            return True
+    return False
+
+
 def _can_pass_through(image, media_type, data, policy, max_dimension):
     """判断原图能否原样入库。
 
-    只放行 JPEG/WebP：PNG 透传会改变附件扩展名契约（导出/导入按 .jpg/.webp 归档），
-    且 PNG 截图重编码成本远低于 WebP effort 搜索，收益不对等。
+    严格保持与 ``verify_normalized`` / ``import_bundle`` 一致的契约：
+    - 仅放行单帧、无 ICC/EXIF/XMP/comment 等附加元数据的预算内 JPEG(RGB) 与真透明 WebP(RGBA)。
+    - 不放行无透明通道或全不透明的 WebP（归一化契约要求不透明图统一存为 JPEG，
+      否则 ``import_bundle`` 按 ``mediaType == "image/webp"`` 校验 RGBA 会失败）。
+    - 不放行 PNG（导出/导入按 .jpg/.webp 归档）。
     """
-    if media_type not in {"image/jpeg", "image/webp"}:
+    if getattr(image, "n_frames", 1) != 1:
         return False
-    if image.mode not in {"RGB", "RGBA"} or getattr(image, "n_frames", 1) != 1:
+    if media_type == "image/jpeg":
+        if image.mode != "RGB":
+            return False
+    elif media_type == "image/webp":
+        if not has_effective_alpha(image):
+            return False
+    else:
         return False
-    if image.info.get("icc_profile") or image.getexif():
+    if _has_extra_metadata(image):
         return False
     width, height = image.size
     if width * height > policy.max_pixels or max(width, height) > max_dimension:

@@ -23,14 +23,12 @@ _DEFAULT_WORK_DIR = None
 # every message even on a cache hit. The environment is therefore captured once
 # and reused; embedders and tests that change it call
 # ``invalidate_attachment_env_cache()``.
-_DEFAULT_ENV_KEY: tuple | None = None
 _DEFAULT_STORE = None
 _DEFAULT_STORE_KEY = None
 
 
 def _invalidate_default_store_cache() -> None:
-    global _DEFAULT_ENV_KEY, _DEFAULT_STORE, _DEFAULT_STORE_KEY, _STORE_CACHE
-    _DEFAULT_ENV_KEY = None
+    global _DEFAULT_STORE, _DEFAULT_STORE_KEY, _STORE_CACHE
     _DEFAULT_STORE = None
     _DEFAULT_STORE_KEY = None
     _STORE_CACHE = {}

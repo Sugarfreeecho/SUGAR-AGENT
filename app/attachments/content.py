@@ -4,6 +4,7 @@ import os
 import re
 
 from . import budget_policy, get_attachment_store, prompt_language, request_policy
+from .encoding import encoded_base64_length
 from .messages_text import file_handle_text, offloaded_image_text, request_image_handle_text, text_only_image_text
 from .request_budget import offload_request_images_with_policy, walk_images
 
@@ -52,7 +53,7 @@ def project_request_images(messages, *, image_enabled=True, client=None, store=N
             from .request_budget import offloaded_image_prefix_count
             policy = budget_policy(client)
             sizes = [versions[ref["attachmentId"]].bytes for ref in occurrences]
-            lengths = [4 * ((size + 2) // 3) for size in sizes] if policy.representation == "base64" else sizes
+            lengths = [encoded_base64_length(size) for size in sizes] if policy.representation == "base64" else sizes
             omitted = offloaded_image_prefix_count(lengths, policy)
             for index, ref in enumerate(occurrences):
                 version = versions[ref["attachmentId"]]
@@ -143,10 +144,6 @@ def needs_image_migration(value) -> bool:
     if isinstance(value, str):
         return bool(DATA_IMAGE_RE.search(value))
     return False
-
-
-# Backward-compatible alias for diagnostics written before the public name was
-# introduced. Runtime code should use ``needs_image_migration``.
 
 
 def redact_image_payloads(value):

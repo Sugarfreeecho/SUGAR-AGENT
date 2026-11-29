@@ -451,9 +451,206 @@ def test_save_path_reuses_source_hash_without_reencoding(store, monkeypatch):
 
 
 def test_in_budget_jpeg_is_stored_verbatim(store):
-    """预算内的 JPEG 原样入库，不再解码重编码。"""
+    """预算内、无附加元数据的 JPEG 原样入库，跳过重编码。"""
     data = picture(size=(320, 240), format="JPEG")
     ref = store.save_images_sync([SaveImageAttachment(data, "image/jpeg")])[0]
     assert ref["mediaType"] == "image/jpeg"
     assert ref["bytes"] == len(data)
     assert store.read_image_sync(ref).data == data
+
+
+def test_webp_passthrough_preserves_bundle_contract_and_strips_metadata(store, tmp_path):
+    """RGB/全不透明 WebP 不得原样透传为 image/webp；真透明 WebP 透传与导出导入契约一致；带 comment 的 JPEG 必须剥离元数据。"""
+    import zipfile
+    from attachments.lifecycle import add_bundle, import_bundle
+
+    rgb_webp = picture(mode="RGB", size=(160, 120), format="WEBP")
+    rgb_ref = store.save_images_sync([SaveImageAttachment(rgb_webp, "image/webp", "photo.webp")])[0]
+    assert rgb_ref["mediaType"] == "image/jpeg"
+
+    rgba_webp = picture(mode="RGBA", size=(160, 120), format="WEBP", color=(20, 40, 60, 120))
+    rgba_ref = store.save_images_sync([SaveImageAttachment(rgba_webp, "image/webp", "alpha.webp")])[0]
+    assert rgba_ref["mediaType"] == "image/webp"
+    assert store.read_image_sync(rgba_ref).data == rgba_webp
+
+    archive = BytesIO()
+    with zipfile.ZipFile(archive, "w") as zf:
+        add_bundle(zf, store, [rgb_ref["attachmentId"], rgba_ref["attachmentId"]])
+    restored_store = LocalAttachmentStore(tmp_path / "restored")
+    restored = import_bundle(restored_store, BytesIO(archive.getvalue()))
+    assert {r["attachmentId"] for r in restored} == {rgb_ref["attachmentId"], rgba_ref["attachmentId"]}
+
+    commented = BytesIO()
+    Image.new("RGB", (120, 90), (10, 20, 30)).save(commented, format="JPEG", comment=b"private-note")
+    comment_ref = store.save_images_sync([SaveImageAttachment(commented.getvalue(), "image/jpeg")])[0]
+    with Image.open(BytesIO(store.read_image_sync(comment_ref).data)) as decoded:
+        assert "comment" not in decoded.info
+
+
+def test_source_index_enforces_mime_limits_and_policy_isolation(store, tmp_path):
+    """源哈希缓存不得绕过声明 MIME、store 限额与归一化策略校验。"""
+    png_bytes = picture(size=(120, 90), format="PNG")
+    ref = store.save_images_sync([SaveImageAttachment(png_bytes, "image/png", "orig.png")])[0]
+    assert ref["width"] == 120
+
+    with pytest.raises(AttachmentError) as exc:
+        store.save_images_sync([SaveImageAttachment(png_bytes, "image/jpeg", "fake.jpg")])
+    assert exc.value.code == "UNSUPPORTED_IMAGE_TYPE"
+
+    strict_limits = LocalAttachmentStore(tmp_path, limits=ImageAttachmentLimits(max_image_dimension=80))
+    with pytest.raises(AttachmentError) as exc:
+        strict_limits.save_images_sync([SaveImageAttachment(png_bytes, "image/png")])
+    assert exc.value.code == "IMAGES_TOO_LARGE"
+
+    smaller_policy = LocalAttachmentStore(tmp_path, normalization_policy=ImageRequestPolicy(max_pixels=2500))
+    small_ref = smaller_policy.save_images_sync([SaveImageAttachment(png_bytes, "image/png")])[0]
+    assert small_ref["width"] * small_ref["height"] <= 2500
+    assert small_ref["attachmentId"] != ref["attachmentId"]
+
+
+def test_source_index_isolates_caller_name_and_source_metadata(store, tmp_path):
+    """源哈希索引不得泄漏首次调用者的 name/source，也不能覆盖后续调用者的 source。"""
+    png_bytes = picture(size=(100, 80), format="PNG", color=(99, 88, 77))
+    first = store.save_images_sync([
+        SaveImageAttachment(
+            png_bytes,
+            "image/png",
+            name="secret.png",
+            source={"kind": "computer_use", "coordinateMapping": {"driver_width": 1920, "driver_height": 1080}},
+        )
+    ])[0]
+    assert first["name"] == "secret.png"
+    assert first["source"]["kind"] == "computer_use"
+
+    second = store.save_images_sync([SaveImageAttachment(png_bytes, "image/png")])[0]
+    assert "name" not in second
+    assert "source" not in second
+
+    third = store.save_images_sync([
+        SaveImageAttachment(png_bytes, "image/png", name="public.png", source={"kind": "remote", "host": "example.org"})
+    ])[0]
+    assert third["name"] == "public.png"
+    assert third["source"] == {"kind": "remote", "host": "example.org"}
+
+    local_path = tmp_path / "local.png"
+    local_path.write_bytes(png_bytes)
+    from_path = store.save_path(local_path)
+    assert from_path["name"] == "local.png"
+    assert "source" not in from_path
+
+
+def test_source_index_checks_metadata_prunes_on_gc_heals_and_skips_quota_on_hit(store, monkeypatch):
+    """覆盖 image.json 缺失、GC 清理孤儿索引、损坏索引自愈、以及全命中不触发配额失败。"""
+    import attachments.local as local
+    from attachments.lifecycle import garbage_collect
+
+    png_bytes = picture(size=(100, 80), format="PNG", color=(11, 22, 33))
+    ref = store.save_images_sync([SaveImageAttachment(png_bytes, "image/png")])[0]
+    idx_path = store._source_index_path(local.digest(png_bytes))
+    assert idx_path.is_file()
+
+    # 100% cache hit must not fail quota check or run occupied_bytes when 0 bytes are added.
+    monkeypatch.setenv("ATTACHMENT_STORE_MAX_BYTES", "1")
+    hit_ref = store.save_images_sync([SaveImageAttachment(png_bytes, "image/png", "again.png")])[0]
+    assert hit_ref["attachmentId"] == ref["attachmentId"]
+    monkeypatch.delenv("ATTACHMENT_STORE_MAX_BYTES", raising=False)
+
+    # Missing image.json invalidates source hit.
+    meta = Path(store.image_host_path(ref)).parent / "image.json"
+    local.unlink_readonly(meta)
+    assert store._source_hit(local.digest(png_bytes), expected_media_type="image/png") is None
+    # Re-saving restores image.json and heals the index.
+    store.save_images_sync([SaveImageAttachment(png_bytes, "image/png")])
+    assert meta.is_file()
+
+    # Corrupt index file gets overwritten and self-healed on next save.
+    local.atomic_write(idx_path, b"{corrupt", readonly=True)
+    assert store._source_hit(local.digest(png_bytes), expected_media_type="image/png") is None
+    store.save_images_sync([SaveImageAttachment(png_bytes, "image/png")])
+    assert store._source_hit(local.digest(png_bytes), expected_media_type="image/png") is not None
+
+    # GC removes both the object and its _sources index entry.
+    gc_result = garbage_collect(store, [], dry_run=False, grace_seconds=0)
+    assert ref["attachmentId"] in gc_result["removed"]
+    assert not idx_path.exists()
+
+
+def test_save_path_caches_bmp_and_batch_deduplicates_identical_inputs(store, tmp_path, monkeypatch):
+    """BMP 经 save_path 重复读直接命中源哈希；同批重复图只归一化一次并保留各自元数据。"""
+    import attachments.local as local
+
+    calls = []
+    original = local.normalize_image
+    monkeypatch.setattr(local, "normalize_image",
+                        lambda *args, **kwargs: (calls.append(1), original(*args, **kwargs))[1])
+
+    bmp_path = tmp_path / "legacy.bmp"
+    bmp_path.write_bytes(picture(size=(90, 70), format="BMP"))
+    first_bmp = store.save_path(bmp_path)
+    assert len(calls) == 1
+    second_bmp = store.save_path(bmp_path)
+    assert second_bmp["attachmentId"] == first_bmp["attachmentId"]
+    assert len(calls) == 1
+
+    calls.clear()
+    raw = picture(size=(80, 60), format="PNG", color=(44, 55, 66))
+    refs = store.save_images_sync([
+        SaveImageAttachment(raw, "image/png", name="one.png", source={"kind": "remote", "host": "a.example"}),
+        SaveImageAttachment(raw, "image/png", name="two.png", source={"kind": "remote", "host": "b.example"}),
+    ])
+    assert len(calls) == 1
+    assert refs[0]["attachmentId"] == refs[1]["attachmentId"]
+    assert refs[0]["name"] == "one.png" and refs[0]["source"]["host"] == "a.example"
+    assert refs[1]["name"] == "two.png" and refs[1]["source"]["host"] == "b.example"
+
+
+def test_async_file_writer_handles_cancellation_without_closed_file_race(tmp_path):
+    """AsyncFileWriter 在写入中途被取消时等待在途写入完成后再关闭句柄，不产生并发关闭竞态。"""
+    import threading
+    from attachments.local import AsyncFileWriter
+
+    dest = tmp_path / "stream.bin"
+    started = threading.Event()
+    release = threading.Event()
+    worker_errors = []
+
+    class SlowWriter(AsyncFileWriter):
+        def _write_sync(self, chunk: bytes):
+            try:
+                with self._lock:
+                    started.set()
+                    release.wait(timeout=2)
+                    assert self._handle is not None
+                    return self._handle.write(chunk)
+            except BaseException as exc:
+                worker_errors.append(exc)
+                raise
+
+    async def scenario():
+        async def run():
+            async with SlowWriter(dest) as writer:
+                await writer.write(b"abc" * 1024)
+
+        task = asyncio.create_task(run())
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert worker_errors == []
+    dest.unlink()
+
+
+def test_admit_content_fast_path_scans_nested_text_blocks(store):
+    """嵌套 block.content 中的 data URL 不得被 fast path 漏扫。"""
+    from attachments.admission import AdmissionContext, admit_content
+
+    encoded = base64.b64encode(picture()).decode("ascii")
+    nested = [{"type": "container", "content": [{"type": "text", "text": f"data:image/png;base64,{encoded}"}]}]
+    admitted = admit_content(nested, AdmissionContext(store))
+    assert admitted[0]["content"][0]["type"] == "image"
+    assert admitted[0]["content"][0]["attachment"]["attachmentId"].startswith("sha256:")

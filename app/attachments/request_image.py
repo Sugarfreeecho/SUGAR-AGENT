@@ -6,12 +6,12 @@ from io import BytesIO
 
 from PIL import Image, __version__ as pillow_version
 
-from .encoding import QUALITIES, encode_image
+from .encoding import QUALITIES, WEBP_EFFORT, encode_image
 from .errors import AttachmentError
 from .local import atomic_write
 from .locking import attachment_lock
 from .metrics import count
-from .normalization import dimensions, verify_normalized
+from .normalization import dimensions, strip_ineffective_alpha, verify_normalized
 from .types import RequestImageAttachment
 from .validation import verify_once
 
@@ -42,7 +42,7 @@ def _trim_cache(store, incoming, keep):
 
 
 def read_request_image(store, ref, policy):
-    descriptor = json.dumps([TRANSFORM_VERSION, pillow_version, ref["attachmentId"], asdict(policy), QUALITIES], separators=(",", ":"))
+    descriptor = json.dumps([TRANSFORM_VERSION, pillow_version, ref["attachmentId"], asdict(policy), QUALITIES, WEBP_EFFORT], separators=(",", ":"))
     key = hashlib.sha256(descriptor.encode()).hexdigest()
     with attachment_lock(store.cache_root, key):
         source = store.read_image_sync(ref)
@@ -62,9 +62,7 @@ def read_request_image(store, ref, policy):
         with Image.open(BytesIO(source.data)) as image:
             if image.size != size:
                 image = image.resize(size, Image.Resampling.LANCZOS)
-            if image.mode == "RGBA" and image.getchannel("A").getextrema()[0] == 255:
-                image = image.convert("RGB")
-            alpha = image.mode == "RGBA"
+            image, alpha = strip_ineffective_alpha(image)
             media_type = "image/webp" if alpha else "image/jpeg"
             if (ref["width"], ref["height"]) == size and len(source.data) <= policy.max_bytes:
                 data, media_type = source.data, ref["mediaType"]

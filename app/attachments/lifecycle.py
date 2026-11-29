@@ -2,14 +2,13 @@
 import json
 import os
 import re
-import stat
 import time
 import tempfile
 import zipfile
 from pathlib import Path
 
 from .errors import AttachmentError
-from .local import atomic_write, checked_id, digest
+from .local import atomic_write, checked_id, digest, rollback_created, store_max_bytes, unlink_readonly
 from .locking import attachment_lock
 from .registry import AttachmentRegistry
 
@@ -69,6 +68,35 @@ def collect_image_references(roots):
     return identities
 
 
+def _prune_stale_source_indexes(store, removed_identities):
+    """Remove `_sources` index entries that are corrupt, legacy, or point to missing/deleted objects."""
+    sources_root = store.root / "_sources"
+    if not sources_root.is_dir():
+        return
+    resolved_root = store.root.resolve()
+    for entry in sorted(sources_root.rglob("*.json")):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if not entry.resolve().is_relative_to(resolved_root):
+            continue
+        stale = False
+        try:
+            payload = json.loads(entry.read_text(encoding="utf-8"))
+            ref = payload.get("ref") if isinstance(payload, dict) else None
+            identity = ref.get("attachmentId") if isinstance(ref, dict) else None
+            if not isinstance(identity, str) or identity in removed_identities:
+                stale = True
+            else:
+                host = Path(store.image_host_path(ref))
+                metadata = host.parent / "image.json"
+                if not host.is_file() or not metadata.is_file():
+                    stale = True
+        except (OSError, ValueError, KeyError, TypeError, AttachmentError):
+            stale = True
+        if stale:
+            unlink_readonly(entry)
+
+
 def garbage_collect(store, reference_roots, *, dry_run=True, grace_seconds=7 * 86400):
     if grace_seconds < 0:
         raise ValueError("GC grace period must be nonnegative")
@@ -89,10 +117,11 @@ def garbage_collect(store, reference_roots, *, dry_run=True, grace_seconds=7 * 8
                 for entry in (path, metadata):
                     if entry.is_symlink() or not entry.resolve().is_relative_to(store.root.resolve()):
                         raise AttachmentError("Invalid attachment object path", "INVALID_ATTACHMENT_REF")
-                    entry.chmod(stat.S_IREAD | stat.S_IWRITE)
-                    entry.unlink()
+                    unlink_readonly(entry)
                 registry.forget(identity)
                 removed.append(identity)
+        if not dry_run:
+            _prune_stale_source_indexes(store, set(removed))
         return {"dryRun": dry_run, "protectedCount": len(protected), "candidates": candidates,
                 "removed": removed, "candidateBytes": sum(i["bytes"] for i in candidates)}
 
@@ -165,7 +194,7 @@ def import_bundle(store, source, *, prefix="attachments"):
                 raise AttachmentError("Invalid attachment bundle path", "INVALID_ATTACHMENT_REF")
             info = archive.getinfo(expected)
             total += info.file_size
-            if info.file_size > store.limits.max_image_bytes or total > int(os.getenv("ATTACHMENT_STORE_MAX_BYTES", str(10 * 1024 ** 3))):
+            if info.file_size > store.limits.max_image_bytes or total > store_max_bytes():
                 raise AttachmentError("Attachment bundle too large", "IMAGES_TOO_LARGE")
             data = archive.read(info)
             store.validate_image(data, ref["mediaType"])
@@ -181,7 +210,7 @@ def import_bundle(store, source, *, prefix="attachments"):
             try:
                 occupied = store.occupied_bytes()
                 incoming = sum(staged.stat().st_size for _, path, staged in images if not path.exists())
-                if occupied + incoming > int(os.getenv("ATTACHMENT_STORE_MAX_BYTES", str(10 * 1024 ** 3))):
+                if occupied + incoming > store_max_bytes():
                     raise AttachmentError("Attachment storage quota exceeded", "ATTACHMENT_QUOTA_EXCEEDED")
                 for ref, path, staged in images:
                     if path.exists():
@@ -198,9 +227,6 @@ def import_bundle(store, source, *, prefix="attachments"):
                         created.append(dest)
                         atomic_write(dest, body, readonly=True)
             except Exception:
-                for dest in reversed(created):
-                    if dest.exists():
-                        dest.chmod(stat.S_IREAD | stat.S_IWRITE)
-                        dest.unlink()
+                rollback_created(created)
                 raise
         return [ref for ref, _, _ in images]

@@ -5,15 +5,13 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .encoding import decode_base64
+from .encoding import decode_base64, encoded_base64_length
 from .errors import AttachmentError
 from .remote import RemoteImagePolicy, download_image
 from .store import AttachmentStore
-from .types import SaveImageAttachment
+from .types import ADMISSIBLE_IMAGE_SUFFIXES as IMAGE_SUFFIXES, SaveImageAttachment
 
 logger = logging.getLogger(__name__)
-
-IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 
 REMOTE_IMAGE_RE = re.compile(
     r'!\[[^\]]*\]\((?P<markdown>https?://[^\s)]+)\)'
@@ -59,6 +57,25 @@ def text_requires_admission(content: str, *, scan_paths=False, scan_remote=False
                 or (scan_paths and scan_enabled() and IMAGE_PATH_RE.search(content)))
 
 
+def _content_text_requires_admission(value, *, scan_paths=False, scan_remote=False) -> bool:
+    if isinstance(value, str):
+        return text_requires_admission(value, scan_paths=scan_paths, scan_remote=scan_remote)
+    if not isinstance(value, list):
+        return True
+    for block in value:
+        if not isinstance(block, dict):
+            return True
+        text = block.get("text")
+        if text and text_requires_admission(str(text), scan_paths=scan_paths, scan_remote=scan_remote):
+            return True
+        nested = block.get("content")
+        if nested is not None and _content_text_requires_admission(
+            nested, scan_paths=scan_paths, scan_remote=scan_remote
+        ):
+            return True
+    return False
+
+
 def admit_content(content, context, *, scan_paths=False, scan_remote=False, strict=False):
     from .content import DATA_IMAGE_RE, IMAGE_PATH_RE, scan_enabled
 
@@ -66,39 +83,10 @@ def admit_content(content, context, *, scan_paths=False, scan_remote=False, stri
     # its text is already its own admitted form. This runs once per message
     # while projecting a request, so the full pipeline below (store limits,
     # remote policy, recursive block rewrite) must not be paid for plain text.
-    if _holds_no_admissible_block(content):
-        if isinstance(content, str):
-            if not text_requires_admission(content, scan_paths=scan_paths, scan_remote=scan_remote):
-                return content
-        elif scan_remote or scan_paths:
-            probes = [(str(block.get("text") or ""), block.get("content"))
-                      for block in content if isinstance(block, dict)]
-            hit = False
-            for text, nested in probes:
-                if DATA_IMAGE_RE.search(text):
-                    hit = True
-                    break
-                if scan_remote and REMOTE_IMAGE_RE.search(text):
-                    hit = True
-                    break
-                if scan_paths and scan_enabled() and IMAGE_PATH_RE.search(text):
-                    hit = True
-                    break
-                if nested is not None and not _holds_no_admissible_block(nested):
-                    hit = True
-                    break
-            if not hit:
-                return content
-        else:
-            hit = False
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                if DATA_IMAGE_RE.search(str(block.get("text") or "")):
-                    hit = True
-                    break
-            if not hit:
-                return content
+    if _holds_no_admissible_block(content) and not _content_text_requires_admission(
+        content, scan_paths=scan_paths, scan_remote=scan_remote
+    ):
+        return content
 
     store = context.store
     policy = context.remote_policy or RemoteImagePolicy.from_env()
@@ -147,12 +135,18 @@ def admit_content(content, context, *, scan_paths=False, scan_remote=False, stri
 
     def path_part(path):
         path = Path(path)
-        if path.parent.parent.parent == store.root and path.name.startswith("image."):
-            return reference(store.ref_by_id("sha256:" + path.parent.name))
+        managed_lookup = getattr(store, "managed_image_id", None)
+        managed_id = managed_lookup(path) if callable(managed_lookup) else (
+            "sha256:" + path.parent.name
+            if path.parent.parent.parent == store.root and path.name.startswith("image.")
+            else None
+        )
+        if managed_id is not None:
+            return reference(store.ref_by_id(managed_id))
         return stage(store.prepare_path(path))
 
     def data_part(media, data):
-        if not isinstance(data, str) or len(data) > ((store.limits.max_image_bytes + 2) // 3) * 4:
+        if not isinstance(data, str) or len(data) > encoded_base64_length(store.limits.max_image_bytes):
             raise AttachmentError("Invalid or oversized image encoding", "IMAGES_TOO_LARGE")
         return stage(SaveImageAttachment(decode_base64(data), media))
 

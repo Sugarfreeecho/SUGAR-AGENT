@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
+# Formats accepted at attachment/upload/read_file admission boundaries.
+ADMISSIBLE_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+
 
 class _RequiredImageRef(TypedDict):
     attachmentId: str

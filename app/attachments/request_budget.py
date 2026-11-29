@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from .encoding import encoded_base64_length
+
 
 @dataclass(frozen=True)
 class RequestImageOffloadPolicy:
@@ -45,7 +47,7 @@ def walk_images(blocks):
 def offload_request_images_with_policy(messages, policy, byte_length, placeholder):
     lengths = [byte_length(b["attachment"]) for m in messages for b in walk_images(m.get("content"))]
     if policy.representation == "base64":
-        lengths = [((n + 2) // 3) * 4 for n in lengths]
+        lengths = [encoded_base64_length(n) for n in lengths]
     remaining = offloaded_image_prefix_count(lengths, policy)
 
     def project(blocks):

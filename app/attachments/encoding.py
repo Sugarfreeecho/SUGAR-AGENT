@@ -13,6 +13,11 @@ QUALITIES = (85, 75, 60)
 WEBP_EFFORT = 0
 
 
+def encoded_base64_length(byte_count: int) -> int:
+    """Return canonical padded base64 character length for ``byte_count`` bytes."""
+    return ((byte_count + 2) // 3) * 4
+
+
 def decode_base64(data: str) -> bytes:
     try:
         decoded = base64.b64decode(data, validate=True)

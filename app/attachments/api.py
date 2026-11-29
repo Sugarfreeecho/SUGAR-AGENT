@@ -14,6 +14,7 @@ from .access import principal_for_request, require_attachment
 from .admission import AdmissionContext, admit_content
 from .errors import AttachmentError
 from .lifecycle import add_bundle, import_bundle
+from .local import AsyncFileWriter, store_max_bytes
 from .locking import attachment_lock
 from .registry import AttachmentRegistry
 
@@ -75,24 +76,24 @@ def register_attachment_api(app, work_dir, gateway_resolver):
     @router.post("/import")
     async def restore(request: Request):
         actor = principal_for_request(request, gateway_resolver(), "admin")
-        limit = min(int(os.getenv("ATTACHMENT_STORE_MAX_BYTES", str(10 * 1024 ** 3))), 512 * 1024 ** 2)
+        limit = min(store_max_bytes(), 512 * 1024 ** 2)
         fd, name = tempfile.mkstemp(prefix="myagent-image-import-", suffix=".zip")
         os.close(fd)
         path = Path(name)
         try:
             size = 0
-            with path.open("wb") as target:
+            async with AsyncFileWriter(path) as target:
                 async for chunk in request.stream():
                     size += len(chunk)
                     if size > limit:
                         raise HTTPException(413, "Attachment archive too large")
-                    await asyncio.to_thread(target.write, chunk)
+                    await target.write(chunk)
             refs = await asyncio.to_thread(import_bundle, store, path)
             await asyncio.to_thread(AttachmentRegistry(store).grant, actor.device_id, [ref["attachmentId"] for ref in refs])
             return {"ok": True, "images": refs}
         except (AttachmentError, zipfile.BadZipFile, KeyError, ValueError, TypeError) as exc:
             return JSONResponse({"ok": False, "code": getattr(exc, "code", "INVALID_ATTACHMENT_BUNDLE")}, status_code=400)
         finally:
-            path.unlink(missing_ok=True)
+            await asyncio.shield(asyncio.to_thread(path.unlink, missing_ok=True))
 
     app.include_router(router)
