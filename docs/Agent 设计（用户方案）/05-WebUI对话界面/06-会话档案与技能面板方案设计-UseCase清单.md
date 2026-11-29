@@ -98,9 +98,10 @@
 ### UC-5F14 按会话工作目录分组与目录动作
 
 - **触发**：把侧栏分组切换为工作目录，或在目录分组头执行新建、复制路径、打开目录。
-- **预期现象**：同一工作目录的会话归到同一组，分组提供完整路径提示；组内新建使用该组目录。复制与打开动作使用该目录的完整路径。
+- **预期现象**：同一工作目录的会话归到同一组，分组提供完整路径提示；组内新建使用该组目录。复制与打开动作使用该目录的完整路径。归档会话按归档筛选回到各自目录组：选「全部」时与常规会话同组显示并带「归档」行内标记，选「仅已归档」时组内只显示归档会话。
 - **规则与边界**：`work_dir / work_dir_label / work_dir_is_default` 来自会话投影；分组只改变列表组织方式，会话库继续集中保存。默认目录组与其他目录组区分，折叠状态按组保存；目录分组不把隐藏草稿提前加入列表。目录组的默认前 5 与分级展开见 UC-5F21；拖拽排序与重命名（含默认组）见 UC-5F22。
-- **依据**：`state/session-selectors.js`、`state/session-renderers.js`、`session-management.js::buildSessionGroupActions / computeSessionListLayoutKey`、`agent_harness.py::session_work_dir_projection`。
+  - **归档与分组**：`隐藏已归档` 不进入分组；`全部 / 仅已归档` 合并进工作目录组，此时不再单独渲染「归档目录」一级区段（避免同一会话出现两次），时间分组仍保留独立归档区段。归档数据按页加载：进入该模式自动取第一页，会话目录末尾提供「加载更多归档」。
+- **依据**：`state/session-selectors.js::mergeArchivedIntoWorkDirList`、`state/session-renderers.js`、`session-management.js::buildSessionGroupActions / computeSessionListLayoutKey / maybeLoadArchivedForWorkDirGroups`、`agent_harness.py::session_work_dir_projection`、`frontend/tests/session-workdir-archive.test.mjs`。
 
 ### UC-5F15 目录与附件图标按实际功能统一
 
