@@ -3012,7 +3012,7 @@ async def _run_single_subagent(
                 attachment_paths.append(attachment_store.image_host_path(ref))
                 continue
             path = _resolve_attachment_path(str(raw), _task_workspace(parent_session_id))
-            if path is not None and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
+            if path is not None and path.suffix.lower() in _IMAGE_SUFFIXES:
                 image_paths.append(str(path))
                 attachment_paths.append(str(path))
             else:

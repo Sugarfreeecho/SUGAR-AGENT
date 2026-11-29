@@ -1560,7 +1560,7 @@ def list_configured_servers() -> List[Dict[str, Any]]:
 
 def format_call_tool_result(result: Any, *, image_enabled: bool = False, model: str = "", attachment_store=None, image_source=None):
     from attachments import get_attachment_store, SaveImageAttachment, AttachmentError
-    from attachments.encoding import decode_base64
+    from attachments.encoding import decode_base64, encoded_base64_length
     from attachments.content import redact_image_payloads
 
     def field(obj, name, default=None):
@@ -1586,7 +1586,7 @@ def format_call_tool_result(result: Any, *, image_enabled: bool = False, model: 
             parts.append({"type": "text", "text": "[image unavailable]"})
             try:
                 encoded = field(block, "data", "")
-                if len(encoded) > ((store.limits.max_image_bytes + 2) // 3) * 4:
+                if len(encoded) > encoded_base64_length(store.limits.max_image_bytes):
                     raise AttachmentError("Image exceeds byte limit", "IMAGES_TOO_LARGE")
                 data = decode_base64(encoded)
                 store.validate_image(data, media)

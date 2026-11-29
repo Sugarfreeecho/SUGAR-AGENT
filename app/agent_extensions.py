@@ -1148,7 +1148,29 @@ def hook_snapshot() -> Dict[str, Any]:
     }
 
 
-def invalidate_extension_caches(*, plugin_id: str | None = None) -> None:
+def _invalidate_workflow_callbacks_best_effort() -> None:
+    try:
+        from workflow_extensions import invalidate_bundled_workflow_callbacks
+
+        invalidate_bundled_workflow_callbacks()
+    except Exception:
+        logger.debug("Workflow callback cache cleanup failed", exc_info=True)
+
+
+def _invalidate_skills_cache_best_effort() -> None:
+    try:
+        from agent_tools import invalidate_skills_cache
+
+        invalidate_skills_cache()
+    except Exception:
+        logger.debug("Unable to invalidate the skill cache", exc_info=True)
+
+
+def invalidate_extension_caches(
+    *,
+    plugin_id: str | None = None,
+    for_reload: bool = False,
+) -> None:
     global _plugin_cache
     with _lock:
         _plugin_cache = None
@@ -1159,20 +1181,21 @@ def invalidate_extension_caches(*, plugin_id: str | None = None) -> None:
     if plugin_id is None:
         _drain_background_refreshes()
     try:
-        from plugin_host_services import release_all_plugin_leases, release_plugin_leases
+        from plugin_host_services import (
+            release_all_plugin_leases,
+            release_plugin_leases,
+            release_plugin_leases_for_reload,
+        )
 
         if plugin_id is None:
             release_all_plugin_leases()
+        elif for_reload:
+            release_plugin_leases_for_reload(plugin_id)
         else:
             release_plugin_leases(plugin_id)
     except Exception:
         logger.debug("Plugin host-service lease cleanup failed", exc_info=True)
-    try:
-        from workflow_extensions import invalidate_bundled_workflow_callbacks
-
-        invalidate_bundled_workflow_callbacks()
-    except Exception:
-        logger.debug("Workflow callback cache cleanup failed", exc_info=True)
+    _invalidate_workflow_callbacks_best_effort()
     registry = get_plugin_runtime_registry()
     if plugin_id is None:
         registry.invalidate()
@@ -1210,10 +1233,16 @@ def _swr_work_end() -> None:
         _swr_condition.notify_all()
 
 
-def reload_extensions() -> PluginReloadResult:
+def reload_extensions(*, release_disabled_leases: bool = False) -> PluginReloadResult:
     """Rediscover plugins and invalidate Hook/Skill/MCP integration caches."""
 
     global _plugin_cache
+    try:
+        from plugins.security import clear_signature_cache
+
+        clear_signature_cache()
+    except Exception:
+        logger.debug("Plugin signature cache reset failed", exc_info=True)
     with _lock:
         manager = plugin_manager()
         result = manager.reload_changed()
@@ -1226,19 +1255,17 @@ def reload_extensions() -> PluginReloadResult:
         _plugin_cache = (time.monotonic(), cache_key, result.loaded)
         _hook_managers.clear()
         _bump_extension_catalog_generation()
+    if release_disabled_leases:
+        _drain_background_refreshes()
+        try:
+            from plugin_host_services import release_all_plugin_leases
+
+            release_all_plugin_leases()
+        except Exception:
+            logger.debug("Plugin host-service lease cleanup failed", exc_info=True)
     get_plugin_runtime_registry().invalidate()
-    try:
-        from workflow_extensions import invalidate_bundled_workflow_callbacks
-
-        invalidate_bundled_workflow_callbacks()
-    except Exception:
-        logger.debug("Workflow callback cache cleanup failed", exc_info=True)
-    try:
-        from agent_tools import invalidate_skills_cache
-
-        invalidate_skills_cache()
-    except Exception:
-        logger.debug("Unable to invalidate the skill cache", exc_info=True)
+    _invalidate_workflow_callbacks_best_effort()
+    _invalidate_skills_cache_best_effort()
     return result
 
 
@@ -1248,12 +1275,7 @@ def set_plugin_enabled(plugin_id: str, enabled: bool) -> Mapping[str, object]:
     plugin_id = normalize_namespace(plugin_id)
     state = plugin_manager().set_enabled(plugin_id, enabled)
     invalidate_extension_caches(plugin_id=plugin_id)
-    try:
-        from agent_tools import invalidate_skills_cache
-
-        invalidate_skills_cache()
-    except Exception:
-        logger.debug("Unable to invalidate the skill cache", exc_info=True)
+    _invalidate_skills_cache_best_effort()
     return state
 
 
@@ -1325,8 +1347,7 @@ def install_plugin(
         ref=ref,
         install_dependencies=install_dependencies,
     )
-    invalidate_extension_caches()
-    reload_extensions()
+    reload_extensions(release_disabled_leases=True)
     return result
 
 
@@ -1334,8 +1355,7 @@ def uninstall_plugin(plugin_id: str) -> Dict[str, Any]:
     get_plugin_runtime_registry().invalidate()
     installer = _plugin_installer()
     result = installer.uninstall(plugin_id)
-    invalidate_extension_caches()
-    reload_extensions()
+    reload_extensions(release_disabled_leases=True)
     return result
 
 

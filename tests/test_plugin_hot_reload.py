@@ -51,8 +51,8 @@ def _install(monkeypatch, plugins, *, discovered=None, enabled=True, rows=None,
         def loaded_signature(self, plugin_id):
             return "v1"
 
-    def invalidate(*, plugin_id=None):
-        events.append(("invalidate", plugin_id))
+    def invalidate(*, plugin_id=None, for_reload=False):
+        events.append(("invalidate", plugin_id, for_reload))
 
     async def background(*, loaded=None):
         events.append(("background", tuple(p.plugin_id for p in loaded.plugins)))
@@ -103,7 +103,7 @@ def test_reload_is_targeted_and_reports_changes(monkeypatch):
     events = _install(monkeypatch, [_plugin()], rows=rows)
     payload = asyncio.run(plugin_hot_reload.reload_plugin(TARGET, reason="edited manifest"))
 
-    assert ("invalidate", TARGET) in events
+    assert ("invalidate", TARGET, True) in events
     assert ("background", (TARGET,)) in events
     assert payload["changed"] is True
     assert payload["enabled"] is True and payload["active"] is True
@@ -130,6 +130,7 @@ def test_disabled_plugin_reports_inactive_without_starting_workers(monkeypatch):
     payload = asyncio.run(plugin_hot_reload.reload_plugin(TARGET))
 
     assert payload["active"] is False and payload["enabled"] is False
+    assert ("invalidate", TARGET, False) in events
     assert ("background", ()) not in events
     assert payload["warnings"]
 
@@ -156,12 +157,12 @@ def test_routes_are_reinstalled_and_mcp_refreshed(monkeypatch):
     async def start(plugins, context):
         calls.append(("start",))
 
-    async def force_reload():
-        calls.append(("mcp",))
+    async def reload_mcp(plugin_id):
+        calls.append(("mcp", plugin_id))
 
     monkeypatch.setattr(host, "install_bundled_host_extensions", install)
     monkeypatch.setattr(host, "start_bundled_host_extensions", start)
-    monkeypatch.setattr(agent_mcp, "force_reload", force_reload)
+    monkeypatch.setattr(agent_mcp, "reload_plugin", reload_mcp)
     app = object()
     _install(monkeypatch, [_plugin(mcp_servers={"docs": {"command": "node"}})],
              context=(app, {"app": "ctx"}))
@@ -170,6 +171,7 @@ def test_routes_are_reinstalled_and_mcp_refreshed(monkeypatch):
 
     assert [call[0] for call in calls] == ["install", "start", "mcp"]
     assert calls[0][1] is app
+    assert calls[2] == ("mcp", TARGET)
     assert payload["routes_reinstalled"] is True and payload["mcp_refreshed"] is True
     assert payload["components"]["mcp_servers"] == 1
 

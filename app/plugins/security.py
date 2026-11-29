@@ -328,6 +328,21 @@ def _save_signature_cache() -> None:
         pass  # The cache only saves work; never fail a load because of it.
 
 
+def clear_signature_cache() -> None:
+    """Drop in-memory and on-disk signature caches so reloads inspect live files."""
+
+    global _signature_cache_loaded
+    with _SIGNATURE_CACHE_LOCK:
+        _SIGNATURE_CACHE.clear()
+        _signature_cache_loaded = False
+        path = _signature_cache_path()
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def plugin_content_signature(root: Path) -> str:
     """Hash relative names and bytes for deterministic hot-reload detection."""
 

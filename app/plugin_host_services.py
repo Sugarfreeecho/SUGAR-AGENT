@@ -13,17 +13,6 @@ from plugins.models import PluginDefinition
 logger = logging.getLogger(__name__)
 _reservation_lock = threading.RLock()
 _session_run_grants: Dict[str, tuple[str, frozenset[str], float]] = {}
-_TERMINAL_RUN_STATUSES = frozenset(
-    {
-        "completed",
-        "finished",
-        "failed",
-        "cancelled",
-        "interrupted",
-        "orphaned",
-        "stale",
-    }
-)
 
 
 class PluginHostServiceError(RuntimeError):
@@ -45,24 +34,6 @@ def _declared_services(plugin: PluginDefinition) -> frozenset[str]:
     else:
         values = set()
     return frozenset(values)
-
-
-def _session_is_active(session_id: str) -> bool:
-    try:
-        from runtime_observability import snapshot
-
-        data = snapshot(session_id)
-        runs = data.get("runs") if isinstance(data, dict) else None
-        if isinstance(runs, list):
-            return any(
-                str((run or {}).get("status") or "").lower()
-                not in _TERMINAL_RUN_STATUSES
-                for run in runs
-                if isinstance(run, dict)
-            )
-    except Exception:
-        logger.debug("Plugin session activity check failed", exc_info=True)
-    return False
 
 
 def _sessions_run_many(
@@ -108,25 +79,37 @@ def _sessions_run_many(
             "operations": operations}
 
 
-def release_plugin_leases(plugin_id: str, *, cancel_runs: bool = True) -> int:
+def release_plugin_leases(
+    plugin_id: str,
+    *,
+    cancel_runs: bool = True,
+    disable_source: bool = True,
+) -> int:
     from session_control.integration import application
     app = application()
     if app is None:
         return 0
-    from session_control.public import source_state
-    source_state(plugin_id, False, app=app)
+    if disable_source:
+        from session_control.public import source_state
+        source_state(plugin_id, False, app=app)
     app.service.monitors.revoke_namespace(plugin_id)
     app.service.resources.business.cancel_owner(plugin_id)
     app.service.resources.io.cancel_owner(plugin_id)
+    if not cancel_runs:
+        return 0
     operations = app.store.source_operations(plugin_id)
-    if cancel_runs:
-        for operation in operations:
-            if operation["status"] == "queued":
-                app.store.update_operation(operation["id"], expected="queued", status="cancelled", delivery="cancelled")
-            else:
-                app.service.mark_cancelled(operation)
-                app.service.manager.request_interrupt(operation["session_id"], operation["run_id"], reason="plugin_disabled")
+    for operation in operations:
+        if operation["status"] == "queued":
+            app.store.update_operation(operation["id"], expected="queued", status="cancelled", delivery="cancelled")
+        else:
+            app.service.mark_cancelled(operation)
+            app.service.manager.request_interrupt(operation["session_id"], operation["run_id"], reason="plugin_disabled")
     return len(operations)
+
+
+def release_plugin_leases_for_reload(plugin_id: str) -> int:
+    """Recycle monitors and work-pool tasks without disabling the source or cancelling runs."""
+    return release_plugin_leases(plugin_id, cancel_runs=False, disable_source=False)
 
 
 def release_all_plugin_leases(*, cancel_runs: bool = True) -> int:
@@ -383,4 +366,5 @@ __all__ = [
     "issue_session_run_grant",
     "release_all_plugin_leases",
     "release_plugin_leases",
+    "release_plugin_leases_for_reload",
 ]

@@ -128,6 +128,11 @@ async def open_chat(tenant: str, chat_name: str) -> dict:
         await _call("browser_navigate", {"url": url})
     marker = f"发送给 {chat_name}"
 
+    # 快路径：页面已经停在这个会话，就别再 find/click/snapshot 折腾一遍。
+    pre = await _call("browser_find", {"text": marker})
+    if marker in (pre or ""):
+        return {"ok": True, "marker": marker, "reused": True}
+
     # 直接点左侧会话行（18:48 已验证的路径），不碰搜索页
     found = await _call("browser_find", {"text": chat_name})
     ref = _chat_row_ref(found, chat_name)

@@ -483,7 +483,10 @@ def install(app, context, plugin):
                 raise HTTPException(404, "Browser plugin is unavailable")
             from session_control.public import register_source_lifecycle, transport_service
             _manager.control_service = application.service
-            register_source_lifecycle("browser-use", before=_manager.begin_input, after=_manager.finish_input)
+            before_hooks = application.service.callbacks.get("source_before_run") or {}
+            after_hooks = application.service.callbacks.get("source_after_run") or {}
+            if before_hooks.get("browser-use") is not _manager.begin_input or after_hooks.get("browser-use") is not _manager.finish_input:
+                register_source_lifecycle("browser-use", before=_manager.begin_input, after=_manager.finish_input)
             params = {"session_id": data["session_id"], "message": with_page_reference(message, captured),
                       "ui_message": ui_message, "mode": "queue" if draft is not None else data.get("mode", "queue"),
                       "_browser_context": captured, "_source_lifecycle": True}

@@ -4,14 +4,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-import uuid
 
 log = logging.getLogger(__name__)
 _runner = None
 _loop = None
 _manager = None
 _pending = set()
-_workers = {}
 _failed_batches = {}
 
 
@@ -120,8 +118,10 @@ async def start_runner(manager):
             except Exception:
                 _pending.add(owner)
                 log.exception("subagent wakeup admission failed: %s", owner)
+        if _pending and _runner:
+            _runner.wake_in(.5)
     _runner = hub.subscribe(MonitorKey.make("subagent-results", str(manager.sessions_dir), namespace="@runtime/subagents"),
-        "@runtime/subagents", tick, interval=.5, events=("subagent_finished", "subagent_failed", "run_finished", "interaction_resolved"))
+        "@runtime/subagents", tick, interval=30., events=("subagent_finished", "subagent_failed", "run_finished", "interaction_resolved"))
 
 
 async def stop_runner():
@@ -131,6 +131,5 @@ async def stop_runner():
     _runner = None
     if subscription:
         await subscription.close()
-    _workers.clear()
     _pending.clear()
     _failed_batches.clear()

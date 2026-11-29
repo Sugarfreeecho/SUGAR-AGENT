@@ -218,9 +218,13 @@ def install_bundled_host_extensions(
 
             plugin_bus.note_plugin(plugin.plugin_id, plugin.permissions)
             _drop_installed_routes(app, plugin.plugin_id)
-            before = len(app.routes)
+            before_ids = {id(route) for route in app.routes}
             install(app, dict(context), plugin)
-            _INSTALLED_ROUTES[(id(app), plugin.plugin_id)] = list(app.routes[before:])
+            _INSTALLED_ROUTES[(id(app), plugin.plugin_id)] = [
+                route for route in app.routes if id(route) not in before_ids
+            ]
+            if hasattr(app, "openapi_schema"):
+                app.openapi_schema = None
             _INSTALLED.add(key)
 
 
@@ -237,9 +241,18 @@ async def start_bundled_host_extensions(
             if callable(getattr(module, "start", None)):
                 desired.append((plugin, module))
         desired_keys = {(plugin.plugin_id, plugin.content_signature) for plugin, _ in desired}
+        desired_ids = {plugin.plugin_id for plugin, _ in desired}
         for plugin, module in reversed(_STARTED):
             if (plugin.plugin_id, plugin.content_signature) not in desired_keys:
-                await _stop_bundled_host_extension(plugin, module, context)
+                # Replacing an enabled plugin with a new signature is a hot
+                # upgrade rather than a disable: keep its source and operations
+                # intact while recycling monitors and work-pool tasks.
+                await _stop_bundled_host_extension(
+                    plugin,
+                    module,
+                    context,
+                    release_leases=plugin.plugin_id not in desired_ids,
+                )
         started_keys = {(plugin.plugin_id, plugin.content_signature) for plugin, _ in _STARTED}
         for plugin, module in desired:
             key = (plugin.plugin_id, plugin.content_signature)
@@ -257,12 +270,22 @@ async def start_bundled_host_extensions(
             started_keys.add(key)
 
 
-async def _stop_bundled_host_extension(plugin, module, context) -> None:
+async def _stop_bundled_host_extension(
+    plugin,
+    module,
+    context,
+    *,
+    release_leases: bool = True,
+) -> None:
     from session_control.integration import application
     control = application()
     if control is not None and control.service.manager is context.get("session_manager") and not control.service.closing:
-        from plugin_host_services import release_plugin_leases
-        release_plugin_leases(plugin.plugin_id)
+        if release_leases:
+            from plugin_host_services import release_plugin_leases
+            release_plugin_leases(plugin.plugin_id)
+        else:
+            from plugin_host_services import release_plugin_leases_for_reload
+            release_plugin_leases_for_reload(plugin.plugin_id)
     stop = getattr(module, "stop", None)
     if callable(stop):
         value = stop(dict(context), plugin)
@@ -271,13 +294,23 @@ async def _stop_bundled_host_extension(plugin, module, context) -> None:
     _STARTED.remove((plugin, module))
 
 
-async def stop_bundled_host_extension(plugin_id: str, context: Mapping[str, Any]) -> None:
+async def stop_bundled_host_extension(
+    plugin_id: str,
+    context: Mapping[str, Any],
+    *,
+    release_leases: bool = True,
+) -> None:
     """Stop one plugin's host adapter even if its signature did not change."""
 
     async with _LIFECYCLE_LOCK:
         for plugin, module in reversed(list(_STARTED)):
             if plugin.plugin_id == plugin_id:
-                await _stop_bundled_host_extension(plugin, module, context)
+                await _stop_bundled_host_extension(
+                    plugin,
+                    module,
+                    context,
+                    release_leases=release_leases,
+                )
 
 
 def forget_bundled_host_extension(plugin_id: str) -> None:
@@ -313,35 +346,8 @@ def _drop_installed_routes(app: Any, plugin_id: str) -> None:
                 app.routes.remove(route)
             except ValueError:
                 pass
-
-
-async def restart_bundled_host_extension(plugin, context: Mapping[str, Any], app: Any = None) -> None:
-    """Force stop → re-import → install → start for one plugin, ignoring signatures."""
-
-    await stop_bundled_host_extension(plugin.plugin_id, context)
-    forget_bundled_host_extension(plugin.plugin_id)
-    forget_bundled_host_install(plugin.plugin_id)
-    module = _module(plugin)
-    if module is None:
-        return
-    install = getattr(module, "install", None)
-    if app is not None and callable(install):
-        import plugin_bus
-
-        plugin_bus.note_plugin(plugin.plugin_id, plugin.permissions)
-        _drop_installed_routes(app, plugin.plugin_id)
-        routes = getattr(app, "routes", None)
-        before = len(routes) if routes is not None else 0
-        install(app, dict(context), plugin)
-        if routes is not None:
-            _INSTALLED_ROUTES[(id(app), plugin.plugin_id)] = list(app.routes[before:])
-        _INSTALLED.add((id(app), plugin.plugin_id, plugin.content_signature))
-    start = getattr(module, "start", None)
-    if callable(start):
-        value = start(dict(context), plugin)
-        if inspect.isawaitable(value):
-            await value
-        _STARTED.append((plugin, module))
+    if hasattr(app, "openapi_schema"):
+        app.openapi_schema = None
 
 
 async def stop_bundled_host_extensions(context: Mapping[str, Any]) -> None:
@@ -357,5 +363,8 @@ __all__ = [
     "bundled_host_tool_definitions",
     "activate_bundled_provider_extensions",
     "start_bundled_host_extensions",
+    "stop_bundled_host_extension",
     "stop_bundled_host_extensions",
+    "forget_bundled_host_extension",
+    "forget_bundled_host_install",
 ]
