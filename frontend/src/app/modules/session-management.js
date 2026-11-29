@@ -1000,6 +1000,8 @@ function buildAndBindSessionRow(sess, allSessions, nextStreamMap) {
         + '<span class="session-name" data-id="' + escapeHtml(String(sess.id || '')) + '" data-original="' + escapeHtml(sess.name) + '">' + escapeHtml(displayName) + '</span>'
         + '<span class="session-todo-badge" aria-label="待办"' + (sess.todo ? '' : ' hidden') + '>待办</span>'
         + '<span class="session-draft-badge" aria-label="草稿" hidden>草稿</span>'
+        // 归档标记：工作目录模式下归档会话并回各自目录后，行内标出它已归档。
+        + '<span class="session-archived-badge" aria-label="已归档" title="已归档"' + (sess.archived ? '' : ' hidden') + '>归档</span>'
         + '<span class="session-item-date"></span>'
         // 收藏标记：与置顶标记同排、同规格；hover 时一起淡出，把位置让给行内动作。
         + '<span class="session-favorite-mark" aria-label="已收藏" title="已收藏"' + (sess.favorite ? '' : ' hidden') + '>' + SIDEBAR_ICON_SVG.star + '</span>'
@@ -1443,6 +1445,8 @@ function patchSessionListRows(ids) {
     const allSessions = selectAllSessions();
     const byId = Object.create(null);
     allSessions.forEach(function (s) { if (s && s.id) byId[s.id] = s; });
+    // 工作目录模式会把归档会话渲染进分组：内容级更新时也要能找到它们。
+    sessionStore.archivedList().forEach(function (s) { if (s && s.id && !byId[s.id]) byId[s.id] = s; });
 
     let replaced = 0;
     ids.forEach(function (id) {
@@ -1995,6 +1999,19 @@ async function loadArchivedSessions(opts) {
     }
 }
 
+var archivedSessionsAutoLoadPromise = null;
+
+/** 工作目录分组 + 非「隐藏已归档」：归档会话要进分组，首次进入该模式时自动取第一页。
+    归档目录区段此时不渲染，否则就没有「加载归档」入口了。 */
+function maybeLoadArchivedForWorkDirGroups() {
+    if (typeof getSessionGroupBy !== 'function' || getSessionGroupBy() !== 'workdir') return;
+    if (typeof getSessionArchiveFilter === 'function' && getSessionArchiveFilter() === 'hide') return;
+    if (sessionStore.archivedLoaded || archivedSessionsAutoLoadPromise) return;
+    archivedSessionsAutoLoadPromise = Promise.resolve(loadArchivedSessions({ background: true, forceRender: true }))
+        .catch(function (err) { console.error('加载归档会话失败:', err); })
+        .finally(function () { archivedSessionsAutoLoadPromise = null; });
+}
+
 var sessionListChangeWatcherStarted = false;
 var sessionListChangeWatcherEpoch = 0;
 var sessionListChangeController = null;
@@ -2182,6 +2199,8 @@ async function loadSessionsInner(opts) {
         if (opts.refreshArchived && !opts.skipArchivedRefresh && sessionStore.archivedLoaded) {
             void loadArchivedSessions({ background: true });
         }
+        // 工作目录分组 + 非「隐藏已归档」：归档会话也要进分组，首次加载后自动补第一页。
+        maybeLoadArchivedForWorkDirGroups();
         loadingOutcome = 'success';
         return true;
     } catch (error) {
@@ -3712,9 +3731,14 @@ function syncSessionViewMenu() {
 function applySessionArchiveFilter(filter) {
     const next = (typeof setSessionArchiveFilter === 'function') ? setSessionArchiveFilter(filter) : filter;
     syncSessionViewMenu();
-    if (next === 'only' && !sessionStore.archivedLoaded) {
+    // 工作目录模式由 maybeLoadArchivedForWorkDirGroups 统一补归档数据，
+    // 否则「仅已归档」会同时发两次首屏请求（epoch 会让前一次白跑）。
+    const workDirMergeMode = (typeof getSessionGroupBy === 'function') && getSessionGroupBy() === 'workdir';
+    if (next === 'only' && !sessionStore.archivedLoaded && !workDirMergeMode) {
         void loadArchivedSessions({ background: true, forceRender: true });
     }
+    // 工作目录模式选「全部」时，归档会话要回到分组里：没有加载过就先取第一页。
+    if (typeof maybeLoadArchivedForWorkDirGroups === 'function') maybeLoadArchivedForWorkDirGroups();
     if (typeof renderSessionListIfChanged === 'function') renderSessionListIfChanged(true);
 }
 
@@ -3779,7 +3803,7 @@ function sessionDirectoryInfo(key) {
         const workDirGrouping = (typeof getSessionGroupBy === 'function') && getSessionGroupBy() === 'workdir';
         return {
             title: workDirGrouping ? '工作区' : '会话',
-            count: String((sections.normal || []).length),
+            count: String(sections.normalCount != null ? sections.normalCount : (sections.normal || []).length),
             collapsed: !sessionSectionExpanded('normal'),
         };
     }
@@ -3877,7 +3901,11 @@ function syncSessionListHead(sections, opts) {
         labelEl.textContent = workDirGrouping ? '工作区' : '会话';
     }
     const countEl = document.getElementById('session-head-count');
-    if (countEl && sections) countEl.textContent = String((sections.normal || []).length);
+    if (countEl && sections) {
+        countEl.textContent = String(sections.normalCount != null
+            ? sections.normalCount
+            : (sections.normal || []).length);
+    }
     if (labelEl && labelEl.textContent) head.dataset.normalLabel = labelEl.textContent;
     if (countEl && sections && countEl.textContent) head.dataset.normalCount = countEl.textContent;
     if (options.searching !== undefined) {

@@ -1162,6 +1162,7 @@
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'path-browse-btn';
+    btn.disabled = !!input.disabled;
     btn.innerHTML = (input.getAttribute('data-path-kind') || kind) === 'file' ? FILE_SVG : FOLDER_OPEN_SVG;
     var tipText = title || '浏览路径';
     btn.setAttribute('aria-label', tipText);
@@ -1174,6 +1175,7 @@
     }
     btn.addEventListener('click', function (ev) {
       ev.stopPropagation();
+      if (input.disabled) return;
       var fixedKind = input.getAttribute('data-path-kind') || kind;
       if (fixedKind !== 'file' && fixedKind !== 'directory') fixedKind = 'directory';
       btn.innerHTML = fixedKind === 'file' ? FILE_SVG : FOLDER_OPEN_SVG;

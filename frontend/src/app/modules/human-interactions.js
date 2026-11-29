@@ -731,7 +731,7 @@ function renderAutoReviewStatusEvent(ctx, event, runSessionId) {
 
 function persistHumanInteractionDraft(card) {
     if (!card || card.dataset.kind !== 'question') return;
-    var draft = { selections: {}, others: {}, skipped: {}, step: Number(card.dataset.step || 0), updatedAt: Date.now() };
+    var draft = { selections: {}, others: {}, notes: {}, skipped: {}, step: Number(card.dataset.step || 0), updatedAt: Date.now() };
     card.querySelectorAll('.human-question-pane').forEach(function (pane) {
         var qid = pane.dataset.questionId || '';
         draft.selections[qid] = Array.from(pane.querySelectorAll('input[data-option-id]:checked')).map(function (input) {
@@ -739,6 +739,8 @@ function persistHumanInteractionDraft(card) {
         });
         var other = pane.querySelector('.human-other-input');
         draft.others[qid] = other ? other.value : '';
+        var notes = pane.querySelector('.human-notes-input');
+        draft.notes[qid] = notes ? notes.value : '';
         draft.skipped[qid] = pane.dataset.skipped === '1';
     });
     try { sessionStorage.setItem(humanInteractionDraftKey(card.dataset.sessionId, card.dataset.interactionId, card.dataset.requestVersion), JSON.stringify(draft)); } catch (e) { /* ignore */ }
@@ -760,6 +762,12 @@ function restoreHumanInteractionDraft(card) {
             other.value = draft.others[qid] || '';
             var otherMark = pane.querySelector('.human-other-mark');
             if (otherMark && other.value) otherMark.checked = true;
+        }
+        var notes = pane.querySelector('.human-notes-input');
+        if (notes && draft.notes) {
+            notes.value = draft.notes[qid] || '';
+            var notesWrap = notes.closest('details');
+            if (notesWrap && notes.value) notesWrap.open = true;
         }
         pane.dataset.skipped = draft.skipped && draft.skipped[qid] ? '1' : '0';
     });
@@ -820,6 +828,12 @@ function applyHumanQuestionTerminalAnswers(card, record) {
         var otherInput = pane.querySelector('.human-other-input');
         if (otherMark) otherMark.checked = !!otherText;
         if (otherInput) otherInput.value = otherText;
+        var notes = pane.querySelector('.human-notes-input');
+        if (notes) {
+            notes.value = String(answer.notes || '');
+            var notesWrap = notes.closest('details');
+            if (notesWrap && notes.value) notesWrap.open = true;
+        }
         pane.dataset.skipped = answer.skipped ? '1' : '0';
     });
 }
@@ -1105,6 +1119,22 @@ function createHumanQuestionCard(record, sessionId, options) {
             setHumanQuestionStep(card, Number(card.dataset.step || 0));
         });
         pane.appendChild(options);
+        // 补充说明（可选）：随当前题的答案一起提交为 notes，不是新用户消息。
+        var notesWrap = humanElement('details', 'human-question-notes');
+        var notesSummary = humanElement('summary', 'human-question-notes-summary', '补充说明（可选）');
+        notesWrap.appendChild(notesSummary);
+        var notesInput = document.createElement('textarea');
+        notesInput.className = 'human-notes-input';
+        notesInput.rows = 2;
+        notesInput.maxLength = 2000;
+        notesInput.placeholder = '可补充限制、背景或偏好，会随答案一起交给 Agent';
+        notesInput.setAttribute('aria-label', '补充说明');
+        notesInput.addEventListener('input', function () {
+            pane.dataset.skipped = '0';
+            persistHumanInteractionDraft(card);
+        });
+        notesWrap.appendChild(notesInput);
+        pane.appendChild(notesWrap);
         body.appendChild(pane);
     });
     card.appendChild(body);
@@ -1123,6 +1153,11 @@ function createHumanQuestionCard(record, sessionId, options) {
         pane.querySelectorAll('input').forEach(function (input) { input.checked = false; });
         var otherInput = pane.querySelector('.human-other-input');
         if (otherInput) otherInput.value = '';
+        // 跳过时清空补充说明：后端不允许 skipped 与 notes 同时存在。
+        var notesInput = pane.querySelector('.human-notes-input');
+        if (notesInput) notesInput.value = '';
+        var notesWrap = pane.querySelector('.human-question-notes');
+        if (notesWrap) notesWrap.open = false;
         pane.dataset.skipped = '1';
         var error = card.querySelector('.human-card-error');
         if (error) error.textContent = '';
@@ -1173,14 +1208,16 @@ function collectHumanQuestionAnswers(card) {
         var selected = Array.from(pane.querySelectorAll('input[data-option-id]:checked')).map(function (input) { return input.dataset.optionId; });
         var otherMark = pane.querySelector('.human-other-mark');
         var otherInput = pane.querySelector('.human-other-input');
+        var notesInput = pane.querySelector('.human-notes-input');
         var skipped = pane.dataset.skipped === '1';
         var otherText = !skipped && otherMark && otherMark.checked && otherInput ? normalizeSendableText(otherInput.value) : '';
+        var notes = !skipped && notesInput ? normalizeSendableText(notesInput.value) : '';
         if (!skipped && ((!selected.length && !otherText) || (otherMark && otherMark.checked && !otherText)) && !invalidPane) invalidPane = pane;
         answers.push({
             question_id: pane.dataset.questionId || '',
             selected_option_ids: skipped ? [] : selected,
             other_text: otherText || null,
-            notes: null,
+            notes: notes || null,
             skipped: skipped,
         });
     });
@@ -1380,15 +1417,15 @@ function createHumanApprovalCard(record, sessionId, options) {
     card.appendChild(analysis);
     var rejectionEditor = humanElement('div', 'human-approval-rejection-editor');
     rejectionEditor.hidden = true;
-    var rejectionLabel = humanElement('label', 'human-approval-rejection-label', '拒绝原因');
+    var rejectionLabel = humanElement('label', 'human-approval-rejection-label', '拒绝原因（可选）');
     var rejectionInput = document.createElement('textarea');
     rejectionInput.className = 'human-approval-rejection-input';
     rejectionInput.rows = 3;
     rejectionInput.maxLength = 2000;
-    rejectionInput.placeholder = '请填写拒绝原因，Agent 会根据原因调整后续操作';
+    rejectionInput.placeholder = '可留空；填写后 Agent 会据此调整后续操作';
     rejectionLabel.appendChild(rejectionInput);
     rejectionEditor.appendChild(rejectionLabel);
-    rejectionEditor.appendChild(humanElement('div', 'human-approval-rejection-hint', '拒绝原因会随审批结果返回给 Agent。'));
+    rejectionEditor.appendChild(humanElement('div', 'human-approval-rejection-hint', '拒绝原因会随审批结果返回给 Agent，留空则只告知已拒绝。'));
     card.appendChild(rejectionEditor);
     var error = humanElement('div', 'human-card-error');
     error.setAttribute('role', 'alert');
@@ -1531,12 +1568,7 @@ async function requestHumanApprovalDenial(card) {
         return;
     }
     var reason = String((input && input.value) || '').trim();
-    if (!reason) {
-        var error = card.querySelector('.human-card-error');
-        if (error) error.textContent = '请填写拒绝原因。';
-        if (input) input.focus();
-        return;
-    }
+    // 拒绝原因可选：留空时只把「已拒绝」告诉 Agent，不再拦一次提交。
     await resolveHumanApproval(card, 'deny', reason);
 }
 

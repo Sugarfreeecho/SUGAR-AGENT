@@ -10,9 +10,12 @@ function renderSessionListFromStore() {
     function appendSection(sectionKey, title, list, opts) {
         var options = opts || {};
         // 搜索态下归档区段的计数用命中条数，避免"3 条命中 / 12 条总数"的误导。
+        // 工作目录分组时，常规区段的实际行数由分组来源决定（含并入的归档会话）。
         var displayCount = (sectionKey === 'archived' && !searching)
             ? selectArchivedDisplayCount()
-            : list.length;
+            : (sectionKey === 'normal' && sections.normalCount != null
+                ? Number(sections.normalCount)
+                : list.length);
         if (!displayCount) return;
         var expanded = sessionSectionExpanded(sectionKey);
         var sec = document.createElement('div');
@@ -31,6 +34,12 @@ function renderSessionListFromStore() {
             }
         }
         if (sectionKey === 'archived') appendArchiveLoadButton(body);
+        // 工作目录模式：归档会话并入分组后，归档区段不再渲染，
+        // 「加载更多归档」按钮改挂在会话目录末尾，作为分页入口。
+        if (sectionKey === 'normal' && sections.archivedInWorkDirGroups
+            && (!sessionStore.archivedLoaded || sessionStore.hasMoreArchivedSessions())) {
+            appendArchiveLoadButton(body, { merged: true });
+        }
         sec.appendChild(body);
         sessionsList.appendChild(sec);
 
@@ -240,13 +249,19 @@ function sessionGroupChevronSvg() {
     return '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 10 5 5 5-5"></path></svg>';
 }
 
-function appendArchiveLoadButton(body) {
+/** 归档加载按钮的文案：merged=true 时按钮在会话目录末尾（工作目录模式）。 */
+function archiveLoadButtonText(merged) {
+    if (!sessionStore.archivedLoaded) return merged ? '加载归档会话' : '加载归档目录';
+    if (sessionStore.hasMoreArchivedSessions()) return merged ? '加载更多归档' : '加载更多';
+    return merged ? '刷新归档会话' : '刷新归档目录';
+}
+
+function appendArchiveLoadButton(body, opts) {
+    var merged = !!(opts && opts.merged);
     var loadBtn = document.createElement('button');
     loadBtn.type = 'button';
     loadBtn.className = 'session-archive-load-btn';
-    loadBtn.textContent = !sessionStore.archivedLoaded
-        ? '加载归档目录'
-        : (sessionStore.hasMoreArchivedSessions() ? '加载更多' : '刷新归档目录');
+    loadBtn.textContent = archiveLoadButtonText(merged);
     loadBtn.addEventListener('click', async function (e) {
         e.preventDefault();
         e.stopPropagation();
@@ -257,9 +272,7 @@ function appendArchiveLoadButton(body) {
         } catch (err) {
             console.error('加载归档目录失败:', err);
             loadBtn.disabled = false;
-            loadBtn.textContent = !sessionStore.archivedLoaded
-                ? '加载归档目录'
-                : (sessionStore.hasMoreArchivedSessions() ? '加载更多' : '刷新归档目录');
+            loadBtn.textContent = archiveLoadButtonText(merged);
         }
     });
     body.appendChild(loadBtn);

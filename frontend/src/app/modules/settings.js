@@ -135,6 +135,8 @@ function applySessionGroupBy(mode, persist) {
     if (typeof syncSessionViewMenu === 'function') syncSessionViewMenu();
     // 分组方式已进渲染键（布局键），这里仍强制重绘一次，切换立即生效。
     if (typeof renderSessionListIfChanged === 'function') renderSessionListIfChanged(true);
+    // 切到工作目录分组且不隐藏归档时，归档会话要进分组：首次进入自动取第一页。
+    if (typeof maybeLoadArchivedForWorkDirGroups === 'function') maybeLoadArchivedForWorkDirGroups();
 }
 
 function restoreUiPreferences() {

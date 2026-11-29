@@ -319,6 +319,29 @@ function selectSessionsMatchingSearch(list) {
     return list.filter(function (s) { return sessionMatchesListSearch(s); });
 }
 
+/** 工作目录模式：把归档会话并回各自的目录分组（按 id 去重，归档副本优先）。
+    归档目录本身仍保留这些会话的数据，但按工作目录分组时不再单独成区，
+    避免同一个会话在侧栏出现两次。 */
+function mergeArchivedIntoWorkDirList(list, archivedList) {
+    var merged = [];
+    var indexById = Object.create(null);
+    var push = function (s) {
+        if (!s || !s.id) return;
+        var key = String(s.id);
+        var at = indexById[key];
+        if (at === undefined) {
+            indexById[key] = merged.length;
+            merged.push(s);
+            return;
+        }
+        // 同一 id 若同时出现在常规列表与归档列表，保留带 archived 标记的那条。
+        if (s.archived) merged[at] = s;
+    };
+    (Array.isArray(list) ? list : []).forEach(push);
+    (Array.isArray(archivedList) ? archivedList : []).forEach(push);
+    return merged;
+}
+
 function selectSessionSections() {
     const normalList = [];
     const favoriteList = [];
@@ -338,19 +361,33 @@ function selectSessionSections() {
         normalList.push(s);
     }
     const archiveFilter = getSessionArchiveFilter();
+    const normalFiltered = selectSessionsMatchingSearch(normalList);
+    const archivedFiltered = archiveFilter === 'hide'
+        ? []
+        : selectSessionsMatchingSearch(selectArchivedSessions());
+    // 按工作目录分组时，归档会话回到它们自己的工作目录分组里（遵守归档筛选）：
+    // hide = 不进分组；show = 与常规会话一起显示；only = 分组里只显示归档会话。
+    const archivedInWorkDirGroups = getSessionGroupBy() === 'workdir' && archiveFilter !== 'hide';
+    const groupSource = archivedInWorkDirGroups
+        ? mergeArchivedIntoWorkDirList(archiveFilter === 'only' ? [] : normalFiltered, archivedFiltered)
+        : normalFiltered;
     return {
         // 兼容旧调用方：置顶区已取消（渲染层不会再单独成区）。
         pinned: [],
         favorites: selectSessionsMatchingSearch(favoriteList),
-        normal: selectSessionsMatchingSearch(normalList),
-        normalGroups: selectNormalSessionGroups(selectSessionsMatchingSearch(normalList)),
-        archived: archiveFilter === 'hide' ? [] : selectSessionsMatchingSearch(selectArchivedSessions()),
+        normal: normalFiltered,
+        // 静态头的计数用实际进入分组的会话数（工作目录模式下含归档会话）。
+        normalCount: groupSource.length,
+        normalGroups: selectNormalSessionGroups(groupSource),
+        archived: archivedFiltered,
+        archivedInWorkDirGroups: archivedInWorkDirGroups,
         // 'only' 时只渲染归档区段；'hide' 连归档区段入口一起隐藏。
         archiveFilter: archiveFilter,
         showPinnedSection: false,
         showFavoritesSection: archiveFilter !== 'only',
-        showNormalSection: archiveFilter !== 'only',
-        showArchivedSection: archiveFilter !== 'hide',
+        // only + 工作目录：归档会话在分组里显示，会话目录本身仍要渲染。
+        showNormalSection: archivedInWorkDirGroups ? true : archiveFilter !== 'only',
+        showArchivedSection: archiveFilter !== 'hide' && !archivedInWorkDirGroups,
     };
 }
 

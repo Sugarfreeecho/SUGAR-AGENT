@@ -242,3 +242,12 @@ def test_sta_thread_reports_mta_thread_as_unavailable(monkeypatch):
 
     with pytest.raises(path_picker_util.PathPickerUnavailable, match="MTA"):
         path_picker_util._run_in_sta_thread(lambda: r"D:\never")
+
+
+def test_path_picker_vendor_copy_matches_static_asset():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    static_copy = (root / "app/templates/static/myagent_path_picker.js").read_text(encoding="utf-8")
+    vendor_copy = (root / "frontend/src/vendor/myagent_path_picker.js").read_text(encoding="utf-8")
+    assert static_copy == vendor_copy

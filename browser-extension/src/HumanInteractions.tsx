@@ -34,6 +34,12 @@ export function HumanCard({record, onUpdate, onRefresh}: {record:Record;onUpdate
       if(updated){if(alive.current)onUpdate({...record,...updated,_sidebarHandled:true});}
       else if(result.analysis){if(alive.current)onUpdate({...record,analysis:result.analysis});}
       else throw new Error('后端未返回处理结果，请刷新卡片重试。');
+      // 「替我分析」给出拒绝建议时，把它作为拒绝原因的预填值（只在用户尚未填写时），
+      // 与主界面保持一致；分析本身不代行审批。
+      if(operation==='analyze' && result.analysis && result.analysis.recommendation==='deny'){
+        const suggested=String(result.analysis.reason || '').trim();
+        if(suggested)setDraft(previous=>previous.reason.trim()?previous:{...previous,reason:suggested});
+      }
       if(operation!=='analyze')void chrome.storage.local.remove(draftKey);
       if(alive.current)onRefresh();
     }catch(caught){if(alive.current){setError((caught as Error).message);onRefresh();}}
@@ -79,8 +85,8 @@ export function HumanCard({record, onUpdate, onRefresh}: {record:Record;onUpdate
       {record.rule_pattern && record.allow_always_available && !record.force_approval && <p className="human-scope">长期规则：<code>{record.rule_pattern}</code></p>}
       {record.external_workspace_grantable && !record.force_approval && <p className="human-scope">此处只确认工作区外处理权限，工具操作会另行审批。</p>}
       {analysis && <div className="human-analysis" role="status"><strong>{analysis.available===false?'分析暂不可用':analysis.recommendation==='allow'?'分析建议：允许':'分析建议：拒绝'}{analysis.risk?' · '+analysis.risk:''}</strong>{[['拦截原因',analysis.intercept_reason],['命令风险',analysis.risk_analysis],['命令目的',analysis.command_purpose],['说明',analysis.reason]].filter(([,text])=>text).map(([label,text])=><p key={label}><span>{label}</span>{text}</p>)}<small>分析仅供参考，审批仍由你决定。</small></div>}
-      {draft.rejecting && <label className="human-rejection">拒绝原因<textarea aria-label="拒绝原因" maxLength={2000} value={draft.reason} onChange={event=>patch({reason:event.target.value})} disabled={!!busy} placeholder="可说明原因，让 Agent 调整后续操作" /></label>}
-      <div className="human-actions"><button disabled={!!busy} onClick={()=>void act('analyze')}>{busy==='analyze'?'正在分析…':'替我分析'}</button><button disabled={!!busy} onClick={()=>draft.rejecting?void act('resolve',{decision:'deny',rejection_reason:draft.reason.trim()}):patch({rejecting:true,reason:draft.reason || record.rejection_reason_suggestion || ''})}>{draft.rejecting?'确认拒绝':'拒绝执行'}</button>{draft.rejecting && <button disabled={!!busy} onClick={()=>patch({rejecting:false})}>返回</button>}{approvalChoices(record).slice().reverse().map((choice:any)=><button key={choice.decision} disabled={!!busy} className={choice.decision.endsWith('once')?'primary':''} onClick={()=>void act('resolve',{decision:choice.decision})}>{choice.label}</button>)}</div>
+      {draft.rejecting && <label className="human-rejection">拒绝原因（可选）<textarea aria-label="拒绝原因" maxLength={2000} value={draft.reason} onChange={event=>patch({reason:event.target.value})} disabled={!!busy} placeholder="可留空；填写后 Agent 会据此调整后续操作" /></label>}
+      <div className="human-actions"><button disabled={!!busy} onClick={()=>void act('analyze')}>{busy==='analyze'?'正在分析…':'替我分析'}</button><button disabled={!!busy} onClick={()=>draft.rejecting?void act('resolve',{decision:'deny',rejection_reason:draft.reason.trim()}):patch({rejecting:true,reason:draft.reason || record.rejection_reason_suggestion || (record.analysis?.recommendation==='deny'?record.analysis.reason:'') || ''})}>{draft.rejecting?'确认拒绝':'拒绝执行'}</button>{draft.rejecting && <button disabled={!!busy} onClick={()=>patch({rejecting:false})}>返回</button>}{approvalChoices(record).slice().reverse().map((choice:any)=><button key={choice.decision} disabled={!!busy} className={choice.decision.endsWith('once')?'primary':''} onClick={()=>void act('resolve',{decision:choice.decision})}>{choice.label}</button>)}</div>
     </>}
     {error && <div className="human-error" role="alert">{error}<button disabled={!!busy} onClick={onRefresh}>刷新卡片</button></div>}
   </section></MediaSession.Provider>;

@@ -1306,6 +1306,25 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 }
 .session-draft-badge[hidden] { display: none; }
 .session-todo-badge[hidden] { display: none; }
+/* 归档标记：按工作目录分组时归档会话并回各自目录，行内用中性色胶囊标出；
+   规格与「待办 / 草稿」一致，但用灰色系，避免和待办的琥珀色抢注意力。 */
+.session-archived-badge {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-left: 0.4rem;
+    padding: 0.14rem 0.36rem;
+    border: 1px solid var(--border-glass);
+    border-radius: 999px;
+    background: rgba(88, 91, 112, 0.18);
+    color: var(--text-secondary);
+    font-size: 0.62rem;
+    font-weight: 400;
+    line-height: 1;
+    white-space: nowrap;
+}
+.session-archived-badge[hidden] { display: none; }
 /* 置顶标记（DSH 同款）：行尾、相对时间之后的 16px 图钉，纯灰无底色；
    hover / 焦点 / 菜单展开时与相对时间一起淡出，把位置让给行内动作（避免两个图钉重叠）。 */
 .session-pin-mark {
@@ -6597,6 +6616,30 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 .human-option-other:has(.human-other-mark:checked) .human-other-input,
 .human-option-other:has(.human-other-mark:checked) .human-other-shortcut { display: block; }
 .human-other-input:focus { border-color: var(--border-accent); box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.14); }
+/* 补充说明：默认折叠，避免给每个问题白占一行高度；内容作为当前题的 notes 提交。 */
+.human-question-notes { margin-top: 0.55rem; }
+.human-question-notes-summary {
+    width: fit-content;
+    cursor: pointer;
+    color: var(--text-secondary);
+    font-size: var(--ui-text-xs);
+    line-height: 1.5;
+}
+.human-question-notes-summary:hover { color: var(--accent-2); }
+.human-question-notes[open] .human-question-notes-summary { margin-bottom: 0.2rem; }
+.human-notes-input {
+    width: 100%;
+    resize: vertical;
+    padding: 0.52rem 0.6rem;
+    border: 1px solid var(--border-glass);
+    border-radius: 8px;
+    outline: none;
+    background: rgba(0, 0, 0, 0.12);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--ui-text-sm);
+}
+.human-notes-input:focus { border-color: var(--border-accent); box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.14); }
 /* 空错误位不再预留 1.1rem 的固定高度：原先每张卡（含已结束的只读卡）
    底部都挂着一条看不见的空白。 */
 .human-card-error { color: var(--red-accent); font-size: var(--ui-text-sm); line-height: 1.45; }
@@ -6885,7 +6928,8 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 :root.theme-light .human-terminal-toggle { color: #4338ca; border-color: rgba(var(--brand-accent-rgb), 0.24); }
 :root.theme-light .human-option { background: rgba(var(--brand-accent-rgb),0.018); }
 :root.theme-light .human-option:has(input:checked) { background: rgba(var(--brand-accent-rgb),0.075); border-color: rgba(var(--brand-accent-rgb),0.42); }
-:root.theme-light .human-other-input { background: rgba(255,255,255,0.9); }
+:root.theme-light .human-other-input,
+:root.theme-light .human-notes-input { background: rgba(255,255,255,0.9); }
 :root.theme-light .human-approval-rejection-input { background: rgba(255,255,255,0.9); }
 
 @media (max-width: 720px) {

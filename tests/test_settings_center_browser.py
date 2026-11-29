@@ -1051,6 +1051,41 @@ def test_model_fetch_opens_its_own_filterable_menu(settings_page):
     page.unroute("**/api/model_profiles/discover", discover)
 
 
+def test_model_fetch_menu_stays_inside_a_short_window(settings_page):
+    """窗口不高时菜单要自己选边并收缩：写死 288px 会顶出可视区，底部选项和脚注都看不见。"""
+    page, _ = settings_page
+    models = [{"id": "model-%02d" % index, "context_window": 128000} for index in range(12)]
+
+    def discover(route):
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps({"ok": True, "models": models}))
+
+    page.route("**/api/model_profiles/discover", discover)
+    for height in (820, 720, 600, 560):
+        page.set_viewport_size({"width": 1100, "height": height})
+        page.evaluate("MyAgentSettings.showSection('models',{force:true})")
+        page.locator('[data-act="model-edit"]').click()
+        page.locator('[data-act="model-fetch"]').click()
+        menu = page.locator(".st-model-menu")
+        menu.wait_for()
+        page.wait_for_timeout(80)
+        box = menu.evaluate("""el => {
+          const rect = el.getBoundingClientRect();
+          const foot = el.querySelector('.st-model-menu-foot').getBoundingClientRect();
+          return {top: rect.top, bottom: rect.bottom, footBottom: foot.bottom,
+                  vh: innerHeight, listScrollable: el.querySelector('.st-model-menu-list').scrollHeight > 0};
+        }""")
+        assert box["top"] >= 12, "菜单顶边出界：%s" % box
+        assert box["bottom"] <= box["vh"] - 12, "菜单底边出界（H=%s）：%s" % (height, box)
+        assert box["footBottom"] <= box["vh"] - 12, "脚注被挤出可视区（H=%s）：%s" % (height, box)
+        assert box["listScrollable"], "列表仍应可滚动"
+        page.keyboard.press("Escape")
+        page.locator('[data-act="dlg-cancel"]').click()
+        page.locator("#st-dialog").wait_for(state="hidden")
+        assert page.locator(".st-model-menu").count() == 0
+    page.unroute("**/api/model_profiles/discover", discover)
+
+
 def test_dialog_survives_a_press_that_starts_inside_and_ends_on_the_mask(settings_page):
     """在窗口内按住、拖到遮罩上松开不该关窗；真正的遮罩点击照旧关闭。"""
     page, _ = settings_page
