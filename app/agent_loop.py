@@ -12,6 +12,7 @@ agent_loop — ReAct 主循环与 SSE 事件源。
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
@@ -241,9 +242,45 @@ STREAM_WORKER_ABORT_TIMEOUT_SEC = max(
 STREAM_WORKER_IDLE_TIMEOUT_SEC = max(
     1.0, float(os.getenv("STREAM_WORKER_IDLE_TIMEOUT_SEC", "180"))
 )
-READ_TOOL_TIMEOUT_SEC = max(
-    1.0, float(os.getenv("READ_TOOL_TIMEOUT_SEC", "300"))
+def _parse_read_tool_timeout_sec(raw: Optional[str], default: float = 300.0) -> float:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return max(1.0, value)
+
+
+_SYNCED_READ_TOOL_TIMEOUT_SEC = _parse_read_tool_timeout_sec(
+    os.getenv("READ_TOOL_TIMEOUT_SEC")
 )
+READ_TOOL_TIMEOUT_SEC = _SYNCED_READ_TOOL_TIMEOUT_SEC
+
+
+def refresh_read_tool_timeout_from_env() -> float:
+    """Sync READ_TOOL_TIMEOUT_SEC from os.environ after WebUI /api/env saves."""
+    global READ_TOOL_TIMEOUT_SEC, _SYNCED_READ_TOOL_TIMEOUT_SEC
+    value = _parse_read_tool_timeout_sec(os.getenv("READ_TOOL_TIMEOUT_SEC"))
+    _SYNCED_READ_TOOL_TIMEOUT_SEC = value
+    READ_TOOL_TIMEOUT_SEC = value
+    return value
+
+
+def _read_tool_timeout_sec() -> float:
+    # Honor explicit in-process overrides (e.g. unit tests monkeypatching
+    # READ_TOOL_TIMEOUT_SEC), while picking up .env updates saved via /api/env
+    # without requiring a process restart.
+    if READ_TOOL_TIMEOUT_SEC != _SYNCED_READ_TOOL_TIMEOUT_SEC:
+        try:
+            override = float(READ_TOOL_TIMEOUT_SEC)
+            if math.isfinite(override) and override > 0:
+                return override
+        except (TypeError, ValueError):
+            pass
+    return _parse_read_tool_timeout_sec(os.getenv("READ_TOOL_TIMEOUT_SEC"))
 TODO_UPDATE_REMINDER_START_ROUNDS = max(
     0, int(os.getenv("TODO_UPDATE_REMINDER_START_ROUNDS", "20"))
 )
@@ -843,6 +880,10 @@ def _tool_execution_error_result(
 def _tool_timeout_result(
     tool_call: Dict[str, Any],
     timeout_sec: float,
+    *,
+    duration_ms: Optional[int] = None,
+    stream_seq: Optional[Any] = None,
+    react_iter: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Return a protocol-level timeout result for a read-only tool."""
     tool_name = str(tool_call.get("name") or "")
@@ -851,7 +892,10 @@ def _tool_timeout_result(
         "(READ_TOOL_TIMEOUT_SEC); results incomplete."
     )
     logger.error(message)
-    return {
+    status = _tool_result_status(tool_name, message, failed=True)
+    if duration_ms is not None:
+        status["duration_ms"] = max(0, int(duration_ms))
+    result: Dict[str, Any] = {
         "type": "tool",
         "tool_name": tool_name,
         "tool_args": tool_call.get("args") or {},
@@ -863,26 +907,74 @@ def _tool_timeout_result(
         "tool_detail_ui": message,
         "result_for_log": message,
         "tool_failed": True,
-        "tool_status": _tool_result_status(tool_name, message, failed=True),
+        "tool_status": status,
+        "_read_tool_timed_out": True,
     }
+    if stream_seq is not None:
+        result["execution_stream_seq"] = stream_seq
+    if react_iter is not None:
+        result["execution_react_iter"] = int(react_iter)
+    return result
 
 
-async def _await_read_tool(tool_call: Dict[str, Any], awaitable):
+async def _await_read_tool(
+    tool_call: Dict[str, Any],
+    awaitable,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    timeout_sec: Optional[float] = None,
+    stream_seq: Optional[Any] = None,
+    react_iter: Optional[int] = None,
+    is_detached: Optional[Callable[[], bool]] = None,
+):
     """Run a read-only tool with a deadline and cooperative cancel signal."""
-    cancel_event = threading.Event()
-    token = tool_cancel.set_cancel_event(cancel_event)
+    effective_timeout = (
+        float(timeout_sec)
+        if timeout_sec is not None and math.isfinite(float(timeout_sec)) and float(timeout_sec) > 0
+        else _read_tool_timeout_sec()
+    )
+    event = cancel_event if cancel_event is not None else threading.Event()
+    started = time.perf_counter()
+    token = tool_cancel.set_cancel_event(event)
+    # Create the task while ``event`` is bound in contextvars so non-early
+    # worker threads spawned via asyncio.to_thread inherit it immediately.
+    task = asyncio.ensure_future(awaitable)
     try:
-        return await asyncio.wait_for(awaitable, timeout=READ_TOOL_TIMEOUT_SEC)
-    except asyncio.TimeoutError:
-        # The worker thread cannot be killed; tell it to stop at its next
-        # checkpoint so it does not keep a core busy after we return.
-        cancel_event.set()
+        done, _ = await asyncio.wait({task}, timeout=effective_timeout)
+        if task in done:
+            return task.result()
+        # Signal worker threads BEFORE cancelling the task so cooperative tools
+        # stop immediately rather than waiting out cancellation grace periods.
+        event.set()
+        task.add_done_callback(_discard_task_result)
+        task.cancel()
+        await asyncio.wait({task}, timeout=5.0)
+        duration_ms = _timing_ms(started)
         logger.warning(
             "read-only tool %s exceeded %ss; returning timeout result",
             tool_call.get("name"),
-            READ_TOOL_TIMEOUT_SEC,
+            effective_timeout,
         )
-        return _tool_timeout_result(tool_call, READ_TOOL_TIMEOUT_SEC)
+        return _tool_timeout_result(
+            tool_call,
+            effective_timeout,
+            duration_ms=duration_ms,
+            stream_seq=stream_seq,
+            react_iter=react_iter,
+        )
+    except asyncio.CancelledError:
+        # User stop / run cancellation: also signal worker threads to exit,
+        # unless the tool call was handed off to the background.
+        if not (callable(is_detached) and is_detached()):
+            event.set()
+        if not task.done():
+            task.add_done_callback(_discard_task_result)
+            task.cancel()
+            try:
+                await asyncio.wait({task}, timeout=0.5)
+            except asyncio.CancelledError:
+                pass
+        raise
     finally:
         tool_cancel.reset_cancel_event(token)
 
@@ -1759,7 +1851,7 @@ tools_dict = {k: v for k, v in tools.items()}
 
 # Control tools whose completion rewrites model history or process state.
 # Read-only calls must not cross such a barrier inside one tool batch.
-BATCH_BARRIER_TOOL_NAMES = frozenset({"context_manage", "request_restart", "tool_call"})
+BATCH_BARRIER_TOOL_NAMES = frozenset({"context_manage", "request_restart", "reload_plugin", "tool_call"})
 
 
 def _can_execute_closed_stream_tool(
@@ -4152,6 +4244,8 @@ async def _emit_steer_abort_event(
 ) -> None:
     if not isinstance(state, dict):
         return
+    if state.get("_defer_steer_abort_event"):
+        return
     if state.get("_steer_abort_event_emitted"):
         return
     state["_steer_abort_event_emitted"] = True
@@ -4222,17 +4316,22 @@ async def _await_steerable(
     cancel_on_parent: bool = False,
     background: Optional[Any] = None,
     cancel_on_steer: bool = True,
+    emit_abort: bool = True,
 ):
-    try:
-        await _raise_if_steer_requested(state, emit, stage)
-    except (asyncio.CancelledError, _SteerRestartRequested):
-        close_fn = getattr(awaitable, "close", None)
-        if callable(close_fn):
-            close_fn()
-        raise
-    task = asyncio.ensure_future(awaitable)
     scope = background if isinstance(background, background_tools.ExecutionScope) else None
     passthrough = background if isinstance(background, dict) else None
+    if passthrough is None:
+        try:
+            if emit_abort:
+                await _raise_if_steer_requested(state, emit, stage)
+            elif _steer_requested(state):
+                raise _SteerRestartRequested()
+        except (asyncio.CancelledError, _SteerRestartRequested):
+            close_fn = getattr(awaitable, "close", None)
+            if callable(close_fn):
+                close_fn()
+            raise
+    task = asyncio.ensure_future(awaitable)
     if scope is not None:
         scope.task = task
     if defer_steer:
@@ -4263,16 +4362,14 @@ async def _await_steerable(
                     passthrough["marker"]["detach_requested"] = True
                 continue
             if scope is not None and _steer_requested(state):
-                if scope.marker.get("executing") and not task.done():
-                    sid = str(state.get("session_id") or "").strip()
-                    tool_id = str((scope.tool_call or {}).get("id") or "")
-                    owned = _register_background_tool(state, scope, task)
-                    if owned or background_tools.is_backgrounded(sid, tool_id):
-                        scope.detach()
-                        await _announce_background_tool(state, emit, scope)
+                if await _handoff_background_scope(state, emit, scope, task):
+                    if emit_abort:
                         await _emit_steer_abort_event(state, emit, stage)
-                        raise _SteerRestartRequested()
-            await _raise_if_steer_requested(state, emit, stage)
+                    raise _SteerRestartRequested()
+            if emit_abort:
+                await _raise_if_steer_requested(state, emit, stage)
+            elif _steer_requested(state):
+                raise _SteerRestartRequested()
     except (asyncio.CancelledError, _SteerRestartRequested) as exc:
         if isinstance(exc, asyncio.CancelledError) and not cancel_on_parent:
             if scope is not None and scope.detached and not task.done():
@@ -4349,6 +4446,28 @@ async def _announce_background_tool(
         )
     except Exception:
         logger.debug("background tool announcement failed", exc_info=True)
+
+
+async def _handoff_background_scope(
+    state: State,
+    emit: Optional[Callable[[Dict[str, Any]], Any]],
+    scope: Any,
+    task: Any = None,
+) -> bool:
+    """Idempotently hand a started eligible call over to background_tools."""
+    if scope is None or not scope.marker.get("executing"):
+        return False
+    target_task = task if task is not None else getattr(scope, "task", None)
+    if target_task is None or target_task.done():
+        return False
+    sid = str(state.get("session_id") or "").strip()
+    tool_id = str((scope.tool_call or {}).get("id") or "")
+    owned = _register_background_tool(state, scope, target_task)
+    if not (owned or background_tools.is_backgrounded(sid, tool_id)):
+        return False
+    if scope.detach():
+        await _announce_background_tool(state, emit, scope)
+    return True
 
 
 def _model_tool_definition_name(definition: Any) -> str:
@@ -5776,6 +5895,7 @@ def _tool_result_sse_event(res: Dict[str, Any], react_iter: int) -> Dict[str, An
         "tool_call_index": res.get("tool_call_index"),
         "react_iter": int(res.get("execution_react_iter", react_iter)),
         **({"stream_seq": res["execution_stream_seq"]} if "execution_stream_seq" in res else {}),
+        **({"background_execution": True} if res.get("background_execution") else {}),
         "ui": redact_sensitive_tool_obj(res.get("ui") or {}),
     }
 
@@ -7550,7 +7670,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             spec["subtitle"] = review.reason
                             normal_pending = True
                     if normal_pending and not approved:
-                        if emit is None:
+                        if emit is None or state.get("_background_tool"):
                             return _blocked_tool_result(
                                 tool_name,
                                 tool_args,
@@ -7850,6 +7970,11 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 _finish_change_review_capture = review_capture.after
                 _attach_change_review = review_capture.attach
 
+                cancel_read_on_parent = bool(
+                    tool_name == "grep"
+                    or (tool_descriptor is not None and tool_descriptor.parallel_safe)
+                )
+
                 if tool_descriptor is not None and tool_descriptor.invoker_id:
                     started = time.perf_counter()
                     _host_candidate = iter_client.current_candidate() if callable(getattr(iter_client, "current_candidate", None)) else {}
@@ -7890,7 +8015,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 not _state_run_has_write_fence(state)
                                 or _state_interrupt_requested(state)
                             ),
-                            "llm_history": llm_history,
+                            "llm_history": state.get("llm_history", llm_history),
                             "context_window": int(iter_context_window),
                             "run_context_policy": _run_context_policy_serialized,
                             "edit_key_context": run_edit_key_context_instruction,
@@ -7910,6 +8035,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             "session_meta": session_meta,
                             "await_steerable": lambda awaitable, stage: _await_steerable(
                                 state, awaitable, emit, stage,
+                                cancel_on_parent=cancel_read_on_parent,
                                 background=(
                                     {"marker": background_marker, "passthrough": True}
                                     if background_marker else None
@@ -7962,6 +8088,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             ),
                             emit,
                             "tool_mcp",
+                            cancel_on_parent=cancel_read_on_parent,
                             background=(
                                 {"marker": background_marker, "passthrough": True}
                                 if background_marker else None
@@ -7979,8 +8106,12 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             "mcp_invocation_error", message, content=message
                         )
                     finally:
-                        change_review_changes = _finish_change_review_capture(
-                            change_review_capture, not change_review_tool_failed
+                        change_review_changes = (
+                            []
+                            if state.get("_background_tool")
+                            else _finish_change_review_capture(
+                                change_review_capture, not change_review_tool_failed
+                            )
                         )
                     return _attach_change_review(
                         _response_from_outcome(outcome, started, json_output=True),
@@ -8030,6 +8161,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             ),
                             emit,
                             "tool_plugin",
+                            cancel_on_parent=cancel_read_on_parent,
                             background=(
                                 {"marker": background_marker, "passthrough": True}
                                 if background_marker else None
@@ -8046,8 +8178,12 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             "plugin_invocation_error", message, content=message
                         )
                     finally:
-                        change_review_changes = _finish_change_review_capture(
-                            change_review_capture, not change_review_tool_failed
+                        change_review_changes = (
+                            []
+                            if state.get("_background_tool")
+                            else _finish_change_review_capture(
+                                change_review_capture, not change_review_tool_failed
+                            )
                         )
                     return _attach_change_review(
                         _response_from_outcome(outcome, started, json_output=True),
@@ -8188,6 +8324,10 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 workspace=security_workspace,
                             ):
                                 change_review_capture = _begin_change_review_capture(worktree_root)
+                                _native_background = (
+                                    {"marker": background_marker, "passthrough": True}
+                                    if background_marker else None
+                                )
                                 try:
                                     if hasattr(tool_func, "ainvoke"):
                                         result = await _await_steerable(
@@ -8195,6 +8335,8 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                             tool_func.ainvoke(tool_args),
                                             emit,
                                             "tool",
+                                            cancel_on_parent=cancel_read_on_parent,
+                                            background=_native_background,
                                         )
                                     elif hasattr(tool_func, "invoke"):
                                         result = await _await_steerable(
@@ -8202,6 +8344,8 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                             asyncio.to_thread(lambda: tool_func.invoke(tool_args)),
                                             emit,
                                             "tool",
+                                            cancel_on_parent=cancel_read_on_parent,
+                                            background=_native_background,
                                         )
                                     else:
                                         result = await _await_steerable(
@@ -8214,7 +8358,8 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                             } if tool_name == "grep" else None),
                                             emit,
                                             "tool",
-                                            cancel_on_parent=tool_name == "grep",
+                                            cancel_on_parent=cancel_read_on_parent,
+                                            background=_native_background,
                                         )
                                     if tool_name == "write_file" and isinstance(tool_args, dict) and tool_args.get("temporary"):
                                         try:
@@ -8226,8 +8371,12 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                     change_review_tool_failed = True
                                     raise
                                 finally:
-                                    change_review_changes = _finish_change_review_capture(
-                                        change_review_capture, not change_review_tool_failed)
+                                    change_review_changes = (
+                                        []
+                                        if state.get("_background_tool")
+                                        else _finish_change_review_capture(
+                                            change_review_capture, not change_review_tool_failed)
+                                    )
                     except _SteerRestartRequested:
                         raise
                     except Exception as e:
@@ -8354,7 +8503,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     pre.requires_approval
                     and session_permission_mode(state["session_id"]) != PermissionMode.FULL_ACCESS
                 ):
-                    if emit is None:
+                    if emit is None or state.get("_background_tool"):
                         return short_circuit(
                             _blocked_tool_result(
                                 tool_name,
@@ -8409,7 +8558,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         before.requires_approval
                         and session_permission_mode(state["session_id"]) != PermissionMode.FULL_ACCESS
                     ):
-                        if emit is None:
+                        if emit is None or state.get("_background_tool"):
                             blocked = _blocked_tool_result(
                                 tool_name,
                                 tool_args,
@@ -8474,8 +8623,9 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     result["execution_stream_seq"] = call["_execution_stream_seq"]
                     result["execution_react_iter"] = call_react_iter
                 observed_tool_ms = _timing_ms(observed_tool_started)
+                detached_background = bool(state.get("_background_tool"))
                 audit_after_started = time.perf_counter()
-                if audit_candidate:
+                if audit_candidate and not detached_background:
                     after_workspace = await asyncio.to_thread(
                         capture_workspace_state, audit_root
                     )
@@ -8483,8 +8633,12 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 else:
                     after_workspace = None
                 audit_after_ms = _timing_ms(audit_after_started)
-                file_changes = diff_workspace_states(before_workspace, after_workspace)
-                if audit_candidate:
+                file_changes = (
+                    diff_workspace_states(before_workspace, after_workspace)
+                    if not detached_background
+                    else []
+                )
+                if audit_candidate and not detached_background:
                     logger.info(
                         "tool_workspace_audit_timing session=%s tool=%s "
                         "before_ms=%s before_source=%s after_ms=%s react_iter=%s",
@@ -8507,6 +8661,10 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 )
                 if isinstance(result, dict) and file_changes:
                     result["file_changes"] = file_changes
+                if detached_background:
+                    if isinstance(result, dict) and call.get("_bridge_call"):
+                        result["bridge_call"] = call["_bridge_call"]
+                    return result
                 after_event = "PostToolUseFailure" if failed else "PostToolUse"
                 after = await _dispatch_state_hook(
                     after_event,
@@ -8719,6 +8877,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
             early_tool_tasks: Dict[int, asyncio.Task] = {}
             early_tool_results: Dict[int, Any] = {}
             early_tool_scopes: Dict[int, Any] = {}
+            early_tool_cancel_events: Dict[int, threading.Event] = {}
             early_ordered_tool_lock = asyncio.Lock()
             # 定时器：检测 reasoning/content 停止
             thinking_timer_task = None
@@ -8797,12 +8956,28 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     logger.debug("background scope unavailable", exc_info=True)
                     return None
 
-            async def _run_early_tool_call(idx: int, tc: Dict[str, Any]) -> Any:
+            async def _run_early_tool_call(
+                idx: int,
+                tc: Dict[str, Any],
+                cancel_event: Optional[threading.Event] = None,
+            ) -> Any:
+                scope = None
+                cancel_token = (
+                    tool_cancel.set_cancel_event(cancel_event)
+                    if cancel_event is not None
+                    else None
+                )
                 try:
+                    early_descriptor = tool_search.call_descriptor(tool_registry, tc)
+                    is_parallel_read = bool(
+                        early_descriptor is not None and early_descriptor.parallel_safe
+                    )
+
                     async def execute_closed_call() -> Any:
+                        nonlocal scope
                         policy = _tool_steer_policy(
                             str(tc.get("name") or ""),
-                            tool_search.call_descriptor(tool_registry, tc),
+                            early_descriptor,
                         )
                         scope = _background_scope_for(tc)
                         early_tool_scopes[int(idx)] = scope
@@ -8813,20 +8988,26 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             "tool",
                             defer_steer=policy["interruptibility"] == "non_interruptible",
                             background=scope,
+                            cancel_on_parent=is_parallel_read,
+                            emit_abort=False,
                         )
 
-                    early_descriptor = tool_search.call_descriptor(tool_registry, tc)
-                    if early_descriptor is not None and early_descriptor.parallel_safe:
+                    if is_parallel_read:
                         r = await execute_closed_call()
                     else:
                         # Preserve model order for writes/Shell/other side effects
                         # while still starting the queue before finish_reason.
                         async with early_ordered_tool_lock:
                             r = await execute_closed_call()
-                except _SteerRestartRequested:
+                except (asyncio.CancelledError, _SteerRestartRequested):
+                    if cancel_event is not None and (scope is None or not scope.detached):
+                        cancel_event.set()
                     raise
                 except Exception as e:
                     r = _tool_execution_error_result(tc, e)
+                finally:
+                    if cancel_token is not None:
+                        tool_cancel.reset_cancel_event(cancel_token)
                 early_tool_results[int(idx)] = r
                 # The tool may execute as soon as its streamed JSON arguments
                 # close, but its durable/live completed row must not overtake
@@ -8892,7 +9073,16 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     return
                 # JSON parsing above is the completeness boundary. Tool category
                 # controls concurrency/approval/cancellation, not start timing.
-                early_tool_tasks[idx] = asyncio.create_task(_run_early_tool_call(idx, tc))
+                early_cancel_event = (
+                    threading.Event()
+                    if early_descriptor is not None and early_descriptor.parallel_safe
+                    else None
+                )
+                if early_cancel_event is not None:
+                    early_tool_cancel_events[idx] = early_cancel_event
+                early_tool_tasks[idx] = asyncio.create_task(
+                    _run_early_tool_call(idx, tc, cancel_event=early_cancel_event)
+                )
 
             from agent_request_executor import run_request_worker
             from agent_request_timing import new_request_trace, request_timing_scope
@@ -9400,19 +9590,11 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             _name = str((_tc or {}).get("name") or "")
                             _policy = _tool_steer_policy(_name, tool_registry.resolve(_name))
                             _scope = early_tool_scopes.get(_idx)
-                            _scope_task = getattr(_scope, "task", None) if _scope is not None else None
-                            if _scope is not None and _scope.marker.get("executing") and _scope_task is not None:
-                                # The call already started: hand it over instead
-                                # of killing it with the interrupted stream.
-                                _sid = str(state.get("session_id") or "")
-                                _tool_id = str((_scope.tool_call or {}).get("id") or "")
-                                _owned = _register_background_tool(state, _scope, _scope_task)
-                                if _owned or background_tools.is_backgrounded(_sid, _tool_id):
-                                    _scope.detach()
-                                    _task.add_done_callback(_discard_task_result)
-                                    _task.cancel()
-                                    await asyncio.wait({_task}, timeout=5)
-                                    continue
+                            if await _handoff_background_scope(state, emit, _scope):
+                                _task.add_done_callback(_discard_task_result)
+                                _task.cancel()
+                                await asyncio.wait({_task}, timeout=5)
+                                continue
                             if _policy["interruptibility"] == "non_interruptible":
                                 await _task
                             else:
@@ -9436,7 +9618,8 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             _res = {"type": "tool", "tool_id": _tc["id"], "tool_name": _tc["name"],
                                     "tool_args": _tc["args"], "tool_call_index": _idx, "result": _text,
                                     "tool_detail_ui": _text, "tool_detail_llm": _text,
-                                    "execution_status": "background" if _moved else "interrupted"}
+                                    "execution_status": "background" if _moved else "interrupted",
+                                    "background_execution": _moved}
                         if isinstance(_res, dict) and _res.get("type") == "tool" and _tc:
                             completed_early_tool_calls.append(_tc)
                             completed_early_tool_results.append(_res)
@@ -10467,6 +10650,13 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         return None
                     return early_tool_tasks.get(early_index)
 
+                def _early_cancel_event_for(call: Dict[str, Any]) -> Optional[threading.Event]:
+                    try:
+                        early_index = int(call.get("index"))
+                    except (TypeError, ValueError):
+                        return None
+                    return early_tool_cancel_events.get(early_index)
+
                 async def run_tool_batch(calls: List[Dict[str, Any]]) -> List[Any]:
                     """Execute one assistant tool batch and return results in model order.
 
@@ -10476,6 +10666,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     order, and their results keep that order for history assembly.
                     """
                     results: Dict[int, Any] = {}
+                    batch_scopes: Dict[int, Any] = {}
                     barrier_positions = _batch_barrier_positions(calls)
                     barrier_events = {
                         position: asyncio.Event() for position in barrier_positions
@@ -10485,24 +10676,43 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         max(1, int(cpu_pressure.tool_parallelism(MAX_PARALLEL_TOOLS)))
                     )
 
+                    def _scope_for_position(position: Optional[int], call: Optional[Dict[str, Any]]):
+                        if position is not None and position in batch_scopes:
+                            return batch_scopes[position]
+                        if isinstance(call, dict):
+                            try:
+                                early_idx = int(call.get("index"))
+                            except (TypeError, ValueError):
+                                early_idx = None
+                            if early_idx is not None:
+                                return early_tool_scopes.get(early_idx)
+                        return None
+
                     async def run_single(
                         call: Dict[str, Any],
                         defer_steer: bool = False,
                         catch_errors: bool = False,
                         cancel_on_parent: bool = False,
+                        position: Optional[int] = None,
                     ) -> Any:
                         early_task = _early_task_for(call)
                         try:
                             if early_task is not None:
                                 # The early execution already carries its own
-                                # scope, so step aside instead of cancelling it
-                                # before it can hand itself over.
+                                # scope; batch-level coordination hands it over
+                                # and emits one abort event with all moved IDs.
+                                early_scope = _scope_for_position(None, call)
+                                if position is not None and early_scope is not None:
+                                    batch_scopes[position] = early_scope
                                 return await _await_steerable(
                                     state, early_task, emit, "tool",
                                     cancel_on_steer=not _background_eligible(call),
                                     cancel_on_parent=cancel_on_parent,
+                                    emit_abort=False,
                                 )
                             scope = _background_scope_for(call)
+                            if position is not None and scope is not None:
+                                batch_scopes[position] = scope
                             return await _await_steerable(
                                 state,
                                 execute_one(call, scope),
@@ -10511,6 +10721,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 defer_steer=defer_steer,
                                 background=scope,
                                 cancel_on_parent=cancel_on_parent,
+                                emit_abort=False,
                             )
                         except (_SteerRestartRequested, asyncio.CancelledError):
                             raise
@@ -10527,16 +10738,62 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         if gate is not None:
                             await gate.wait()
                         descriptor = tool_search.call_descriptor(tool_registry, call)
+                        display_call = call
+                        if str(call.get("name") or "") == "tool_call" and descriptor is not None:
+                            try:
+                                display_call = tool_search.resolve_call(tool_registry, call)
+                            except ValueError:
+                                display_call = call
+                        early_cancel = _early_cancel_event_for(call)
 
                         async def run_guarded() -> Any:
-                            return await _await_read_tool(
-                                call,
+                            res = await _await_read_tool(
+                                display_call,
                                 run_single(
                                     call,
                                     catch_errors=True,
                                     cancel_on_parent=True,
+                                    position=position,
+                                ),
+                                cancel_event=early_cancel,
+                                stream_seq=llm_stream_seq,
+                                react_iter=int(iter_count),
+                                is_detached=lambda: bool(
+                                    (_sc := _scope_for_position(position, call)) is not None
+                                    and _sc.detached
                                 ),
                             )
+                            if isinstance(res, dict) and res.get("_read_tool_timed_out"):
+                                state["_last_tool_returned_perf"] = time.perf_counter()
+                                state["_last_tool_returned_iter"] = int(iter_count)
+                                duration_ms = int((res.get("tool_status") or {}).get("duration_ms") or 0)
+                                execution_metrics.record_tool(
+                                    state["session_id"],
+                                    str(state.get("_runtime_v2_run_id") or ""),
+                                    int(iter_count),
+                                    redact_sensitive_tool_text(str(res.get("tool_name") or "")),
+                                    duration_ms,
+                                    True,
+                                )
+                                try:
+                                    await _dispatch_state_hook(
+                                        "PostToolUseFailure",
+                                        state,
+                                        {
+                                            "tool_name": str(res.get("tool_name") or ""),
+                                            "tool_input": dict(res.get("tool_args") or {}),
+                                            "tool_call_id": str(res.get("tool_id") or ""),
+                                            "tool_result": res,
+                                            "success": False,
+                                        },
+                                        emit,
+                                    )
+                                except Exception:
+                                    logger.debug(
+                                        "PostToolUseFailure hook failed on read timeout",
+                                        exc_info=True,
+                                    )
+                            return res
 
                         async with read_semaphore:
                             if bool(getattr(descriptor, "pressure_limited", False)):
@@ -10546,7 +10803,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             read_started.add(position)
                             return position, await run_guarded()
 
-                    async def run_serial(call: Dict[str, Any]) -> Any:
+                    async def run_serial(position: int, call: Dict[str, Any]) -> Any:
                         # Serialized writes keep their real result when a steer
                         # lands mid-flight; the steer is applied at the next
                         # checkpoint instead of pretending they rolled back.
@@ -10554,10 +10811,14 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             str(call.get("name") or ""),
                             tool_search.call_descriptor(tool_registry, call),
                         )
+                        is_non_interruptible = (
+                            str(policy.get("interruptibility") or "") == "non_interruptible"
+                        )
                         return await run_single(
                             call,
-                            defer_steer=str(policy.get("interruptibility") or "")
-                            == "non_interruptible",
+                            defer_steer=is_non_interruptible,
+                            cancel_on_parent=not is_non_interruptible,
+                            position=position,
                         )
 
                     pending_reads: Dict[int, asyncio.Task] = {}
@@ -10577,7 +10838,13 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     cursor = 0
                     active_position: Optional[int] = None
                     active_task: Optional[asyncio.Task] = None
-                    steer_restart = False
+                    prev_defer_abort = (
+                        state.get("_defer_steer_abort_event")
+                        if isinstance(state, dict)
+                        else None
+                    )
+                    if isinstance(state, dict):
+                        state["_defer_steer_abort_event"] = True
                     try:
                         while pending_reads or cursor < len(serial_calls) or active_task is not None:
                             if active_task is None:
@@ -10598,7 +10865,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                     )
                                     if not blocked:
                                         active_position = position
-                                        active_task = asyncio.create_task(run_serial(call))
+                                        active_task = asyncio.create_task(run_serial(position, call))
                                         cursor += 1
                             waiters = set(pending_reads.values())
                             if active_task is not None:
@@ -10649,8 +10916,39 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             if failures:
                                 raise failures[0]
                     except (_SteerRestartRequested, asyncio.CancelledError) as _batch_stop:
-                        steer_restart = isinstance(_batch_stop, _SteerRestartRequested)
-                        if active_task is not None and not active_task.done():
+                        if isinstance(_batch_stop, _SteerRestartRequested):
+                            # Hand off every started eligible call in this batch
+                            # before emitting the single llm_stream_aborted event
+                            # so preserve_tool_call_ids is complete and no sibling
+                            # remains attached to live state/emit.
+                            for _pos, _call in enumerate(calls):
+                                _sc = _scope_for_position(_pos, _call)
+                                if _sc is not None:
+                                    await _handoff_background_scope(state, emit, _sc)
+                            if active_task is not None and not active_task.done():
+                                _active_sc = (
+                                    _scope_for_position(active_position, calls[active_position])
+                                    if active_position is not None and 0 <= active_position < len(calls)
+                                    else None
+                                )
+                                if _active_sc is not None and _active_sc.detached:
+                                    active_task.add_done_callback(_discard_task_result)
+                                    active_task.cancel()
+                                    await asyncio.wait({active_task}, timeout=1.0)
+                                else:
+                                    # In-flight serialized side effects settle through
+                                    # their own steer policy; never cancel them here.
+                                    try:
+                                        await active_task
+                                    except BaseException:
+                                        pass
+                            if isinstance(state, dict):
+                                if prev_defer_abort is None:
+                                    state.pop("_defer_steer_abort_event", None)
+                                else:
+                                    state["_defer_steer_abort_event"] = prev_defer_abort
+                            await _emit_steer_abort_event(state, emit, "tool")
+                        elif active_task is not None and not active_task.done():
                             # In-flight serialized side effects settle through
                             # their own steer policy; never cancel them here.
                             try:
@@ -10659,14 +10957,20 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 pass
                         raise
                     finally:
+                        if isinstance(state, dict):
+                            if prev_defer_abort is None:
+                                state.pop("_defer_steer_abort_event", None)
+                            else:
+                                state["_defer_steer_abort_event"] = prev_defer_abort
                         for read_position, read_task in pending_reads.items():
                             if read_task.done():
                                 continue
                             read_task.add_done_callback(_discard_task_result)
-                            # Started reads hand themselves over on a steer;
-                            # unstarted ones and real cancellations still stop.
-                            if not steer_restart or read_position not in read_started:
-                                read_task.cancel()
+                            # Detached reads already handed their inner execute_one
+                            # task to background_tools; cancelling the outer wrapper
+                            # releases semaphores cleanly without cancelling the
+                            # detached task or setting its cooperative cancel event.
+                            read_task.cancel()
                     return [results[position] for position in sorted(results)]
 
                 exec_results: List[Any] = []

@@ -46,6 +46,12 @@ def mark_session_deleted(session_id: str) -> None:
     if sid:
         with _lock:
             _deleted.add(sid)
+        try:
+            import background_tools
+
+            background_tools.clear_session(sid, cancel=True)
+        except Exception:
+            logger.debug("background_tools cleanup failed on delete for %s", sid, exc_info=True)
 
 
 def mark_sessions_deleted(session_ids: Iterable[str]) -> None:

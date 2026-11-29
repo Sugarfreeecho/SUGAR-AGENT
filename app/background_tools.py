@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 RESULTS_FILENAME = "background_tool_results.json"
 NOTE_RESULT_LIMIT = 8000
 _MAX_PENDING_ROWS = 20
+_FINISHED_TTL_SEC = 600.0
 
 _lock = threading.RLock()
 _running: Dict[tuple, Dict[str, Any]] = {}
@@ -214,6 +216,7 @@ def register(
         return False
     key = (sid, tool_id)
     with _lock:
+        _prune_finished_locked()
         if key in _running:
             return False
         _running[key] = {
@@ -229,6 +232,8 @@ def register(
             "status": "running",
             "started_at": _now_iso(),
             "finished_at": "",
+            "finished_monotonic": 0.0,
+            "task": task,
             "build_event": build_event,
             "anchor": dict(anchor or {}),
         }
@@ -245,9 +250,11 @@ def register(
 
 
 def _on_done(key: tuple, task: Any) -> None:
-    entry = _running.get(key)
-    if entry is None:
-        return
+    with _lock:
+        entry = _running.get(key)
+        if entry is None:
+            return
+        entry["task"] = None
     error: Optional[BaseException] = None
     result: Any = None
     if task.cancelled():
@@ -350,6 +357,15 @@ async def _commit(key: tuple, entry: Dict[str, Any], result: Any,
         event.setdefault("stream_seq", entry["stream_seq"])
 
     try:
+        from session_lifecycle import is_session_deleted
+
+        if is_session_deleted(entry["session_id"]):
+            _drop(key, "session_deleted")
+            return
+    except Exception:
+        pass
+
+    try:
         if _committer is not None:
             await _committer(entry["session_id"], dict(event))
         else:
@@ -386,6 +402,8 @@ async def _commit(key: tuple, entry: Dict[str, Any], result: Any,
         if current is not None:
             current["status"] = "finished"
             current["finished_at"] = _now_iso()
+            current["finished_monotonic"] = time.monotonic()
+            current["task"] = None
 
 
 def is_backgrounded(session_id: str, tool_call_id: str) -> bool:
@@ -457,6 +475,7 @@ def claim_notes(session_id: str, session_dir: Any) -> List[Dict[str, Any]]:
         for key in [key for key in _running
                     if key[0] == sid and _running[key].get("status") == "finished"]:
             _running.pop(key, None)
+        _prune_finished_locked()
 
     with _lock:
         rows = _read_rows(path)
@@ -520,6 +539,17 @@ def note_lines(rows: List[Dict[str, Any]]) -> List[str]:
     return lines
 
 
+def _prune_finished_locked(now: Optional[float] = None) -> None:
+    cutoff = (time.monotonic() if now is None else float(now)) - _FINISHED_TTL_SEC
+    for key in [
+        key for key, entry in _running.items()
+        if entry.get("status") == "finished"
+        and float(entry.get("finished_monotonic") or 0.0) > 0.0
+        and float(entry.get("finished_monotonic") or 0.0) <= cutoff
+    ]:
+        _running.pop(key, None)
+
+
 def has_running(session_id: str) -> bool:
     sid = str(session_id or "").strip()
     if not sid:
@@ -529,11 +559,26 @@ def has_running(session_id: str) -> bool:
                    for key, entry in _running.items())
 
 
-def clear_session(session_id: str) -> None:
+def clear_session(session_id: str, *, cancel: bool = False) -> None:
     sid = str(session_id or "").strip()
+    tasks = []
     with _lock:
         for key in [key for key in _running if key[0] == sid]:
-            _running.pop(key, None)
+            entry = _running.pop(key, None)
+            if cancel and entry is not None:
+                task = entry.get("task")
+                if task is not None and not task.done():
+                    tasks.append(task)
+    for task in tasks:
+        try:
+            loop = task.get_loop()
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(task.cancel)
+        except Exception:
+            try:
+                task.cancel()
+            except Exception:
+                pass
 
 
 __all__ = [

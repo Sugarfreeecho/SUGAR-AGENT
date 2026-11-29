@@ -280,3 +280,442 @@ def test_await_steerable_cancels_call_that_never_started(monkeypatch, tmp_path):
     assert cancelled == [True]
     assert scope.detached is False
     assert background_tools.is_backgrounded("sess-cancel", "call-x") is False
+
+
+def test_native_tool_nested_await_steerable_passthrough_never_cancels(monkeypatch, tmp_path):
+    """Builtin native tools pass background passthrough so inner polls never cancel them."""
+    import agent_loop
+    import background_tools
+
+    source = (ROOT / "app/agent_loop.py").read_text(encoding="utf-8")
+    native_block = source.split("_native_background = (", 1)[1].split(
+        'if tool_name == "write_file"', 1
+    )[0]
+    assert native_block.count("background=_native_background") == 3
+
+    session_dir = tmp_path / "sess-native"
+    session_dir.mkdir()
+    monkeypatch.setattr(agent_loop, "_active_session_path", lambda sid: session_dir)
+    committed = []
+
+    async def committer(session_id, event):
+        committed.append((session_id, event))
+
+    background_tools.configure_committer(committer)
+
+    steer = {"on": False}
+    monkeypatch.setattr(
+        agent_loop,
+        "_steer_requested",
+        lambda st: False if (isinstance(st, dict) and st.get("_background_tool")) else steer["on"],
+    )
+
+    async def fake_prune(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(agent_loop, "_prune_stream_ephemeral", fake_prune)
+
+    async def scenario():
+        for delay_ms in (5, 20, 35, 50, 75, 90):
+            background_tools._running.clear()
+            committed.clear()
+            steer["on"] = False
+            sid = f"sess-native-{delay_ms}"
+            cid = f"call-native-{delay_ms}"
+            state = {"session_id": sid, "_runtime_v2_run_id": "run-native", "stream_events": []}
+            scope = background_tools.execution_scope(
+                state, None, tool_call={"name": "read_file", "id": cid, "args": {"path": "a.py"}, "index": 0},
+                react_iter=1,
+            )
+            started = asyncio.Event()
+            release = asyncio.Event()
+            cancelled = []
+
+            async def execute_native():
+                await asyncio.sleep(0.025)
+                scope.marker["executing"] = True
+                started.set()
+
+                async def native_body():
+                    try:
+                        await release.wait()
+                        return {"type": "tool", "tool_name": "read_file", "tool_args": {"path": "a.py"},
+                                "tool_id": cid, "result": "file-content", "tool_detail_llm": "file-content",
+                                "tool_detail_ui": "file-content"}
+                    except asyncio.CancelledError:
+                        cancelled.append(True)
+                        raise
+
+                return await agent_loop._await_steerable(
+                    scope.state,
+                    native_body(),
+                    scope.emit,
+                    "tool",
+                    cancel_on_parent=True,
+                    background={"marker": scope.marker, "passthrough": True},
+                )
+
+            outer = asyncio.create_task(
+                agent_loop._await_steerable(state, execute_native(), None, "tool", background=scope)
+            )
+            await started.wait()
+            await asyncio.sleep(delay_ms / 1000.0)
+            steer["on"] = True
+            with pytest.raises(agent_loop._SteerRestartRequested):
+                await outer
+            assert cancelled == [], f"native tool was cancelled at delay_ms={delay_ms}"
+            assert scope.detached is True
+            assert background_tools.is_backgrounded(sid, cid)
+            release.set()
+            for _ in range(50):
+                await asyncio.sleep(0.01)
+                if committed:
+                    break
+            assert committed and committed[0][1]["tool_call_id"] == cid
+            assert committed[0][1]["background_execution"] is True
+
+    asyncio.run(scenario())
+
+
+def _build_batch_harness(monkeypatch, tmp_path, *, steer_flag, emitted_events, scopes_by_id):
+    import ast
+    import inspect
+    from types import SimpleNamespace
+    import agent_loop
+    import background_tools
+
+    session_dir = tmp_path / "sess-batch"
+    session_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(agent_loop, "_active_session_path", lambda sid: session_dir)
+    monkeypatch.setattr(
+        agent_loop,
+        "_steer_requested",
+        lambda st: False if (isinstance(st, dict) and st.get("_background_tool")) else steer_flag["on"],
+    )
+
+    async def fake_prune(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(agent_loop, "_prune_stream_ephemeral", fake_prune)
+
+    tree = ast.parse(inspect.getsource(agent_loop._react_node_once)).body[0]
+
+    def nested(name):
+        return next(
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+        )
+
+    read_desc = SimpleNamespace(
+        parallel_safe=True, pressure_limited=False, early_stream_safe=True,
+        effect="read", interactive=False, interruptibility="safe", execution_name="read_file",
+    )
+
+    async def emit(event):
+        emitted_events.append(dict(event))
+
+    state = {"session_id": "sess-batch", "_runtime_v2_run_id": "run-batch", "stream_events": [], "_active_stream_seq": 1}
+
+    def make_scope(call):
+        sc = background_tools.execution_scope(state, emit, tool_call=call, react_iter=1, stream_seq=1)
+        scopes_by_id[call["id"]] = sc
+        return sc
+
+    scope = {
+        **vars(agent_loop),
+        "state": state,
+        "emit": emit,
+        "iter_count": 1,
+        "llm_stream_seq": 1,
+        "early_tool_tasks": {},
+        "early_tool_results": {},
+        "early_tool_scopes": {},
+        "early_tool_cancel_events": {},
+        "early_ordered_tool_lock": asyncio.Lock(),
+        "tool_registry": SimpleNamespace(resolve=lambda _name: read_desc),
+        "tool_search": SimpleNamespace(BRIDGE_NAMES=set(), call_descriptor=lambda _reg, _call: read_desc),
+        "cpu_pressure": SimpleNamespace(tool_parallelism=lambda limit: limit),
+        "_state_run_has_write_fence": lambda _state: True,
+        "_state_interrupt_requested": lambda _state: False,
+        "_background_eligible": lambda _call: True,
+        "_background_scope_for": make_scope,
+    }
+    funcs = [
+        nested(name) for name in (
+            "_run_early_tool_call", "is_read_only_tool", "_batch_barrier_positions",
+            "_early_task_for", "_early_cancel_event_for", "run_tool_batch",
+        )
+    ]
+    exec(compile(ast.Module(body=funcs, type_ignores=[]), "batch_bg_harness", "exec"), scope)
+    return scope, session_dir
+
+
+def test_batch_concurrent_reads_all_handoff_before_abort_and_unstarted_cancels(monkeypatch, tmp_path):
+    """Concurrent started reads must ALL detach before llm_stream_aborted; unstarted ones still cancel."""
+    import agent_loop
+    import background_tools
+    import tool_cancel
+
+    steer_flag = {"on": False}
+    emitted = []
+    scopes = {}
+    committed = []
+
+    async def committer(session_id, event):
+        committed.append(event)
+
+    background_tools.configure_committer(committer)
+    harness, session_dir = _build_batch_harness(
+        monkeypatch, tmp_path, steer_flag=steer_flag, emitted_events=emitted, scopes_by_id=scopes,
+    )
+
+    started_a, started_b, entered_c = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release_reads = asyncio.Event()
+    cancel_events = {}
+    cancelled_ids = []
+
+    async def execute_one(call, scope=None):
+        cid = call["id"]
+        cancel_events[cid] = tool_cancel.current_cancel_event()
+        if cid in ("cA", "cB"):
+            scope.marker["executing"] = True
+            (started_a if cid == "cA" else started_b).set()
+            try:
+                await release_reads.wait()
+            except asyncio.CancelledError:
+                cancelled_ids.append(cid)
+                raise
+            return {"type": "tool", "tool_name": "read_file", "tool_args": call["args"],
+                    "tool_id": cid, "result": f"ok-{cid}", "tool_detail_llm": f"ok-{cid}",
+                    "tool_detail_ui": f"ok-{cid}"}
+        # cC has NOT entered executing=True (e.g. still waiting on approval/PreToolUse).
+        entered_c.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled_ids.append(cid)
+            raise
+
+    harness["execute_one"] = execute_one
+    calls = [
+        {"name": "read_file", "id": "cA", "index": 0, "args": {"path": "a"}},
+        {"name": "read_file", "id": "cB", "index": 1, "args": {"path": "b"}},
+        {"name": "read_file", "id": "cC", "index": 2, "args": {"path": "c"}},
+    ]
+
+    async def scenario():
+        batch = asyncio.create_task(harness["run_tool_batch"](calls))
+        await asyncio.wait_for(asyncio.gather(started_a.wait(), started_b.wait(), entered_c.wait()), 2)
+        steer_flag["on"] = True
+        with pytest.raises(agent_loop._SteerRestartRequested):
+            await batch
+        # Simulate _react_node_replanning consuming & resetting steer immediately.
+        steer_flag["on"] = False
+        await asyncio.sleep(0.05)
+
+        abort_events = [e for e in emitted if e.get("type") == "llm_stream_aborted"]
+        assert len(abort_events) == 1
+        assert abort_events[0].get("preserve_tool_call_ids") == ["cA", "cB"]
+        assert scopes["cA"].detached is True
+        assert scopes["cB"].detached is True
+        assert scopes["cC"].detached is False
+        assert background_tools.background_ids("sess-batch") == {"cA", "cB"}
+        assert "cC" in cancelled_ids
+        assert "cA" not in cancelled_ids and "cB" not in cancelled_ids
+        # Cooperative cancel events for detached reads must NOT be triggered.
+        assert cancel_events["cA"] is not None and not cancel_events["cA"].is_set()
+        assert cancel_events["cB"] is not None and not cancel_events["cB"].is_set()
+
+        release_reads.set()
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if len(committed) == 2:
+                break
+
+    asyncio.run(scenario())
+    assert {ev["tool_call_id"] for ev in committed} == {"cA", "cB"}
+    assert all(ev.get("background_execution") is True for ev in committed)
+    rows = json.loads((session_dir / background_tools.RESULTS_FILENAME).read_text(encoding="utf-8"))
+    assert {row["id"] for row in rows} == {"cA", "cB"}
+
+
+def test_early_task_in_run_tool_batch_handoffs_without_premature_abort(monkeypatch, tmp_path):
+    """An early-started read awaited inside run_tool_batch must never emit abort before detaching."""
+    import threading
+    import agent_loop
+    import background_tools
+
+    steer_flag = {"on": False}
+    emitted = []
+    scopes = {}
+    committed = []
+
+    async def committer(session_id, event):
+        committed.append(event)
+
+    background_tools.configure_committer(committer)
+    harness, _session_dir = _build_batch_harness(
+        monkeypatch, tmp_path, steer_flag=steer_flag, emitted_events=emitted, scopes_by_id=scopes,
+    )
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def execute_one(call, scope=None):
+        scope.marker["executing"] = True
+        started.set()
+        await release.wait()
+        return {"type": "tool", "tool_name": "read_file", "tool_args": call["args"],
+                "tool_id": call["id"], "result": "early-ok", "tool_detail_llm": "early-ok",
+                "tool_detail_ui": "early-ok"}
+
+    harness["execute_one"] = execute_one
+    call = {"name": "read_file", "id": "c-early", "index": 0, "args": {"path": "early.py"}}
+
+    async def scenario():
+        cancel_ev = threading.Event()
+        harness["early_tool_cancel_events"][0] = cancel_ev
+        harness["early_tool_tasks"][0] = asyncio.create_task(
+            harness["_run_early_tool_call"](0, call, cancel_event=cancel_ev)
+        )
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.sleep(0.025)  # put run_single poll out-of-phase with early_task
+        batch = asyncio.create_task(harness["run_tool_batch"]([call]))
+        await asyncio.sleep(0.015)
+        steer_flag["on"] = True
+        with pytest.raises(agent_loop._SteerRestartRequested):
+            await batch
+        steer_flag["on"] = False
+        await asyncio.sleep(0.05)
+
+        abort_events = [e for e in emitted if e.get("type") == "llm_stream_aborted"]
+        assert len(abort_events) == 1
+        assert abort_events[0].get("preserve_tool_call_ids") == ["c-early"]
+        assert scopes["c-early"].detached is True
+        assert not cancel_ev.is_set()
+        release.set()
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if committed:
+                break
+
+    asyncio.run(scenario())
+    assert committed and committed[0]["tool_call_id"] == "c-early"
+    assert committed[0]["execution_status"] == "completed"
+
+
+def test_journal_persists_background_execution_and_survives_same_run_stop_or_fail(tmp_path):
+    """Same-run stops/failures must not relabel a backgrounded call as interrupted, except process recovery."""
+    from runtime_v2.execution_journal import ExecutionJournal
+
+    journal = ExecutionJournal(tmp_path)
+    journal.log.append("s", "user_turn_committed", {"content": "work"}, run_id="r1")
+
+    def emit(kind, **fields):
+        return journal.record("s", {"type": kind, "run_id": "r1", "stream_seq": 1,
+                                    "react_iter": 1, **fields})
+
+    def record_for(tool_id):
+        return next(row for row in journal.read("s")["execution_records"]
+                    if row.get("tool_call_id") == tool_id)
+
+    emit("tool_pending", tool_call_id="bg", tool_call_index=0, tool="web_fetch", args={})
+    emit("tool_execution_state", tool_call_id="bg", tool_call_index=0, status="running", executed=True)
+    emit("llm_stream_aborted", reason="user_steer", preserve_tool_call_ids=["bg"])
+    assert record_for("bg")["status"] == "background"
+    assert record_for("bg").get("background_execution") is True
+
+    # Subsequent user stop / run failure / transport abort on the SAME run_id
+    # must NOT overwrite the detached background tool back to interrupted/unknown.
+    emit("run_interrupted", reason="user")
+    assert record_for("bg")["status"] == "background"
+    emit("run_failed", reason="llm_error")
+    assert record_for("bg")["status"] == "background"
+    emit("llm_stream_aborted", reason="transport_error")
+    assert record_for("bg")["status"] == "background"
+
+    # Real completion persists background_execution=True into the journal record.
+    emit("tool_call", tool_call_id="bg", tool_call_index=0, tool="web_fetch", args={},
+         result="done", execution_status="completed", background_execution=True)
+    done_row = record_for("bg")
+    assert done_row["status"] == "completed"
+    assert done_row.get("background_execution") is True
+
+    # Process-restart recovery MUST still converge stale background rows.
+    emit("tool_pending", tool_call_id="bg2", tool_call_index=1, tool="web_fetch", args={})
+    emit("tool_execution_state", tool_call_id="bg2", tool_call_index=1, status="running", executed=True)
+    emit("llm_stream_aborted", reason="user_steer", preserve_tool_call_ids=["bg2"])
+    assert record_for("bg2")["status"] == "background"
+    emit("run_interrupted", reason="process_restart")
+    assert record_for("bg2")["status"] == "interrupted"
+
+
+def test_session_delete_clears_and_cancels_background_tools(tmp_path):
+    import background_tools
+    import session_lifecycle
+
+    sid = "sess-delete-bg"
+    session_dir = tmp_path / sid
+    session_dir.mkdir()
+    cancelled = []
+
+    async def scenario():
+        async def forever():
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        task = asyncio.create_task(forever())
+        scope = background_tools.execution_scope({}, None, tool_call={"name": "grep", "id": "c-del"})
+        assert background_tools.register(
+            session_id=sid, run_id="r", session_dir=session_dir, scope=scope, task=task,
+        )
+        assert background_tools.has_running(sid) is True
+        session_lifecycle.mark_session_deleted(sid)
+        await asyncio.sleep(0.05)
+
+    try:
+        asyncio.run(scenario())
+        assert background_tools.has_running(sid) is False
+        assert cancelled == [True]
+        assert not (session_dir / background_tools.RESULTS_FILENAME).exists()
+    finally:
+        with session_lifecycle._lock:
+            session_lifecycle._deleted.discard(sid)
+
+
+def test_webui_lifecycle_listener_emits_background_tool_completed():
+    import webui
+
+    before = webui._sessions_state_signal.revision
+    webui._on_session_lifecycle_event_invalidate_state(
+        "sess-bg-notify",
+        {
+            "type": "tool_call",
+            "run_id": "run-1",
+            "tool_call_id": "call-bg-1",
+            "execution_id": "run-1:tool:1:0",
+            "execution_status": "completed",
+            "execution_runtime_seq": 42,
+            "background_execution": True,
+        },
+    )
+    changes = webui._sessions_state_signal.changes_since(before)
+    notices = [
+        ev for ev in (changes.get("terminal_events") or [])
+        if ev.get("type") == "background_tool_completed" and ev.get("session_id") == "sess-bg-notify"
+    ]
+    assert len(notices) == 1
+    assert notices[0]["tool_call_id"] == "call-bg-1"
+    assert notices[0]["execution_id"] == "run-1:tool:1:0"
+    assert notices[0]["execution_runtime_seq"] == 42
+
+
+def test_frontend_background_tool_protection_and_idle_sync_contract():
+    sse = (ROOT / "frontend/src/app/modules/sse-handling.js").read_text(encoding="utf-8")
+    assert "movedToolCalls[String(record.tool_call_id || '')] || record.status === 'background'" in sse
+    assert "record.background_execution = true;" in sse
+    assert "event.type === 'background_tool_completed'" in sse
+    assert "syncBackgroundToolCompletion(sid)" in sse

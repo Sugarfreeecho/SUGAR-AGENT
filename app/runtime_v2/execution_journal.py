@@ -414,6 +414,14 @@ class ExecutionJournal:
                 }
                 for row in list(state["records"].values()):
                     if row.get("run_id") == run and row.get("status") not in TERMINAL:
+                        if row.get("status") == "background":
+                            # Detached background calls outlive later stops or
+                            # failures in the replanned foreground run; only
+                            # process-level recovery should close them.
+                            if str(event.get("reason") or "") not in {
+                                "process_restart", "orphaned", "no_local_activity",
+                            }:
+                                continue
                         if str(row.get("tool_call_id") or "") in preserved:
                             # The call left the foreground run but is still
                             # executing; keep a dedicated non-terminal status so
@@ -421,6 +429,7 @@ class ExecutionJournal:
                             self._append(session_id, state, {
                                 "execution_id": row["execution_id"],
                                 "status": "background",
+                                "background_execution": True,
                                 "reason": event.get("reason") or kind,
                             }, run)
                             continue
@@ -507,6 +516,8 @@ class ExecutionJournal:
                                   attachments=event.get("attachments", []),
                                   tool_status=event.get("status") or {},
                                   duration_ms=(event.get("status") or {}).get("duration_ms"))
+                    if event.get("background_execution"):
+                        update["background_execution"] = True
                     # Plugin-owned UI metadata (change-review rows) belongs to the
                     # result, not to the provider payload. Keep it on the record so
                     # the live execution_update and the replayed record both carry it.
