@@ -57,6 +57,10 @@ class MonitorSubscription:
         if not self.done():
             self.hub.wake(self.key)
 
+    def wake_in(self, delay):
+        if not self.done():
+            self.hub.wake_in(self.key, delay)
+
     async def close(self):
         if not self.closed:
             self.closed = True
@@ -153,6 +157,23 @@ class SharedMonitorHub:
                     source.dirty = True
                 elif source.due > time.monotonic():
                     self._schedule(source, time.monotonic())
+        try:
+            self.loop.call_soon_threadsafe(pulse)
+        except RuntimeError:
+            pass
+
+    def wake_in(self, key, delay):
+        """Schedule a one-shot wake sooner than the source's periodic interval."""
+        if self.closing or not self.loop or self.loop.is_closed():
+            return
+        when = time.monotonic() + max(.05, float(delay))
+        def pulse():
+            source = self.sources.get(key)
+            if source:
+                if source.running:
+                    source.dirty = True
+                elif source.due > when:
+                    self._schedule(source, when)
         try:
             self.loop.call_soon_threadsafe(pulse)
         except RuntimeError:

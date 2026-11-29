@@ -164,10 +164,137 @@ async def test_new_once_creates_one_session_and_reuses_it(composed):
         assert result["status"] == "succeeded"
     stored = c.store.get("automations", task["id"])
     assert stored["target"]["mode"] == "new_once"
+    assert stored["revision"] == task["revision"]
     assert stored.get("target_session_id")
+    assert "target_session_epoch" not in (await native(c, "automation.get", {"id": task["id"]})).json()["data"]
     assert len(c.manager.list_sessions()) == 1
     assert len({call[0] for call in c.calls}) == 1
     await c.control.close()
+
+
+@run_async
+async def test_new_once_scheduled_tick_fires_once_and_preserves_revision(composed):
+    from session_control.store import encoded
+    c = composed
+    await c.control.start()
+    try:
+        task = (await native(c, "automation.create", {
+            "name": "One-shot reuse", "notification": "never",
+            "trigger": {"kind": "after", "seconds": 10}, "target": {"mode": "new_once"},
+            "workspace": str(c.root), "action": {"kind": "prompt", "text": "hello once"},
+        })).json()["data"]
+        tid = task["id"]
+        doc = c.store.get("automations", tid)
+        doc["next_run_at"] = time.time() - 0.1
+        with c.store.transaction() as db:
+            db.execute("UPDATE documents SET body=? WHERE family='automations' AND id=?", (encoded(doc), tid))
+
+        await c.service.engine.tick()
+        ops = c.store.operations(automation_id=tid)
+        assert len(ops) == 1
+        result, _ = await c.service.execute(c.admin, "operation.wait", {"id": ops[0]["id"], "timeout": 3})
+        assert result["status"] == "succeeded"
+        stored = c.store.get("automations", tid)
+        assert stored["revision"] == task["revision"]
+        assert stored["completed"] is True and stored["enabled"] is False
+        assert stored["run_count"] == 1
+        assert stored.get("target_session_id")
+
+        # A subsequent tick must not re-fire the completed one-shot occurrence.
+        await c.service.engine.tick()
+        assert len(c.store.operations(automation_id=tid)) == 1
+        assert len(c.calls) == 1
+    finally:
+        await c.control.close()
+
+
+@run_async
+async def test_new_once_lifecycle_mode_switch_workspace_change_delete_and_no_injection(composed):
+    c = composed
+    await c.control.start()
+    try:
+        existing_sid = await new_session(c)
+        other_ws = c.root / "other-ws"
+        other_ws.mkdir()
+        # Client-supplied target_session_id must be ignored on create.
+        task = (await native(c, "automation.create", {
+            "name": "Lifecycle V1", "notification": "never",
+            "trigger": {"kind": "interval", "seconds": 3600}, "target": {"mode": "new_once"},
+            "target_session_id": existing_sid,
+            "workspace": str(c.root), "action": {"kind": "prompt", "text": "step 1"},
+        })).json()["data"]
+        tid = task["id"]
+        assert not c.store.get("automations", tid).get("target_session_id")
+
+        r1 = (await native(c, "automation.run", {"id": tid}, key="life-1")).json()["data"]
+        assert (await c.service.execute(c.admin, "operation.wait", {"id": r1["execution_id"], "timeout": 3}))[0]["status"] == "succeeded"
+        sid1 = c.store.get("automations", tid)["target_session_id"]
+        assert sid1 and sid1 != existing_sid
+
+        # Switch to existing, then back to new_once with a renamed title: must not hit 409 idempotency_conflict.
+        u1 = (await native(c, "automation.update", {
+            "id": tid, "expected_revision": c.store.get("automations", tid)["revision"],
+            "target": {"mode": "existing", "session_id": existing_sid},
+        })).json()["data"]
+        assert not c.store.get("automations", tid).get("target_session_id")
+        u2 = (await native(c, "automation.update", {
+            "id": tid, "expected_revision": u1["revision"], "name": "Lifecycle V2",
+            "target": {"mode": "new_once"}, "workspace": str(c.root),
+        })).json()["data"]
+        r2_resp = await native(c, "automation.run", {"id": tid}, key="life-2")
+        assert r2_resp.status_code == 200, r2_resp.text
+        assert (await c.service.execute(c.admin, "operation.wait", {"id": r2_resp.json()["data"]["execution_id"], "timeout": 3}))[0]["status"] == "succeeded"
+        sid2 = c.store.get("automations", tid)["target_session_id"]
+        assert sid2 and sid2 != sid1
+
+        # Changing workspace while staying new_once clears the old bound session and binds a fresh one in the new workspace.
+        u3 = (await native(c, "automation.update", {
+            "id": tid, "expected_revision": u2["revision"], "workspace": str(other_ws),
+        })).json()["data"]
+        assert not c.store.get("automations", tid).get("target_session_id")
+        r3 = (await native(c, "automation.run", {"id": tid}, key="life-3")).json()["data"]
+        assert (await c.service.execute(c.admin, "operation.wait", {"id": r3["execution_id"], "timeout": 3}))[0]["status"] == "succeeded"
+        sid3 = c.store.get("automations", tid)["target_session_id"]
+        assert sid3 and sid3 != sid2
+
+        # Deleting the bound session allows the next new_once run to transparently create and bind a replacement session.
+        c.manager.delete_session(sid3)
+        r4 = (await native(c, "automation.run", {"id": tid}, key="life-4")).json()["data"]
+        assert (await c.service.execute(c.admin, "operation.wait", {"id": r4["execution_id"], "timeout": 3}))[0]["status"] == "succeeded"
+        sid4 = c.store.get("automations", tid)["target_session_id"]
+        assert sid4 and sid4 != sid3
+    finally:
+        await c.control.close()
+
+
+@run_async
+async def test_webhook_wakes_monitor_immediately_without_waiting_for_30s_heartbeat(composed):
+    import hashlib, hmac
+    c = composed
+    await c.control.start()
+    try:
+        sid = await new_session(c)
+        rule, _ = await c.service.execute(c.admin, "automation.create", {
+            "name": "Fast webhook", "trigger": {"kind": "event", "types": ["webhook.received"]},
+            "target": {"mode": "existing", "session_id": sid}, "action": {"kind": "prompt", "text": "handle hook"},
+            "notification": "never",
+        }, idempotency_key="hook-rule")
+        source, _ = await c.service.execute(c.admin, "event_source.create", {
+            "name": "CI", "allowed_rules": [rule["id"]],
+        }, idempotency_key="hook-src")
+        await asyncio.sleep(0.05)  # Let startup tick finish; next periodic tick is 30s away.
+        ts, body = str(time.time()), b'{"build":"green"}'
+        sig = hmac.new(source["secret"].encode(), (ts + "\nevt-fast\n").encode() + body, hashlib.sha256).hexdigest()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=c.app), base_url="http://127.0.0.1") as client:
+            resp = await client.post(source["endpoint"], content=body,
+                headers={"X-Sugar-Timestamp": ts, "X-Sugar-Event-Id": "evt-fast", "X-Sugar-Signature": sig})
+            assert resp.status_code == 202
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not any("External event data" in call[1] for call in c.calls):
+            await asyncio.sleep(0.05)
+        assert any("External event data" in call[1] for call in c.calls)
+    finally:
+        await c.control.close()
 
 
 @run_async

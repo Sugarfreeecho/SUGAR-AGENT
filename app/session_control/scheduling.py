@@ -2,12 +2,37 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import ControlError
 
 UTC = timezone.utc
+
+
+def validate_timezone(raw, *, default="Asia/Shanghai"):
+    name = default if raw is None else raw
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, TypeError, ValueError) as exc:
+        raise ControlError("invalid_schedule", "Choose a valid IANA timezone") from exc
+
+
+def local_trigger(raw):
+    """Resolve an explicitly zoned wall-clock one-shot without browser timezone drift."""
+    if not isinstance(raw, dict) or "local_at" not in raw:
+        return raw
+    try:
+        value = datetime.fromisoformat(raw["local_at"])
+        if value.tzinfo is not None or raw.get("kind") != "at":
+            raise ValueError()
+        zone = ZoneInfo(raw.get("time_zone", "Asia/Shanghai"))
+        aware = value.replace(tzinfo=zone, fold=0)
+        if datetime.fromtimestamp(aware.timestamp(), zone).replace(tzinfo=None) != value:
+            raise ValueError()
+    except (ValueError, TypeError, ZoneInfoNotFoundError) as exc:
+        raise ControlError("invalid_schedule", "Invalid local date/time or timezone; daylight-saving gaps cannot be scheduled") from exc
+    return {"kind": "at", "at": aware.isoformat(), "time_zone": str(zone)}
 
 
 def instant(value):

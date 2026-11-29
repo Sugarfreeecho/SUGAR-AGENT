@@ -286,6 +286,8 @@ def register_source_lifecycle(source_id, *, before=None, after=None):
         registry = service.callbacks.setdefault(name, {})
         if callback is not None:
             registry[source_id] = callback
+    if before is not None and service.loop and service.loop.is_running():
+        service.loop.call_soon_threadsafe(service._request_dispatch)
 
 
 class HostRuntimeState:

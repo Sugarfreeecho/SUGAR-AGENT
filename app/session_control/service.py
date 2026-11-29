@@ -11,12 +11,11 @@ import os
 import threading
 import time
 import uuid
-from pathlib import Path
 
 from .configuration import (ConfigRepository, apply_metadata, configure_repository, filter_registry,
                             from_metadata, ref_key, resolve_config, runtime_scope, tool_ref, validate_config)
 from .errors import ControlError
-from .policy import Principal, READ, check_session, validate_policy, workspace_key
+from .policy import Principal, READ, check_session, workspace_key
 from .store import digest
 from agent_local_timing import LocalOperationTrace, local_step
 
@@ -50,6 +49,8 @@ class SessionControlService:
         self._dispatch_task = None
         self._dispatch_requested = False
         self._dispatch_retry = None
+        self._dispatch_retry_at = None
+        self._busy_retry_streak = 0
         from .resources import ControlResources
         from .monitors import MonitorKey, SharedMonitorHub
         self.monitor_key = MonitorKey.make("control", str(self.store.path), namespace="@control")
@@ -451,7 +452,7 @@ class SessionControlService:
     @staticmethod
     def public_document(row, family):
         value = copy.deepcopy(row)
-        for key in ("secret", "_principal", "credential"):
+        for key in ("secret", "_principal", "credential", "target_session_epoch"):
             value.pop(key, None)
         if family == "sources":
             value["endpoint"] = "/api/automation/v1/hooks/" + row["id"]
@@ -502,7 +503,6 @@ class SessionControlService:
         for ref in tools.get("allow", []):
             if ref_key(ref) not in bound:
                 bindings.append({"tool_ref": copy.deepcopy(ref), "required": True})
-        from .configuration import validate_arguments
         for binding in tools.get("bindings", []):
             key = ref_key(binding["tool_ref"])
             if key in {ref_key(r) for r in tools.get("deny", [])} or (tools.get("mode") == "custom" and key not in {ref_key(r) for r in tools.get("allow", [])}):
@@ -672,7 +672,10 @@ class SessionControlService:
             if method == "session.delete" or p.get("archived", True):
                 await self.stop_session(sid)
             if method.endswith("archive"):
-                await asyncio.to_thread(self.manager.set_session_archived, sid, p.get("archived", True))
+                archived = p.get("archived", True)
+                await asyncio.to_thread(self.manager.set_session_archived, sid, archived)
+                if not archived:
+                    self._request_dispatch()
             else:
                 await asyncio.to_thread(self.manager.delete_session, sid)
             return {"session_id": sid, "ok": True}
@@ -680,10 +683,11 @@ class SessionControlService:
             await self.stop_session(sid)
             return {"session_id": sid, "stopped": True}
         if method == "session.steer":
-            from remote_control.service import SessionControlService as Legacy
-            legacy = Legacy(self.deps, self.identities.remote)
-            return await legacy._session_steer({**p, "client_id": operation["id"]},
-                user_content=operation["request"].get("_legacy_user_content"))
+            return await self._apply_steer(
+                sid,
+                {**p, "client_id": operation["id"]},
+                user_content=operation["request"].get("_legacy_user_content"),
+            )
         if method == "session.steer.cancel":
             original = self.store.get_operation(p.get("client_id"))
             if not original or original["session_id"] != sid or (not principal.admin and original["principal"] != principal.id):
@@ -718,7 +722,8 @@ class SessionControlService:
             if target["session_id"]:
                 check_session(principal, target["session_id"], self.manager)
             if target["status"] == "queued":
-                self.store.update_operation(target["id"], expected="queued", status="cancelled", delivery="cancelled")
+                if self.store.update_operation(target["id"], expected="queued", status="cancelled", delivery="cancelled") and target["request"].get("_automation_id"):
+                    self.monitors.wake(self.monitor_key)
             elif target["status"] not in TERMINAL:
                 self.mark_cancelled(target)
                 self.manager.request_interrupt(target["session_id"], target["run_id"], reason="control_cancel")
@@ -790,6 +795,62 @@ class SessionControlService:
         ctx["sessions"] = visible
         return {"events": list(service.search(ctx, threading.Event()))}
 
+    async def _apply_steer(self, sid, params, *, user_content=None):
+        message = str(params.get("message") or "").strip()
+        if not message:
+            raise ControlError("invalid_params", "message is required")
+        if not self.deps.is_stream_active(sid):
+            raise ControlError("session_not_running", "session is not running", status=409)
+        mode = str(params.get("mode") or os.getenv("MYAGENT_STEER_MODE", "append")).strip().lower()
+        if mode not in {"append", "interrupt"}:
+            raise ControlError("invalid_params", "mode must be append or interrupt")
+        client_id = str(params.get("client_id") or "").strip()
+        if not client_id:
+            raise ControlError("invalid_params", "client_id is required")
+        from agent_loop import abort_session_steer_run, enqueue_session_steer, transition_session_steer
+        from attachments.request_budget import walk_images
+
+        ui_attachments = [block["attachment"] for block in walk_images(user_content)]
+        result = enqueue_session_steer(
+            sid,
+            message,
+            client_id=client_id,
+            ui_content=str(params.get("ui_message") or message),
+            source_run_id=str(params.get("source_run_id") or ""),
+            mode=mode,
+            user_content=user_content,
+            ui_attachments=ui_attachments,
+        )
+        if not result.get("ok"):
+            raise ControlError("steer_rejected", str(result.get("error") or "steer rejected"), details=result)
+        item = result.get("item") if isinstance(result.get("item"), dict) else {}
+        if item.get("after_turn"):
+            promoted = (
+                transition_session_steer(
+                    sid, str(item.get("id") or ""), {"queued"}, "queued", after_turn=False, mode=mode
+                )
+                if item.get("state") == "queued"
+                else {"ok": False}
+            )
+            if not promoted.get("ok"):
+                return {**result, "restart": False, "aborted": False}
+            item = result["item"] = promoted["item"]
+        if str(item.get("mode") or mode) == "append":
+            return {**result, "aborted": False, "restart": False}
+        try:
+            from agent_subagent import subagent_registry
+
+            if subagent_registry.is_running(sid):
+                return {**result, "aborted": bool(abort_session_steer_run(sid, reason="steer")), "restart": False}
+        except Exception:
+            pass
+        aborted = abort_session_steer_run(sid, reason="steer")
+        if aborted:
+            transitioned = transition_session_steer(sid, str(item.get("id") or ""), {"queued"}, "interrupting")
+            if transitioned.get("ok"):
+                result["item"] = transitioned.get("item")
+        return {**result, "aborted": bool(aborted), "restart": False}
+
     async def stop_session(self, sid):
         self.manager.request_interrupt(sid, reason="control_stop")
         for op in self.store.operations(session_id=sid, status="queued", limit=1000):
@@ -797,11 +858,35 @@ class SessionControlService:
                 self.store.update_operation(op["id"], expected="queued", status="cancelled", delivery="cancelled")
         for op in self.store.operations(session_id=sid, status="running", limit=1000):
             self.mark_cancelled(op)
-        from remote_control.service import SessionControlService as Legacy
-        await Legacy(self.deps, self.identities.remote)._session_interrupt({"session_id": sid, "reason": "control_stop"})
+        interrupt_cb = self.callbacks.get("interrupt_session")
+        if callable(interrupt_cb):
+            await interrupt_cb(sid, reason="control_stop")
+            return
+        self.manager.mark_session_unread_result(sid, status="failed")
+        descendants = self.manager.list_subagent_descendants(sid)
+        try:
+            from agent_subagent import subagent_registry
+            from session_lifecycle import cancel_run_tasks
+
+            for child_sid in descendants:
+                self.manager.request_interrupt(child_sid, reason="control_stop")
+            await subagent_registry.cancel_for_parent(sid, also_ids=set(descendants))
+            await cancel_run_tasks([sid, *descendants])
+        except Exception:
+            pass
+        try:
+            from session_event_bus import publish_session_event
+
+            await publish_session_event(
+                sid,
+                {"type": "run_interrupted", "run_id": "", "reason": "control_stop", "ephemeral": True},
+            )
+        except Exception:
+            pass
         try:
             from execution_services.integration import stop_execution
-            await stop_execution([sid, *self.manager.list_subagent_descendants(sid)], reason="control_stop")
+
+            await stop_execution([sid, *descendants], reason="control_stop")
         except ImportError:
             pass
 
@@ -838,10 +923,11 @@ class SessionControlService:
                 self.store.update_operation(op["id"], status="unknown", error={"code": "process_interrupted", "message": "Inspect or recover the original run"})
         await self.monitors.start()
         if self.monitor_key not in self.monitors.sources:
-            # Deadlines wake this source exactly; the interval is only a safety
-            # net for clock jumps and rows written outside this process.
+            # Deadlines and domain events wake this source directly; the
+            # interval is only a safety net for clock jumps and external rows.
             self.monitors.subscribe(self.monitor_key, "@control", self._tick, interval=30.,
-                events=("run_finished", "run_failed", "run_interrupted", "user_turn_committed", "interaction_resolved", "lifecycle_changed"))
+                events=("run_finished", "run_failed", "run_interrupted", "assistant_final_committed",
+                        "subagent_finished", "subagent_failed", "user_turn_committed", "interaction_resolved", "lifecycle_changed"))
         self.engine.rearm()
         self.task = self.monitors.task
         self._request_dispatch()
@@ -851,6 +937,8 @@ class SessionControlService:
         if self._dispatch_retry is not None:
             self._dispatch_retry.cancel()
             self._dispatch_retry = None
+            self._dispatch_retry_at = None
+        self._busy_retry_streak = 0
         dispatch, self._dispatch_task = self._dispatch_task, None
         if dispatch and dispatch is not asyncio.current_task():
             dispatch.cancel()
@@ -895,15 +983,22 @@ class SessionControlService:
         self._dispatch_task.add_done_callback(finished)
 
     def _schedule_dispatch_retry(self, delay=.5):
-        """Retry only while admitted work is blocked, never on an idle queue."""
+        """Retry only while admitted work has a timed/transient blocker, never on parked or idle queues."""
         if self.closing or not self.loop or not self.loop.is_running():
             return
+        delay = max(.05, float(delay))
+        target = self.loop.time() + delay
         if self._dispatch_retry is not None:
-            return
+            if self._dispatch_retry_at is not None and self._dispatch_retry_at <= target:
+                return
+            self._dispatch_retry.cancel()
+        self._dispatch_retry_at = target
         self._dispatch_retry = self.loop.call_later(delay, self._dispatch_retry_fire)
 
     def _dispatch_retry_fire(self):
         self._dispatch_retry = None
+        self._dispatch_retry_at = None
+        self._busy_retry_streak = min(self._busy_retry_streak + 1, 4)
         self._request_dispatch()
 
     def _reap_workers(self):
@@ -923,19 +1018,36 @@ class SessionControlService:
             if self.closing:
                 return
             self._reap_workers()
+            retry_delay = None
+            busy_retry = False
+            started_any = False
             for op in self.resources.fair.ordered(self.store.pending_heads())[:32]:
                 if not self.resources.runtime.available():
                     break
-                if op["session_id"] not in self.workers:
-                    if await self._dispatch(op):
-                        # A full bridge batch advanced the durable dedup cursor.
-                        # Drain the next batch without another maintenance cycle.
-                        self._request_dispatch()
-            # A busy session, a full worker pool or a pending human leaves
-            # admitted work queued. Wake only for that queue, not for an idle
-            # backend, so pausing a session does not restore the old 2 Hz scan.
-            if self.store.pending_heads():
-                self._schedule_dispatch_retry()
+                if op["session_id"] in self.workers:
+                    continue
+                outcome = await self._dispatch(op)
+                if outcome == "bridge_more":
+                    # A full bridge batch advanced the durable dedup cursor.
+                    # Drain the next batch without another maintenance cycle.
+                    self._request_dispatch()
+                elif outcome == "started":
+                    started_any = True
+                elif isinstance(outcome, tuple) and outcome[0] == "retry":
+                    if outcome[1] == "busy":
+                        busy_retry = True
+                    else:
+                        delay = float(outcome[1])
+                        retry_delay = delay if retry_delay is None else min(retry_delay, delay)
+            if started_any or not busy_retry:
+                self._busy_retry_streak = 0
+            if busy_retry:
+                # Active streams wake on run_finished/run_failed; bounded
+                # backoff acts only as a safety net for non-bus stream locks.
+                delay = min(2.0, 0.5 * (2 ** min(self._busy_retry_streak, 3)))
+                retry_delay = delay if retry_delay is None else min(retry_delay, delay)
+            if retry_delay is not None:
+                self._schedule_dispatch_retry(retry_delay)
 
     async def _tick(self):
         if self.closing:
@@ -953,39 +1065,47 @@ class SessionControlService:
             finally:
                 trace.finish(slow_ms=100)
 
+    def _missing_source_lifecycle(self, p):
+        return bool(p.get("_source_lifecycle") and p.get("_source", {}).get("id") not in self.callbacks.get("source_before_run", {}))
+
     async def _dispatch_operation(self, op):
         from .resources import source_key
         sid = op["session_id"]
         p = op["request"]
         source = source_key(op)
         if self.closing or not self.resources.runtime.available(source):
-            return
+            return "parked"
         task_id = p.get("_automation_id")
         if task_id and sum(not future.done() and item["request"].get("_automation_id") == task_id for future, item in self.workers.values()) >= self.resources.per_task:
-            return
+            return "parked"
         token = None
         retry = self.store.get("dispatch_retries", op["id"]) or {}
-        if retry.get("next_at", 0) > time.time():
-            return
+        now = time.time()
+        if retry.get("next_at", 0) > now:
+            return ("retry", max(.05, retry["next_at"] - now))
         try:
             principal = Principal(**p["_principal"])
             with local_step('authorize'):
                 self.authorize(principal, op["method"], p)
             # 当轮身份：只影响本轮的工具与目录判定，不写入会话权限配置。
             self._apply_turn_actor(principal, p, sid)
-            if p.get("_source_lifecycle") and p.get("_source", {}).get("id") not in self.callbacks.get("source_before_run", {}):
-                return  # Restored domain inputs wait for their lifecycle adapter.
+            if self._missing_source_lifecycle(p):
+                return ("retry", 2.0)  # Restored domain inputs wait for their lifecycle adapter.
             with local_step('load_metadata'):
                 meta = await self.resources.io.run("@dispatch", self.manager._load_metadata, sid)
+            if self._missing_source_lifecycle(p):
+                return ("retry", 2.0)
             if meta.get("archived"):
-                return
+                return "parked"
             with local_step('pending_human'):
                 pending = self.callbacks.get("pending_human", lambda _: 0)(sid)
-            if pending or self.deps.is_stream_active(sid):
-                return
+            if pending:
+                return "parked"
+            if self.deps.is_stream_active(sid):
+                return ("retry", "busy")
             if p.get("_respect_stop") and self.callbacks.get("manually_stopped", lambda _: False)(sid):
                 self.store.update_operation(op["id"], status="cancelled", delivery="cancelled")
-                return
+                return "done"
             if op["method"] != "session.send":
                 from workflow_extensions import session_workflows
                 job_notice = p.get("_source", {}).get("id") == "execution-tools" and p.get("_continuation_source") == "tool-jobs"
@@ -996,22 +1116,27 @@ class SessionControlService:
                 with local_step('durable_event_bridge'):
                     bridging = await self.resources.io.run("@dispatch", self.engine._bridge_session, sid)
                 if bridging:
-                    return True  # Finish the durable dedup index before delivery.
+                    return "bridge_more"  # Finish the durable dedup index before delivery.
             if self.store.receipt(sid, p.get("_legacy_followup_id", op["id"])):
                 self.store.update_operation(op["id"], status="unknown", delivery="committed",
                     error={"code": "already_committed", "message": "Original input is committed; recover its run instead of resending"})
-                return
+                return "done"
             cfg = op.get("snapshot") or resolve_config(from_metadata(meta), p.get("runtime_override"))
             if principal.runtime_ceiling:
                 cfg = resolve_config(cfg, principal.runtime_ceiling)
             with local_step('validate_bindings'):
                 await self.validate_bindings(sid, cfg)
             if p.get("_automation_id") and self.callbacks.get("manually_stopped", lambda _: False)(sid):
-                return
+                return "parked"
+            if self._missing_source_lifecycle(p):
+                return ("retry", 2.0)
             with local_step('reserve_run'):
                 token = await self.coordinator.reserve_async(sid, op["run_id"], pool=self.resources.io)
             if not token:
-                return
+                return ("retry", "busy")
+            if self._missing_source_lifecycle(p):
+                self.coordinator.release(sid, token)
+                return ("retry", 2.0)
             if p.get("_legacy_followup_id"):
                 from agent_loop import transition_session_steer
                 claimed = transition_session_steer(sid, p["_legacy_followup_id"], {"queued"}, "claimed",
@@ -1019,17 +1144,18 @@ class SessionControlService:
                 if not claimed.get("ok"):
                     self.coordinator.release(sid, token)
                     self.store.update_operation(op["id"], status="coalesced", delivery="coalesced")
-                    return
+                    return "done"
             if not self.store.update_operation(op["id"], expected="queued", expected_updated=op["updated"], status="running", snapshot=cfg):
                 self.coordinator.release(sid, token)
-                return
+                return "done"
             self.cancellations.setdefault(op["id"], threading.Event())
             future = self.resources.runtime.try_submit(source, self._run, op, cfg, token)
             if future is None:
                 self.coordinator.release(sid, token)
                 self.store.update_operation(op["id"], expected="running", status="queued")
-                return
+                return ("retry", .5)
             self.workers[sid] = (future, op)
+            return "started"
         except asyncio.CancelledError:
             if token:
                 self.coordinator.release(sid, token)
@@ -1038,15 +1164,17 @@ class SessionControlService:
             if token:
                 self.coordinator.release(sid, token)
             if getattr(exc, "code", "") == "work_pool_full":
-                return
+                return ("retry", .5)
             transient = isinstance(exc, (TimeoutError, ConnectionError)) or getattr(exc, "code", "") in {"backend_unavailable", "provider_unavailable", "catalog_unavailable"}
             attempts = retry.get("attempts", 0) + 1
             if transient and attempts <= 3:
-                self.store.put("dispatch_retries", op["id"], {"attempts": attempts, "next_at": time.time() + 2 ** (attempts - 1),
+                backoff = float(2 ** (attempts - 1))
+                self.store.put("dispatch_retries", op["id"], {"attempts": attempts, "next_at": time.time() + backoff,
                     "error": {"code": getattr(exc, "code", "temporary_dispatch_failure"), "message": str(exc)}})
-                return
+                return ("retry", backoff)
             self.store.update_operation(op["id"], status="failed", delivery="rejected",
                                         error={"code": getattr(exc, "code", "dispatch_failed"), "message": str(exc)})
+            return "done"
 
     def _run(self, op, cfg, token):
         try:
@@ -1119,6 +1247,8 @@ class SessionControlService:
                         value["result"] = "[Large tool payload omitted from operation transport]"
                     value["run_id"] = op["run_id"]
                     self.store.append_operation_event(op["id"], value)
+                    if kind in {"approval_requested", "tool_approval_required", "question_requested"} and p.get("_automation_id"):
+                        self.monitors.wake(self.monitor_key)
                 if kind in {"user", "user_turn_committed"}:
                     committed = True
                     self.store.update_operation(op["id"], delivery="committed")
@@ -1164,7 +1294,12 @@ class SessionControlService:
     async def adopt_followups(self):
         """Consume accepted browser followups even when the browser has left."""
         state = self.callbacks.get("followup_state")
-        if not state or time.monotonic() < self.legacy_scan_at:
+        if not state:
+            return
+        remaining = self.legacy_scan_at - time.monotonic()
+        if remaining > 0:
+            if getattr(self, "monitors", None):
+                self.monitors.wake_in(self.monitor_key, remaining + .05)
             return
         self.legacy_scan_at = time.monotonic() + 2
         from agent_loop import list_session_steers

@@ -580,9 +580,10 @@
       if (event.target.closest && event.target.closest('.st-ud-point')) tip.hidden = true;
     });
 
+    const unwireSelects = A.enhanceSelects ? A.enhanceSelects(host) : function () {};
     renderCharts();
     renderDetail();
-    return function () { host.innerHTML = ''; };
+    return function () { unwireSelects(); host.innerHTML = ''; };
   }
 
   window.MyAgentUsageDetail = { render: render };

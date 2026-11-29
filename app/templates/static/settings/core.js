@@ -71,6 +71,7 @@
     path: { vb: '0 0 16 16', body: '<path d="M12.3994 13.5986H2.04956C1.49728 13.5986 1.04956 13.1509 1.04956 12.5986V3.40137C1.04956 2.84908 1.49728 2.40137 2.04956 2.40137H4.76632C5.01016 2.40137 5.24561 2.49046 5.42836 2.6519L6.94088 3.98799C7.12364 4.14943 7.35908 4.23852 7.60293 4.23852H12.3994C12.9517 4.23852 13.3994 4.68624 13.3994 5.23852V7.16991" stroke="currentColor"/><path d="M2.55911 7.93683C2.67584 7.49906 3.07229 7.19446 3.52536 7.19446H13.6491C14.3061 7.19446 14.7846 7.81725 14.6153 8.45209L13.4411 12.856C13.3244 13.2938 12.9279 13.5984 12.4748 13.5984H2.35113C1.69411 13.5984 1.21562 12.9756 1.38489 12.3407L2.55911 7.93683Z" stroke="currentColor"/>' },
     usage: { vb: '0 0 16 16', body: '<path d="M2.5 13.25h11" stroke="currentColor"/><path d="M5 13.25V9" stroke="currentColor"/><path d="M8 13.25V5.5" stroke="currentColor"/><path d="M11 13.25V7.5" stroke="currentColor"/>' },
     chevron: { vb: '0 0 16 16', body: '<path d="M6 4l4 4-4 4" stroke="currentColor"/>' },
+    chevronDown: { vb: '0 0 16 16', sw: 1.6, body: '<path d="M4 6l4 4 4-4" stroke="currentColor"/>' },
     search: { vb: '0 0 16 16', body: '<circle cx="7" cy="7" r="4.5" stroke="currentColor"/><path d="M10.4 10.4L14 14" stroke="currentColor"/>' },
   };
   const icon = (key, size) => {
@@ -146,8 +147,8 @@
           '<svg width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>' +
         '</button>' +
       '</span></span><span class="st-unit">px</span>',
-    input: (key, value, ph, type) => '<input class="st-input" type="' + (type || 'text') + '" data-field="' + esc(key) +
-      '" value="' + esc(value == null ? '' : value) + '" placeholder="' + esc(ph || '') + '">',
+    input: (key, value, ph, type, attrs) => '<input class="st-input" type="' + (type || 'text') + '" data-field="' + esc(key) +
+      '" value="' + esc(value == null ? '' : value) + '" placeholder="' + esc(ph || '') + '"' + (attrs ? ' ' + attrs : '') + '>',
     note: (html) => '<div class="st-note">' + html + '</div>',
     empty: (text) => '<div class="st-empty">' + text + '</div>',
     adv: (title, inner, open) => '<details class="st-adv"' + (open ? ' open' : '') + '><summary>' +
@@ -156,6 +157,238 @@
     search: (placeholder, value) => '<div class="st-search">' + icon('search', 14) +
       '<input data-act="search" placeholder="' + esc(placeholder) + '" value="' + esc(value || '') + '"></div>',
   };
+
+  /* ── 公共自绘浮层列表 & 原生 select 增强（统一深色主题与键盘导航） ──── */
+  let selectUid = 0;
+  let bodySelectCleanup = null;
+  let dialogSelectCleanup = null;
+
+  function wireListboxPopover(cfg) {
+    const { trigger, pop, list, optionSelector, search, onOpen, onSelect, closeOthers, maxHeight = 280 } = cfg;
+    if (!trigger || !pop || !list) return { open() {}, close() {}, place() {}, destroy() {} };
+    const place = () => {
+      if (pop.hidden) return;
+      const rect = trigger.getBoundingClientRect();
+      const margin = 8, gap = 6;
+      const spaceBelow = window.innerHeight - rect.bottom - margin;
+      const spaceAbove = rect.top - margin;
+      const openUp = spaceBelow < Math.min(220, maxHeight) && spaceAbove > spaceBelow;
+      pop.classList.toggle('is-up', openUp);
+      pop.style.position = 'fixed';
+      pop.style.minWidth = Math.min(Math.max(rect.width, 140), window.innerWidth - margin * 2) + 'px';
+      pop.style.maxHeight = Math.max(120, Math.min(maxHeight, (openUp ? spaceAbove : spaceBelow) - gap)) + 'px';
+      if (openUp) {
+        pop.style.top = 'auto';
+        pop.style.bottom = Math.max(margin, window.innerHeight - rect.top + gap) + 'px';
+      } else {
+        pop.style.bottom = 'auto';
+        pop.style.top = Math.max(margin, rect.bottom + gap) + 'px';
+      }
+      pop.style.left = '';
+      pop.style.right = Math.max(margin, window.innerWidth - rect.right) + 'px';
+      const box = pop.getBoundingClientRect();
+      if (box.left < margin) {
+        pop.style.right = 'auto';
+        pop.style.left = margin + 'px';
+      }
+    };
+    const close = () => {
+      pop.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false');
+    };
+    const open = () => {
+      if (trigger.disabled) return;
+      if (closeOthers) closeOthers(pop);
+      if (onOpen) onOpen();
+      pop.hidden = false;
+      trigger.setAttribute('aria-expanded', 'true');
+      place();
+      if (search) {
+        search.focus();
+      } else {
+        requestAnimationFrame(() => {
+          const active = list.querySelector('[aria-selected="true"]') || list.querySelector(optionSelector);
+          if (active) active.focus();
+        });
+      }
+    };
+    const onTrigger = (event) => {
+      if (event.type === 'keydown' && !['Enter', ' ', 'ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      if (pop.hidden) open(); else close();
+    };
+    const onList = (event) => {
+      const option = event.target.closest(optionSelector);
+      if (option && onSelect) onSelect(option);
+    };
+    const onKey = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+        trigger.focus();
+        return;
+      }
+      if (event.key === 'Enter') {
+        if (search && event.target === search) {
+          event.preventDefault();
+          event.stopPropagation();
+          const first = list.querySelector(optionSelector);
+          if (first && onSelect) onSelect(first);
+          return;
+        }
+        const option = event.target.closest(optionSelector);
+        if (option) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (onSelect) onSelect(option);
+        }
+        return;
+      }
+      if (event.key === ' ' && (!search || event.target !== search)) {
+        const option = event.target.closest(optionSelector);
+        if (option) {
+          event.preventDefault();
+          if (onSelect) onSelect(option);
+        }
+        return;
+      }
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      const options = Array.from(list.querySelectorAll(optionSelector));
+      if (!options.length) return;
+      const index = options.indexOf(document.activeElement);
+      const next = event.key === 'ArrowDown'
+        ? Math.min(options.length - 1, index + 1)
+        : Math.max(0, index < 0 ? 0 : index - 1);
+      options[next].focus();
+      event.preventDefault();
+    };
+    const outside = (event) => {
+      if (!pop.hidden && !pop.contains(event.target) && !trigger.contains(event.target)) close();
+    };
+    const onScroll = (event) => {
+      if (pop.hidden) return;
+      if (event.target && pop.contains(event.target)) return;
+      const rect = trigger.getBoundingClientRect();
+      if (rect.bottom < 0 || rect.top > window.innerHeight) close(); else place();
+    };
+    trigger.addEventListener('click', onTrigger);
+    trigger.addEventListener('keydown', onTrigger);
+    list.addEventListener('click', onList);
+    pop.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', place);
+    return {
+      open, close, place,
+      destroy() {
+        trigger.removeEventListener('click', onTrigger);
+        trigger.removeEventListener('keydown', onTrigger);
+        list.removeEventListener('click', onList);
+        pop.removeEventListener('keydown', onKey);
+        document.removeEventListener('pointerdown', outside, true);
+        document.removeEventListener('scroll', onScroll, true);
+        window.removeEventListener('resize', place);
+      },
+    };
+  }
+
+  function enhanceSelects(root) {
+    if (!root) return () => {};
+    const cleanups = [];
+    const closeAll = (except) => {
+      root.querySelectorAll('[data-select-pop]').forEach((pop) => {
+        if (pop !== except) pop.hidden = true;
+      });
+      root.querySelectorAll('[data-select-trigger]').forEach((btn) => {
+        const pop = btn.nextElementSibling;
+        btn.setAttribute('aria-expanded', String(!!(pop && !pop.hidden)));
+      });
+    };
+    Array.from(root.querySelectorAll('select')).forEach((select) => {
+      if (select.dataset.stSelectEnhanced === '1' || select.hasAttribute('data-native-select')) return;
+      const parent = select.parentNode;
+      if (!parent) return;
+      const name = select.dataset.field || select.dataset.ud || select.dataset.key || ('sel-' + (++selectUid));
+      const wrap = document.createElement('span');
+      wrap.className = 'st-select' + (select.classList.contains('sm') ? ' sm' : '') +
+        (select.style.width || select.classList.contains('sm') ? '' : ' is-full');
+      wrap.setAttribute('data-select-wrap', name);
+      if (select.style.width) {
+        wrap.style.width = select.style.width;
+        select.style.width = '';
+      }
+      parent.insertBefore(wrap, select);
+      select.dataset.stSelectEnhanced = '1';
+      select.classList.add('st-select-native');
+      select.tabIndex = -1;
+      select.setAttribute('aria-hidden', 'true');
+
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'st-select-trigger';
+      trigger.setAttribute('data-select-trigger', name);
+      trigger.setAttribute('aria-haspopup', 'listbox');
+      trigger.setAttribute('aria-expanded', 'false');
+      if (select.getAttribute('aria-label')) trigger.setAttribute('aria-label', select.getAttribute('aria-label'));
+      trigger.disabled = !!select.disabled;
+      const label = document.createElement('span');
+      label.setAttribute('data-select-label', name);
+      label.textContent = select.options[select.selectedIndex]?.text || '';
+      trigger.appendChild(label);
+      trigger.insertAdjacentHTML('beforeend', icon('chevronDown', 12));
+      wrap.appendChild(trigger);
+
+      const pop = document.createElement('div');
+      pop.className = 'st-select-pop';
+      pop.setAttribute('data-select-pop', name);
+      pop.hidden = true;
+      const list = document.createElement('div');
+      list.className = 'st-select-list';
+      list.setAttribute('role', 'listbox');
+      list.setAttribute('data-select-list', name);
+      pop.appendChild(list);
+      wrap.appendChild(pop);
+      wrap.appendChild(select);
+
+      const render = () => {
+        list.innerHTML = Array.from(select.options).map((option) =>
+          '<button type="button" role="option" aria-selected="' + (option.selected ? 'true' : 'false') +
+          '" class="st-select-option' + (option.selected ? ' is-on' : '') + '" data-select-value="' + esc(option.value) + '">' +
+          esc(option.text) + '</button>'
+        ).join('');
+      };
+      const sync = () => {
+        label.textContent = select.options[select.selectedIndex]?.text || '';
+        trigger.disabled = !!select.disabled;
+        if (!pop.hidden) render();
+      };
+      const popover = wireListboxPopover({
+        trigger, pop, list, optionSelector: '[data-select-value]', closeOthers: closeAll,
+        onOpen() {
+          trigger.disabled = !!select.disabled;
+          render();
+        },
+        onSelect(option) {
+          const next = option.dataset.selectValue;
+          if (select.value !== next) {
+            select.value = next;
+            select.dispatchEvent(new Event('input', { bubbles: true }));
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          sync();
+          popover.close();
+          trigger.focus();
+        },
+      });
+      select.addEventListener('change', sync);
+      cleanups.push(() => {
+        popover.destroy();
+        select.removeEventListener('change', sync);
+      });
+    });
+    return () => cleanups.forEach((fn) => fn());
+  }
 
   /* ── 提示 / 确认 / 弹窗 ──────────────────────────────────────────────── */
   let toastTimer = null;
@@ -205,6 +438,7 @@
   }
 
   function openDialog(cfg) {
+    if (dialogSelectCleanup) { dialogSelectCleanup(); dialogSelectCleanup = null; }
     if (state.dialog && state.dialog.cleanup) state.dialog.cleanup();
     state.dialog = cfg;
     $('#st-dlg-title').textContent = cfg.title || '';
@@ -219,9 +453,11 @@
       if (typeof cleanup === 'function') cfg.cleanup = cleanup;
     }
     enhancePaths($('#st-dlg-body'));
+    dialogSelectCleanup = enhanceSelects($('#st-dlg-body'));
   }
   function closeDialog(force) {
     if (force !== true && state.dialog && state.dialog.beforeClose && !state.dialog.beforeClose()) return false;
+    if (dialogSelectCleanup) { dialogSelectCleanup(); dialogSelectCleanup = null; }
     if (state.dialog && state.dialog.cleanup) state.dialog.cleanup();
     state.dialog = null;
     /* 弹窗里可能挂着自绘浮层（模型列表菜单），关窗时一并收掉 */
@@ -360,6 +596,7 @@
     const previousData = state.data[id];
     const interactionRevision = sectionInteractionRevision;
     if (options && options.force && !options.reuseCache && window.MyAgentResourceCache) window.MyAgentResourceCache.invalidate(null, false);
+    if (!retained && bodySelectCleanup) { bodySelectCleanup(); bodySelectCleanup = null; }
     if (!retained && sectionCleanup) { sectionCleanup(); sectionCleanup = null; }
     clearTimeout(searchTimer);
     hideTip();
@@ -396,6 +633,7 @@
       // A background reply must not destroy a new edit, search focus or dialog.
       if (state.dirty || state.dialog || interactionRevision !== sectionInteractionRevision) return;
       if (JSON.stringify(data) === JSON.stringify(previousData)) return;
+      if (bodySelectCleanup) { bodySelectCleanup(); bodySelectCleanup = null; }
       if (sectionCleanup) { sectionCleanup(); sectionCleanup = null; }
     }
     state.data[id] = data;
@@ -422,6 +660,8 @@
     }
     if (loadEpoch !== sectionLoadEpoch || state.section !== id) return;
     enhancePaths(body);
+    if (bodySelectCleanup) { bodySelectCleanup(); bodySelectCleanup = null; }
+    bodySelectCleanup = enhanceSelects(body);
     if (section.onSearch) section.onSearch(state.search || '');
   }
 
@@ -469,8 +709,17 @@
         if (handler) handler(el.dataset.key, on, el);
         return;
       }
+      if (act === 'select' && el.tagName === 'SELECT') return;
       const section = current();
       if (section && section.onAction) section.onAction(act, el);
+    });
+
+    document.addEventListener('change', (event) => {
+      const el = event.target;
+      if (el && el.matches && el.matches('select[data-act="select"]')) {
+        const section = current();
+        if (section && section.onAction) section.onAction('select', el);
+      }
     });
 
     document.addEventListener('input', (event) => {
@@ -560,6 +809,7 @@
   function leaveSettings(options) {
     if (!canLeaveSettings()) return false;
     sectionLoadEpoch++;
+    if (bodySelectCleanup) { bodySelectCleanup(); bodySelectCleanup = null; }
     if (sectionCleanup) { sectionCleanup(); sectionCleanup = null; }
     closeDialog(true);
     askConfirmHide();
@@ -643,7 +893,7 @@
       renderNav();
       if (state.section.startsWith('plugin:') && !SECTIONS.some((section) => section.id === state.section)) showSection('plugins', { force: true });
     },
-    t, esc, api, W, icon, toast, reportError, askConfirm, openDialog, closeDialog, dialogValue, enhancePaths, permissionOptions,
+    t, esc, api, W, icon, toast, reportError, askConfirm, openDialog, closeDialog, dialogValue, enhancePaths, wireListboxPopover, enhanceSelects, permissionOptions,
     setDirty, setDirtyMessage(zh, en) { state.dirtyMessage = t(zh, en); updateFooter(); },
     reload, showSection, notifyHostPrefs, setPref, setPrefs, filterSearchRows,
     requestClose: leaveSettings,

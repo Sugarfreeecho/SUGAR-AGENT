@@ -1,34 +1,17 @@
 """Same-origin native settings adapter; authority remains in the control service."""
 import asyncio
 from datetime import datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from .errors import ControlError, envelope
 from .policy import Principal
+from .scheduling import local_trigger, validate_timezone
 
 METHODS = frozenset({"system.health", "session.list", "session.get", "tool_catalog.list",
     "automation.list", "automation.get", "automation.create", "automation.update", "automation.pause",
     "automation.resume", "automation.run", "automation.delete", "automation.history", "operation.get", "operation.cancel"})
-
-
-def local_trigger(raw):
-    """Resolve an explicitly zoned wall-clock one-shot without browser timezone drift."""
-    if not isinstance(raw, dict) or "local_at" not in raw:
-        return raw
-    try:
-        value = datetime.fromisoformat(raw["local_at"])
-        if value.tzinfo is not None or raw.get("kind") != "at":
-            raise ValueError()
-        zone = ZoneInfo(raw.get("time_zone", "Asia/Shanghai"))
-        aware = value.replace(tzinfo=zone, fold=0)
-        if datetime.fromtimestamp(aware.timestamp(), zone).replace(tzinfo=None) != value:
-            raise ValueError()
-    except (ValueError, TypeError, ZoneInfoNotFoundError) as exc:
-        raise ControlError("invalid_schedule", "Invalid local date/time or timezone; daylight-saving gaps cannot be scheduled") from exc
-    return {"kind": "at", "at": aware.isoformat(), "time_zone": str(zone)}
 
 
 def register_settings_adapter(application):
@@ -58,10 +41,7 @@ def register_settings_adapter(application):
                 params = {**params, "trigger": local_trigger(params["trigger"])}
                 if not isinstance(params["trigger"], dict) or params["trigger"].get("kind") == "event":
                     raise ControlError("invalid_schedule", "Use a time trigger for scheduled tasks")
-                try:
-                    ZoneInfo(params["trigger"].get("time_zone", "Asia/Shanghai"))
-                except (ZoneInfoNotFoundError, TypeError, ValueError) as exc:
-                    raise ControlError("invalid_schedule", "Choose a valid IANA timezone") from exc
+                validate_timezone(params["trigger"].get("time_zone"))
             if method in {"automation.create", "automation.update"} and "end_local" in params:
                 params = dict(params)
                 end = params.pop("end_local")

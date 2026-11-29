@@ -5,7 +5,6 @@ import argparse
 import getpass
 import json
 import math
-import os
 import sys
 import uuid
 from pathlib import Path

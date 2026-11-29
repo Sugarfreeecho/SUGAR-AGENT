@@ -1,5 +1,4 @@
 """Durable, at-most-once delivery of task notifications to host providers."""
-import asyncio
 import inspect
 import time
 

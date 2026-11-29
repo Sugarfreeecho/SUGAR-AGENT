@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import dataclasses
 import hashlib
 import json
@@ -13,16 +12,15 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 from collections import deque
 from contextlib import closing
 from itertools import islice
 
 from .configuration import validate_config
 from .errors import ControlError
-from .policy import Principal, check_session, validate_policy
+from .policy import Principal, check_session, validate_policy, workspace_key
 from .scheduling import latest_due, match_condition, next_time, validate_trigger
-from .store import digest
+from .store import digest, encoded
 
 log = logging.getLogger(__name__)
 EVENT_TYPES = {"assistant_final_committed": "turn.completed", "run_finished": "run.ended",
@@ -78,7 +76,7 @@ class AutomationService:
             # A due task that could not be admitted stays due; retry at a
             # bounded cadence instead of spinning on an already elapsed timer.
             delay = due - time.time()
-            self._wake_handle = loop.call_later(delay if delay > .05 else 1.0, self._wake)
+            self._wake_handle = loop.call_later(delay if delay > 0 else 1.0, self._wake)
 
         try:
             on_loop = asyncio.get_running_loop() is loop
@@ -118,7 +116,8 @@ class AutomationService:
         elif action in {"create", "update"}:
             if action == "update" and "expected_revision" not in p:
                 raise ControlError("revision_required", "expected_revision is required", status=409)
-            value = {**(previous or {}), **{k: v for k, v in p.items() if k not in {"id", "expected_revision"}},
+            internal_fields = {"id", "expected_revision", "target_session_id", "target_session_epoch"}
+            value = {**(previous or {}), **{k: v for k, v in p.items() if k not in internal_fields},
                      "owner": (previous or {}).get("owner", principal.id), "enabled": p.get("enabled", (previous or {}).get("enabled", True)),
                      "created_at": (previous or {}).get("created_at", time.time())}
             if not isinstance(value.get("name"), str) or not value["name"].strip():
@@ -160,10 +159,25 @@ class AutomationService:
                 if not workspace:
                     raise ControlError("invalid_target", "New-session tasks require workspace")
                 self.control.check_workspace(principal, workspace)
+                prev_workspace = (previous or {}).get("workspace")
+                workspace_changed = bool(prev_workspace) and workspace_key(prev_workspace) != workspace_key(workspace)
                 value["workspace"] = workspace
                 if target["mode"] != "new_once":
                     value.pop("target_session_id", None)
-                value["policy"] = validate_policy(value.get("policy"), workspace=workspace,
+                    value.pop("target_session_epoch", None)
+                else:
+                    if (previous or {}).get("target", {}).get("mode") != "new_once" or workspace_changed:
+                        value.pop("target_session_id", None)
+                        value["target_session_epoch"] = uuid.uuid4().hex
+                    elif not value.get("target_session_epoch"):
+                        value["target_session_epoch"] = uuid.uuid4().hex
+                policy_input = value.get("policy")
+                if (principal.admin and (not previous or previous["owner"] == principal.id)
+                        and workspace_changed and isinstance(policy_input, dict)
+                        and policy_input.get("scope") == "workspace"
+                        and policy_input.get("workspace") == workspace_key(prev_workspace)):
+                    policy_input = {**policy_input, "workspace": workspace_key(workspace)}
+                value["policy"] = validate_policy(policy_input, workspace=workspace,
                                                    current_session=target.get("session_id", ""))
                 if not principal.admin:
                     requested, existing = value["policy"], principal.policy
@@ -204,6 +218,44 @@ class AutomationService:
         self.rearm()
         return public
 
+    def _resolve_new_once_binding(self, task):
+        """Return (live_session_id_or_None, epoch) without bumping definition revision."""
+        with self.store.transaction() as db:
+            row = db.execute("SELECT body FROM documents WHERE family='automations' AND id=?", (task["id"],)).fetchone()
+            doc = json.loads(row[0]) if row else task
+            sid = doc.get("target_session_id")
+            epoch = doc.get("target_session_epoch")
+            if sid and self.control._session_summary(sid):
+                return sid, epoch
+            if sid:
+                # Cached session was deleted: clear it and rotate epoch in-place
+                # so concurrent fires share one fresh session.create idempotency key.
+                epoch = uuid.uuid4().hex
+                if row and doc.get("revision") == task["revision"] and doc.get("target", {}).get("mode") == "new_once":
+                    doc.pop("target_session_id", None)
+                    doc["target_session_epoch"] = epoch
+                    db.execute("UPDATE documents SET body=? WHERE family='automations' AND id=?", (encoded(doc), task["id"]))
+            elif not epoch:
+                epoch = uuid.uuid4().hex
+                if row and doc.get("revision") == task["revision"] and doc.get("target", {}).get("mode") == "new_once":
+                    doc["target_session_epoch"] = epoch
+                    db.execute("UPDATE documents SET body=? WHERE family='automations' AND id=?", (encoded(doc), task["id"]))
+            return None, epoch
+
+    def _persist_new_once_session(self, task_id, expected_revision, expected_epoch, sid):
+        """Bind a new_once session in-place without incrementing revision."""
+        with self.store.transaction() as db:
+            row = db.execute("SELECT body FROM documents WHERE family='automations' AND id=?", (task_id,)).fetchone()
+            if not row:
+                return
+            doc = json.loads(row[0])
+            if (doc.get("revision") == expected_revision
+                    and doc.get("target", {}).get("mode") == "new_once"
+                    and not doc.get("target_session_id")
+                    and (not expected_epoch or doc.get("target_session_epoch") == expected_epoch)):
+                doc["target_session_id"] = sid
+                db.execute("UPDATE documents SET body=? WHERE family='automations' AND id=?", (encoded(doc), task_id))
+
     async def fire(self, task, key, occurrence, *, event=None, manual=False, runtime_override=None):
         if task.get("deleted"):
             raise ControlError("not_found", "Task was deleted", status=404)
@@ -230,17 +282,13 @@ class AutomationService:
                                                      idempotency_key="auto-create:" + hashlib.sha256(trigger_key.encode()).hexdigest())
             sid = created["session_id"]
         elif target["mode"] == "new_once":
-            sid = task.get("target_session_id")
+            sid, epoch = self._resolve_new_once_binding(task)
             if not sid:
+                seed = f"{task['id']}:{epoch}" if epoch else task["id"]
                 created, _ = await self.control.execute(principal, "session.create", {"name": task["name"], "work_dir": task["workspace"]},
-                                                        idempotency_key="auto-create:" + hashlib.sha256(task["id"].encode()).hexdigest())
+                                                        idempotency_key="auto-create:" + hashlib.sha256(seed.encode()).hexdigest())
                 sid = created["session_id"]
-                try:
-                    self.store.put("automations", task["id"], {**task, "target_session_id": sid},
-                                   expected=task["revision"])
-                except ControlError as exc:
-                    if exc.code != "revision_conflict":
-                        raise
+                self._persist_new_once_session(task["id"], task["revision"], epoch, sid)
         else:
             sid = target["session_id"]
         check_session(principal, sid, self.control.manager)
@@ -290,22 +338,25 @@ class AutomationService:
                         continue
                 following = next_time(task["trigger"], now)
                 # Advancing the cursor must not change the definition revision / trigger identity.
+                # Merge onto current_doc so runtime bindings (e.g. new_once target_session_id) survive.
                 with self.store.transaction() as db:
                     current = db.execute("SELECT body FROM documents WHERE family='automations' AND id=?", (task["id"],)).fetchone()
-                    if current and json.loads(current[0])["revision"] == task["revision"]:
-                        value = {**task, "next_run_at": following, "last_run_at": due,
-                                 "enabled": following is not None, "completed": following is None}
-                        count = int(task.get("run_count", 0)) + 1
-                        value["run_count"] = count
-                        if task.get("max_runs") is not None and count >= task["max_runs"]:
-                            value.update(enabled=False, completed=True)
-                        from .store import encoded
-                        db.execute("UPDATE documents SET body=? WHERE family='automations' AND id=?", (encoded(value), task["id"]))
+                    if current:
+                        current_doc = json.loads(current[0])
+                        if current_doc["revision"] == task["revision"]:
+                            value = {**current_doc, "next_run_at": following, "last_run_at": due,
+                                     "enabled": following is not None, "completed": following is None}
+                            count = int(current_doc.get("run_count", 0)) + 1
+                            value["run_count"] = count
+                            if current_doc.get("max_runs") is not None and count >= current_doc["max_runs"]:
+                                value.update(enabled=False, completed=True)
+                            db.execute("UPDATE documents SET body=? WHERE family='automations' AND id=?", (encoded(value), task["id"]))
             except Exception as exc:
                 if getattr(exc, "code", "") in {"queue_full", "work_pool_full"}:
                     continue  # Preserve the due occurrence; capacity is transient.
                 log.warning("Automation dispatch failed task=%s: %s", task["id"], type(exc).__name__)
-                self.store.put("automations", task["id"], {**task, "enabled": False, "last_error": {"code": getattr(exc, "code", "dispatch_failed"), "message": str(exc)}}, expected=task["revision"])
+                latest = self.store.get("automations", task["id"]) or task
+                self.store.put("automations", task["id"], {**latest, "enabled": False, "last_error": {"code": getattr(exc, "code", "dispatch_failed"), "message": str(exc)}}, expected=task["revision"])
                 with self.store.transaction() as db:
                     db.execute("INSERT OR IGNORE INTO automation_notices(id,operation_id,kind) VALUES (?,?,'dispatch')",
                                (f"{task['id']}:{task['revision']}:{due}:dispatch", task["id"]))
@@ -314,12 +365,20 @@ class AutomationService:
         from .notifications import deliver_notifications
         await deliver_notifications(self.control)
 
-    def mark_dirty(self, sid, _event=None):
+    def mark_dirty(self, sid, event=None):
         with self.dirty_lock:
             self.dirty.add(sid)
+        if isinstance(event, dict) and event.get("type") == "extension_state_changed":
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else event
+            plugin_id = payload.get("plugin_id") or event.get("plugin_id")
+            namespace = str(payload.get("namespace") or event.get("namespace") or "")
+            if plugin_id == "agent-goal" or (plugin_id == "execution-tools" and namespace.startswith("job.")):
+                try:
+                    self.control.monitors.wake(self.control.monitor_key)
+                except Exception:
+                    log.exception("Automation event wake failed")
 
     async def bridge(self, now):
-        import asyncio
         if self._listener is None:
             from session_event_bus import add_event_listener
             self._listener = self.mark_dirty

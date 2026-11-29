@@ -103,6 +103,29 @@ async def test_new_chat_schedule_retains_tool_budget_and_explicit_keys_across_ru
         await c.control.close()
 
 
+@run_async
+async def test_model_tool_supports_new_once_target_mode(composed, monkeypatch):
+    import session_control.integration as integration
+    c = composed
+    monkeypatch.setattr(integration, "_application", c.control)
+    sid = await new_session(c)
+    await c.control.start()
+    try:
+        created = await tool(context(c, sid, "create-once"), definition(target_mode="new_once"))
+        assert created["target"] == {"mode": "new_once"}
+        for i in range(2):
+            run = await tool(context(c, sid, f"run-once-{i}"), {"action": "run", "id": created["id"]})
+            result, _ = await c.service.execute(c.admin, "operation.wait", {"id": run["execution_id"], "timeout": 5})
+            assert result["status"] == "succeeded"
+        assert len({call[0] for call in c.calls}) == 1
+        assert c.calls[0][0] != sid
+        conflict = await host_tool_invokers.invoke("manage_scheduled_task", context(c, sid, "bad-combo"),
+            definition(target_mode="new_once", session_id=sid))
+        assert conflict.kind is ToolOutcomeKind.FAILED and conflict.code == "invalid_target"
+    finally:
+        await c.control.close()
+
+
 PAIRING_CAPABILITIES = ["read", "session.create", "session.send",
     *("automation." + action for action in ("list", "get", "history", "create", "update", "pause", "resume", "run", "delete"))]
 

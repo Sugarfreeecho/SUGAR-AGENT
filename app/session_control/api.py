@@ -341,6 +341,7 @@ class ControlApplication:
                      "time": datetime.fromtimestamp(float(timestamp), timezone.utc).isoformat(), "data": payload}
             cursor, duplicate = self.store.append_event(event, transport_time=True)
             await self.service.start()
+            self.service.monitors.wake(self.service.monitor_key)
             return JSONResponse(envelope({"accepted": True, "duplicate": duplicate, "cursor": cursor}), status_code=200 if duplicate else 202)
         except Exception as exc:
             return self.error(exc)

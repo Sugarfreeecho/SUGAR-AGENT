@@ -17,7 +17,6 @@ def schedules(browser_page):
     page = browser_page
     items, requests, executions = [], [], []
     state = SimpleNamespace(conflict=False)
-    refs = [{"kind": "host", "owner": "core.tools", "name": name} for name in ("read_file", "write_file")]
     def route(route):
         path = urlsplit(route.request.url).path
         if path == "/settings":
@@ -33,7 +32,6 @@ def schedules(browser_page):
             method, p = body["method"], body["params"]
             if method == "automation.list": result = {"items": items}
             elif method == "session.list": result = {"sessions": [{"id": "s1", "name": "Project chat"}]}
-            elif method == "tool_catalog.list": result = {"tools": [{"tool_ref": ref} for ref in refs]}
             elif method in {"automation.create", "automation.update"}:
                 if state.conflict:
                     route.fulfill(status=409, json={"ok": False, "error": {"code": "revision_conflict", "message": "配置已变化，请刷新后再保存"}})
@@ -156,30 +154,45 @@ def test_hidden_execution_settings_survive_a_name_edit(schedules):
     assert s.items[0]["runtime_override"] == original
 
 
-def test_timezone_picker_shows_offset_and_searches_offset(schedules):
-    page = schedules.page
+def test_timezone_picker_shows_offset_and_searches_offset(schedules, tmp_path):
+    s, page = schedules, schedules.page
+    s.items.append({"id": "tz-row", "name": "Timezone list item", "enabled": True, "revision": 1,
+                    "next_run_at": 1903914000, "trigger": {"kind": "daily", "time": "09:00", "time_zone": "Asia/Shanghai"},
+                    "target": {"mode": "new_once"}, "action": {"kind": "prompt", "text": "Check tz"}})
+    page.reload()
+    row_text = page.locator('.st-schedule-row').first.inner_text()
+    assert "中国标准时间" in row_text
+    assert "Asia/Shanghai" not in row_text
     fill_basic(page)
-    output = ROOT / '.analysis/schedule-settings'
-    page.screenshot(path=str(output / 'default.png'))
+    page.screenshot(path=str(tmp_path / 'default.png'))
     page.evaluate("document.getElementById('st-dlg-body').scrollTop = 9999")
-    page.screenshot(path=str(output / 'once.png'))
+    page.screenshot(path=str(tmp_path / 'once.png'))
     page.locator('[data-tz-trigger]').click()
     assert page.locator('[data-tz-pop]').is_visible()
+    # Continent groups exist and Oceania/Africa are not truncated by a 120-item cap.
+    assert page.locator('[data-tz-group="大洋洲"]').count() == 1
+    assert page.locator('[data-tz-zone="Australia/Sydney"]').count() == 1
+    # Searching city/IANA name must not match.
+    page.locator('[data-tz-search]').fill("Shanghai")
+    assert page.locator('[data-tz-zone]').count() == 0
     page.locator('[data-tz-search]').fill("UTC+08:00")
-    page.screenshot(path=str(output / 'timezone-open.png'))
+    page.screenshot(path=str(tmp_path / 'timezone-open.png'))
     option = page.locator('[data-tz-zone="Asia/Shanghai"]')
     assert "Shanghai" not in option.inner_text()
     assert "中国标准时间" in option.inner_text()
-    option.click()
+    # Pressing Enter inside timezone search selects the top option without submitting the dialog.
+    page.locator('[data-tz-search]').press("Enter")
+    assert page.locator('#st-dialog').is_visible()
+    assert not page.locator('[data-tz-pop]').is_visible()
     label = page.locator('[data-tz-label]').inner_text()
     assert "UTC+08:00" in label
     assert "Asia/Shanghai" not in label
     assert "中国标准时间" in label
-    page.screenshot(path=str(output / 'timezone.png'))
+    page.screenshot(path=str(tmp_path / 'timezone.png'))
     page.evaluate("MyAgentSettings.closeDialog(true)")
 
 
-def test_custom_select_menu_click_area_and_option_pick(schedules):
+def test_custom_select_menu_click_area_and_option_pick(schedules, tmp_path):
     page = schedules.page
     page.evaluate("localStorage.setItem('myagent-theme', 'deep-dark')")
     page.reload()
@@ -190,7 +203,7 @@ def test_custom_select_menu_click_area_and_option_pick(schedules):
     pop = page.locator('[data-select-pop="target_mode"]')
     assert pop.is_visible()
     assert page.locator('[data-select-pop="target_mode"] [data-select-value]').count() == 3
-    page.screenshot(path=str(ROOT / '.analysis/schedule-settings' / 'select-open.png'))
+    page.screenshot(path=str(tmp_path / 'select-open.png'))
     page.locator('[data-select-value="new"]').click()
     assert page.locator('[data-select-label="target_mode"]').inner_text() == "每次新建会话"
     page.evaluate("MyAgentSettings.closeDialog(true)")
@@ -208,6 +221,53 @@ def test_new_once_target_is_default_and_persists(schedules):
     assert s.items[0]["workspace"] == "D:/Example"
 
 
+def test_at_task_name_edit_preserves_trigger_and_clearing_date_validates(schedules):
+    s, page = schedules, schedules.page
+    original_trigger = {"kind": "at", "at": "2030-04-01T09:00:30+08:00", "time_zone": "Asia/Shanghai"}
+    s.items.append({"id": "at-1", "name": "One-shot", "enabled": True, "revision": 1,
+                    "next_run_at": 1901235630, "trigger": original_trigger,
+                    "target": {"mode": "new_once"}, "workspace": "D:/Example",
+                    "action": {"kind": "prompt", "text": "Run once"}})
+    page.reload()
+    page.locator('[data-act="schedule-edit"]').click()
+    page.locator('[data-field="name"]').fill("Renamed one-shot")
+    page.locator('#st-dlg-ok').click()
+    page.locator('#st-dialog').wait_for(state="hidden")
+    assert s.items[0]["trigger"] == original_trigger
+
+    page.locator('[data-act="schedule-edit"]').click()
+    page.locator('[data-field="date_value"]').fill("")
+    page.locator('#st-dlg-ok').click()
+    page.locator('#st-schedule-error').wait_for(state="visible")
+    assert "日期和时间" in page.locator('#st-schedule-error').inner_text()
+    page.evaluate("MyAgentSettings.closeDialog(true)")
+
+
+def test_error_filter_toggle_keeps_all_and_existing_disables_workspace(schedules):
+    s, page = schedules, schedules.page
+    s.items.extend([
+        {"id": "ok-1", "name": "Active task", "enabled": True, "revision": 1,
+         "next_run_at": 1903914000, "trigger": {"kind": "daily", "time": "09:00", "time_zone": "Asia/Shanghai"},
+         "target": {"mode": "existing", "session_id": "s1"}, "action": {"kind": "prompt", "text": "ok"}},
+        {"id": "err-1", "name": "Broken task", "enabled": False, "revision": 1,
+         "next_run_at": 1903914000, "trigger": {"kind": "daily", "time": "09:00", "time_zone": "Asia/Shanghai"},
+         "target": {"mode": "existing", "session_id": "s1"}, "action": {"kind": "prompt", "text": "err"},
+         "last_error": {"code": "session_not_found", "message": "Session deleted"}},
+    ])
+    page.reload()
+    page.locator('[data-act="schedule-filter"][data-val="error"]').click()
+    assert page.locator('.st-schedule-row:not([hidden])').count() == 1
+    assert "Broken task" in page.locator('.st-schedule-row:not([hidden])').inner_text()
+    page.locator('[data-act="schedule-filter"][data-val="all"]').click()
+    page.locator('[data-act="schedule-toggle"][data-id="ok-1"]').click()
+    page.wait_for_function("document.querySelector('[data-act=schedule-toggle][data-id=ok-1]')?.textContent==='启用'")
+    # Toggling while on 'all' must keep the 'all' filter active instead of switching away.
+    assert "is-on" in (page.locator('[data-act="schedule-filter"][data-val="all"]').get_attribute("class") or "")
+    page.locator('[data-act="schedule-edit"][data-id="ok-1"]').click()
+    assert page.locator('[data-field="workspace"]').is_disabled()
+    page.evaluate("MyAgentSettings.closeDialog(true)")
+
+
 def test_new_chat_timezone_conflict_and_unsaved_guard(schedules):
     s, page = schedules, schedules.page
     fill_basic(page)
@@ -218,7 +278,7 @@ def test_new_chat_timezone_conflict_and_unsaved_guard(schedules):
     page.locator('[data-field="date_value"]').fill("2030-04-01")
     page.locator('[data-field="clock_value"]').fill("09:00")
     page.locator('[data-tz-trigger]').click()
-    page.locator('[data-tz-search]').fill("Shanghai")
+    page.locator('[data-tz-search]').fill("中国标准时间")
     page.locator('[data-tz-zone="Asia/Shanghai"]').click()
     assert "UTC+08:00" in page.locator('[data-tz-label]').inner_text()
     page.locator('#st-dlg-ok').click()
@@ -250,7 +310,7 @@ def test_new_chat_timezone_conflict_and_unsaved_guard(schedules):
 
 
 @pytest.mark.parametrize("width,theme", [(1100, "deep-dark"), (390, "light")])
-def test_schedule_editor_layout_and_visible_validation(schedules, width, theme):
+def test_schedule_editor_layout_and_visible_validation(schedules, tmp_path, width, theme):
     page = schedules.page
     page.set_viewport_size({"width": width, "height": 900})
     page.evaluate("value => localStorage.setItem('myagent-theme', value)", theme)
@@ -260,11 +320,25 @@ def test_schedule_editor_layout_and_visible_validation(schedules, width, theme):
     page.locator('[data-field="cron"]').fill('0 9 * * 1-5')
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert page.evaluate("document.querySelector('#st-dlg-body').scrollWidth <= document.querySelector('#st-dlg-body').clientWidth + 1")
-    output = ROOT / '.analysis/schedule-settings'
-    output.mkdir(parents=True, exist_ok=True)
-    page.screenshot(path=str(output / ('desktop.png' if width > 600 else 'mobile.png')))
+    page.screenshot(path=str(tmp_path / ('desktop.png' if width > 600 else 'mobile.png')))
     page.locator('[data-field="target_mode"]').select_option('new')
     page.locator('[data-field="workspace"]').fill('')
     page.locator('#st-dlg-ok').click()
     page.locator('#st-schedule-error').wait_for(state='visible')
     assert "工作目录" in page.locator('#st-schedule-error').inner_text()
+
+
+def test_unified_custom_select_works_across_settings_sections(schedules):
+    page = schedules.page
+    page.evaluate("MyAgentSettings.showSection('general', {force: true})")
+    trigger = page.locator('#st-body [data-select-trigger="model"]')
+    trigger.wait_for()
+    trigger.click()
+    pop = page.locator('#st-body [data-select-pop="model"]')
+    pop.wait_for(state="visible")
+    assert pop.evaluate("el => getComputedStyle(el).position") == "fixed"
+    pop.locator('[data-select-value="p1"]').click()
+    pop.wait_for(state="hidden")
+    assert page.locator('#st-body [data-select-label="model"]').inner_text() == "Review model"
+    assert page.locator('#st-body select[data-key="model"]').input_value() == "p1"
+    assert page.evaluate("localStorage.getItem('myagent-new-session-model-profile')") == "p1"

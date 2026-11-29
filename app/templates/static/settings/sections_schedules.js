@@ -24,21 +24,32 @@
   const states = () => ({ queued: t('排队中', 'Queued'), running: t('运行中', 'Running'), succeeded: t('已完成', 'Succeeded'),
     failed: t('失败', 'Failed'), stopped: t('已停止', 'Stopped'), interrupted: t('已中断', 'Interrupted'),
     unknown: t('结果不明', 'Unknown'), cancelled: t('已取消', 'Cancelled'), coalesced: t('已合并', 'Coalesced'), rejected: t('未接收', 'Rejected') });
+  const SYSTEM_ZONE = (() => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) { return 'UTC'; }
+  })();
   function date(value, zone) {
     if (!value) return '—';
     try { return new Intl.DateTimeFormat(A.lang === 'zh' ? 'zh-CN' : 'en-GB', {
-      timeZone: zone || 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short', hour12: false }).format(new Date(value * 1000)); }
+      timeZone: zone || SYSTEM_ZONE, dateStyle: 'medium', timeStyle: 'short', hour12: false }).format(new Date(value * 1000)); }
     catch (_) { return new Date(value * 1000).toISOString(); }
   }
-  function wallDate(value, zone) {
-    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(value));
+  function wallDate(value, zone, includeSeconds = false) {
+    const opts = { timeZone: zone || SYSTEM_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+    if (includeSeconds) opts.second = '2-digit';
+    const parts = new Intl.DateTimeFormat('en-CA', opts).formatToParts(new Date(value));
     const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
-    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}` + (includeSeconds ? `:${p.second}` : '');
+  }
+  function normalizeLocalAt(value) {
+    const text = String(value || '').trim();
+    return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(text) ? text + ':00' : text;
   }
   function decode(trigger = {}) {
-    if (trigger.kind !== 'cron') return { ...trigger,
-      local_at: trigger.at ? wallDate(trigger.at, trigger.time_zone || 'Asia/Shanghai') : '', minutes: (trigger.seconds || 3600) / 60 };
+    if (trigger.kind !== 'cron') {
+      const zone = trigger.time_zone || SYSTEM_ZONE;
+      return { ...trigger, local_at: trigger.at ? wallDate(trigger.at, zone, true) : '', minutes: (trigger.seconds || 3600) / 60 };
+    }
     const p = trigger.expression.trim().split(/\s+/);
     const d = { ...trigger, kind: 'cron', time: '09:00' };
     if (p.length === 5 && /^\d+$/.test(p[0]) && /^\d+$/.test(p[1]) && p[3] === '*') {
@@ -83,22 +94,29 @@
   }
   function list(d) {
     const rows = d.items.map(row => {
-      const session = d.sessions.find(s => s.id === row.target.session_id);
+      const targetSid = row.target.mode === 'new_once' ? row.target_session_id : row.target.session_id;
+      const session = targetSid ? d.sessions.find(s => s.id === targetSid) : null;
       const target = row.target.mode === 'new' ? t('每次新建会话', 'New chat each run')
-        : row.target.mode === 'new_once' ? t('新建并复用会话', 'Create once and reuse')
+        : row.target.mode === 'new_once' ? (t('新建并复用会话', 'Create once and reuse') + (session?.name ? ' · ' + session.name : ''))
           : (session?.name || row.target.session_id);
+      const zoneText = tzLabel(row.trigger.time_zone || SYSTEM_ZONE);
       return '<article class="st-schedule-item st-schedule-row" data-status="' + taskState(row) +
-        '" data-search-text="' + esc(row.name + ' ' + row.action.text + ' ' + (row.target.session_id || '')) + '">' +
+        '" data-search-text="' + esc(row.name + ' ' + row.action.text + ' ' + (target || '') + ' ' + (targetSid || '') + ' ' + zoneText) + '">' +
         '<div class="st-schedule-row-main"><div class="st-schedule-row-title"><h3>' + esc(row.name) + '</h3>' + stateChip(row) + '</div>' +
-        '<div class="st-schedule-row-sub"><span>' + esc(repeatText(row)) + '</span><span>' + esc(row.trigger.time_zone || 'Asia/Shanghai') +
+        '<div class="st-schedule-row-sub"><span>' + esc(repeatText(row)) + '</span><span>' + esc(zoneText) +
         '</span><span>' + t('下次 ', 'Next ') + esc(date(row.next_run_at, row.trigger.time_zone)) + '</span><span>' + esc(target) + '</span></div>' +
         (row.last_error ? '<p class="st-schedule-error">' + esc(row.last_error.message) + '</p>' : '') + '</div>' +
         '<div class="st-schedule-row-actions">' + button(t('编辑', 'Edit'), 'schedule-edit', row.id) +
         button(t('运行', 'Run'), 'schedule-run', row.id) + (!row.completed ? button(row.enabled ? t('暂停', 'Pause') : t('启用', 'Enable'), 'schedule-toggle', row.id) : '') +
         button(t('记录', 'History'), 'schedule-history', row.id) + button(t('删除', 'Delete'), 'schedule-delete', row.id, 'text sm danger') + '</div></article>';
     }).join('');
-    const filters = [['active', t('已启用', 'Active')], ['paused', t('已暂停', 'Paused')], ['ended', t('已结束', 'Ended')], ['all', t('全部', 'All')]]
-      .map(([value, label]) => W.btn(label, 'schedule-filter', 'sm' + (statusFilter === value ? ' is-on' : ''), 'data-val="' + value + '"')).join('');
+    const filters = [
+      ['active', t('已启用', 'Active')],
+      ['paused', t('已暂停', 'Paused')],
+      ['error', t('需要处理', 'Needs attention')],
+      ['ended', t('已结束', 'Ended')],
+      ['all', t('全部', 'All')],
+    ].map(([value, label]) => W.btn(label, 'schedule-filter', 'sm' + (statusFilter === value ? ' is-on' : ''), 'data-val="' + value + '"')).join('');
     return '<div class="st-schedule-toolbar"><div class="st-schedule-filters">' + filters + '</div><div class="st-acts">' +
       W.btn(t('刷新', 'Refresh'), 'schedule-refresh', 'sm') + W.btn(t('新建任务', 'New task'), 'schedule-new', 'primary sm') + '</div></div>' +
       (rows || '<div class="st-schedule-empty">' + A.icon('schedules', 30) + '<h3>' + t('把重复的事情交给 Agent', 'Let your agent handle recurring work') +
@@ -107,20 +125,14 @@
       (d.items.length ? '<div class="st-schedule-empty" data-schedule-none hidden><h3>' + t('没有符合筛选的任务', 'No tasks match this filter') +
         '</h3><p>' + t('切换筛选条件，或新建一个任务。', 'Change the filter, or create a task.') + '</p></div>' : '');
   }
-  const input = (name, value, type = 'text', attrs = '') => '<input class="st-input" data-field="' + name + '" type="' + type + '" value="' + esc(value ?? '') + '" ' + attrs + '>';
-  const select = (name, value, options) => {
-    const shown = options.find(([option]) => String(option) === String(value));
-    return '<span class="st-schedule-select" data-select-wrap="' + name + '"><select class="st-schedule-native" data-field="' + name + '" tabindex="-1" aria-hidden="true">' +
-      options.map(([v, label]) => '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(label) + '</option>').join('') +
-      '</select><button type="button" class="st-schedule-select-trigger" data-select-trigger="' + name + '" aria-haspopup="listbox" aria-expanded="false">' +
-      '<span data-select-label="' + name + '">' + esc(shown ? shown[1] : value) + '</span>' + CHEVRON + '</button>' +
-      '<div class="st-schedule-select-pop" data-select-pop="' + name + '" hidden><div class="st-schedule-select-list" role="listbox" data-select-list="' + name + '"></div></div></span>';
-  };
-  const SYSTEM_ZONE = (() => {
-    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) { return 'UTC'; }
-  })();
+  const select = (name, value, options) => '<select class="st-input" data-field="' + esc(name) + '">' +
+    options.map(([v, label]) => '<option value="' + esc(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + esc(label) + '</option>').join('') +
+    '</select>';
   const TZ_KEY = 'myagent-schedule-timezones';
   const TZ_CACHE = new Map();
+  const REGION_ORDER = ['UTC', '亚洲', '欧洲', '美洲', '非洲', '大洋洲', '其他'];
+  const REGION_EN = { UTC: 'UTC', 亚洲: 'Asia', 欧洲: 'Europe', 美洲: 'Americas', 非洲: 'Africa', 大洋洲: 'Oceania', 其他: 'Other' };
+  const regionLabel = region => (A.lang === 'zh' ? region : (REGION_EN[region] || region));
   // 国家标准时区：一个时区对应一个国家/地区标准时间，内部映射到 IANA 标识，
   // 界面上绝不展示城市名（如 Asia/Shanghai → 中国标准时间，而不是“上海”）。
   const NATIONAL_ZONES = [
@@ -157,8 +169,17 @@
     { region: '亚洲', label: '哈萨克斯坦西部时间', zone: 'Asia/Aqtobe' },
     { region: '亚洲', label: '塔吉克斯坦标准时间', zone: 'Asia/Dushanbe' },
     { region: '亚洲', label: '吉尔吉斯斯坦标准时间', zone: 'Asia/Bishkek' },
-    { region: '亚洲', label: '蒙古乌兰巴托时间', zone: 'Asia/Ulaanbaatar' },
-    { region: '亚洲', label: '蒙古科布多时间', zone: 'Asia/Hovd' },
+    { region: '亚洲', label: '蒙古标准时间', zone: 'Asia/Ulaanbaatar' },
+    { region: '亚洲', label: '蒙古西部时间', zone: 'Asia/Hovd' },
+    { region: '亚洲', label: '俄罗斯乌拉尔时间', zone: 'Asia/Yekaterinburg' },
+    { region: '亚洲', label: '俄罗斯西西伯利亚时间', zone: 'Asia/Omsk' },
+    { region: '亚洲', label: '俄罗斯中西伯利亚西部时间', zone: 'Asia/Novosibirsk' },
+    { region: '亚洲', label: '俄罗斯克拉斯诺亚尔斯克时间', zone: 'Asia/Krasnoyarsk' },
+    { region: '亚洲', label: '俄罗斯东西伯利亚时间', zone: 'Asia/Irkutsk' },
+    { region: '亚洲', label: '俄罗斯雅库特时间', zone: 'Asia/Yakutsk' },
+    { region: '亚洲', label: '俄罗斯远东时间', zone: 'Asia/Vladivostok' },
+    { region: '亚洲', label: '俄罗斯马加丹时间', zone: 'Asia/Magadan' },
+    { region: '亚洲', label: '俄罗斯堪察加时间', zone: 'Asia/Kamchatka' },
     { region: '亚洲', label: '伊朗标准时间', zone: 'Asia/Tehran' },
     { region: '亚洲', label: '以色列标准时间', zone: 'Asia/Jerusalem' },
     { region: '亚洲', label: '黎巴嫩标准时间', zone: 'Asia/Beirut' },
@@ -181,7 +202,8 @@
     { region: '欧洲', label: '爱尔兰时间', zone: 'Europe/Dublin' },
     { region: '欧洲', label: '葡萄牙时间', zone: 'Europe/Lisbon' },
     { region: '欧洲', label: '冰岛时间', zone: 'Atlantic/Reykjavik' },
-    { region: '欧洲', label: '欧洲中部时间', zone: 'Europe/Berlin' },
+    { region: '欧洲', label: '法国时间', zone: 'Europe/Paris' },
+    { region: '欧洲', label: '德国时间（欧洲中部时间）', zone: 'Europe/Berlin' },
     { region: '欧洲', label: '欧洲东部时间', zone: 'Europe/Bucharest' },
     { region: '欧洲', label: '希腊标准时间', zone: 'Europe/Athens' },
     { region: '欧洲', label: '芬兰标准时间', zone: 'Europe/Helsinki' },
@@ -191,15 +213,6 @@
     { region: '欧洲', label: '俄罗斯加里宁格勒时间', zone: 'Europe/Kaliningrad' },
     { region: '欧洲', label: '俄罗斯莫斯科时间', zone: 'Europe/Moscow' },
     { region: '欧洲', label: '俄罗斯萨马拉时间', zone: 'Europe/Samara' },
-    { region: '欧洲', label: '俄罗斯叶卡捷琳堡时间', zone: 'Asia/Yekaterinburg' },
-    { region: '欧洲', label: '俄罗斯鄂木斯克时间', zone: 'Asia/Omsk' },
-    { region: '欧洲', label: '俄罗斯新西伯利亚时间', zone: 'Asia/Novosibirsk' },
-    { region: '欧洲', label: '俄罗斯克拉斯诺亚尔斯克时间', zone: 'Asia/Krasnoyarsk' },
-    { region: '欧洲', label: '俄罗斯伊尔库茨克时间', zone: 'Asia/Irkutsk' },
-    { region: '欧洲', label: '俄罗斯雅库茨克时间', zone: 'Asia/Yakutsk' },
-    { region: '欧洲', label: '俄罗斯符拉迪沃斯托克时间', zone: 'Asia/Vladivostok' },
-    { region: '欧洲', label: '俄罗斯马加丹时间', zone: 'Asia/Magadan' },
-    { region: '欧洲', label: '俄罗斯堪察加时间', zone: 'Asia/Kamchatka' },
     { region: '欧洲', label: '挪威标准时间', zone: 'Europe/Oslo' },
     { region: '欧洲', label: '瑞典标准时间', zone: 'Europe/Stockholm' },
     { region: '欧洲', label: '丹麦标准时间', zone: 'Europe/Copenhagen' },
@@ -257,13 +270,13 @@
     { region: '美洲', label: '厄瓜多尔标准时间', zone: 'America/Guayaquil' },
     { region: '美洲', label: '秘鲁标准时间', zone: 'America/Lima' },
     { region: '美洲', label: '玻利维亚标准时间', zone: 'America/La_Paz' },
-    { region: '美洲', label: '智利圣地亚哥时间', zone: 'America/Santiago' },
+    { region: '美洲', label: '智利标准时间', zone: 'America/Santiago' },
     { region: '美洲', label: '巴拉圭标准时间', zone: 'America/Asuncion' },
-    { region: '美洲', label: '阿根廷布宜诺斯艾利斯时间', zone: 'America/Argentina/Buenos_Aires' },
+    { region: '美洲', label: '阿根廷标准时间', zone: 'America/Argentina/Buenos_Aires' },
     { region: '美洲', label: '乌拉圭标准时间', zone: 'America/Montevideo' },
-    { region: '美洲', label: '巴西巴西利亚时间', zone: 'America/Sao_Paulo' },
-    { region: '美洲', label: '巴西马瑙斯时间', zone: 'America/Manaus' },
-    { region: '美洲', label: '巴西里约布兰科时间', zone: 'America/Rio_Branco' },
+    { region: '美洲', label: '巴西东部时间', zone: 'America/Sao_Paulo' },
+    { region: '美洲', label: '巴西西部时间', zone: 'America/Manaus' },
+    { region: '美洲', label: '巴西阿克里时间', zone: 'America/Rio_Branco' },
     { region: '美洲', label: '格陵兰西部时间', zone: 'America/Nuuk' },
     { region: '非洲', label: '摩洛哥标准时间', zone: 'Africa/Casablanca' },
     { region: '非洲', label: '阿尔及利亚标准时间', zone: 'Africa/Algiers' },
@@ -276,7 +289,7 @@
     { region: '非洲', label: '坦桑尼亚标准时间', zone: 'Africa/Dar_es_Salaam' },
     { region: '非洲', label: '乌干达标准时间', zone: 'Africa/Kampala' },
     { region: '非洲', label: '卢旺达标准时间', zone: 'Africa/Kigali' },
-    { region: '非洲', label: '刚果金沙萨时间', zone: 'Africa/Kinshasa' },
+    { region: '非洲', label: '刚果西部时间', zone: 'Africa/Kinshasa' },
     { region: '非洲', label: '尼日利亚标准时间', zone: 'Africa/Lagos' },
     { region: '非洲', label: '加纳标准时间', zone: 'Africa/Accra' },
     { region: '非洲', label: '塞内加尔标准时间', zone: 'Africa/Dakar' },
@@ -294,7 +307,7 @@
     { region: '大洋洲', label: '澳大利亚西部标准时间', zone: 'Australia/Perth' },
     { region: '大洋洲', label: '澳大利亚中部标准时间', zone: 'Australia/Adelaide' },
     { region: '大洋洲', label: '澳大利亚东部标准时间', zone: 'Australia/Sydney' },
-    { region: '大洋洲', label: '澳大利亚布里斯班时间', zone: 'Australia/Brisbane' },
+    { region: '大洋洲', label: '澳大利亚昆士兰时间', zone: 'Australia/Brisbane' },
     { region: '大洋洲', label: '新西兰标准时间', zone: 'Pacific/Auckland' },
     { region: '大洋洲', label: '斐济标准时间', zone: 'Pacific/Fiji' },
     { region: '大洋洲', label: '巴布亚新几内亚时间', zone: 'Pacific/Port_Moresby' },
@@ -306,20 +319,19 @@
     { region: '大洋洲', label: '关岛标准时间', zone: 'Pacific/Guam' },
     { region: '大洋洲', label: '瑙鲁时间', zone: 'Pacific/Nauru' },
     { region: '大洋洲', label: '图瓦卢时间', zone: 'Pacific/Funafuti' },
-    { region: '大洋洲', label: '基里巴斯塔拉瓦时间', zone: 'Pacific/Tarawa' },
+    { region: '大洋洲', label: '基里巴斯吉尔伯特群岛时间', zone: 'Pacific/Tarawa' },
     { region: '大洋洲', label: '马绍尔群岛时间', zone: 'Pacific/Majuro' },
     { region: '大洋洲', label: '帕劳时间', zone: 'Pacific/Palau' },
     { region: '大洋洲', label: '密克罗尼西亚时间', zone: 'Pacific/Chuuk' },
     { region: '大洋洲', label: '美属萨摩亚时间', zone: 'Pacific/Pago_Pago' },
   ];
-  const CHEVRON = '<svg class="st-schedule-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>';
   const CALENDAR_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="10" rx="2"/><path d="M5 1.5v4M11 1.5v4M2.5 6.5h11"/></svg>';
   const CLOCK_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>';
   function tzInfo(zone) {
     const key = (A.lang || 'zh') + '|' + zone;
     if (TZ_CACHE.has(key)) return TZ_CACHE.get(key);
     const now = new Date();
-    let name = zone, offset = 'UTC+00:00', minutes = 0;
+    let name = zone, offset = 'UTC+00:00';
     try {
       const parts = new Intl.DateTimeFormat(A.lang === 'zh' ? 'zh-CN' : 'en-US',
         { timeZone: zone, timeZoneName: 'long' }).formatToParts(now);
@@ -331,21 +343,19 @@
       const raw = parts.find(part => part.type === 'timeZoneName')?.value || 'GMT';
       const match = raw.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
       if (match) {
-        const sign = match[1] === '-' ? -1 : 1;
-        minutes = sign * (Number(match[2]) * 60 + Number(match[3] || 0));
         offset = 'UTC' + match[1] + String(match[2]).padStart(2, '0') + ':' + (match[3] || '00');
       } else if (/GMT|UTC/i.test(raw)) {
         offset = 'UTC+00:00';
       }
     } catch (_) { /* keep UTC+00:00 */ }
-    const value = { zone, name, offset, minutes, system: zone === SYSTEM_ZONE };
+    const value = { zone, name, offset, system: zone === SYSTEM_ZONE };
     TZ_CACHE.set(key, value);
     return value;
   }
   function tzLabel(zone) {
     const info = tzInfo(zone);
     const entry = NATIONAL_ZONES.find(item => item.zone === zone);
-    const name = entry ? entry.label : info.name;
+    const name = A.lang === 'zh' ? (entry ? entry.label : info.name) : info.name;
     return info.offset + ' · ' + name + (info.system ? t('（系统）', ' (system)') : '');
   }
   function timezoneChoices(selected) {
@@ -353,19 +363,21 @@
     const rows = [];
     for (const entry of NATIONAL_ZONES) {
       const info = tzInfo(entry.zone);
-      const key = entry.label + '|' + info.offset;
+      const name = A.lang === 'zh' ? entry.label : info.name;
+      const key = entry.zone;
       if (seen.has(key)) continue;
       seen.add(key);
-      rows.push({ zone: entry.zone, name: entry.label, offset: info.offset, minutes: info.minutes,
-        system: info.system, region: entry.region });
+      rows.push({ zone: entry.zone, name, offset: info.offset,
+        system: info.system, region: entry.region, regionText: regionLabel(entry.region) });
     }
-    if (!rows.some(row => row.zone === selected)) {
+    if (selected && !rows.some(row => row.zone === selected)) {
       const info = tzInfo(selected);
       const entry = NATIONAL_ZONES.find(item => item.zone === selected);
-      rows.unshift({ zone: selected, name: entry ? entry.label : info.name, offset: info.offset,
-        minutes: info.minutes, system: info.system, region: t('其他', 'Other') });
+      const region = entry ? entry.region : '其他';
+      rows.push({ zone: selected, name: A.lang === 'zh' ? (entry ? entry.label : info.name) : info.name,
+        offset: info.offset, system: info.system, region, regionText: regionLabel(region) });
     }
-    return rows.sort((left, right) => (right.system - left.system) || 0);
+    return rows;
   }
   function recentTimezones() {
     try {
@@ -380,9 +392,9 @@
   function timezonePicker(zone) {
     return '<div class="st-schedule-tz">' +
       '<button type="button" class="st-schedule-choice st-schedule-tz-trigger" data-tz-trigger aria-haspopup="listbox" aria-expanded="false">' +
-      '<span data-tz-label>' + esc(tzLabel(zone)) + '</span>' + CHEVRON + '</button>' +
+      '<span data-tz-label>' + esc(tzLabel(zone)) + '</span>' + A.icon('chevronDown', 12) + '</button>' +
       '<div class="st-schedule-tz-pop" data-tz-pop hidden><input class="st-input" data-tz-search autocomplete="off" ' +
-      'placeholder="' + esc(t('搜索时区名称或 UTC 偏移', 'Search time zone name or UTC offset')) + '" aria-label="' + esc(t('搜索时区', 'Search time zones')) + '">' +
+      'placeholder="' + esc(t('搜索时区名称、地区或 UTC 偏移', 'Search time zone name, region or UTC offset')) + '" aria-label="' + esc(t('搜索时区', 'Search time zones')) + '">' +
       '<div class="st-schedule-tz-list" data-tz-list role="listbox"></div></div>' +
       '<input type="hidden" data-field="timezone" value="' + esc(zone) + '"></div>';
   }
@@ -395,159 +407,66 @@
     const hidden = root.querySelector('[data-field="timezone"]');
     if (!trigger || !pop || !search || !list || !label || !hidden) return () => {};
     let selected = hidden.value || SYSTEM_ZONE;
-    const close = () => { pop.hidden = true; trigger.setAttribute('aria-expanded', 'false'); };
     const option = item => '<button type="button" role="option" aria-selected="' + (item.zone === selected) +
       '" class="st-schedule-tz-option' + (item.zone === selected ? ' is-on' : '') + '" data-tz-zone="' + esc(item.zone) + '">' +
-      '<span><b>' + esc(item.name) + '</b><small>' + esc(item.region) + (item.system ? ' · ' + t('系统', 'System') : '') + '</small>' +
+      '<span><b>' + esc(item.name) + '</b><small>' + esc(item.regionText) + (item.system ? ' · ' + t('系统', 'System') : '') + '</small>' +
       '</span><span>' + esc(item.offset) + '</span></button>';
+    const compactOffset = offset => {
+      const m = offset.match(/^UTC([+-])0?(\d+):00$/);
+      return m ? ('UTC' + m[1] + m[2] + ' ' + m[1] + m[2]) : offset.replace(/^UTC/, '');
+    };
     const render = () => {
       const query = search.value.trim().toLowerCase();
       const all = timezoneChoices(selected);
-      const recent = query ? [] : recentTimezones().map(zone => all.find(item => item.zone === zone)).filter(Boolean);
       const matches = all.filter(item => !query ||
-        [item.zone, item.name, item.offset, item.region].join(' ').toLowerCase().includes(query));
+        [item.name, item.offset, compactOffset(item.offset), item.region, item.regionText, item.system ? t('系统', 'system') : '']
+          .join(' ').toLowerCase().includes(query));
       const rows = [];
-      if (recent.length) rows.push('<div class="st-schedule-tz-head">' + t('最近使用', 'Recent') + '</div>', ...recent.map(option));
-      rows.push('<div class="st-schedule-tz-head">' + t('全部时区', 'All time zones') + '</div>');
-      rows.push(...(matches.length ? matches.slice(0, 120).map(option) : ['<div class="st-schedule-tz-empty">' + t('没有匹配的时区', 'No matching time zone') + '</div>']));
+      const emitted = new Set();
+      if (!query) {
+        const sysItem = all.find(item => item.system);
+        if (sysItem) {
+          rows.push('<div class="st-schedule-tz-head" data-tz-group="system">' + t('系统时区', 'System') + '</div>', option(sysItem));
+          emitted.add(sysItem.zone);
+        }
+        const recent = recentTimezones().map(zone => all.find(item => item.zone === zone)).filter(item => item && !emitted.has(item.zone));
+        if (recent.length) {
+          rows.push('<div class="st-schedule-tz-head" data-tz-group="recent">' + t('最近使用', 'Recent') + '</div>', ...recent.map(option));
+          recent.forEach(item => emitted.add(item.zone));
+        }
+      }
+      const grouped = new Map();
+      for (const item of matches) {
+        if (emitted.has(item.zone)) continue;
+        if (!grouped.has(item.region)) grouped.set(item.region, []);
+        grouped.get(item.region).push(item);
+      }
+      for (const region of REGION_ORDER) {
+        const items = grouped.get(region);
+        if (!items || !items.length) continue;
+        rows.push('<div class="st-schedule-tz-head" data-tz-group="' + esc(region) + '">' + esc(regionLabel(region)) + '</div>', ...items.map(option));
+      }
+      if (!rows.length) rows.push('<div class="st-schedule-tz-empty">' + t('没有匹配的时区', 'No matching time zone') + '</div>');
       list.innerHTML = rows.join('');
     };
-    const choose = zone => {
-      selected = zone;
-      hidden.value = zone;
-      label.textContent = tzLabel(zone);
-      rememberTimezone(zone);
-      render();
-      close();
-      trigger.focus();
-      hidden.dispatchEvent(new Event('change', { bubbles: true }));
-    };
-    const onTrigger = () => {
-      if (pop.hidden) {
-        search.value = '';
+    const popover = A.wireListboxPopover({
+      trigger, pop, list, search, optionSelector: '[data-tz-zone]', maxHeight: 330,
+      onOpen() { search.value = ''; render(); },
+      onSelect(button) {
+        const zone = button.dataset.tzZone;
+        selected = zone;
+        hidden.value = zone;
+        label.textContent = tzLabel(zone);
+        rememberTimezone(zone);
         render();
-        pop.hidden = false;
-        trigger.setAttribute('aria-expanded', 'true');
-        search.focus();
-      } else close();
-    };
-    const onList = event => {
-      const button = event.target.closest('[data-tz-zone]');
-      if (button) choose(button.dataset.tzZone);
-    };
-    const onKey = event => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); trigger.focus(); return; }
-      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      const options = [...list.querySelectorAll('[data-tz-zone]')];
-      if (!options.length) return;
-      const index = options.indexOf(document.activeElement);
-      const next = event.key === 'ArrowDown' ? Math.min(options.length - 1, index + 1) : Math.max(0, index < 0 ? 0 : index - 1);
-      options[next].focus();
-      event.preventDefault();
-    };
-    const outside = event => {
-      if (!pop.hidden && !pop.contains(event.target) && !trigger.contains(event.target)) close();
-    };
-    trigger.addEventListener('click', onTrigger);
-    search.addEventListener('input', render);
-    list.addEventListener('click', onList);
-    pop.addEventListener('keydown', onKey);
-    document.addEventListener('pointerdown', outside, true);
-    render();
-    return () => document.removeEventListener('pointerdown', outside, true);
-  }
-
-  function wireSelects(root) {
-    const closeAll = except => {
-      root.querySelectorAll('[data-select-pop]').forEach(pop => {
-        if (pop !== except) pop.hidden = true;
-      });
-      root.querySelectorAll('[data-select-trigger]').forEach(trigger => {
-        trigger.setAttribute('aria-expanded', String(trigger.nextElementSibling?.hidden === false));
-      });
-    };
-    const cleanups = [];
-    root.querySelectorAll('[data-select-trigger]').forEach(trigger => {
-      const name = trigger.dataset.selectTrigger;
-      const wrap = trigger.closest('.st-schedule-select');
-      const select = wrap?.querySelector('select[data-field="' + name + '"]');
-      const pop = wrap?.querySelector('[data-select-pop="' + name + '"]');
-      const list = wrap?.querySelector('[data-select-list="' + name + '"]');
-      const label = wrap?.querySelector('[data-select-label="' + name + '"]');
-      if (!select || !pop || !list || !label) return;
-      const close = () => { pop.hidden = true; trigger.setAttribute('aria-expanded', 'false'); };
-      const render = () => {
-        list.innerHTML = [...select.options].map(option =>
-          '<button type="button" role="option" aria-selected="' + (option.selected ? 'true' : 'false') +
-          '" class="st-schedule-select-option' + (option.selected ? ' is-on' : '') + '" data-select-value="' + esc(option.value) + '">' +
-          esc(option.text) + '</button>').join('');
-      };
-      const open = () => {
-        closeAll(pop);
-        render();
-        pop.hidden = false;
-        trigger.setAttribute('aria-expanded', 'true');
-        const rect = trigger.getBoundingClientRect();
-        pop.classList.toggle('is-up', window.innerHeight - rect.bottom < 220 && rect.top > 220);
-        requestAnimationFrame(() => {
-          const active = list.querySelector('[aria-selected="true"]') || list.querySelector('button');
-          active?.focus();
-        });
-      };
-      const choose = value => {
-        select.value = value;
-        select.dispatchEvent(new Event('change', { bubbles: true }));
-        label.textContent = select.options[select.selectedIndex]?.text || '';
-        close();
+        popover.close();
         trigger.focus();
-      };
-      const onTrigger = event => {
-        if (event.type === 'keydown' && !['Enter', ' ', 'ArrowDown'].includes(event.key)) return;
-        event.preventDefault();
-        if (pop.hidden) open(); else close();
-      };
-      const onList = event => {
-        const option = event.target.closest('[data-select-value]');
-        if (option) choose(option.dataset.selectValue);
-      };
-      const onKey = event => {
-        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); trigger.focus(); return; }
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          event.target.closest('[data-select-value]')?.click();
-          return;
-        }
-        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-        const options = [...list.querySelectorAll('[data-select-value]')];
-        if (!options.length) return;
-        const index = options.indexOf(document.activeElement);
-        const next = event.key === 'ArrowDown' ? Math.min(options.length - 1, index + 1) : Math.max(0, index < 0 ? 0 : index - 1);
-        options[next].focus();
-        event.preventDefault();
-      };
-      const outside = event => {
-        if (!pop.hidden && !pop.contains(event.target) && !trigger.contains(event.target)) close();
-      };
-      const onNative = () => {
-        label.textContent = select.options[select.selectedIndex]?.text || '';
-        if (!pop.hidden) render();
-      };
-      trigger.addEventListener('click', onTrigger);
-      trigger.addEventListener('keydown', onTrigger);
-      list.addEventListener('click', onList);
-      pop.addEventListener('keydown', onKey);
-      select.addEventListener('change', onNative);
-      document.addEventListener('pointerdown', outside, true);
-      cleanups.push(() => {
-        trigger.removeEventListener('click', onTrigger);
-        trigger.removeEventListener('keydown', onTrigger);
-        list.removeEventListener('click', onList);
-        pop.removeEventListener('keydown', onKey);
-        select.removeEventListener('change', onNative);
-        document.removeEventListener('pointerdown', outside, true);
-      });
+        hidden.dispatchEvent(new Event('change', { bubbles: true }));
+      },
     });
-    return () => cleanups.forEach(cleanup => cleanup());
+    search.addEventListener('input', render);
+    render();
+    return () => { search.removeEventListener('input', render); popover.destroy(); };
   }
 
   function edit(row) {
@@ -564,16 +483,16 @@
     const targetMode = row ? (row.target.mode || 'existing') : 'new_once';
     const sessionOptions = [['', t('选择会话', 'Select a chat')], ...data.sessions.map(s => [s.id, s.name || s.id])];
     if (sid && !sessionOptions.some(x => x[0] === sid)) sessionOptions.push([sid, sid]);
-    const localRaw = d.local_at || wallDate(Date.now() + 3600000, d.time_zone || SYSTEM_ZONE);
+    const localRaw = d.local_at || wallDate(Date.now() + 3600000, d.time_zone || SYSTEM_ZONE, true);
     const localParts = localRaw.split('T');
     const localDate = localParts[0] || '';
-    const localClock = (localParts[1] || '09:00').length === 5 ? (localParts[1] || '09:00') + ':00' : (localParts[1] || '09:00');
+    const localClock = localParts[1] ? (localParts[1].length === 5 ? localParts[1] + ':00' : localParts[1]) : '09:00:00';
     const workspace = original.workspace || boot.workspace || '';
-    const rowField = (label, control, hint = '', cls = '') => W.row(label, hint, control, cls);
+    const rowField = (label, control, hint = '') => W.row(label, hint, control);
     const toggle = (name, checked, label) => W.sw(name, checked, 'aria-label="' + label + '"');
     const form = '<form id="st-schedule-form" class="st-schedule-form">' +
       '<div class="st-schedule-section"><label class="st-schedule-section-title" for="st-schedule-name">' + t('自动化任务名称', 'Automation name') + '</label>' +
-      input('name', original.name, 'text', 'id="st-schedule-name" maxlength="160" placeholder="' + t('例如：每日阅读摘要', 'For example: Daily reading digest') + '"') + '</div>' +
+      W.input('name', original.name, t('例如：每日阅读摘要', 'For example: Daily reading digest'), 'text', 'id="st-schedule-name" maxlength="160"') + '</div>' +
       '<div class="st-schedule-section"><label class="st-schedule-section-title" for="st-schedule-prompt">' + t('自动化任务内容', 'Automation content') + '</label>' +
       '<textarea id="st-schedule-prompt" class="st-input st-schedule-prompt" data-field="instructions" required placeholder="' +
       t('说明任务内容和预期结果\n例如：汇总阅读清单中的新文章，并附原文链接', 'Describe the task and expected result.\nFor example: Summarize new items in the reading list with source links.') + '">' +
@@ -583,7 +502,7 @@
         [['existing', t('指定会话（当前会话）', 'Specific chat (current)')],
          ['new_once', t('新建并复用会话', 'Create once and reuse')],
          ['new', t('每次新建会话', 'New chat each run')]])) +
-      rowField(t('关联工作区', 'Workspace'), input('workspace', workspace, 'text', 'data-path-kind="directory"')) +
+      rowField(t('关联工作区', 'Workspace'), W.input('workspace', workspace, '', 'text', 'data-path-kind="directory"')) +
       '<div data-schedule-existing>' + rowField(t('目标会话', 'Target chat'), select('session', sid, sessionOptions)) + '</div></div>' +
       '<div class="st-schedule-section-title">' + t('运行时间', 'Run time') + '</div>' +
       '<div class="st-card st-schedule-group">' +
@@ -594,21 +513,21 @@
       rowField(t('时间', 'Time'), '<span class="st-schedule-value"><input class="st-schedule-inline" type="time" step="1" data-field="clock_value" value="' + esc(localClock) + '">' +
         '<button type="button" class="st-schedule-icon" data-pick="clock_value" aria-label="' + esc(t('选择时间', 'Choose time')) + '">' + CLOCK_ICON + '</button></span>') +
       '<input type="hidden" data-field="local_at" value="' + esc(localRaw) + '"></div>' +
-      '<div data-schedule-show="daily weekdays weekly monthly">' + rowField(t('时间', 'Time'), input('time', d.time || '09:00', 'time')) + '</div>' +
+      '<div data-schedule-show="daily weekdays weekly monthly">' + rowField(t('时间', 'Time'), W.input('time', d.time || '09:00', '', 'time')) + '</div>' +
       '<div data-schedule-show="weekly">' + rowField(t('星期', 'Days of week'), '<div class="st-schedule-weekdays">' +
       [1, 2, 3, 4, 5, 6, 7].map((n, i) => '<label><input type="checkbox" data-weekday="' + n + '"' + ((d.weekdays || [1]).includes(n) ? ' checked' : '') + '><span>' +
         [t('一', 'Mon'), t('二', 'Tue'), t('三', 'Wed'), t('四', 'Thu'), t('五', 'Fri'), t('六', 'Sat'), t('日', 'Sun')][i] + '</span></label>').join('') + '</div>') + '</div>' +
-      '<div data-schedule-show="monthly">' + rowField(t('每月日期', 'Days of month'), input('monthdays', (d.days || [1]).join(',')), t('用逗号分隔，如 1,15,28。', 'Comma-separated, e.g. 1,15,28.')) + '</div>' +
-      '<div data-schedule-show="interval after">' + rowField(t('间隔（分钟）', 'Minutes'), input('minutes', d.minutes || 60, 'number', 'min="1" step="1"')) + '</div>' +
-      '<div data-schedule-show="cron">' + rowField('Cron', input('cron', d.expression || '0 9 * * *'), t('分钟 小时 日 月 星期，例如 0 9 * * 1-5', 'Minute hour day month weekday, e.g. 0 9 * * 1-5')) + '</div>' +
+      '<div data-schedule-show="monthly">' + rowField(t('每月日期', 'Days of month'), W.input('monthdays', (d.days || [1]).join(',')), t('用逗号分隔，如 1,15,28。', 'Comma-separated, e.g. 1,15,28.')) + '</div>' +
+      '<div data-schedule-show="interval after">' + rowField(t('间隔（分钟）', 'Minutes'), W.input('minutes', d.minutes || 60, '', 'number', 'min="1" step="1"')) + '</div>' +
+      '<div data-schedule-show="cron">' + rowField('Cron', W.input('cron', d.expression || '0 9 * * *'), t('分钟 小时 日 月 星期，例如 0 9 * * 1-5', 'Minute hour day month weekday, e.g. 0 9 * * 1-5')) + '</div>' +
       rowField(t('时区', 'Timezone'), timezonePicker(d.time_zone || SYSTEM_ZONE)) + '</div>' +
       W.adv(t('高级设置', 'Advanced'), '<div class="st-card">' +
         rowField(t('启用', 'Enabled'), toggle('enabled', row ? row.enabled : true, t('启用', 'Enabled')), t('关闭后暂停未来触发。', 'Off pauses future triggers.')) +
         rowField(t('执行动作', 'Action'), select('action_kind', actionKind, [['prompt', t('发送任务说明', 'Send instructions')], ['notice', t('仅写入通知', 'Add a notice')], ['continue', t('继续未完成会话', 'Continue an unfinished chat')], ['stop', t('停止会话', 'Stop a chat')]])) +
         rowField(t('通知', 'Notifications'), select('notification', original.notification || 'important', [['important', t('重要更新', 'Important updates')], ['always', t('每次结束', 'Every completion')], ['never', t('关闭', 'Off')]])) +
         rowField(t('漏跑策略', 'Missed runs'), select('misfire', original.misfire || 'latest', [['latest', t('补跑最新一次', 'Run the latest occurrence')], ['skip', t('跳过漏跑', 'Skip missed occurrences')]])) +
-        rowField(t('最多计划运行次数', 'Maximum scheduled runs'), input('max_runs', original.max_runs, 'number', 'min="1" step="1"'), t('留空表示不限制；手动运行不计数。', 'Blank means unlimited; manual runs do not count.')) +
-        rowField(t('截止时间', 'End time'), input('end_at', original.end_at ? wallDate(original.end_at * 1000, d.time_zone || SYSTEM_ZONE) : '', 'datetime-local')) +
+        rowField(t('最多计划运行次数', 'Maximum scheduled runs'), W.input('max_runs', original.max_runs, '', 'number', 'min="1" step="1"'), t('留空表示不限制；手动运行不计数。', 'Blank means unlimited; manual runs do not count.')) +
+        rowField(t('截止时间', 'End time'), W.input('end_at', original.end_at ? wallDate(original.end_at * 1000, d.time_zone || SYSTEM_ZONE) : '', '', 'datetime-local')) +
         rowField(t('模型', 'Model'), select('model', override.model_profile_id || '', modelOptions)) +
         rowField(t('推理强度', 'Reasoning effort'), select('effort', override.reasoning_effort || '', [['', t('继承', 'Inherit')], ...['low', 'medium', 'high', 'xhigh', 'max'].map(x => [x, x])])) +
         rowField('System Prompt', select('prompt_mode', prompt.mode || 'inherit',
@@ -632,13 +551,8 @@
           const date = root.querySelector('[data-field="date_value"]');
           const clock = root.querySelector('[data-field="clock_value"]');
           const hidden = root.querySelector('[data-field="local_at"]');
-          if (date && clock && hidden && date.value && clock.value) hidden.value = date.value + 'T' + clock.value;
-        };
-        const syncSelectLabels = () => {
-          root.querySelectorAll('select[data-field]').forEach(select => {
-            const label = root.querySelector('[data-select-label="' + select.dataset.field + '"]');
-            if (label) label.textContent = select.options[select.selectedIndex]?.text || '';
-          });
+          if (!date || !clock || !hidden) return;
+          hidden.value = (date.value && clock.value) ? (date.value + 'T' + clock.value) : '';
         };
         const refresh = () => {
           const value = n => root.querySelector('[data-field="' + n + '"]').value;
@@ -646,7 +560,11 @@
           const mode = value('target_mode');
           root.querySelector('[data-schedule-existing]').hidden = mode !== 'existing';
           const workspace = root.querySelector('[data-field="workspace"]');
-          if (workspace) workspace.disabled = mode === 'existing';
+          if (workspace) {
+            workspace.disabled = mode === 'existing';
+            const browse = workspace.closest('.path-input-row')?.querySelector('.path-browse-btn');
+            if (browse) browse.disabled = mode === 'existing';
+          }
           root.querySelector('[data-field="instructions"]').required = ['prompt', 'notice'].includes(value('action_kind'));
           const promptMode = value('prompt_mode');
           const promptBox = root.querySelector('[data-schedule-prompt-config]');
@@ -658,10 +576,9 @@
           root.querySelectorAll('[data-schedule-show] input').forEach(el => { el.disabled = !!el.closest('[data-schedule-show]').hidden; });
         };
         const unwireTimezone = wireTimezone(root);
-        const unwireSelects = wireSelects(root);
         root.addEventListener('input', () => { dirty = true; syncLocal(); }, options);
         root._scheduleRefresh = refresh;
-        root.addEventListener('change', () => { dirty = true; syncLocal(); syncSelectLabels(); refresh(); }, options);
+        root.addEventListener('change', () => { dirty = true; syncLocal(); refresh(); }, options);
         root.addEventListener('click', ev => {
           const pick = ev.target.closest('[data-pick]');
           if (pick) {
@@ -673,9 +590,8 @@
           if (ev.target.closest('[data-key]')) { dirty = true; refresh(); }
         }, options);
         root.querySelector('form').addEventListener('submit', ev => { ev.preventDefault(); document.getElementById('st-dlg-ok').click(); });
-        syncSelectLabels();
         refresh();
-        return () => { controller.abort(); unwireTimezone(); unwireSelects(); delete root._scheduleRefresh; };
+        return () => { controller.abort(); unwireTimezone(); delete root._scheduleRefresh; };
       },
       async onOk() {
         const root = document.getElementById('st-schedule-form'), error = root.querySelector('#st-schedule-error');
@@ -709,13 +625,13 @@
           const initial = decode(original.trigger || {});
           if (row && kind === initial.kind && zone === (initial.time_zone || SYSTEM_ZONE) &&
               (kind !== 'interval' || Number(value('minutes')) === initial.minutes) &&
-              (kind !== 'at' || value('local_at') === initial.local_at) &&
+              (kind !== 'at' || normalizeLocalAt(value('local_at')) === normalizeLocalAt(initial.local_at)) &&
               (!['daily', 'weekdays', 'weekly', 'monthly'].includes(kind) || value('time') === initial.time) &&
               (kind !== 'weekly' || JSON.stringify(trigger.weekdays) === JSON.stringify(initial.weekdays)) &&
               (kind !== 'monthly' || JSON.stringify(trigger.days) === JSON.stringify(initial.days)) &&
               (kind !== 'cron' || value('cron') === initial.expression)) trigger = original.trigger;
-          // Hidden execution controls keep their stored values: only model and
-          // effort are edited here; tools, System Prompt and limits stay intact.
+          // Hidden execution controls keep their stored values: model, effort
+          // and System Prompt are edited here; tools, read-only and limits stay intact.
           const runtime = { ...override };
           if (value('model')) runtime.model_profile_id = value('model'); else delete runtime.model_profile_id;
           if (value('effort')) runtime.reasoning_effort = value('effort'); else delete runtime.reasoning_effort;
@@ -765,7 +681,7 @@
       data = { items: tasks.items, sessions: sessions.sessions.filter(s => !s.is_subagent && !s.archived),
         profiles: (profiles.profiles || []).filter(p => p.enabled !== false) };
       return data;
-    }, render: list, onSearch: () => { A.filterSearchRows(); applyStatusFilter(); },
+    }, render: list, onSearch: () => applyStatusFilter(),
     after(_body, loaded) {
       applyStatusFilter();
       // Only the visible tab watches for changes. Query the shared task list;
@@ -794,15 +710,14 @@
       if (action === 'schedule-edit') { edit(row); return; }
       if (action === 'schedule-refresh') { A.reload().catch(reportError); return; }
       if (action === 'schedule-history') { history(id).catch(reportError); return; }
-      // Keep the row visible after a pause/resume instead of leaving the
-      // current status filter pointing at the state it just left.
-      if (action === 'schedule-toggle') statusFilter = row.enabled ? 'paused' : 'active';
       const perform = async () => {
         el.disabled = true;
         try {
           if (action === 'schedule-cancel') { await rpc('operation.cancel', { id }); toast(t('已请求取消', 'Cancellation requested')); el.closest('.st-schedule-run')?.remove(); return; }
           await rpc('automation.' + (action === 'schedule-run' ? 'run' : action === 'schedule-delete' ? 'delete' : row.enabled ? 'pause' : 'resume'),
             { id, expected_revision: row.revision });
+          // Follow the toggled row only when a single-state filter would hide it.
+          if (action === 'schedule-toggle' && statusFilter !== 'all') statusFilter = row.enabled ? 'paused' : 'active';
           toast(action === 'schedule-run' ? t('已接收，后端将排队执行', 'Accepted and queued by the backend') : t('已更新', 'Updated'));
           await A.reload();
         } finally { el.disabled = false; }

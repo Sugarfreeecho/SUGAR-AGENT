@@ -167,6 +167,25 @@ async def test_schedule_rearm_targets_nearest_deadline_and_clears_when_idle(tmp_
         engine.cancel_wake()
 
 
+@run_async
+async def test_parked_archived_queue_does_not_schedule_retry_polling_and_unarchive_dispatches(composed):
+    c = composed
+    await c.control.start()
+    try:
+        sid = await new_session(c)
+        await c.service.execute(c.admin, "session.archive", {"session_id": sid, "archived": True}, idempotency_key="arch-1")
+        sent, _ = await c.service.execute(c.admin, "session.send", {"session_id": sid, "message": "wait for unarchive"}, idempotency_key="send-arch")
+        await asyncio.sleep(0.1)
+        assert c.store.get_operation(sent["operation_id"])["status"] == "queued"
+        assert c.service._dispatch_retry is None
+
+        await c.service.execute(c.admin, "session.archive", {"session_id": sid, "archived": False}, idempotency_key="unarch-1")
+        waited, _ = await c.service.execute(c.admin, "operation.wait", {"id": sent["operation_id"], "timeout": 3})
+        assert waited["status"] == "succeeded"
+    finally:
+        await c.control.close()
+
+
 @pytest.fixture
 def limited(request, monkeypatch):
     monkeypatch.setenv("MYAGENT_CONTROL_RUN_WORKERS", "2")
@@ -281,3 +300,61 @@ def test_added_subagent_accounting_metadata_keeps_old_admission_keys_compatible(
     old, _ = store.admit("owner", "stable", "session.continue", request)
     replay, duplicate = store.admit("owner", "stable", "session.continue", {**request, "_subagent_batch": ["result-1"]})
     assert duplicate and replay["id"] == old["id"]
+
+
+@run_async
+async def test_shared_monitor_hub_wake_in_coalesces_earliest_deadline():
+    import time
+    from session_control.monitors import MonitorKey, SharedMonitorHub
+    from session_control.resources import ControlResources
+
+    resources = ControlResources()
+    hub = SharedMonitorHub(resources)
+    await hub.start()
+    runs = []
+    ready = asyncio.Event()
+    try:
+        async def tick():
+            runs.append(time.monotonic())
+            if len(runs) >= 2:
+                ready.set()
+
+        sub = hub.subscribe(MonitorKey.make("wake-in", "demo", namespace="@test"), "@test", tick, interval=60.)
+        await until(lambda: len(runs) == 1)
+        start = time.monotonic()
+        sub.wake_in(0.8)
+        sub.wake_in(0.12)
+        await asyncio.wait_for(ready.wait(), timeout=0.6)
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.55
+    finally:
+        await hub.close()
+        resources.close()
+
+
+@run_async
+async def test_notification_runners_use_long_idle_interval(composed, monkeypatch):
+    import agent_subagent_notifications as subagent_notifications
+    import execution_services.notifications as exec_notifications
+    import session_control.integration as integration
+
+    c = composed
+    monkeypatch.setattr(integration, "_application", c.control)
+    await c.control.start()
+    try:
+        async def call_stub(fn, *args):
+            return fn(*args)
+
+        fake_exec_service = SimpleNamespace(manager=c.manager, call=call_stub, pending_owners=lambda: [])
+        await subagent_notifications.start_runner(c.manager)
+        await exec_notifications.start_runner(fake_exec_service)
+        assert subagent_notifications._runner is not None
+        assert exec_notifications._runner is not None
+        sub_source = c.service.monitors.sources[subagent_notifications._runner.key]
+        exec_source = c.service.monitors.sources[exec_notifications._runner.key]
+        assert sub_source.interval == 30.0
+        assert exec_source.interval == 30.0
+    finally:
+        await subagent_notifications.stop_runner()
+        await exec_notifications.stop_runner()
+        await c.control.close()

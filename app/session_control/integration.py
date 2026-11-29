@@ -143,11 +143,14 @@ def summary_changed(manager, sid, fields):
         "id": digest({"fields": changes, "summary": row}), "type": "session.lifecycle_changed", "subject": sid,
         "time": str(row.get("updated_at") or datetime.now(timezone.utc).isoformat()),
         "data": {"fields": changes, "summary": row}})
+    app.service.monitors.wake(app.service.monitor_key)
 
 
 def session_stopped(manager, sid, reason):
+    from session_lifecycle import SESSION_STOP_CANCEL_REASONS
+
     app = _application
-    if app is None or app.service.manager is not manager or reason not in {"user", "user_button", "manual", "manual_stop", "stop_button", "remote_user", "control_stop", "user_stop", "session_deleted"}:
+    if app is None or app.service.manager is not manager or str(reason or "").strip().lower() not in SESSION_STOP_CANCEL_REASONS:
         return
     for op in app.store.operations(status="queued", session_id=sid, limit=1000):
         if op["method"] in {"session.send", "session.continue", "session.recover"}:

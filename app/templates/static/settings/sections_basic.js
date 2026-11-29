@@ -449,15 +449,26 @@
       modelMenu = null;
     }
     function placeModelMenu() {
-      if (!modelMenu || !modelInput) return;
+      if (!modelMenu || modelMenu.hidden || !modelInput) return;
+      const MARGIN = 12, GAP = 6;
       const rect = modelInput.getBoundingClientRect();
       const width = Math.max(rect.width, 300);
       modelMenu.style.width = width + 'px';
-      modelMenu.style.left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)) + 'px';
-      const height = modelMenu.offsetHeight || 288;
-      const roomBelow = window.innerHeight - rect.bottom - 12;
-      modelMenu.style.top = (roomBelow < Math.min(height, 180) && rect.top > height + 8
-        ? rect.top - height - 6 : rect.bottom + 6) + 'px';
+      modelMenu.style.left = Math.max(MARGIN, Math.min(rect.left, window.innerWidth - width - MARGIN)) + 'px';
+      /* 高度必须先松开上一次的上限再量：否则收缩过一次后就再也长不回去。
+         模型名称框在档案弹窗里靠近窗口底部，写死 288px 的列表会直接顶出可视区，
+         底部选项和脚注都看不见，所以这里按上下真实剩余空间决定朝哪边、能有多高。 */
+      modelMenu.style.maxHeight = '';
+      const natural = modelMenu.offsetHeight || 288;
+      const below = window.innerHeight - rect.bottom - GAP - MARGIN;
+      const above = rect.top - GAP - MARGIN;
+      /* 下方放不下整张菜单、且上方更宽裕时向上翻；两边都不够就压到放得下的高度 */
+      const openUp = below < natural && above > below;
+      const room = Math.max(openUp ? above : below, 0);
+      const height = Math.min(natural, Math.max(room, 96), window.innerHeight - MARGIN * 2);
+      modelMenu.style.maxHeight = height + 'px';
+      const top = openUp ? rect.top - GAP - height : rect.bottom + GAP;
+      modelMenu.style.top = Math.max(MARGIN, Math.min(top, window.innerHeight - MARGIN - height)) + 'px';
     }
     function onModelMenuOutside(event) {
       if (!modelMenu) return;
@@ -487,6 +498,8 @@
         : '<div class="st-model-menu-empty">' + esc(t('没有匹配的模型', 'No matching models')) + '</div>';
       const count = modelMenu.querySelector('[data-model-count]');
       if (count) count.textContent = rows.length + ' / ' + discoveredModels.length;
+      /* 筛完列表变短了，高度上限和上下朝向都要跟着重算，别留下半屏空白 */
+      placeModelMenu();
     }
     function openModelMenu(models) {
       discoveredModels = models;

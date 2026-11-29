@@ -17,8 +17,7 @@ from . import configuration as config
 from .errors import ControlError
 from .policy import Principal, check_session, validate_policy
 from .public import control_application, on_service_loop
-from .scheduling import instant
-from .settings_api import local_trigger
+from .scheduling import instant, local_trigger, validate_timezone
 
 
 READ_ACTIONS = ("list", "get", "history")
@@ -53,7 +52,8 @@ TOOL_DEFINITIONS = [
     }),
     _definition("manage_scheduled_task", "Create or manage a scheduled task (定时任务); read existing ones with scheduled_tasks. create needs "
                                          "name/instructions/trigger; update/pause/resume/delete need id + expected_revision. Default "
-                                         "target is this chat; new_chat starts a fresh chat per run. Never create unsolicited schedules or "
+                                         "target is this chat; target_mode supports existing, new_once (create once and reuse) and new "
+                                         "(new_chat=true is a legacy alias for new). Never create unsolicited schedules or "
                                          "report completion from an acceptance receipt.", {
         "action": {"type": "string", "enum": list(WRITE_ACTIONS)},
         "id": {"type": "string", "minLength": 1},
@@ -61,8 +61,9 @@ TOOL_DEFINITIONS = [
         "name": {"type": "string", "minLength": 1, "maxLength": 160},
         "instructions": {"type": "string", "minLength": 1, "description": "Ordinary task input; not a system prompt."},
         "trigger": TRIGGER_SCHEMA,
+        "target_mode": {"type": "string", "enum": ["existing", "new_once", "new"], "description": "Optional target mode: existing (default, this chat or session_id), new_once (create one chat on first run and reuse it), or new (fresh chat each run)."},
         "session_id": {"type": "string", "minLength": 1, "description": "Optional existing target within the caller's scope; default current chat."},
-        "new_chat": {"type": "boolean", "description": "Create a new chat on each run; no session_id together with true."},
+        "new_chat": {"type": "boolean", "description": "Legacy alias for target_mode='new'; cannot be combined with session_id or a conflicting target_mode."},
         "enabled": {"type": "boolean", "description": "Default true; false saves a paused task."},
         "notification": {"type": "string", "enum": ["important", "always", "never"], "description": "Default important: failures, unknown results and required user action."},
         "misfire": {"type": "string", "enum": ["latest", "skip"], "description": "Recovery after downtime; default latest."},
@@ -183,26 +184,32 @@ async def _execute(context, arguments, *, read):
                 params["action"] = {"kind": "prompt", "text": params.pop("instructions")}
             if "trigger" in params:
                 params["trigger"] = local_trigger(params["trigger"])
-                ZoneInfo(params["trigger"].get("time_zone", "Asia/Shanghai"))
+                validate_timezone(params["trigger"].get("time_zone"))
             if "end_at" in params and params["end_at"] is not None:
                 params["end_at"] = instant(params["end_at"])
             if "runtime_override" in params:
                 config.resolve_config(current, params["runtime_override"])
-            if action == "create" or "session_id" in params or "new_chat" in params:
+            if action == "create" or "session_id" in params or "new_chat" in params or "target_mode" in params:
+                has_new_chat = "new_chat" in params
                 new_chat = params.pop("new_chat", False)
+                target_mode = params.pop("target_mode", None)
                 sid = params.pop("session_id", context.session_id)
-                if new_chat:
+                if target_mode is None:
+                    target_mode = "new" if new_chat else "existing"
+                elif has_new_chat and ((new_chat and target_mode != "new") or (not new_chat and target_mode == "new")):
+                    raise ControlError("invalid_target", "new_chat and target_mode conflict")
+                if target_mode in {"new", "new_once"}:
                     if "session_id" in args:
-                        raise ControlError("invalid_target", "new_chat and session_id cannot be combined")
+                        raise ControlError("invalid_target", "session_id cannot be combined with " + target_mode)
                     if actor.policy.get("scope") not in {"workspace", "workspaces", "all"}:
                         raise ControlError("scope_denied", "This caller cannot create independent target chats", status=403)
-                    params["target"] = {"mode": "new"}
+                    params["target"] = {"mode": target_mode}
                     params["workspace"] = workspace
                 else:
                     params["target"] = {"mode": "existing", "session_id": sid}
                 # Validate nested targets even when execute() will replay a
                 # previous admission rather than enter automation.mutate().
-                if new_chat:
+                if target_mode in {"new", "new_once"}:
                     app.service.authorize(actor, "session.create", {})
                     app.service.check_workspace(actor, workspace)
                     if not actor.permits("session.send"):
@@ -222,7 +229,7 @@ async def _execute(context, arguments, *, read):
                 raise ControlError("invalid_schedule", "This tool can manually run prompt tasks only")
             if row["target"]["mode"] == "existing":
                 app.service.authorize(actor, "session.send", {"session_id": row["target"]["session_id"]})
-            elif row["target"]["mode"] == "new_once" and row.get("target_session_id"):
+            elif row["target"]["mode"] == "new_once" and row.get("target_session_id") and app.service._session_summary(row["target_session_id"]):
                 app.service.authorize(actor, "session.send", {"session_id": row["target_session_id"]})
             else:
                 app.service.authorize(actor, "session.create", {})
