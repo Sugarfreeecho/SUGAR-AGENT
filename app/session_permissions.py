@@ -53,6 +53,9 @@ READ_TOOLS = frozenset({
     "history_context", "scheduled_tasks", "tool_status", "agent_browser_get_context",
 })
 
+# 仅机主（tools 档 4）可调用的宿主控制面工具：会重载宿主进程代码或重启后端。
+OWNER_ONLY_TOOLS = frozenset({"reload_plugin", "request_restart"})
+
 # 控制面方法 → 所需"会话控制"档；未列出的方法按 4 档处理（fail closed）。
 CONTROL_LEVELS: dict[str, int] = {
     "session.list": 1, "session.get": 1, "session.history": 1, "session.search": 1,
@@ -197,6 +200,8 @@ def tool_decision(
     deny_set = {str(item) for item in (deny or []) if str(item or "").strip()}
     if name in deny_set:
         return False, "identity.tool_denied.denylist", available_tools(level, allow=allow, deny=deny)
+    if name in OWNER_ONLY_TOOLS and axis < 4:
+        return False, "identity.tool_denied.owner_only", available_tools(level, allow=allow, deny=deny)
     if allowset is None:
         return True, "", available_tools(level, allow=allow, deny=deny)
     if name in allowset:
@@ -217,6 +222,8 @@ def available_tools(level: object, *, allow: list | None = None, deny: list | No
         base = set(allow or READ_TOOLS)
     else:
         base = set(allow or READ_TOOLS)
+    if axis < 4:
+        base -= OWNER_ONLY_TOOLS
     base -= {str(item) for item in (deny or []) if str(item or "").strip()}
     return sorted(base)
 

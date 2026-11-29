@@ -904,6 +904,12 @@ class PolicyEngine:
             )
         if request.action == "hook.exec":
             return result(DecisionOutcome.ASK, "hook.exec.review", "Hook execution requires review.")
+        if request.action == "tool.call" and request.effect == "control":
+            return result(
+                DecisionOutcome.ASK,
+                "tool.control.review",
+                "Host control-plane operation requires approval.",
+            )
         if request.effect in {"destructive", "external_write", "unknown"}:
             return result(DecisionOutcome.ASK, "effect.review", f"{request.effect} requires review.")
         return result(DecisionOutcome.ALLOW, "default.low_risk", "Low-risk operation is allowed.")
