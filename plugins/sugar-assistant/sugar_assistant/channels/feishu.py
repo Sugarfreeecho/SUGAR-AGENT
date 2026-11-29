@@ -154,7 +154,8 @@ def build_channel(settings: FeishuSettings | None = None):
                      os.path.join(PLUGIN_ROOT, "sugar_assistant", "channels", "feishu_worker.py")],
             env=env,
             capabilities=CAPABILITIES,
-            send_timeout=30.0,
+            # 12s 足够正常发送；超时就尽快交给 Web 接口兜底，别让用户等 90s。
+            send_timeout=12.0,
         )
     )
 

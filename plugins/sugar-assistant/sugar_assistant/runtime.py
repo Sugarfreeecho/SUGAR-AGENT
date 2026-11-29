@@ -303,21 +303,11 @@ class TransportRuntime:
         import asyncio
         import os as _os
 
-        if self._try_webapi(delivery):
-            return
-        try:
-            import plugin_bus
-        except Exception:
-            return
-        if not plugin_bus.available("browser"):
-            return
         detail = str(delivery.last_error or "")
-        if not any(code in detail for code in ("230002", "230027", "230038")):
-            return
         meta = delivery.meta or {}
         chat_name = str(meta.get("chat_name") or "")
         tenant = _os.environ.get("SUGAR_WEB_TENANT", "")
-        if not chat_name or not tenant:
+        if not tenant:
             return
         try:
             loop = asyncio.get_running_loop()
@@ -326,6 +316,20 @@ class TransportRuntime:
 
         async def run() -> None:
             try:
+                # Web API 与回查都是同步 HTTP/子进程，必须丢到线程里：
+                # 直接在事件循环里跑会把宿主 UI 的请求一起堵住。
+                if await asyncio.to_thread(self._try_webapi, delivery):
+                    return
+                try:
+                    import plugin_bus
+                except Exception:
+                    return
+                if not plugin_bus.available("browser"):
+                    return
+                if not any(code in detail for code in ("230002", "230027", "230038")):
+                    return
+                if not chat_name:
+                    return
                 attachment = (delivery.attachments or [None])[0]
                 if attachment is not None:
                     await plugin_bus.call("sugar-assistant", "browser", "send_media",
@@ -336,7 +340,9 @@ class TransportRuntime:
                                           {"tenant": tenant, "chat_name": chat_name,
                                            "text": delivery.text})
                     from sugar_assistant.channels.feishu_worker import _readback_text
-                    if not _readback_text(delivery.conversation.chat_id, delivery.text, timeout=8):
+                    seen = await asyncio.to_thread(_readback_text, delivery.conversation.chat_id,
+                                                   delivery.text, 8)
+                    if not seen:
                         delivery.last_error = f"{delivery.last_error}；浏览器桥回查未见消息"
                         self._log("bridge_unverified", chat=delivery.conversation.chat_id[-10:])
                         return
@@ -354,9 +360,8 @@ class TransportRuntime:
 
         if delivery.attachments:
             return False
-        detail = str(delivery.last_error or "")
-        if not any(code in detail for code in ("230002", "230027", "230038")):
-            return False
+        # 不再只认 230xxx：sidecar 超时（"未回执"）也说明主通道没发出去，
+        # Web 接口是纯 HTTP，先试它比开浏览器快得多。
         meta = delivery.meta or {}
         chat_name = str(meta.get("chat_name") or "")
         tenant = _os.environ.get("SUGAR_WEB_TENANT", "")

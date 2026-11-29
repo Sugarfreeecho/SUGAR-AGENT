@@ -89,6 +89,16 @@ def build_post_packet(text: str, chat_id: str, request_id: str, cid: str = "") -
     return _int(2, 1) + _int(3, 5) + _msg(5, put) + _str(6, request_id)
 
 
+def build_file_packet(file_key: str, file_name: str, chat_id: str,
+                      request_id: str, cid: str = "") -> bytes:
+    """type=3(FILE)：实测 2026-11-20 20:12 用已有 file_key 发出 msg_type=file。"""
+    cid = cid or "".join(random.choice(ALPHABET) for _ in range(10))
+    content = _str(1, file_name) + _str(6, file_key)
+    put = (_int(1, 3) + _msg(2, content) + _str(3, str(chat_id)) + _str(6, cid)
+           + _int(7, 1) + _int(9, 1))
+    return _int(2, 1) + _int(3, 5) + _msg(5, put) + _str(6, request_id)
+
+
 def _headers(tenant: str, request_id: str) -> dict:
     return {
         "accept": "*/*",
@@ -244,6 +254,39 @@ def send_sticker(chat_id: str, file_key: str, name: str = "", config: dict | Non
             payload = resp.read()
             ok = resp.status == 200 and file_key.encode() in payload
             result = {"status": "sent" if ok else "unknown", "detail": f"webapi: http {resp.status}"}
+            _save_state(result, chat_id)
+            return result
+    except Exception as exc:
+        result = {"status": "failed", "detail": f"webapi: {exc}"}
+        _save_state(result, chat_id)
+        return result
+
+
+def send_file(chat_id: str, file_key: str, file_name: str, name: str = "",
+              config: dict | None = None) -> dict:
+    """用 Web 网关发文件（type=3）。file_key 必须来自飞书自身上传（收到或 OpenAPI 上传）。"""
+    config = config or {}
+    numeric = numeric_chat_id(chat_id, name)
+    if not numeric:
+        return {"status": "failed", "detail": "webapi: 没有数字 chatId 映射"}
+    if not file_key:
+        return {"status": "failed", "detail": "webapi: 缺少 file_key"}
+    cookies = load_cookies(config)
+    if not cookies.get("session"):
+        return {"status": "failed", "detail": "webapi: 没有登录 Cookie"}
+    request_id = "".join(random.choice(BASE36) for _ in range(10))
+    body = build_file_packet(file_key, file_name, numeric, request_id)
+    req = urllib.request.Request(GATEWAY, data=body,
+                                 headers=_headers(config.get("tenant") or "acneut3zrdux.feishu.cn",
+                                                  request_id), method="POST")
+    req.add_header("Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = resp.read()
+            ok = resp.status == 200 and file_key.encode() in payload
+            result = {"status": "sent" if ok else "unknown", "detail": f"webapi: http {resp.status}"}
+            if ok:
+                _SENT.append(time.time())
             _save_state(result, chat_id)
             return result
     except Exception as exc:

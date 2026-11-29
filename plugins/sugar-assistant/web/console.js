@@ -184,7 +184,16 @@ function renderChats(data) {
       el("span", "", "会话 "), el("span", "mono", String(item.session_id || "").slice(0, 8)));
     line.append(meta);
 
+    line.title = "点击打开这个会话";
     line.addEventListener("click", async () => {
+      const sid = String(item.session_id || "");
+      if (sid) {
+        // 宿主 WebUI 用 ?session=<id> 深链；点会话就该真的打开，而不是只复制 chat_id。
+        const url = new URL(window.location.href);
+        url.searchParams.set("session", sid);
+        window.location.href = url.toString();
+        return;
+      }
       try { await navigator.clipboard.writeText(chatId(item) || item.key || ""); } catch (_) {}
       time.textContent = "已复制";
       setTimeout(() => { time.textContent = ago(item.last_used); }, 1200);

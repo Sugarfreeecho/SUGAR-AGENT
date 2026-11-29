@@ -496,7 +496,7 @@ def main() -> int:
         try:
             if name:
                 pass
-            elif kind == "group":
+            elif kind == "group" and identity_mode.current() != "user":
                 from lark_oapi.api.im.v1 import GetChatRequest
                 response = api.im.v1.chat.get(GetChatRequest.builder().chat_id(chat_id).build())
                 if response is not None and response.success():
@@ -881,11 +881,18 @@ def main() -> int:
                     for chat in extra:
                         identity_mode.add_chat(chat)
                 all_chats = identity_mode.chats()
-                # 轮询要省着用：每轮只查 2 个会话，轮转覆盖，避免 8 个会话每轮 12 秒
-                batch = all_chats[(tick * 2) % len(all_chats):][:2] if all_chats else []
+                # 热会话每轮都查（约 2s），其余每 6 轮扫一次：
+                # 既不漏冷会话，又不会让 8 个 CLI 抢 CPU 把热会话拖到 5s。
+                hot = list(all_chats[:3])
+                if tick % 6 == 0:
+                    batch = all_chats
+                else:
+                    batch = hot
                 tick += 1
-                for chat in batch:
-                    items = _poll_messages(chat)
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(8, max(1, len(batch)))) as pool:
+                    fetched = list(pool.map(lambda c: (c, _poll_messages(c)), batch))
+                for chat, items in fetched:
                     emit({"type": "poll", "chat": chat[-8:], "items": len(items)})
                     if chat not in primed:
                         primed.add(chat)
@@ -925,10 +932,14 @@ def main() -> int:
                             if kind == "interactive":
                                 raw = str(body.get("content") or content or "")
                                 title = ""
-                                marker = 'title="'
-                                pos = raw.find(marker)
-                                if pos >= 0:
-                                    title = raw[pos + len(marker):].split('"', 1)[0]
+                                try:
+                                    # 卡片正文是 JSON：{"title": "...", "elements": [...]}
+                                    title = str((json.loads(raw) or {}).get("title") or "")
+                                except Exception:
+                                    marker = 'title="'
+                                    pos = raw.find(marker)
+                                    if pos >= 0:
+                                        title = raw[pos + len(marker):].split('"', 1)[0]
                                 text = f"[卡片] {title}".strip() or "[卡片]"
                                 emit({"type": "card", "messageId": mid, "title": title[:80]})
                             label = {"image": "图片", "audio": "语音", "video": "视频",
@@ -947,10 +958,18 @@ def main() -> int:
                               "chatId": chat, "groupId": chat if item.get("chat_type") == "group" else "",
                               "messageId": mid, "text": text,
                               "chatName": chat_name(chat, "group" if item.get("chat_type") == "group" else "p2p"),
-                              "self": str(sender.get("id") or "") == self_id})
+                              "self": str(sender.get("id") or "") == self_id,
+                              "lag_ms": int(_time.time() * 1000 - int(item.get("create_time") or 0))})
+                        try:
+                            with open(os.path.join(data_dir(), "latency.jsonl"), "a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"ts": _time.time(), "chat": chat[-8:], "message_id": mid,
+                                                     "lag_ms": int(_time.time() * 1000 - int(item.get("create_time") or 0))},
+                                                    ensure_ascii=False) + "\n")
+                        except OSError:
+                            pass
             except Exception as exc:
                 emit({"type": "error", "error": f"poll: {exc}"})
-            _time.sleep(4)
+            _time.sleep(0.8)
 
     # 常驻：轮询线程自己看当前模式，切 user 立刻开始收，切 bot 自动空转，
     # 不必等插件重载（重载只是顺手清待发队列）。
