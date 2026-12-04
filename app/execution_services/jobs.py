@@ -571,7 +571,10 @@ class ExecutionService:
         handle = None
         try:
             def start():
-                from agent_tools import _assign_windows_run_shell_job
+                from agent_tools import (
+                    _assign_windows_run_shell_job,
+                    _windows_run_shell_job_limits_disabled,
+                )
                 kw = dict(spec.get("spawn_kw") or {})
                 kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           cwd=spec["cwd"], env=spec["env"])
@@ -584,9 +587,14 @@ class ExecutionService:
                 child = subprocess.Popen(spec["argv"], **kw)
                 job_handle = None
                 try:
-                    job_handle = _assign_windows_run_shell_job(child.pid)
+                    job_kwargs = {}
+                    if "memory_limit_mb" in spec:
+                        job_kwargs["memory_limit_mb"] = spec["memory_limit_mb"]
+                    job_handle = _assign_windows_run_shell_job(child.pid, **job_kwargs)
                     if os.name == "nt":
-                        if not job_handle:
+                        # 显式关闭 Job 限制（RUN_SHELL_WINDOWS_JOB_LIMITS=0）时不再强制要求句柄，
+                        # 否则“关闭限制”会让后台任务完全无法启动。
+                        if not job_handle and not _windows_run_shell_job_limits_disabled():
                             raise RuntimeError("could not contain suspended process in a Windows Job Object")
                         if owner in self.suppressed or self._closing or job.status != "running":
                             raise RuntimeError("execution cancelled before target command was resumed")

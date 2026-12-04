@@ -5,6 +5,15 @@ import asyncio
 import inspect
 import time
 
+class _LimitUnset:
+    """Sentinel: caller did not pass memory_limit_mb (resolve from env)."""
+
+    def __repr__(self) -> str:
+        return "<unset>"
+
+
+_LIMIT_UNSET = _LimitUnset()
+
 
 def jobs_enabled():
     from plugins.host import bundled_host_plugin_enabled
@@ -12,10 +21,12 @@ def jobs_enabled():
 
 
 async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background,
-                           cleanup_paths, active, sink=None, interrupt_check=None):
+                           cleanup_paths, active, sink=None, interrupt_check=None,
+                           memory_limit_mb=_LIMIT_UNSET):
     from .jobs import execution_service, JobLimitReached
     from agent_tools import (_decode_cli_subprocess_bytes, _truncate_output,
         _summarize_shell_stream_if_binary_like, _run_cli_stderr_hints,
+        _run_shell_memory_limit_hint, _resolve_shell_job_memory_mb,
         redact_sensitive_tool_text, _RunShellProgressPublisher, _run_shell_stream_max_chars,
         _run_shell_state_sink)
 
@@ -24,9 +35,15 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
     from agent_tools import WORK_DIR
     scratch_lease = runtime_files.current_run(WORK_DIR).hold()
     owner = str(active["session_id"])
+    resolved_limit_mb = (
+        _resolve_shell_job_memory_mb()
+        if memory_limit_mb is _LIMIT_UNSET
+        else _resolve_shell_job_memory_mb(memory_limit_mb)
+    )
     spec = {"argv": list(prepared.argv), "env": dict(prepared.env), "cwd": str(cwd),
             "spawn_kw": spawn_kw, "label": command,
             "permission_mode": str(active["context"].mode),
+            "memory_limit_mb": resolved_limit_mb,
             "cleanup_paths": [str(p) for p in cleanup_paths], "scratch_lease": scratch_lease}
     # The service owns temporary scripts until the process actually settles.
     try:
@@ -135,6 +152,14 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
     hint = _run_cli_stderr_hints(command, _decode_cli_subprocess_bytes(snapshot["stderr"]), job["exit_code"] or 0)
     if hint:
         parts.append(hint)
+    memory_hint = _run_shell_memory_limit_hint(
+        _decode_cli_subprocess_bytes(snapshot["stdout"]) + "\n"
+        + _decode_cli_subprocess_bytes(snapshot["stderr"]),
+        job["exit_code"] or 0,
+        spec.get("memory_limit_mb"),
+    )
+    if memory_hint:
+        parts.append(memory_hint)
     result = redact_sensitive_tool_text("\n".join(parts))
     await report("completed" if job["exit_code"] == 0 else "failed", result, snapshot)
     await service.call(service.release_foreground, identifier)

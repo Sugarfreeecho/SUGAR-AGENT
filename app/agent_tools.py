@@ -1989,17 +1989,180 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
                 pass
 
 
-def _assign_windows_run_shell_job(pid: int) -> Any:
-    """Place a Shell tree in a bounded Windows Job Object when available."""
+# ==================== run_shell 内存上限（进程级） ====================
+# 旧实现对整个 Job 设置 JOB_OBJECT_LIMIT_JOB_MEMORY（进程树累计约 2GB），解压、
+# 读大表、多进程并行等正常场景会被误杀，且只抛 MemoryError，排查成本极高。
+# 现行口径：JOB_OBJECT_LIMIT_PROCESS_MEMORY（单进程提交内存），不再限制 job 总量。
+class _ShellMemoryUnset:
+    """用于区分“未传参（读环境变量）”与“显式 None（不限制）”的哨兵。"""
 
-    if platform.system() != "Windows" or not pid:
+    def __repr__(self) -> str:
+        return "<unset>"
+
+
+_SHELL_MEMORY_UNSET = _ShellMemoryUnset()
+_SHELL_MEMORY_MIN_MB = 128
+_SHELL_MEMORY_LEGACY_MAX_MB = 32768
+_SHELL_MEMORY_DEFAULT_FRACTION = 0.25
+_SHELL_MEMORY_FALLBACK_MB = 2048
+_SHELL_MEMORY_AUTO_WORDS = frozenset({"", "auto", "max", "physical", "default", "on"})
+_SHELL_MEMORY_UNLIMITED_WORDS = frozenset(
+    {"0", "none", "off", "no", "false", "unlimited", "nolimit", "-1"}
+)
+_SHELL_MEMORY_FAILURE_PATTERNS = (
+    "memoryerror",
+    "cannot allocate memory",
+    "out of memory",
+    "memory allocation failed",
+    "allocation failed",
+    "bad_alloc",
+    "commit limit",
+)
+_PHYSICAL_MEMORY_MB: Optional[int] = None
+
+
+def _physical_memory_mb() -> int:
+    """本机物理内存（MB）；探测失败返回 0。结果按进程缓存一次。"""
+    global _PHYSICAL_MEMORY_MB
+    if _PHYSICAL_MEMORY_MB is not None:
+        return _PHYSICAL_MEMORY_MB
+    total = 0
+    try:
+        if platform.system() == "Windows":
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            status = _MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                total = int(status.ullTotalPhys)
+        else:
+            total = int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except Exception:
+        total = 0
+    if total <= 0:
+        try:
+            import psutil
+
+            total = int(psutil.virtual_memory().total)
+        except Exception:
+            total = 0
+    _PHYSICAL_MEMORY_MB = total // (1024 * 1024) if total > 0 else 0
+    return _PHYSICAL_MEMORY_MB
+
+
+def _default_shell_memory_mb() -> int:
+    """默认上限：物理内存 25%，夹在 2048～32768 MB；探测不到物理内存时回落 2048。"""
+    physical = _physical_memory_mb()
+    if physical <= 0:
+        return _SHELL_MEMORY_FALLBACK_MB
+    return max(
+        _SHELL_MEMORY_FALLBACK_MB,
+        min(int(physical * _SHELL_MEMORY_DEFAULT_FRACTION), _SHELL_MEMORY_LEGACY_MAX_MB),
+    )
+
+
+def _resolve_shell_job_memory_mb(raw: Any = _SHELL_MEMORY_UNSET) -> Optional[int]:
+    """
+    解析 run_shell 单进程内存上限（MB）；返回 ``None`` 表示不限制。
+
+    - 不传：读 ``RUN_SHELL_PROCESS_MEMORY_MB``，兼容旧名 ``RUN_SHELL_JOB_MEMORY_MB``；
+    - ``max`` / ``auto`` / ``physical``：本机物理内存（换机器无需改配置）；
+    - ``unlimited`` / ``none`` / ``off`` / ``0``：不限制（仍保留进程数上限与 kill-on-close）；
+    - 数字：按 128 ～ max(32768, 物理内存) 夹紧；
+    - 非法值：回落默认值并记 warning，不再因 ``int()`` 抛错被静默吞掉。
+    """
+    if raw is _SHELL_MEMORY_UNSET:
+        raw = os.getenv("RUN_SHELL_PROCESS_MEMORY_MB")
+        if raw is None or not str(raw).strip():
+            raw = os.getenv("RUN_SHELL_JOB_MEMORY_MB")
+        if raw is None or not str(raw).strip():
+            # 未配置：按物理内存 25% 取值，而不是静默变成“不限制”。
+            return _default_shell_memory_mb()
+    if raw is None:
         return None
-    if os.getenv("RUN_SHELL_WINDOWS_JOB_LIMITS", "1").strip().lower() in {
+    text = str(raw).strip().lower()
+    physical = _physical_memory_mb()
+    if text in _SHELL_MEMORY_UNLIMITED_WORDS:
+        return None
+    if text in _SHELL_MEMORY_AUTO_WORDS:
+        return physical if physical > 0 else _default_shell_memory_mb()
+    try:
+        value = int(float(text))
+    except (TypeError, ValueError):
+        fallback = _default_shell_memory_mb()
+        logger.warning(
+            "run_shell: invalid memory limit %r; using %s MB (RUN_SHELL_PROCESS_MEMORY_MB)",
+            raw,
+            fallback,
+        )
+        return fallback
+    if value == 0:
+        return None
+    if value < 0:
+        logger.warning(
+            "run_shell: negative memory limit %r; using %s MB (RUN_SHELL_PROCESS_MEMORY_MB)",
+            raw,
+            _default_shell_memory_mb(),
+        )
+        return _default_shell_memory_mb()
+    ceiling = max(_SHELL_MEMORY_LEGACY_MAX_MB, physical)
+    return max(_SHELL_MEMORY_MIN_MB, min(value, ceiling))
+
+
+def _run_shell_memory_limit_hint(
+    output: str, returncode: int, limit_mb: Optional[int]
+) -> str:
+    """非零退出且输出像内存分配失败时，点明是执行器上限而不是机器缺内存。"""
+    if not limit_mb or returncode == 0:
+        return ""
+    text = (output or "").lower()
+    if not any(pattern in text for pattern in _SHELL_MEMORY_FAILURE_PATTERNS):
+        return ""
+    return (
+        "\n---\nHints:\n"
+        f"- 命令里的单个进程触发了 run_shell 内存上限 {int(limit_mb)} MB"
+        "（JOB_OBJECT_LIMIT_PROCESS_MEMORY，按进程计，不按整个进程树累计），"
+        "本机仍有空闲内存时也会失败。放宽方式：run_shell 传 memory_limit_mb=<MB>；"
+        "或设置 RUN_SHELL_PROCESS_MEMORY_MB=<MB> / max（=本机物理内存）/ unlimited（不限制），"
+        "重启后端生效。"
+    )
+
+
+def _windows_run_shell_job_limits_disabled() -> bool:
+    """``RUN_SHELL_WINDOWS_JOB_LIMITS=0`` 时完全不使用 Job Object。"""
+    return os.getenv("RUN_SHELL_WINDOWS_JOB_LIMITS", "1").strip().lower() in {
         "0",
         "false",
         "no",
         "off",
-    }:
+    }
+
+
+def _assign_windows_run_shell_job(
+    pid: int, memory_limit_mb: Any = _SHELL_MEMORY_UNSET
+) -> Any:
+    """Place a Shell tree in a bounded Windows Job Object when available.
+
+    ``memory_limit_mb`` 为**单进程**提交内存上限（MB）：不传按环境变量解析，
+    ``None`` 表示不限制内存（仍保留进程数上限与 kill-on-close）。
+    """
+
+    if platform.system() != "Windows" or not pid:
+        return None
+    if _windows_run_shell_job_limits_disabled():
         return None
     try:
         import win32api
@@ -2010,22 +2173,28 @@ def _assign_windows_run_shell_job(pid: int) -> Any:
             2,
             min(int(os.getenv("RUN_SHELL_MAX_PROCESSES", "64")), 512),
         )
-        memory_mb = max(
-            128,
-            min(int(os.getenv("RUN_SHELL_JOB_MEMORY_MB", "2048")), 32768),
-        )
+        memory_mb = _resolve_shell_job_memory_mb(memory_limit_mb)
         job = win32job.CreateJobObject(None, "")
         info = win32job.QueryInformationJobObject(
             job, win32job.JobObjectExtendedLimitInformation
         )
         basic = info["BasicLimitInformation"]
-        basic["LimitFlags"] |= (
+        # 进程数上限 + 句柄关闭即杀；内存限制只针对单进程，避免误伤合法的多进程并行。
+        flags = basic["LimitFlags"] & 0xFFFFFFFF
+        flags &= ~(
+            win32job.JOB_OBJECT_LIMIT_JOB_MEMORY
+            | win32job.JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        )
+        flags |= (
             win32job.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            | win32job.JOB_OBJECT_LIMIT_JOB_MEMORY
             | win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         )
+        if memory_mb:
+            flags |= win32job.JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        basic["LimitFlags"] = flags
         basic["ActiveProcessLimit"] = process_limit
-        info["JobMemoryLimit"] = memory_mb * 1024 * 1024
+        info["JobMemoryLimit"] = 0
+        info["ProcessMemoryLimit"] = int(memory_mb) * 1024 * 1024 if memory_mb else 0
         win32job.SetInformationJobObject(
             job, win32job.JobObjectExtendedLimitInformation, info
         )
@@ -2168,6 +2337,10 @@ def _bundled_subprocess_python_bin_dir() -> Optional[str]:
     for name in ("python3", "python"):
         if (bundled / name).is_file():
             return str(bundled)
+    # python-build-standalone 布局（macOS 桌面版）：python/bin/python3
+    for name in ("python3", "python"):
+        if (bundled / "bin" / name).is_file():
+            return str(bundled / "bin")
     return None
 
 
@@ -2621,6 +2794,7 @@ async def run_shell(
     working_dir: Optional[str] = None,
     timeout: Optional[int] = None,
     run_in_background: bool = False,
+    memory_limit_mb: Optional[int] = None,
 ) -> str:
     """
     Run a command through a shell: ``command`` and optional ``args`` are merged into one command line.
@@ -2640,6 +2814,12 @@ async def run_shell(
     ``RUN_SHELL_POWERSHELL``, ``RUN_SHELL_PS_UTF8`` (``0`` 关闭 PowerShell UTF-8 前置),
     ``RUN_CLI_PREPEND_AGENT_PYTHON_DIR`` — see code / harness docs.
 
+    Memory guard: every process placed in the command's Job Object is capped by
+    ``RUN_SHELL_PROCESS_MEMORY_MB`` (legacy alias ``RUN_SHELL_JOB_MEMORY_MB``) — a number in MB, or
+    ``max``/``auto`` (this host's physical RAM), ``unlimited``/``0`` (no cap). Default is 25% of
+    physical RAM clamped to 2048–32768 MB. The cap is per process, not per process tree, so parallel
+    workers are not penalised. ``memory_limit_mb`` overrides it for one call (``0`` = unlimited).
+
     **Nested quoting / long ``python -c``**: when thresholds match, ``-c`` body is written under global
     ``WORK_DIR/TempOutput/scratch`` as a temp ``.py``, executed as ``python <path>``, then deleted (disable with
     ``RUN_SHELL_MATERIALIZE_PYTHON_C=0``). Edge cases may still fail—prefer writing scripts explicitly.
@@ -2653,6 +2833,11 @@ async def run_shell(
         effective_timeout = max(0.001, min(float(timeout_ms) / 1000.0, 600.0))
     else:
         effective_timeout = max(0.001, min(float(timeout if timeout is not None else 30), 600.0))
+    shell_memory_limit_mb = (
+        _resolve_shell_job_memory_mb()
+        if memory_limit_mb is None
+        else _resolve_shell_job_memory_mb(memory_limit_mb)
+    )
     use_login = (
         bool(login)
         if login is not None
@@ -2757,7 +2942,8 @@ async def run_shell(
                 if managed_execution:
                     managed_result = await execute_prepared(prepared, cwd, spawn_kw, full_cmd,
                         effective_timeout, run_in_background, ephemeral_py, active,
-                        _run_shell_output_sink.get(), _run_shell_interrupt_check.get())
+                        _run_shell_output_sink.get(), _run_shell_interrupt_check.get(),
+                        memory_limit_mb=shell_memory_limit_mb)
                     if managed_result is not None:
                         return managed_result
                 process = await asyncio.create_subprocess_exec(
@@ -2811,7 +2997,8 @@ async def run_shell(
                 if managed_execution:
                     managed_result = await execute_prepared(prepared, cwd, spawn_kw, full_cmd,
                         effective_timeout, run_in_background, ephemeral_py, active,
-                        _run_shell_output_sink.get(), _run_shell_interrupt_check.get())
+                        _run_shell_output_sink.get(), _run_shell_interrupt_check.get(),
+                        memory_limit_mb=shell_memory_limit_mb)
                     if managed_result is not None:
                         return managed_result
                 process = await asyncio.create_subprocess_exec(
@@ -2835,7 +3022,8 @@ async def run_shell(
                 if managed_execution:
                     managed_result = await execute_prepared(prepared, cwd, spawn_kw, full_cmd,
                         effective_timeout, run_in_background, ephemeral_py, active,
-                        _run_shell_output_sink.get(), _run_shell_interrupt_check.get())
+                        _run_shell_output_sink.get(), _run_shell_interrupt_check.get(),
+                        memory_limit_mb=shell_memory_limit_mb)
                     if managed_result is not None:
                         return managed_result
                 process = await asyncio.create_subprocess_exec(
@@ -2847,7 +3035,9 @@ async def run_shell(
                     **spawn_kw,
                 )
             scratch_lease.track_process(process.pid)
-            process_job = _assign_windows_run_shell_job(int(process.pid or 0))
+            process_job = _assign_windows_run_shell_job(
+                int(process.pid or 0), shell_memory_limit_mb
+            )
             try:
                 progress_publisher = _RunShellProgressPublisher(
                     _run_shell_output_sink.get(),
@@ -2937,6 +3127,11 @@ async def run_shell(
             hint = _run_cli_stderr_hints(full_cmd, err_text, int(rc))
             if hint:
                 parts.append(hint)
+            memory_hint = _run_shell_memory_limit_hint(
+                f"{out_text}\n{err_text}", int(rc), shell_memory_limit_mb
+            )
+            if memory_hint:
+                parts.append(memory_hint)
 
             result = redact_sensitive_tool_text("\n".join(parts) if parts else "(no output)")
             await report_state("completed" if rc == 0 else "failed", result, process, progress_publisher)
@@ -4946,14 +5141,16 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "workdir is set; timeout <=600000 ms. Use run_in_background=true for long jobs (read with "
         "job_output). Outside-workspace paths, network and destructive commands go through approval; "
         "Agent lifecycle processes are protected. Write complex scripts with write_file(temporary=true) "
-        "and run the returned path. Syntax, quoting and terminal details: sugar-agent-manual -> "
-        "references/03-tools.md.",
+        "and run the returned path. Each process is under a memory cap (default 25% of physical RAM, "
+        "2048-32768 MB); raise it with memory_limit_mb if a command legitimately needs more. Syntax, "
+        "quoting and terminal details: sugar-agent-manual -> references/03-tools.md.",
         {
             "command": {"type": "string", "description": "Complete shell command line."},
             "workdir": {"type": "string", "description": "Directory under workspace (relative to workspace root, or absolute). Omit for workspace root. '.' means workspace root."},
             "timeout_ms": {"type": "integer", "description": "Foreground wait in milliseconds (default 30000, maximum 600000). With execution-tools enabled, a still-running authorized command is promoted to a background job.", "default": 30000, "minimum": 1, "maximum": 600000},
             "login": {"type": "boolean", "description": "Use a login shell when the selected executor supports it.", "default": True},
             "run_in_background": {"type": "boolean", "description": "Start an owned background job and return its id immediately.", "default": False},
+            "memory_limit_mb": {"type": "integer", "description": "Per-process committed-memory cap in MB for this call. Omit to use RUN_SHELL_PROCESS_MEMORY_MB (default: 25% of physical RAM, clamped to 2048-32768). 0 means no cap for this call.", "minimum": 0, "maximum": 1048576},
         },
         ["command"],
     ),
