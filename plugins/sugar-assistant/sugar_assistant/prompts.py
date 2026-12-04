@@ -1,15 +1,15 @@
-"""ask / 审批的统一通道。
+"""ask / 审批的统一通道（含 8.3/8.4 超时过期与群聊约束）。
 
 宿主侧的真实形态（已核实）：
     question: 1–4 题，每题 2–4 选项，`question_id=q1` / `option_id=q1o1`，可多选；
               答案 = 每题恰好一条 `{question_id, selected_option_ids[], other_text?, skipped}`；
               单选最多 1 项；skipped 时不许带任何答案；"Other" 由 UI 提供，不能当选项。
-    approval: 二选一（可带"本会话允许"），必须带合法 approval_id。
+    approval: 同意 / 始终允许（本会话内同类操作）/ 拒绝，必须带合法 approval_id。
 
-IM 侧只有文本，所以：
-    * 每条提示分配 4 位 short_code；
-    * 同会话只有一条 pending 时裸数字可用，多条时一律不猜；
-    * 引用回复可优先定位（由调用方把 message_id 传进来）。
+超时规则（v2 8.3.6 / 8.4）：
+    * 私聊审批：180 秒自动拒绝并告知；
+    * 群聊审批：60 秒自动取消且不往群里发超时提示；
+    * 提问待答标记：300 秒过期，过期后不再拦截后续消息。
 """
 from __future__ import annotations
 
@@ -21,8 +21,13 @@ from typing import Any, Literal
 
 PromptKind = Literal["question", "approval"]
 
+APPROVAL_TTL_SEC = 180.0
+GROUP_APPROVAL_TTL_SEC = 60.0
+QUESTION_TTL_SEC = 300.0
+
 _CODE_RE = re.compile(r"^([0-9A-Fa-f]{4})(?:\s+|$)(.*)$", re.S)
 _ALLOW_WORDS = ("同意", "允许", "可以", "好", "行", "yes", "y", "allow", "ok")
+_ALWAYS_WORDS = ("始终允许", "本会话允许", "always")
 _DENY_WORDS = ("拒绝", "不允许", "不行", "不要", "否", "no", "n", "deny", "reject", "取消", "cancel")
 _SKIP_WORDS = ("跳过", "skip", "不答")
 
@@ -53,20 +58,28 @@ class Prompt:
     approval_options: list[Option] = field(default_factory=list)
     ambiguous: bool = False
     created_at: float = field(default_factory=time.time)
+    ttl_seconds: float = QUESTION_TTL_SEC
     status: str = "pending"  # pending | answered | expired | cancelled
     message_ref: tuple[str, str] | None = None
+    in_group: bool = False
+    initiator: str = ""
+    tool_key: str = ""
+
+    def is_expired(self, now: float | None = None) -> bool:
+        if self.ttl_seconds <= 0:
+            return False
+        current = time.time() if now is None else now
+        return (current - self.created_at) >= self.ttl_seconds
 
     # ------------------------------------------------------------------ 渲染
     def render(self) -> str:
-        # 只有一条待答时不显示短码：短码是给"同时有多条提示"消歧用的，
-        # 单条还要求用户抄码，实际体验就是"看不懂怎么回"。
         head = f"[{self.short_code}] " if self.ambiguous else ""
         if self.kind == "approval":
             lines = [head + "需要你确认一个操作：", ""]
             for index, option in enumerate(self.approval_options, start=1):
                 lines.append(f"{index}. {option.label}")
             lines.append("")
-            lines.append("直接回数字即可：1 = 同意，2 = 拒绝。")
+            lines.append("直接回数字即可：1 = 同意，2 = 拒绝（也可回「同意」或「拒绝」）。")
             return "\n".join(lines)
         total = len(self.questions)
         lines: list[str] = []
@@ -118,18 +131,19 @@ class ParseResult:
 
 
 class PromptRegistry:
-    """待答提示的登记处；持久化只存"编号 → 待答"的最小信息。"""
+    """待答提示的登记处（含超时自动清理，防止过期标记永久拦截消息）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock=time.time) -> None:
+        self._clock = clock
         self._prompts: dict[str, Prompt] = {}
         self._by_code: dict[str, str] = {}
         self._by_message: dict[tuple[str, str], str] = {}
 
     # ------------------------------------------------------------------ 写
     def add(self, prompt: Prompt) -> Prompt:
+        self.expire_due()
         if not prompt.short_code:
             prompt.short_code = self._new_code()
-        # 已有别的待答提示时才算"有歧义"，渲染时才需要带短码
         prompt.ambiguous = bool(self.pending(prompt.session_id))
         self._prompts[prompt.id] = prompt
         self._by_code[prompt.short_code.upper()] = prompt.id
@@ -145,11 +159,24 @@ class PromptRegistry:
             prompt.status = status
             self._by_code.pop(prompt.short_code.upper(), None)
 
+    def expire_due(self, now: float | None = None) -> list[Prompt]:
+        """清理所有已到期的 pending 提示并返回列表，供上层决定是否自动拒绝/通知。"""
+        current = self._clock() if now is None else now
+        expired: list[Prompt] = []
+        for prompt in list(self._prompts.values()):
+            if prompt.status == "pending" and prompt.is_expired(current):
+                prompt.status = "expired"
+                self._by_code.pop(prompt.short_code.upper(), None)
+                expired.append(prompt)
+        return expired
+
     # ------------------------------------------------------------------ 读
-    def pending(self, session_id: str) -> list[Prompt]:
+    def pending(self, session_id: str, *, now: float | None = None) -> list[Prompt]:
+        self.expire_due(now)
         return [p for p in self._prompts.values() if p.status == "pending" and p.session_id == session_id]
 
     def by_code(self, code: str) -> Prompt | None:
+        self.expire_due()
         pid = self._by_code.get(code.upper())
         return self._prompts.get(pid) if pid else None
 
@@ -157,6 +184,7 @@ class PromptRegistry:
         return self._prompts.get(prompt_id)
 
     def by_message(self, chat_id: str, message_id: str) -> Prompt | None:
+        self.expire_due()
         pid = self._by_message.get((chat_id, message_id))
         return self._prompts.get(pid) if pid else None
 
@@ -221,16 +249,20 @@ def _parse_approval(prompt: Prompt, body: str) -> ParseResult:
     text = body.strip().lower()
     if not text:
         return ParseResult(ok=False, error="回复为空，未提交")
+    if any(text == word or text.startswith(word) for word in _ALWAYS_WORDS):
+        return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "approve", "scope": "session"})
     if any(text == word or text.startswith(word) for word in _DENY_WORDS):
         return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "deny"})
     if any(text == word or text.startswith(word) for word in _ALLOW_WORDS):
-        return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "approve"})
+        return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "approve", "scope": "once"})
     if text.isdigit():
         index = int(text)
         if 1 <= index <= len(prompt.approval_options or ()):
             option = prompt.approval_options[index - 1]
+            if "always" in option.option_id or "session" in option.option_id:
+                return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "approve", "scope": "session"})
             decision = "approve" if "allow" in option.option_id or option.option_id.endswith("yes") else "deny"
-            return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": decision})
+            return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": decision, "scope": "once"})
     return ParseResult(ok=False, error="没看懂：回「同意」或「拒绝」")
 
 
@@ -246,21 +278,8 @@ def _parse_question(prompt: Prompt, body: str) -> ParseResult:
     other_match = re.match(r"^其他\s*[:：]\s*(.+)$", text, re.S)
     other_text = other_match.group(1).strip() if other_match else None
 
-    numbers: list[list[int]] = []
-    if other_text is None:
-        tokens = [token for token in re.split(r"[\s,，、]+", text) if token]
-        if not tokens or not all(token.isdigit() for token in tokens):
-            return ParseResult(ok=False, error="没看懂：回编号（如 1），或「其他：你的答案」")
-        if len(prompt.questions) > 1 and len(numbers) == 0:
-            # 多题时必须按题序给出等量编号，或用「q1=1」形式
-            if all("=" in token for token in tokens):
-                return ParseResult(ok=False, error="暂不支持 q= 形式，请按题序回数字")
-            if len(tokens) == 1:
-                return ParseResult(ok=False, error=f"这有 {len(prompt.questions)} 题，请按题序回，例如「1 2」")
-        numbers = [[int(token) for token in tokens]]
-
-    answers: list[dict[str, Any]] = []
     if other_text is not None:
+        answers: list[dict[str, Any]] = []
         for index, question in enumerate(prompt.questions):
             if index == 0:
                 answers.append({"question_id": question.question_id, "selected_option_ids": [],
@@ -269,7 +288,32 @@ def _parse_question(prompt: Prompt, body: str) -> ParseResult:
                 return ParseResult(ok=False, error=f"第 {index + 1} 题还没答")
         return ParseResult(ok=True, prompt_id=prompt.id, payload={"answers": answers})
 
-    picked = numbers[0]
+    # 单题支持多选（逗号/顿号/空格分隔多个选项号）
+    if len(prompt.questions) == 1 and prompt.questions[0].multi_select:
+        tokens = [token for token in re.split(r"[\s,，、]+", text) if token]
+        if not tokens or not all(token.isdigit() for token in tokens):
+            return ParseResult(ok=False, error="没看懂：回编号（如 1,2），或「其他：你的答案」")
+        q = prompt.questions[0]
+        picked_ids: list[str] = []
+        for token in tokens:
+            val = int(token)
+            if not 1 <= val <= len(q.options):
+                return ParseResult(ok=False, error=f"第 1 题只有 {len(q.options)} 个选项")
+            oid = q.options[val - 1].option_id
+            if oid not in picked_ids:
+                picked_ids.append(oid)
+        return ParseResult(ok=True, prompt_id=prompt.id, payload={
+            "answers": [{"question_id": q.question_id, "selected_option_ids": picked_ids, "skipped": False}]
+        })
+
+    tokens = [token for token in re.split(r"[\s,，、]+", text) if token]
+    if not tokens or not all(token.isdigit() for token in tokens):
+        return ParseResult(ok=False, error="没看懂：回编号（如 1），或「其他：你的答案」")
+    if len(prompt.questions) > 1 and len(tokens) == 1:
+        return ParseResult(ok=False, error=f"这有 {len(prompt.questions)} 题，请按题序回，例如「1 2」")
+
+    picked = [int(token) for token in tokens]
+    answers = []
     for index, question in enumerate(prompt.questions):
         if index >= len(picked):
             return ParseResult(ok=False, error=f"第 {index + 1} 题还没答")
@@ -291,7 +335,18 @@ def build_prompt(
     questions: list[Question] | None = None,
     approval_options: list[Option] | None = None,
     prompt_id: str | None = None,
+    in_group: bool = False,
+    initiator: str = "",
+    tool_key: str = "",
+    ttl_seconds: float | None = None,
 ) -> Prompt:
+    if ttl_seconds is None:
+        if kind == "approval":
+            ttl = GROUP_APPROVAL_TTL_SEC if in_group else APPROVAL_TTL_SEC
+        else:
+            ttl = QUESTION_TTL_SEC
+    else:
+        ttl = float(ttl_seconds)
     return Prompt(
         id=prompt_id or secrets.token_hex(8),
         kind=kind,
@@ -302,4 +357,8 @@ def build_prompt(
             Option("allow_once", "同意（只这一次）"),
             Option("deny", "拒绝"),
         ]),
+        ttl_seconds=ttl,
+        in_group=in_group,
+        initiator=initiator,
+        tool_key=tool_key,
     )

@@ -1,0 +1,382 @@
+"""飞书 Web DOM 兜底通道（经宿主 plugin_bus 调用内置 browser-use 通用原语）。
+
+职责反转说明：
+  * `browser-use` 只暴露通用原语（tabs / navigate / find / snapshot / click / type / press_key / file_upload）；
+  * 飞书专属选择器、会话切换、`发送给 <目标名>` 强校验、60s 幂等、串行锁、lark-cli 只读回查全部内聚于此。
+  * 严禁不回查就判成功：发送后回查不到一律返回 `SendOutcome.UNKNOWN`，绝不重发。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from ....models import SendOutcome, SendResult
+from ..config import load_web_config
+
+CALLER_ID = "sugar-assistant"
+BROWSER_SCOPE = "feishu"
+MESSENGER_SUFFIX = "next/messenger/"
+COMPOSER_SELECTOR = ".zone-container"
+SEND_BUTTON_SELECTOR = ".submit__button > .ud__button"
+IDEMPOTENT_WINDOW_SEC = 60.0
+
+_REF = re.compile(r"\[ref=([A-Za-z0-9]+)\]")
+_TAB_LINE = re.compile(r"^\s*-?\s*(\d+):\s*.*next/messenger", re.MULTILINE)
+
+_LOCK = threading.Lock()
+_RECENT: dict[tuple[str, str], tuple[float, SendResult]] = {}
+_SELF_ID: dict[str, str] = {"value": ""}
+_HOST_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _cli(args: list[str], timeout: int = 30) -> str:
+    exe = os.path.join(os.environ.get("APPDATA", ""), "npm", "lark-cli.cmd")
+    if not os.path.exists(exe):
+        exe = shutil.which("lark-cli") or "lark-cli"
+    result = subprocess.run([exe, *args], capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=timeout,
+                            stdin=subprocess.DEVNULL)
+    return (result.stdout or "") + (result.stderr or "")
+
+
+def self_open_id() -> str:
+    if _SELF_ID["value"]:
+        return _SELF_ID["value"]
+    out = _cli(["auth", "status", "--json"], timeout=15)
+    start = out.find("{")
+    if start < 0:
+        return ""
+    try:
+        data = json.loads(out[start:])
+        _SELF_ID["value"] = str(((data.get("identities") or {}).get("user") or {}).get("openId") or "")
+    except ValueError:
+        return ""
+    return _SELF_ID["value"]
+
+
+def verify_sent(chat_id: str, text: str, since_ts: float) -> str:
+    """只读回查最近消息，返回命中的 message_id；未命中返回空串。"""
+    me = self_open_id()
+    out = _cli(["im", "+chat-messages-list", "--as", "user", "--chat-id", chat_id,
+                "--page-size", "5", "--order", "desc"], timeout=20)
+    start = out.find("{")
+    if start < 0:
+        return ""
+    try:
+        data = json.loads(out[start:])
+    except ValueError:
+        return ""
+    for item in (data.get("data") or {}).get("messages") or []:
+        if str(item.get("content") or "").strip() != text.strip():
+            continue
+        sender = item.get("sender") or {}
+        if me and str(sender.get("id") or "") != me:
+            continue
+        if not me and sender.get("sender_type") != "user":
+            continue
+        raw = str(item.get("create_time") or "")
+        try:
+            ts = time.mktime(time.strptime(raw, "%Y-%m-%d %H:%M")) if raw else 0
+        except ValueError:
+            ts = 0
+        if ts and ts + 60 < since_ts:
+            continue
+        return str(item.get("message_id") or "")
+    return ""
+
+
+def verify_media(chat_id: str, since_ts: float,
+                 kinds: tuple[str, ...] = ("image", "file", "media")) -> str:
+    me = self_open_id()
+    out = _cli(["im", "+chat-messages-list", "--as", "user", "--chat-id", chat_id,
+                "--page-size", "5", "--order", "desc"], timeout=20)
+    start = out.find("{")
+    if start < 0:
+        return ""
+    try:
+        data = json.loads(out[start:])
+    except ValueError:
+        return ""
+    for item in (data.get("data") or {}).get("messages") or []:
+        if str(item.get("msg_type") or "") not in kinds:
+            continue
+        sender = item.get("sender") or {}
+        if me and str(sender.get("id") or "") != me:
+            continue
+        raw = str(item.get("create_time") or "")
+        try:
+            ts = time.mktime(time.strptime(raw, "%Y-%m-%d %H:%M")) if raw else 0
+        except ValueError:
+            ts = 0
+        if ts and ts + 60 < since_ts:
+            continue
+        return str(item.get("message_id") or "")
+    return ""
+
+
+def _first_ref(text: str) -> str:
+    match = _REF.search(text or "")
+    return match.group(1) if match else ""
+
+
+def _chat_row_ref(found: str, name: str) -> str:
+    """取名字上方最近的 cursor=pointer 祖先作为会话行 ref（防误点外层容器）。"""
+    lines = (found or "").splitlines()
+    for index, line in enumerate(lines):
+        if name not in line:
+            continue
+        for back in range(index, max(-1, index - 10), -1):
+            current = lines[back]
+            if "cursor=pointer" in current:
+                match = _REF.search(current)
+                if match:
+                    return match.group(1)
+    return _first_ref(found)
+
+
+def _get_bus():
+    try:
+        import plugin_bus
+        return plugin_bus
+    except Exception:
+        return None
+
+
+class FeishuWebDomChannel:
+    """飞书 Web DOM 发送通道（仅负责发送 + 回查，不承担常驻接收）。"""
+
+    def __init__(
+        self,
+        *,
+        config_loader: Callable[[], dict[str, Any]] = load_web_config,
+        loop: asyncio.AbstractEventLoop | None = None,
+        bus_getter: Callable[[], Any] = _get_bus,
+        verify_text_fn: Callable[[str, str, float], str] = verify_sent,
+        verify_media_fn: Callable[[str, float], str] = verify_media,
+    ) -> None:
+        self._load_config = config_loader
+        self._loop = loop
+        self._bus_getter = bus_getter
+        self._verify_text = verify_text_fn
+        self._verify_media = verify_media_fn
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        global _HOST_LOOP
+        self._loop = loop
+        _HOST_LOOP = loop
+
+    def _run_async(self, coro, timeout: float = 90.0):
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        target_loop = self._loop or _HOST_LOOP
+        if target_loop is not None and target_loop.is_running() and running is not target_loop:
+            return asyncio.run_coroutine_threadsafe(coro, target_loop).result(timeout)
+        if running is None:
+            return asyncio.run(coro)
+        coro.close()
+        raise RuntimeError("不能在宿主事件循环线程内同步调用 Web DOM，请使用 async 方法")
+
+    async def _bus_call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        bus = self._bus_getter()
+        if bus is None or not bus.available("browser"):
+            raise RuntimeError("内置 browser-use 服务未就绪")
+        payload = {"scope": BROWSER_SCOPE, **(params or {})}
+        res = await bus.call(CALLER_ID, "browser", method, payload)
+        return res if isinstance(res, dict) else {"ok": True, "text": str(res or "")}
+
+    def available(self) -> tuple[bool, str]:
+        cfg = self._load_config()
+        if not cfg.get("enabled"):
+            return False, "浏览器兜底未启用"
+        if not cfg.get("tenant"):
+            return False, "未配置飞书租户域名"
+        bus = self._bus_getter()
+        if bus is None or not bus.available("browser"):
+            return False, "内置 browser-use 服务未注册"
+        try:
+            info = self._run_async(self._bus_call("status", {}), timeout=5.0)
+            if not info.get("ok"):
+                return False, str(info.get("reason") or "浏览器未配对或未连接")
+        except Exception as exc:
+            return False, f"查询浏览器状态失败：{exc}"
+        return True, ""
+
+    def health(self) -> dict[str, Any]:
+        cfg = self._load_config()
+        ok, reason = self.available()
+        return {
+            "enabled": bool(cfg.get("enabled")),
+            "tenant": str(cfg.get("tenant") or ""),
+            "allow": list(cfg.get("allow") or []),
+            "available": ok,
+            "reason": reason,
+            "backend": "browser-use",
+            "last": [
+                {"chat": key[0], "status": val[1].outcome.value, "detail": val[1].detail, "at": round(val[0])}
+                for key, val in list(_RECENT.items())[-5:]
+            ],
+        }
+
+    # ------------------------------------------------------------------ 飞书页面编排
+    async def _ensure_tab(self, url: str) -> bool:
+        listing = (await self._bus_call("tabs", {"action": "list"})).get("text", "")
+        match = _TAB_LINE.search(listing)
+        if not match:
+            await self._bus_call("tabs", {"action": "new", "url": url})
+            await asyncio.sleep(2.0)
+            listing = (await self._bus_call("tabs", {"action": "list"})).get("text", "")
+            match = _TAB_LINE.search(listing)
+            if not match:
+                raise RuntimeError("飞书专用标签页创建失败")
+            await self._bus_call("tabs", {"action": "select", "index": int(match.group(1))})
+            return False
+        await self._bus_call("tabs", {"action": "select", "index": int(match.group(1))})
+        return True
+
+    async def open_chat_async(self, tenant: str, chat_name: str) -> dict[str, Any]:
+        url = f"https://{tenant}/{MESSENGER_SUFFIX}"
+        reused = await self._ensure_tab(url)
+        if not reused:
+            await self._bus_call("navigate", {"url": url})
+        marker = f"发送给 {chat_name}"
+
+        # 快路径：当前页已经停留在目标会话
+        pre = (await self._bus_call("find", {"text": marker})).get("text", "")
+        if marker in pre:
+            return {"ok": True, "marker": marker, "reused": True}
+
+        found = (await self._bus_call("find", {"text": chat_name})).get("text", "")
+        ref = _chat_row_ref(found, chat_name)
+        if not ref:
+            raise RuntimeError(f"会话列表里找不到：{chat_name}")
+        await self._bus_call("click", {"element": chat_name, "target": ref})
+        await asyncio.sleep(1.5)
+        snap = (await self._bus_call("snapshot", {})).get("text", "")
+        if marker not in snap:
+            await asyncio.sleep(1.5)
+            snap = (await self._bus_call("snapshot", {})).get("text", "")
+        if marker not in snap:
+            raise RuntimeError(f"会话切换校验失败：缺少「{marker}」，已中止以防误发")
+        return {"ok": True, "marker": marker}
+
+    async def _click_send(self) -> None:
+        try:
+            await self._bus_call("click", {"element": "发送按钮", "target": SEND_BUTTON_SELECTOR})
+        except Exception:
+            await self._bus_call("press_key", {"key": "Enter"})
+
+    async def send_text_async(self, chat_id: str, chat_name: str, text: str) -> SendResult:
+        cfg = self._load_config()
+        if not cfg.get("enabled"):
+            return SendResult(SendOutcome.FAILED, "浏览器兜底未启用", via="web_dom")
+        tenant = str(cfg.get("tenant") or "").strip()
+        if not tenant:
+            return SendResult(SendOutcome.FAILED, "未配置飞书租户域名", via="web_dom")
+        if not chat_name:
+            return SendResult(SendOutcome.FAILED, "缺少会话名称，拒绝盲发", via="web_dom")
+        allow = cfg.get("allow") or []
+        if allow and chat_name not in allow and chat_id not in allow:
+            return SendResult(SendOutcome.FAILED, f"{chat_name} 不在浏览器兜底白名单", via="web_dom")
+
+        key = (chat_id, text.strip())
+        cached = _RECENT.get(key)
+        if cached and time.time() - cached[0] < IDEMPOTENT_WINDOW_SEC:
+            return cached[1]
+
+        started = time.time()
+        try:
+            await self.open_chat_async(tenant, chat_name)
+            await self._bus_call("type", {"element": "消息输入框", "target": COMPOSER_SELECTOR, "text": text})
+            probe = text.strip()[:20]
+            if probe:
+                snap = (await self._bus_call("find", {"text": probe})).get("text", "")
+                if probe not in snap:
+                    return SendResult(SendOutcome.FAILED, "输入框内容与待发文本不一致", via="web_dom")
+            await self._click_send()
+            await asyncio.sleep(1.2)
+        except Exception as exc:
+            res = SendResult(SendOutcome.FAILED, f"web_dom 操作失败：{exc}", via="web_dom")
+            _RECENT[key] = (time.time(), res)
+            return res
+
+        mid = await asyncio.to_thread(self._verify_text, chat_id, text, started)
+        if mid:
+            res = SendResult(SendOutcome.READBACK, "web_dom 回查送达", via="web_dom", message_id=mid)
+        else:
+            # 绝不重发
+            res = SendResult(SendOutcome.UNKNOWN, "web_dom 已点击发送但回查不到，按未知处理不重发", via="web_dom")
+        _RECENT[key] = (time.time(), res)
+        return res
+
+    async def send_media_async(self, chat_id: str, chat_name: str, path: str, kind: str = "file") -> SendResult:
+        cfg = self._load_config()
+        if not cfg.get("enabled"):
+            return SendResult(SendOutcome.FAILED, "浏览器兜底未启用", via="web_dom")
+        tenant = str(cfg.get("tenant") or "").strip()
+        if not tenant or not chat_name:
+            return SendResult(SendOutcome.FAILED, "缺少租户或会话名", via="web_dom")
+        if not path or not os.path.exists(path):
+            return SendResult(SendOutcome.FAILED, f"附件不存在：{path}", via="web_dom")
+        allow = cfg.get("allow") or []
+        if allow and chat_name not in allow and chat_id not in allow:
+            return SendResult(SendOutcome.FAILED, f"{chat_name} 不在浏览器兜底白名单", via="web_dom")
+
+        key = (chat_id, f"media:{os.path.basename(path)}")
+        cached = _RECENT.get(key)
+        if cached and time.time() - cached[0] < IDEMPOTENT_WINDOW_SEC:
+            return cached[1]
+
+        started = time.time()
+        try:
+            await self.open_chat_async(tenant, chat_name)
+            ext = os.path.splitext(path)[1].lower()
+            is_image = kind == "image" or ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+            if is_image:
+                try:
+                    await self._bus_call("click", {"element": "展开工具栏", "target": "svg[data-icon=ExpandOutlined]"})
+                    await asyncio.sleep(0.8)
+                except Exception:
+                    pass
+                await self._bus_call("click", {"element": "图片", "target": "svg[data-icon=ImageOutlined]"})
+                await asyncio.sleep(1.0)
+            else:
+                try:
+                    await self._bus_call("click", {"element": "文件", "target": "svg[data-icon=FileOutlined]"})
+                    await asyncio.sleep(1.0)
+                except Exception:
+                    pass
+            await self._bus_call("file_upload", {"paths": [path]})
+            await asyncio.sleep(2.5)
+            await self._click_send()
+            await asyncio.sleep(1.5)
+        except Exception as exc:
+            res = SendResult(SendOutcome.FAILED, f"web_dom 附件发送失败：{exc}", via="web_dom")
+            _RECENT[key] = (time.time(), res)
+            return res
+
+        mid = await asyncio.to_thread(self._verify_media, chat_id, started)
+        if mid:
+            res = SendResult(SendOutcome.READBACK, "web_dom 附件回查送达", via="web_dom", message_id=mid)
+        else:
+            res = SendResult(SendOutcome.UNKNOWN, "web_dom 附件已上传但回查不到，按未知处理不重发", via="web_dom")
+        _RECENT[key] = (time.time(), res)
+        return res
+
+    # ------------------------------------------------------------------ 同步入口（供 FeishuApp 路由器调用）
+    def send_text(self, chat_id: str, chat_name: str, text: str) -> SendResult:
+        with _LOCK:
+            return self._run_async(self.send_text_async(chat_id, chat_name, text), timeout=90.0)
+
+    def send_media(self, chat_id: str, chat_name: str, path: str, kind: str = "file") -> SendResult:
+        with _LOCK:
+            return self._run_async(self.send_media_async(chat_id, chat_name, path, kind), timeout=120.0)

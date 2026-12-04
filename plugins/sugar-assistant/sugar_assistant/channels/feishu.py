@@ -1,13 +1,8 @@
-"""飞书通道：解析 + 配置 + 通道装配。
-
-长连接不放宿主进程里，交给 `feishu_worker` 子进程（原因见该文件顶部注释）。
-这里只保留纯函数（事件解析）与装配逻辑，方便单测。
-"""
+"""飞书通道纯函数解析 + 配置（兼容导出，实际四通道路由在 apps/feishu/app.py）。"""
 from __future__ import annotations
 
 import json
 import os
-import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,7 +11,6 @@ from ..models import Capabilities, ChannelId, ConversationRef, Inbound, Principa
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-# ---------------------------------------------------------------- 配置
 @dataclass
 class FeishuSettings:
     enabled: bool = False
@@ -52,7 +46,6 @@ class FeishuSettings:
             raise ValueError("飞书通道缺少配置：" + ", ".join(missing))
 
 
-# ---------------------------------------------------------------- 事件解析（纯函数）
 def _attr(value: Any, name: str, default: Any = None) -> Any:
     if isinstance(value, dict):
         return value.get(name, default)
@@ -90,7 +83,7 @@ def _text_of(raw: Any, message_type: str) -> str:
 
 
 def parse_event(payload: Any) -> Inbound:
-    """把飞书事件 JSON 变成统一 Inbound。字段口径与 feishu-transport 一致。"""
+    """把飞书事件 JSON 变成统一 Inbound，精确区分 @所有人 与 @具体成员/机器人。"""
     event = _attr(payload, "event", payload)
     message = _attr(event, "message")
     sender = _attr(event, "sender")
@@ -99,10 +92,20 @@ def parse_event(payload: Any) -> Inbound:
     sender_id = _attr(sender, "sender_id", {}) or {}
     message_type = str(_attr(message, "message_type", "") or "")
     text = _text_of(_attr(message, "content", ""), message_type)
-    mentions = _attr(message, "mentions", []) or []
-    for mention in mentions:
+    raw_mentions = _attr(message, "mentions", []) or []
+    mentions_list: list[dict[str, Any]] = []
+    is_mention_all = False
+    bot_mentioned = False
+    for mention in raw_mentions:
         key = str(_attr(mention, "key", "") or "")
         name = str(_attr(mention, "name", "") or "")
+        mid_obj = _attr(mention, "id", {}) or {}
+        open_id = str(_attr(mid_obj, "open_id", "") or "")
+        if key == "@_all" or name == "所有人":
+            is_mention_all = True
+        else:
+            bot_mentioned = True
+            mentions_list.append({"key": key, "name": name, "open_id": open_id})
         if key:
             text = text.replace(key, " ")
         if name:
@@ -121,50 +124,46 @@ def parse_event(payload: Any) -> Inbound:
         message_id=str(_attr(message, "message_id", "") or ""),
         text=text,
         reply_to=str(_attr(message, "parent_id", "") or "") or None,
-        raw={"message_type": message_type, "mentions": bool(mentions),
-             "sender_type": str(_attr(sender, "sender_type", "") or "")},
+        mentions=mentions_list,
+        is_mention_all=is_mention_all,
+        raw={
+            "message_type": message_type,
+            "mentions": bool(raw_mentions),
+            "botMentioned": True if chat_type == "p2p" else bot_mentioned,
+            "sender_type": str(_attr(sender, "sender_type", "") or ""),
+        },
     )
 
 
 CAPABILITIES = Capabilities(
-    text=True, markdown=True,
-    media_in=frozenset({"image", "file"}), media_out=frozenset(),
-    threads=True, mentions=True, buttons=False, edit_message=False,
-    proactive=True, group=True, quota="rate",
+    text=True,
+    markdown=True,
+    media_in=frozenset({"image", "file", "voice", "video"}),
+    media_out=frozenset({"image", "file", "sticker"}),
+    threads=True,
+    mentions=True,
+    buttons=True,
+    cards=True,
+    reactions=True,
+    proactive=True,
+    group=True,
+    max_reply_chars=3000,
+    quota="rate",
 )
 
 
 def build_channel(settings: FeishuSettings | None = None):
-    """装配成子进程通道：连接与重连都在 worker 里，宿主只收发 JSON 行。"""
-    from .sidecar import SidecarChannel, SidecarSpec
+    """装配飞书四通道聚合应用（兼容旧调用名 build_channel）。"""
+    from ..apps.feishu import build_app
 
-    settings = settings or FeishuSettings.from_env()
-    env = {
-        "PYTHONPATH": PLUGIN_ROOT,
-        "FEISHU_APP_ID": settings.app_id,
-        "FEISHU_APP_SECRET": settings.app_secret,
-        "FEISHU_GROUP_REQUIRE_MENTION": "1" if settings.group_require_mention else "0",
-    }
-    return SidecarChannel(
-        SidecarSpec(
-            name="feishu",
-            # 直接跑脚本而不是 -m：这台机器的 Python 不把 cwd 加进 sys.path，
-            # `-m` 会报 ModuleNotFoundError；脚本模式由 worker 自己补路径。
-            command=[sys.executable, "-u",
-                     os.path.join(PLUGIN_ROOT, "sugar_assistant", "channels", "feishu_worker.py")],
-            env=env,
-            capabilities=CAPABILITIES,
-            # 12s 足够正常发送；超时就尽快交给 Web 接口兜底，别让用户等 90s。
-            send_timeout=12.0,
-        )
-    )
+    return build_app(settings=settings)
 
 
-def split_reply(text: str, limit: int = 3500) -> list[str]:
+def split_reply(text: str, limit: int = 3000) -> list[str]:
     """把长回复切成飞书能接受的多条：段落优先，超长段落硬切。"""
     body = str(text or "")
     if limit <= 0:
-        limit = 3500
+        limit = 3000
     if len(body) <= limit:
         return [body]
     chunks: list[str] = []

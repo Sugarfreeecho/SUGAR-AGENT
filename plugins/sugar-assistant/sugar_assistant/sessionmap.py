@@ -1,22 +1,27 @@
 """会话映射：把「哪个对话」映到「宿主里的哪个 session」。
 
-三条硬规则：
+五条硬规则（合并 v2 1.2 / 1.3 / 1.5 / 16.4）：
   1. 主键用 `channel:account:chat[:thread]`，不用标题、不用人名；
   2. 会话本体在宿主，这里只存映射 —— 删掉映射不会丢对话；
-  3. **会话配置只存名字/目录这类中性项**：权限按当轮身份现算，绝不写进会话
-     （手册：`tools` / `read_only` 不进会话配置）。
+  3. 权限按当轮身份现算，绝不写进会话配置；
+  4. 工作区目录名按对象 ID 生成（永不因改名新建目录），老会话下次活跃自动升级；
+  5. 出站目标白名单以本映射表为准（防未绑定目标泄露文件/消息）。
 """
 from __future__ import annotations
 
+import os
+import re
 import time
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Callable, Protocol
 
-# 会话归属固定为插件自身：bot/user 切换不改变归属，否则宿主判 another identity 而重建会话
+# 会话归属固定为插件自身：身份切换不改变归属，否则宿主判 another identity 而重建会话
 OWNER_SUBJECT = "sugar-assistant:owner"
 
 from .models import Inbound
 from .storage import JsonStore
+
+_SAFE_DIR_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 class HostPort(Protocol):
@@ -40,6 +45,7 @@ class Binding:
     last_used: float
     kind: str = "p2p"
     chat_name: str = ""
+    work_dir: str = ""
 
     def to_json(self) -> dict:
         return {
@@ -50,23 +56,40 @@ class Binding:
             "last_used": self.last_used,
             "kind": self.kind,
             "chat_name": self.chat_name,
+            "work_dir": self.work_dir,
         }
 
 
+def workspace_dir_for(base_dir: str, inbound: Inbound) -> str:
+    """1.2 工作区名用对象 ID，不用显示名（改名不产生新目录）。"""
+    if not base_dir:
+        return ""
+    raw_id = inbound.conversation.chat_id or inbound.sender.user_id or "default"
+    safe = _SAFE_DIR_RE.sub("_", f"{inbound.channel.channel}_{raw_id}").strip("_")[:80] or "default"
+    return os.path.join(base_dir, safe)
+
+
 class SessionMap:
-    def __init__(self, store: JsonStore, host: HostPort, *, scope: str = "chat") -> None:
+    def __init__(
+        self,
+        store: JsonStore,
+        host: HostPort,
+        *,
+        scope: str = "chat",
+        account_normalizer: Callable[[str, str], str] | None = None,
+    ) -> None:
         self._store = store
         self._host = host
         self.scope = scope if scope in {"chat", "thread", "user"} else "chat"
+        self._normalize_account = account_normalizer
         self.defaults: dict = {}
 
     # ------------------------------------------------------------------ 键
     def key_for(self, inbound: Inbound) -> str:
         channel = inbound.channel.channel
         account = inbound.channel.account
-        # 飞书同一个 chat 无论用机器人还是本人身份收发，都必须是同一个对话、同一个会话
-        if channel == "feishu" and account in {"user", "bot"}:
-            account = "default"
+        if self._normalize_account is not None:
+            account = self._normalize_account(channel, account)
         base = f"{channel}:{account}"
         if self.scope == "user":
             return f"{base}:user:{inbound.sender.user_id}"
@@ -88,18 +111,27 @@ class SessionMap:
             last_used=float(raw.get("last_used") or 0),
             kind=str(raw.get("kind") or "p2p"),
             chat_name=str(raw.get("chat_name") or ""),
+            work_dir=str(raw.get("work_dir") or ""),
         )
 
     def session_for_conversation(self, key: str) -> str | None:
         binding = self.get(key)
         return binding.session_id if binding else None
 
-    def find_by_chat(self, chat_id: str) -> "Binding | None":
-        """按 chat_id 找绑定（key 形如 channel:default:chat_id）。"""
+    def find_by_chat(self, chat_id: str, *, channel: str = "") -> "Binding | None":
         for key in (self._store.read().get("sessions") or {}):
-            if str(key).endswith(f":{chat_id}"):
-                return self.get(str(key))
+            text = str(key)
+            if channel and not text.startswith(f"{channel}:"):
+                continue
+            if text.endswith(f":{chat_id}") or f":{chat_id}#" in text:
+                return self.get(text)
         return None
+
+    def is_bound_target(self, channel: str, chat_id: str) -> bool:
+        """16.4 出站目标白名单：仅允许向曾建立绑定的目标发消息/文件。"""
+        if not chat_id:
+            return False
+        return self.find_by_chat(chat_id, channel=channel) is not None
 
     def conversations_for_session(self, session_id: str) -> list[str]:
         sessions = self._store.read().get("sessions") or {}
@@ -110,26 +142,43 @@ class SessionMap:
         return binding.kind if binding else ""
 
     def current_conversation(self, session_id: str) -> str | None:
-        """只返回**当前**绑定这条会话的那个对话（多对一时取最近使用的）。"""
         keys = self.conversations_for_session(session_id)
         if not keys:
             return None
         return max(keys, key=lambda k: self.get(k).last_used if self.get(k) else 0)
 
+    def resolve_work_dir(self, inbound: Inbound) -> str:
+        workspace = self.defaults.get("workspace") or {}
+        if workspace.get("mode") != "manual":
+            return ""
+        base = str(workspace.get("path") or "").strip()
+        if not base:
+            return ""
+        if workspace.get("per_chat"):
+            target = workspace_dir_for(base, inbound)
+            try:
+                os.makedirs(target, exist_ok=True)
+            except OSError:
+                pass
+            return target
+        return base
+
     # ------------------------------------------------------------------ 写
     def resolve(self, inbound: Inbound, *, title: str, system_prompt: str = "") -> tuple[Binding, bool]:
-        """返回 (绑定, 是否新建)。新建时只给标题，不带任何权限项。"""
+        """返回 (绑定, 是否新建)。"""
         key = self.key_for(inbound)
         existing = self.get(key)
         now = time.time()
+        desired_dir = self.resolve_work_dir(inbound)
         if existing is not None:
             if not self._host_session_alive(existing.session_id):
-                binding = self._create(key, title or existing.title, inbound, now, system_prompt)
+                binding = self._create(key, title or existing.title, inbound, now, system_prompt, work_dir=desired_dir)
                 return binding, True
             name = _chat_name(inbound)
             new_title = existing.title
-            # runtime 传来的规范标题（小Sugar私聊 / 小Sugar群聊-尾号）优先，旧标题纠正
-            if title and title.startswith("小Sugar") and title != existing.title:
+            new_dir = existing.work_dir
+            # 1.3 改名不新开会话，只更新显示名
+            if title and title != existing.title:
                 new_title = title
                 rename = getattr(self._host, "rename_session", None)
                 if callable(rename):
@@ -137,19 +186,29 @@ class SessionMap:
                         rename(existing.session_id, title)
                     except Exception:
                         pass
-            if (name and name != existing.chat_name) or new_title != existing.title:
+            # 1.5 老会话按新规则自动升级工作区目录（空闲时）
+            if desired_dir and desired_dir != existing.work_dir:
+                call = getattr(self._host, "call", None)
+                if callable(call):
+                    try:
+                        call("session.update", {"session_id": existing.session_id, "work_dir": desired_dir})
+                        new_dir = desired_dir
+                    except Exception:
+                        pass
+            if (name and name != existing.chat_name) or new_title != existing.title or new_dir != existing.work_dir:
                 self._write(key, Binding(existing.key, existing.session_id, new_title,
                                          existing.principal, existing.created_at, now,
-                                         existing.kind, name or existing.chat_name))
+                                         existing.kind, name or existing.chat_name, new_dir))
                 existing = self.get(key) or existing
             self._touch(key, now)
             return existing, False
-        binding = self._create(key, title, inbound, now, system_prompt)
+        binding = self._create(key, title, inbound, now, system_prompt, work_dir=desired_dir)
         return binding, True
 
-    def bind(self, key: str, session_id: str, *, title: str, principal: str) -> Binding:
+    def bind(self, key: str, session_id: str, *, title: str, principal: str,
+             kind: str = "p2p", chat_name: str = "", work_dir: str = "") -> Binding:
         now = time.time()
-        binding = Binding(key, session_id, title, principal, now, now)
+        binding = Binding(key, session_id, title, principal, now, now, kind=kind, chat_name=chat_name, work_dir=work_dir)
         self._write(key, binding)
         return binding
 
@@ -162,17 +221,20 @@ class SessionMap:
         self._store.update(mutate)
 
     # ------------------------------------------------------------------ 内部
-    def _create(self, key: str, title: str, inbound: Inbound, now: float, system_prompt: str = "") -> Binding:
-        resolved_title = (title or inbound.text or "新对话").strip()[:24] or "新对话"
-        workspace = (self.defaults.get("workspace") or {})
-        model = (self.defaults.get("model") or {})
-        session_id = self._host.create_session(title=resolved_title, subject=OWNER_SUBJECT,
-                                               system_prompt=system_prompt,
-                                               shared=inbound.conversation.kind == "group",
-                                               work_dir=str(workspace.get("path") or "") if workspace.get("mode") == "manual" else "",
-                                               model_profile_id=str(model.get("profile_id") or "") if model.get("mode") == "manual" else "")
+    def _create(self, key: str, title: str, inbound: Inbound, now: float,
+                system_prompt: str = "", *, work_dir: str = "") -> Binding:
+        resolved_title = (title or inbound.text or "新对话").strip()[:48] or "新对话"
+        model = self.defaults.get("model") or {}
+        session_id = self._host.create_session(
+            title=resolved_title,
+            subject=OWNER_SUBJECT,
+            system_prompt=system_prompt,
+            shared=inbound.conversation.kind == "group",
+            work_dir=work_dir,
+            model_profile_id=str(model.get("profile_id") or "") if model.get("mode") == "manual" else "",
+        )
         binding = Binding(key, session_id, resolved_title, inbound.sender.key(), now, now,
-                          inbound.conversation.kind, _chat_name(inbound))
+                          inbound.conversation.kind, _chat_name(inbound), work_dir)
         self._write(key, binding)
         return binding
 
@@ -196,7 +258,7 @@ class SessionMap:
         try:
             sessions = self._host.list_sessions()
         except Exception:
-            return True  # 查不到不等于死了：宁可沿用，也不要每轮重建会话
+            return True
         if not sessions:
             return True
         for item in sessions:

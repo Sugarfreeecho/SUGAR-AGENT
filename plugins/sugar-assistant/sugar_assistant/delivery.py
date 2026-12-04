@@ -1,9 +1,10 @@
-"""出站投递：重试、三态确认、幂等键。
+"""出站投递：重试、明确结果语义、幂等键。
 
-三条规则（对应设计稿 §6）：
+四条硬规则：
   * 幂等键重试不变，重试只影响送达，不影响执行；
-  * `unreachable` **不重试** —— 宁可让用户说"没收到"，也不要重复轰炸；
-  * 先写后回：调用方必须先确认完成状态，再把"已收到"回给用户。
+  * `UNKNOWN` **绝不重试**（先可选回读 `verify()`，仍未知就收手，绝不重复轰炸）；
+  * `FAILED`（明确业务/权限/参数失败）**不重试**；
+  * 仅 `RETRYABLE` / 兼容旧 `UNREACHABLE` 按退避重试至 `max_attempts`。
 """
 from __future__ import annotations
 
@@ -23,6 +24,8 @@ class Sender(Protocol):
 class PumpReport:
     sent: int = 0
     retried: int = 0
+    failed: int = 0
+    unknown: int = 0
     unreachable: int = 0
     skipped: int = 0
 
@@ -70,18 +73,37 @@ class DeliveryQueue:
                 delivery.status = "acked"
                 report.skipped += 1
                 continue
-            sender = self._sender_for(delivery.channel.channel)
+            channel_name = delivery.channel.channel if hasattr(delivery.channel, "channel") else str(delivery.channel)
+            sender = self._sender_for(channel_name)
             self._attempt(sender, delivery, report)
         return report
+
+    def _try_verify(self, sender: Sender, delivery: Delivery) -> bool:
+        if not self.readback:
+            return False
+        try:
+            verified = sender.verify(delivery)
+        except Exception:
+            return False
+        if verified.outcome in {SendOutcome.ACKED, SendOutcome.READBACK}:
+            delivery.status = "readback"
+            delivery.via = verified.via or delivery.via
+            if delivery.idempotency_key:
+                self._acked.add(delivery.idempotency_key)
+            return True
+        return False
 
     def _attempt(self, sender: Sender, delivery: Delivery, report: PumpReport) -> None:
         while delivery.attempts < self.max_attempts:
             delivery.attempts += 1
             try:
                 result = sender.send(delivery)
-            except Exception as exc:  # 网络异常也走同一条重试路径
+            except Exception as exc:
                 delivery.last_error = f"{type(exc).__name__}: {exc}"
                 result = SendResult(SendOutcome.UNREACHABLE, delivery.last_error)
+
+            delivery.error_code = result.code or delivery.error_code
+            delivery.via = result.via or delivery.via
 
             if result.outcome in {SendOutcome.ACKED, SendOutcome.READBACK}:
                 delivery.status = result.outcome.value
@@ -90,18 +112,26 @@ class DeliveryQueue:
                 report.sent += 1
                 return
 
-            if result.outcome is SendOutcome.UNREACHABLE and self.readback:
-                # 先回读确认，再决定要不要重试：有些平台失败其实已经送达
-                try:
-                    verified = sender.verify(delivery)
-                except Exception:
-                    verified = SendResult(SendOutcome.UNREACHABLE)
-                if verified.outcome in {SendOutcome.ACKED, SendOutcome.READBACK}:
-                    delivery.status = "readback"
-                    if delivery.idempotency_key:
-                        self._acked.add(delivery.idempotency_key)
+            if result.outcome is SendOutcome.UNKNOWN:
+                # 未知结果：先尝试回查，查不到绝不重试
+                if self._try_verify(sender, delivery):
                     report.sent += 1
                     return
+                delivery.last_error = result.detail or "结果未知，未重试"
+                delivery.status = "unknown"
+                report.unknown += 1
+                return
+
+            if result.outcome is SendOutcome.FAILED:
+                delivery.last_error = result.detail or "发送失败"
+                delivery.status = "failed"
+                report.failed += 1
+                return
+
+            # RETRYABLE 或兼容旧 UNREACHABLE：先回读，未送达则退避重试
+            if self._try_verify(sender, delivery):
+                report.sent += 1
+                return
 
             delivery.last_error = result.detail or "发送失败"
             if delivery.attempts >= self.max_attempts:
@@ -111,7 +141,6 @@ class DeliveryQueue:
             if delay:
                 self._sleep(delay)
 
-        # 用尽重试：标记为不可达，不再重投
         delivery.status = "unreachable"
         report.unreachable += 1
 

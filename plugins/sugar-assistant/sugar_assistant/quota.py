@@ -1,15 +1,17 @@
-"""配额模型：把「微信 10 条窗口」抽成通用能力。
+"""配额模型：把「微信 10 条窗口」与「滑动限频」抽成按通道隔离的通用能力。
 
 三种实现共用一张表：
     none      不限
     window10  每个 context token 一个窗口（微信），第 8 条预警
     rate      滑动窗口（飞书 / QQ 主动消息），按分钟计数
+
+QuotaManager 按通道分别持有 QuotaModel，彻底避免某通道启用 window10 连累其它通道。
 """
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Mapping
 
 
 @dataclass(frozen=True)
@@ -62,7 +64,7 @@ class WindowQuota(QuotaModel):
             entry["warned"] = True
             warn = True
         exhausted = used >= self.limit
-        hint = "通道快用完了，回我一句就能续期。" if exhausted else ""
+        hint = "通道快用完了，回我一句就能续期。" if (warn or exhausted) else ""
         return Charge(used=used, limit=self.limit, warn=warn, exhausted=exhausted, hint=hint)
 
     def reset(self, conversation_key: str | None = None) -> None:
@@ -98,6 +100,33 @@ class RateQuota(QuotaModel):
             self._state.clear()
         else:
             self._state.pop(conversation_key, None)
+
+
+class QuotaManager(QuotaModel):
+    """按通道隔离配额，同时兼容单参数 `charge(conversation_key, token)` 调用。"""
+
+    def __init__(self, by_channel: Mapping[str, QuotaModel] | None = None,
+                 default: QuotaModel | None = None) -> None:
+        self._by_channel: dict[str, QuotaModel] = dict(by_channel or {})
+        self._default: QuotaModel = default or NoQuota()
+
+    def for_channel(self, channel: str) -> QuotaModel:
+        return self._by_channel.get(channel, self._default)
+
+    def charge(self, conversation_key: str, token: str | None = None, *, channel: str = "") -> Charge:
+        resolved = channel or (conversation_key.split(":", 1)[0] if ":" in conversation_key else "")
+        return self.for_channel(resolved).charge(conversation_key, token=token)
+
+    def reset(self, conversation_key: str | None = None, *, channel: str = "") -> None:
+        if channel:
+            self.for_channel(channel).reset(conversation_key)
+            return
+        if conversation_key and ":" in conversation_key:
+            self.for_channel(conversation_key.split(":", 1)[0]).reset(conversation_key)
+            return
+        self._default.reset(conversation_key)
+        for model in self._by_channel.values():
+            model.reset(conversation_key)
 
 
 def quota_for(kind: str, **options) -> QuotaModel:

@@ -80,11 +80,16 @@ function renderOverview(status) {
     const label = !ch.enabled ? "已停用" : ch.running ? "运行中" : "未连接";
     channels.append(row(ch.name, chip(label, tone)));
   }
+  const webApi = status.web_api;
+  if (webApi) {
+    const label = webApi.ready ? `就绪（${webApi.chats} 会话映射）` : "未就绪（可选加速）";
+    channels.append(row("飞书 · Web API", chip(label, webApi.ready ? "ok" : "")));
+  }
   const web = status.web;
   if (web) {
-    const label = !web.enabled ? "已停用" : web.available ? "可用" : (web.reason || "不可用");
+    const label = !web.enabled ? "已停用" : web.available ? "可用（browser-use）" : (web.reason || "不可用");
     const tone = !web.enabled ? "" : web.available ? "ok" : "warn";
-    channels.append(row("飞书 · 浏览器兜底", chip(label, tone)));
+    channels.append(row("飞书 · Web DOM 兜底", chip(label, tone)));
     const last = (web.last || []).slice(-1)[0];
     if (last) channels.append(row("最近一次", `${last.status}${last.detail ? " · " + last.detail : ""}`));
   }
@@ -92,8 +97,10 @@ function renderOverview(status) {
 
   const persona = status.persona || {};
   const p = card("人设");
-  p.append(row("名字", persona.name || "未设置"));
-  p.append(row("风格", (persona.tone || "未设置").slice(0, 40)));
+  const promptText = String(persona.prompt || "").trim();
+  const modeCount = Object.values(persona.modes || {}).filter((m) => m && (m.identity || m.tone || m.rules)).length;
+  p.append(row("全局提示词", promptText ? promptText.slice(0, 48) + (promptText.length > 48 ? "…" : "") : "未设置"));
+  p.append(row("分场景模式", modeCount ? `已配置 ${modeCount} 个` : "沿用全局"));
   pane.append(p);
 }
 
@@ -499,6 +506,22 @@ function renderConfig(config) {
     quotaBlock.append(quotaHead);
     box.append(quotaBlock);
 
+    const triggerBlock = el("div", "fieldblock");
+    const triggerHead = el("div", "fieldhead");
+    triggerHead.append(el("span", "", "群聊触发"));
+    const trigger = modeSelect(cfg.group_trigger || "at",
+      [["at", "仅被 @（默认）"], ["all", "全回"], ["off", "不回"]], () => {});
+    triggerHead.append(trigger);
+    triggerBlock.append(triggerHead);
+    box.append(triggerBlock);
+
+    const allRow = el("div", "row");
+    allRow.append(el("span", "k", "@所有人 也回复"));
+    const mentionAll = document.createElement("input");
+    mentionAll.type = "checkbox"; mentionAll.checked = !!cfg.allow_mention_all; mentionAll.style.width = "auto";
+    allRow.append(mentionAll);
+    box.append(allRow);
+
     const allowField = el("label", "field");
     allowField.append(el("span", "", "允许的人（白名单，逗号分隔）"));
     const allow = document.createElement("textarea");
@@ -509,7 +532,7 @@ function renderConfig(config) {
     box.append(allowField);
 
     const groupField = el("label", "field");
-    groupField.append(el("span", "", "允许的群（按私聊档，逗号分隔）"));
+    groupField.append(el("span", "", "允许的群（全员三档，高权限以高为准）"));
     const groups = document.createElement("textarea");
     groups.rows = 2;
     groups.value = (cfg.allow_groups || []).join(", ");
@@ -519,7 +542,16 @@ function renderConfig(config) {
     const channelActions = el("div", "actions");
     const saveChannel = el("button", "primary", "保存通道");
     saveChannel.addEventListener("click", () => saveConfig({
-      channels: { [name]: { enabled: toggle.checked, quota: quota.value, allow: allow.value, allow_groups: groups.value } },
+      channels: {
+        [name]: {
+          enabled: toggle.checked,
+          quota: quota.value,
+          group_trigger: trigger.value,
+          allow_mention_all: mentionAll.checked,
+          allow: allow.value,
+          allow_groups: groups.value,
+        },
+      },
     }, true));
     channelActions.append(saveChannel);
     box.append(channelActions);
@@ -527,7 +559,7 @@ function renderConfig(config) {
   }
 
   const web = config.web || {};
-  const webBox = card("浏览器兜底", "跨租户私聊唯一可用");
+  const webBox = card("飞书浏览器兜底", "复用内置 browser-use（跨租户私聊兜底）");
   const webRow = el("div", "row");
   webRow.append(el("span", "k", "启用"));
   const webOn = document.createElement("input");
@@ -541,32 +573,27 @@ function renderConfig(config) {
   tenantInput.placeholder = "acneut3zrdux.feishu.cn";
   tenantField.append(tenantInput);
   webBox.append(tenantField);
-  const cdpField = el("label", "field");
-  cdpField.append(el("span", "", "CDP 地址（可选，接管已登录 Edge）"));
-  const cdpInput = document.createElement("input");
-  cdpInput.value = web.cdp_url || "";
-  cdpInput.placeholder = "http://127.0.0.1:9222";
-  cdpField.append(cdpInput);
-  webBox.append(cdpField);
+  const allowWebField = el("label", "field");
+  allowWebField.append(el("span", "", "允许的外部会话名（留空=全部外部单聊，逗号分隔）"));
+  const allowWebInput = document.createElement("input");
+  allowWebInput.value = (web.allow || []).join(", ");
+  allowWebField.append(allowWebInput);
+  webBox.append(allowWebField);
   const webState = el("div", "m");
-  webState.textContent = web.available ? "登录态可用" : (web.reason || "未启用");
+  webState.textContent = web.available ? "内置 browser-use 已就绪" : (web.reason || "未启用（请先在「浏览器连接」配对浏览器）");
   webBox.append(webState);
   const webActions = el("div", "actions");
-  const loginBtn = el("button", "", "扫码登录");
-  loginBtn.addEventListener("click", async () => {
-    await api("/web/login", { method: "POST", body: "{}" });
-    state.data.config = await api("/config");
-    renderConfig(state.data.config);
-  });
-  const saveWeb = el("button", "primary", "保存浏览器通道");
+  const saveWeb = el("button", "primary", "保存浏览器兜底");
   saveWeb.addEventListener("click", async () => {
     await api("/web", { method: "PUT", body: JSON.stringify({
-      enabled: webOn.checked, tenant: tenantInput.value.trim(),
-      cdp_url: cdpInput.value.trim(), headless: web.headless !== false }) });
+      enabled: webOn.checked,
+      tenant: tenantInput.value.trim(),
+      allow: allowWebInput.value,
+    }) });
     state.data.config = await api("/config");
     renderConfig(state.data.config);
   });
-  webActions.append(loginBtn, saveWeb);
+  webActions.append(saveWeb);
   webBox.append(webActions);
   pane.append(webBox);
 

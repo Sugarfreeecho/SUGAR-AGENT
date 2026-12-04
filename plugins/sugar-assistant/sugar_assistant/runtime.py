@@ -1,40 +1,54 @@
-"""Core 编排：一条入站消息怎么变成一轮 run，一轮 run 怎么变回一条消息。
+"""Core 编排：纯插件级业务大脑（零特定 IM 硬编码）。
 
-顺序固定（每一步失败都有明确出口）：
-    准入与定档 → 命令？ → 幂等占位 → 会话映射 → 带当轮身份起一轮 → （宿主事件）配额 → 入队投递
+顺序固定：
+    群触发/回声门控 → 准入与定档 → 命令(带三档权限) → 幂等占位 → 提示卡回答
+    → 会话映射(按 ID 目录 + 动态命名 + 人设热同步 + 首轮历史钩子) → 起一轮 → 投递
 
-关键：**权限是每轮现算的**。会话里只存名字，不存 tools/read_only；
-同一身份连续说话由宿主自动合并成 steer（`mode=queue` + `_same_turn_actor`），
-不同身份自然排在队列里，各轮各自判档。
+所有平台差异（飞书四通道降级、历史拉取、Reaction、出站净化、@成员补全）
+均下沉到各自 apps/<channel>/ 适配器，Core 只通过统一契约与 Capabilities 调用。
 """
 from __future__ import annotations
 
-import time
+import hashlib
 import logging
 import re
+import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from .admission import Admission
-from .commands import HELP, parse_command
+from .commands import (
+    HELP,
+    TIER_LABELS,
+    actor_command_tier,
+    command_tier,
+    parse_command,
+    strip_leading_mentions,
+)
 from .delivery import DeliveryQueue
 from .levels import new_actor
-from .models import ChannelId, ConversationRef, Delivery, Inbound
+from .models import Attachment, ChannelId, ConversationRef, Delivery, Inbound
 from .opstore import OpStore
-from .prompts import Option, ParseResult, Prompt, PromptRegistry, Question, build_prompt, parse_reply
+from .prompts import (
+    Option,
+    ParseResult,
+    Prompt,
+    PromptRegistry,
+    Question,
+    build_prompt,
+    parse_reply,
+)
 from .quota import QuotaModel
 from .sessionmap import HostPort, SessionMap
 
-RUNTIME_REV = "2026-11-19.webapi1"
+RUNTIME_REV = "2026-12-03.v2"
 _CARD_CHOICE = re.compile(r"^q(\d+):(\d+)$")
-logging.getLogger("sugar_assistant.runtime").info("runtime 模块已加载 rev=%s", RUNTIME_REV)
-
 _ANSWER_HINT = ("其他", "其它", "跳过", "skip")
+LOG = logging.getLogger("sugar_assistant.runtime")
 
 
 def _looks_like_answer(text: str) -> bool:
-    """像不像在回答提示卡：纯数字/多选，或以"其他/跳过"开头。"""
-    value = (text or "").strip()
+    value = strip_leading_mentions(text).strip()
     if not value:
         return False
     if value.replace(" ", "").replace(",", "").replace("、", "").isdigit():
@@ -42,10 +56,72 @@ def _looks_like_answer(text: str) -> bool:
     return value.startswith(_ANSWER_HINT)
 
 
+def split_chunks(text: str, limit: int = 3000) -> list[str]:
+    """12.1-12.3 长消息分段：段落优先，不切断代码块，多段加（1/N）续接标记。"""
+    body = str(text or "")
+    if limit <= 0:
+        limit = 3000
+    if len(body) <= limit:
+        return [body]
+
+    raw_chunks: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    in_fence = False
+    fence_lang = ""
+
+    def flush(closing: bool = False) -> None:
+        nonlocal buf, buf_len
+        if not buf:
+            return
+        chunk = "\n".join(buf)
+        if closing:
+            chunk += "\n```"
+        raw_chunks.append(chunk)
+        buf = []
+        buf_len = 0
+
+    budget = max(200, limit - 24)
+    for line in body.split("\n"):
+        stripped = line.strip()
+        is_fence_line = stripped.startswith("```")
+        addition = len(line) + (1 if buf else 0)
+        if buf and buf_len + addition > budget:
+            flush(closing=in_fence)
+            if in_fence:
+                opener = f"```{fence_lang}"
+                buf.append(opener)
+                buf_len = len(opener)
+        if len(line) > budget and not buf:
+            piece = line
+            while len(piece) > budget:
+                raw_chunks.append(piece[:budget])
+                piece = piece[budget:]
+            if piece:
+                buf.append(piece)
+                buf_len = len(piece)
+        else:
+            buf.append(line)
+            buf_len += addition
+        if is_fence_line:
+            if not in_fence:
+                in_fence = True
+                fence_lang = stripped[3:].strip()
+            else:
+                in_fence = False
+                fence_lang = ""
+
+    flush(closing=in_fence)
+    if len(raw_chunks) <= 1:
+        return raw_chunks or [body[:limit]]
+    total = len(raw_chunks)
+    return [f"{chunk}\n\n（{idx}/{total}）" for idx, chunk in enumerate(raw_chunks, start=1)]
+
+
 @dataclass
 class HandleResult:
     ok: bool
-    status: str  # accepted | duplicate | denied | command | failed
+    status: str  # accepted | duplicate | denied | command | prompt | prompt_invalid | busy | ignored | failed
     reason: str = ""
     op_id: str = ""
     session_id: str = ""
@@ -67,6 +143,10 @@ class TransportRuntime:
         adapters: dict[str, Any] | None = None,
         clock: Callable[[], float] = time.time,
         console: Any = None,
+        owner_principals: set[str] | None = None,
+        approval_principals: set[str] | None = None,
+        channel_configs: dict[str, Any] | None = None,
+        assistant_name: str = "",
     ) -> None:
         self.host = host
         self.admission = admission
@@ -79,23 +159,114 @@ class TransportRuntime:
         self._clock = clock
         self.console = console
         self.defaults: dict = {}
-        # 群聊里的审批要私聊发给帐号主；留空则仍发在群里
         self.owner_chat_id = ""
-        # 快速回应：同会话 60 秒内只回一次"收到"，避免每条消息两条回执
+        self.owner_principals: set[str] = set(owner_principals or ())
+        self.approval_principals: set[str] = set(approval_principals or ()) | set(self.owner_principals)
+        self.channel_configs: dict[str, Any] = dict(channel_configs or {})
+        self.assistant_name = assistant_name
+        # 7.2 默认关闭无脑文本「收到」；仅当首步无正文直接调工具时由 relay 补开局回执
         self.ack_enabled = False
         self._last_ack: dict[str, float] = {}
-        # 通道层的"回复凭据"（如微信的 context_token）按对话记住，出站时带回去
         self._context_tokens: dict[tuple[str, str], str] = {}
         self._card_answers: dict[str, dict[int, int]] = {}
         self._shared_sessions: set[str] = set()
+        self._persona_hashes: dict[str, str] = {}
+        self._last_inbound_ref: dict[str, tuple[str, str, str]] = {}  # session_id -> (channel, chat_id, message_id)
+        self._last_sender_name: dict[str, str] = {}                   # session_id -> display name
+        self._session_sources: dict[str, str] = {}                    # session_id -> last turn source
+        self._rejected_approvals: dict[str, set[str]] = {}            # session_id -> {tool_key}
 
-    def _chat_name_for(self, chat_id: str) -> str:
-        """出站时带上会话名，供浏览器桥按名字定位会话。"""
+    # ------------------------------------------------------------------ 辅助判定
+    def _is_owner(self, inbound: Inbound, level: str) -> bool:
+        if level == "owner":
+            return True
+        if isinstance(inbound.raw, dict) and inbound.raw.get("self"):
+            return True
+        return (inbound.sender.key() in self.owner_principals
+                or inbound.sender.user_id in self.owner_principals)
+
+    def can_approve(self, sender_key: str, *, user_id: str = "", level: str = "") -> bool:
+        """8.3.2 审批权限判定：账户主 -> 审批白名单 -> 其余一律拒绝。"""
+        if level == "owner":
+            return True
+        if not self.approval_principals:
+            return level in {"owner", "whitelist"}
+        return (sender_key in self.approval_principals
+                or (user_id and user_id in self.approval_principals))
+
+    def is_rejected_approval(self, session_id: str, tool_key: str) -> bool:
+        return bool(tool_key) and tool_key in self._rejected_approvals.get(session_id, set())
+
+    def _chat_name_for(self, chat_id: str, channel: str = "") -> str:
         try:
-            binding = self.sessions.find_by_chat(chat_id)
+            binding = self.sessions.find_by_chat(chat_id, channel=channel)
         except Exception:
             return ""
         return str(getattr(binding, "chat_name", "") or "")
+
+    def _check_group_trigger(self, inbound: Inbound) -> str | None:
+        """3.1 / 3.1.1 群触发三选一（at / all / off）与 @所有人 独立开关。"""
+        if inbound.conversation.kind != "group":
+            return None
+        cfg = self.channel_configs.get(inbound.channel.channel)
+        if cfg is None:
+            return None
+        trigger = str(getattr(cfg, "group_trigger", "at") or "at").lower()
+        if trigger == "off":
+            return "群聊自动回复已关闭"
+        if trigger == "all":
+            return None
+        # trigger == "at"
+        raw = inbound.raw if isinstance(inbound.raw, dict) else {}
+        bot_mentioned = raw.get("botMentioned")
+        if inbound.is_mention_all and not getattr(cfg, "allow_mention_all", False) and not bot_mentioned:
+            return "@所有人 默认不触发回复"
+        if bot_mentioned is False:
+            return "群聊未 @ 助手"
+        return None
+
+    def _format_inbound_text(self, inbound: Inbound, adapter: Any) -> str:
+        """组合引用原文、附件元数据（15.1 按需下载）、@ 成员补全与发送者画像。"""
+        text = inbound.text or ""
+        if adapter is not None and hasattr(adapter, "resolve_mentions") and inbound.conversation.kind == "group":
+            try:
+                text = adapter.resolve_mentions(inbound.conversation.chat_id, text, inbound.mentions)
+            except Exception:
+                pass
+        blocks: list[str] = []
+        if inbound.quoted_text:
+            blocks.append(f"[引用消息]\n{inbound.quoted_text}")
+        if text:
+            blocks.append(text)
+        if inbound.attachments:
+            att_lines: list[str] = []
+            for att in inbound.attachments:
+                if att.downloaded and att.path:
+                    label = {"image": "图片", "voice": "语音", "video": "视频", "sticker": "表情"}.get(att.kind, "文件")
+                    att_lines.append(f"[{label}] 已保存到本地：{att.path}")
+                else:
+                    size_hint = f"，{round(att.size / (1024 * 1024), 2)}MB" if att.size >= 1024 * 1024 else (
+                        f"，{att.size}B" if att.size else ""
+                    )
+                    key_hint = f"，file_key={att.file_key}" if att.file_key else ""
+                    att_lines.append(f"[未下载文件] {att.name or att.kind}{size_hint}{key_hint}（按需调用下载工具）")
+            blocks.append("\n".join(att_lines))
+        return "\n\n".join(blocks).strip()
+
+    def _maybe_react(self, channel_name: str, chat_id: str, message_id: str, phase: str) -> None:
+        """7.1 标签回执：仅对声明 reactions=True 的通道静默打标，绝不阻断主流程。"""
+        adapter = self.adapters.get(channel_name)
+        if adapter is None or not message_id:
+            return
+        caps = getattr(adapter, "capabilities", None)
+        if not getattr(caps, "reactions", False):
+            return
+        react_fn = getattr(adapter, "react", None)
+        if callable(react_fn):
+            try:
+                react_fn(chat_id, message_id, phase)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ 入站
     def handle_inbound(self, inbound: Inbound) -> HandleResult:
@@ -104,6 +275,14 @@ class TransportRuntime:
         if not getattr(self, "_rev_logged", False):
             self._rev_logged = True
             self._log("runtime_rev", rev=RUNTIME_REV)
+
+        # 3.1 / 3.1.1 群触发策略（命令、卡片回调不受影响）
+        if not (isinstance(inbound.raw, dict) and inbound.raw.get("cardAction")):
+            skip_reason = self._check_group_trigger(inbound)
+            if skip_reason:
+                self._log("ignored", channel=inbound.channel.channel, reason=skip_reason)
+                return HandleResult(ok=False, status="ignored", reason=skip_reason)
+
         decision = self.admission.check(inbound)
         if not decision.ok:
             self._log("denied", channel=inbound.channel.channel, reason=decision.reason)
@@ -111,105 +290,130 @@ class TransportRuntime:
 
         identity = decision.identity
         level = identity.level if identity else "stranger"
+        is_owner = self._is_owner(inbound, level)
 
         op = self.ops.claim(inbound)
         if op is None:
             self._log("duplicate", channel=inbound.channel.channel, message_id=inbound.message_id)
             return HandleResult(ok=False, status="duplicate", reason="这条消息已经处理过", level=level)
+        # 13 合并消息附带的其余 message_id 一并记入幂等索引，防止重投
+        for extra_id in inbound.merged_message_ids:
+            if extra_id and extra_id != inbound.message_id:
+                extra = replace(inbound, message_id=extra_id, merged_message_ids=[])
+                self.ops.claim(extra)
         self.ops.transition(op, "admitted")
 
         token = (inbound.raw or {}).get("contextToken") if isinstance(inbound.raw, dict) else None
         if token:
             self._context_tokens[(inbound.channel.channel, inbound.conversation.chat_id)] = str(token)
 
+        # 9.1 / 9.4 / 9.5 斜杠命令（先剥群 @，再按三档权限校验）
         command = parse_command(inbound.text)
         if command is not None:
-            reply = self._run_command(inbound, command, level, identity)
+            reply = self._run_command(inbound, command, level, identity, is_owner=is_owner)
             self.ops.transition(op, "done")
             self._log("command", name=command.kind, queue_lag=round(_lag, 3),
                       cost=round(self._clock() - _t0, 3))
             return HandleResult(ok=True, status="command", op_id=op.id, reply=reply, level=level)
 
-        # 有待答的提问/审批时，回复先当作答案回填，而不是开新一轮
+        # 有待答的提问/审批时，先做到期清理与卡片回答回填（9.5 先剥群 @）
         binding = self.sessions.get(self.sessions.key_for(inbound))
+        self.expire_prompts()
         if binding is not None and not self.prompts.pending(binding.session_id):
-            self.hydrate_prompts(binding.session_id)  # 重载后内存丢了，从宿主补回来
-        card_choice = _CARD_CHOICE.match((inbound.text or "").strip())
+            self.hydrate_prompts(binding.session_id)
+        stripped_text = strip_leading_mentions(inbound.text)
+        card_choice = _CARD_CHOICE.match(stripped_text)
         if binding is not None and card_choice and self.prompts.pending(binding.session_id):
             return self._apply_card_choice(inbound, binding.session_id, op,
                                            int(card_choice.group(1)), int(card_choice.group(2)), level)
         if binding is not None and self.prompts.pending(binding.session_id):
-            parsed = self.answer(binding.session_id, inbound.text)
+            pending_list = self.prompts.pending(binding.session_id)
+            # 8.3.2 审批仅允许授权人员作答
+            if len(pending_list) == 1 and pending_list[0].kind == "approval":
+                if not self.can_approve(inbound.sender.key(), user_id=inbound.sender.user_id,
+                                        level="owner" if is_owner else level):
+                    if _looks_like_answer(stripped_text):
+                        self.ops.transition(op, "done")
+                        return HandleResult(ok=False, status="denied", op_id=op.id,
+                                            session_id=binding.session_id,
+                                            reply="你不在审批白名单内，无法操作该审批。", level=level)
+            parsed = self.answer(binding.session_id, stripped_text,
+                                 quoted=(inbound.conversation.chat_id, inbound.reply_to) if inbound.reply_to else None)
             if parsed.ok:
                 self.ops.transition(op, "done")
+                self._log("prompt_answered", session_id=binding.session_id, prompt_id=parsed.prompt_id,
+                          by=inbound.sender.key(), decision=(parsed.payload or {}).get("decision", ""))
                 return HandleResult(ok=True, status="prompt", op_id=op.id,
                                     session_id=binding.session_id, reply="已提交。", level=level)
-            if _looks_like_answer(inbound.text):
-                # 明显是在答题但答不对：回错误提示，不要糊里糊涂丢给模型
+            if _looks_like_answer(stripped_text):
                 self.ops.transition(op, "done")
                 return HandleResult(ok=False, status="prompt_invalid", op_id=op.id,
                                     session_id=binding.session_id, reason=parsed.error,
                                     reply=parsed.error, level=level)
 
-        # 会话名按模式固定（设计稿）：私聊一个会话，群聊一 group 一个会话。
-        title = self._title_for(inbound)
-        binding, created = self.sessions.resolve(inbound, title=title, system_prompt=self._persona_text(
-            "group" if inbound.conversation.kind == "group" else "private"))
-        # 新会话首轮：把飞书里已有的历史一并带上，避免“进来就失忆”
-        if created:
-            try:
-                from .history import recent
+        adapter = self.adapters.get(inbound.channel.channel)
+        mode = "group" if inbound.conversation.kind == "group" else "private"
+        persona_text = self._persona_text(mode)
+        title = self._title_for(inbound, assistant_name=self.assistant_name, adapter=adapter)
+        binding, created = self.sessions.resolve(inbound, title=title, system_prompt=persona_text)
 
-                past = recent(inbound.conversation.chat_id, 20)
+        # 6.2 人设热更新：已存在会话检测到人设变更时同步到下一轮
+        persona_sig = hashlib.sha1(persona_text.encode("utf-8")).hexdigest()[:12]
+        if created:
+            self._persona_hashes[binding.session_id] = persona_sig
+        elif self._persona_hashes.get(binding.session_id) != persona_sig:
+            updater = getattr(self.host, "update_system_prompt", None)
+            if callable(updater):
+                updater(binding.session_id, persona_text)
+            self._persona_hashes[binding.session_id] = persona_sig
+
+        # 格式化消息（引用 + 附件元数据 + @ 补全）
+        body_text = self._format_inbound_text(inbound, adapter)
+
+        # 4.1 新会话首轮通过 App 钩子拉取最近历史（Core 不硬编码飞书）
+        if created and adapter is not None and hasattr(adapter, "fetch_recent_history"):
+            try:
+                past = adapter.fetch_recent_history(inbound.conversation.chat_id, 20)
             except Exception:
                 past = ""
             if past:
-                inbound = replace(inbound, text=f"[飞书历史消息，供参考]\n{past}\n\n[当前消息]\n{inbound.text}")
-                self._log("history_loaded", chat=inbound.conversation.chat_id[-10:], lines=past.count("\n") + 1)
-        self.ops.transition(op, "queued", session_id=binding.session_id)
-        if inbound.conversation.kind == "group":
-            self._ensure_shared(binding.session_id)
-        if title and title != binding.title and isinstance(inbound.raw, dict) and inbound.raw.get("chatName"):
-                # 旧会话标题可能是 chat_id 尾号；拿到群名后顺手修正
-                try:
-                    self.host.rename_session(binding.session_id, title)
-                    self.sessions.bind(self.sessions.key_for(inbound), binding.session_id,
-                                       title=title, principal=binding.principal)
-                except Exception as exc:
-                    self._log("rename_failed", session_id=binding.session_id, reason=str(exc)[:160])
+                body_text = f"[历史消息，供参考（按时间正序）]\n{past}\n\n[当前消息]\n{body_text}"
+                self._log("history_loaded", channel=inbound.channel.channel,
+                          chat=inbound.conversation.chat_id[-10:], lines=past.count("\n") + 1)
 
-        # 群聊里别人还在跑：不回进宿主队列，直接告知（同一个人则由宿主 steer 追加）
+        # 14.1 群聊忙时：必须在把当前 op 写入 session_id 之前查上一条活跃 op，避免误判为同一人
         if inbound.conversation.kind == "group":
             previous = self.ops.by_session(binding.session_id)
             same_sender = bool(previous and previous.principal == inbound.sender.key())
+            can_interrupt = same_sender or is_owner or level == "whitelist"
             state = getattr(self.host, "session_state", None)
-            if state is not None and not same_sender and state(binding.session_id).get("stream_active"):
+            if state is not None and not can_interrupt and state(binding.session_id).get("stream_active"):
                 self.ops.force(op.id, "failed")
                 self._log("busy", channel=inbound.channel.channel, session_id=binding.session_id)
                 return HandleResult(ok=False, status="busy", session_id=binding.session_id,
-                                    reply="上一条还在跑，等它完或发 /stop", level=level)
+                                    reply="上一条还在跑，已为你排队等待或发 /stop", level=level)
 
-        actor = new_actor(level, subject="sugar-assistant:owner",
-                          channel=inbound.channel.channel)
+        self.ops.transition(op, "queued", session_id=binding.session_id)
+        if inbound.conversation.kind == "group":
+            self._ensure_shared(binding.session_id)
+
+        actor = new_actor(level, subject="sugar-assistant:owner", channel=inbound.channel.channel)
         try:
-            self.host.submit(binding.session_id, inbound.text, op_id=op.id, actor=actor)
+            self.host.submit(binding.session_id, body_text, op_id=op.id, actor=actor)
         except Exception as exc:
             reason = str(exc)
             self._log("submit_error", channel=inbound.channel.channel, reason=reason[:200],
                       session_id=binding.session_id)
-            # 只有"会话真的不在/归属别人"才重建；其他错误（网络、授权、忙碌、模型）不能换会话，
-            # 否则每失败一次就多一个会话——这正是"每次对话都新建会话"的原因。
             stale = any(key in reason.lower() for key in ("session not found", "another identity"))
             if not stale:
                 self.ops.transition(op, "failed")
                 return HandleResult(ok=False, status="failed",
                                     reason=f"起一轮失败：{reason}", op_id=op.id, level=level)
             self.sessions.drop(self.sessions.key_for(inbound))
-            binding, _created = self.sessions.resolve(inbound, title=title, system_prompt=self._persona_text(
-            "group" if inbound.conversation.kind == "group" else "private"))
+            binding, _created = self.sessions.resolve(inbound, title=title, system_prompt=persona_text)
             self._log("rebind", channel=inbound.channel.channel, session_id=binding.session_id)
             try:
-                self.host.submit(binding.session_id, inbound.text, op_id=op.id, actor=actor)
+                self.host.submit(binding.session_id, body_text, op_id=op.id, actor=actor)
             except Exception as retry_exc:
                 self.ops.transition(op, "failed")
                 self._log("failed", channel=inbound.channel.channel, reason=str(retry_exc)[:300],
@@ -218,6 +422,18 @@ class TransportRuntime:
                                     reason=f"起一轮失败：{retry_exc}", op_id=op.id, level=level)
 
         self.ops.transition(op, "running")
+        self._last_inbound_ref[binding.session_id] = (
+            inbound.channel.channel, inbound.conversation.chat_id, inbound.message_id
+        )
+        sender_name = inbound.sender.display or (
+            str((inbound.raw or {}).get("peerName") or "") if isinstance(inbound.raw, dict) else ""
+        )
+        if sender_name:
+            self._last_sender_name[binding.session_id] = sender_name
+        self._session_sources[binding.session_id] = inbound.source or "im"
+        self._rejected_approvals.pop(binding.session_id, None)
+        # 7.1 标签回执：收到即加轻量表情标记
+        self._maybe_react(inbound.channel.channel, inbound.conversation.chat_id, inbound.message_id, "received")
         self._maybe_ack(inbound, binding.session_id)
         self._log("accepted", channel=inbound.channel.channel, level=level,
                   session_id=binding.session_id, message_id=inbound.message_id)
@@ -225,32 +441,46 @@ class TransportRuntime:
 
     # ------------------------------------------------------------------ 出站
     def reply_now(self, inbound: Inbound, text: str) -> None:
-        """命令类回复：还没有会话绑定，直接走入站通道发回去。"""
-        delivery = Delivery(
-            id=f"cmd-{int(self._clock() * 1000)}",
-            channel=inbound.channel.channel,
-            conversation=ConversationRef(chat_id=inbound.conversation.chat_id),
-            kind="final",
-            text=text,
-            idempotency_key=f"cmd:{inbound.message_id}",
-        )
+        """命令/立即提示类回复：修复传入 ChannelId 而非 str。"""
         adapter = self.adapters.get(inbound.channel.channel)
         if adapter is None:
             self._log("delivery", status="failed", channel=inbound.channel.channel,
                       message_kind="command", detail="通道未装配")
             return
+        body = text
+        sanitizer = getattr(adapter, "sanitize_outbound", None)
+        if callable(sanitizer):
+            body = sanitizer(body, kind="command")
+        delivery = Delivery(
+            id=f"cmd-{int(self._clock() * 1000)}",
+            channel=inbound.channel,
+            conversation=ConversationRef(chat_id=inbound.conversation.chat_id, kind=inbound.conversation.kind),
+            kind="final",
+            text=body,
+            idempotency_key=f"cmd:{inbound.message_id}:{abs(hash(text)) % 10**6}",
+            meta={
+                "context_token": self._context_tokens.get((inbound.channel.channel, inbound.conversation.chat_id), ""),
+                "chat_name": self._chat_name_for(inbound.conversation.chat_id, inbound.channel.channel),
+            },
+        )
         _t0 = self._clock()
         result = adapter.send(delivery)
         elapsed = round(self._clock() - _t0, 3)
-        self._log("delivery", status=getattr(result, "status", "sent"),
+        self._log("delivery", status=getattr(result.outcome, "value", "sent") if hasattr(result, "outcome") else "sent",
                   channel=inbound.channel.channel, message_kind="command",
-                  detail=f"{getattr(result, 'outcome', '')} {elapsed}s "
-                         f"{(getattr(result, 'detail', '') or '')}"[:200])
+                  detail=f"{getattr(result, 'outcome', '')} {elapsed}s {(getattr(result, 'detail', '') or '')}"[:200])
 
     def on_host_event(self, session_id: str, text: str, *, kind: str = "final", event_id: str = "",
-                      card: dict | None = None, to_chat: str = "") -> Delivery | None:
+                      card: dict | None = None, to_chat: str = "",
+                      attachments: list[Attachment] | None = None,
+                      source: str = "") -> Delivery | None:
+        # 10.5.4 来源闸门：桌面端/WebUI 主动发起的轮次严禁推往 IM
+        effective_source = source or self._session_sources.get(session_id, "im")
+        if effective_source in {"desktop", "webui"}:
+            self._log("push_blocked", session_id=session_id, source=effective_source, reason="桌面端轮次不推IM")
+            return None
+
         if event_id:
-            # 多个 relay 同时活着时会重复收到同一个 run 的事件，按 (session, run, kind) 去重
             marker = (session_id, event_id, kind)
             seen = getattr(self, "_delivered_events", None)
             if seen is None:
@@ -259,145 +489,97 @@ class TransportRuntime:
             if marker in seen:
                 return None
             seen.add(marker)
+
         conversation_key = self.sessions.current_conversation(session_id)
         if conversation_key is None:
-            return None  # 不是本频道发起的会话：正常现象，不当作错误
+            return None
         op = self.ops.by_session(session_id)
 
-        charge = self.quota.charge(conversation_key)
+        channel, chat_id = self._split_key(conversation_key)
+        target_chat = to_chat or chat_id
+        # 16.4 出站目标白名单：只能发往已绑定会话或配置的机主私聊（防文件/消息泄露）
+        if to_chat and to_chat != chat_id and to_chat != self.owner_chat_id:
+            if not self.sessions.is_bound_target(channel.channel, to_chat):
+                self._log("outbound_blocked", channel=channel.channel, chat=to_chat[-10:], reason="目标未绑定")
+                return None
+
+        ctx_token = self._context_tokens.get((channel.channel, target_chat))
+        charge = self.quota.charge(conversation_key, token=ctx_token)
         if charge.exhausted:
-            # 到限不是"卡住"：这一条留给用户下一条消息时补发
             return None
 
-        channel, chat_id = self._split_key(conversation_key)
-        if to_chat:
-            chat_id = to_chat
+        adapter = self.adapters.get(channel.channel)
+        caps = getattr(adapter, "capabilities", None)
         body = text if not charge.warn else f"{text}\n\n（{charge.hint or '通道快用完了，回我一句就能续期。'}）"
-        delivery = Delivery(
-            id=f"d-{int(self._clock() * 1000)}-{len(self.delivery.pending)}",
-            channel=channel,
-            conversation=ConversationRef(chat_id=chat_id),
-            kind=kind,  # type: ignore[arg-type]
-            text=body,
-            idempotency_key=event_id or (f"{op.id}:{kind}" if op else ""),
-            meta={"context_token": self._context_tokens.get((channel.channel, chat_id), ""),
-                  "chat_name": self._chat_name_for(chat_id)},
-        )
-        if card:
-            delivery.meta["card"] = card
-        self.delivery.enqueue(delivery)
-        self.delivery.pump()
-        if delivery.status == "unreachable" and delivery.channel.channel == "feishu":
-            self._schedule_bridge(delivery)
-        self._log("delivery", status=delivery.status, channel=delivery.channel.channel,
-                  message_kind=kind, chat=chat_id[-10:], detail=(delivery.last_error or "")[:200])
-        if op is not None and delivery.status in {"acked", "readback"} and kind == "final":
-            try:
-                self.ops.transition(op, "done")
-            except ValueError:
-                pass
-        return delivery
+        sanitizer = getattr(adapter, "sanitize_outbound", None)
+        if callable(sanitizer):
+            body = sanitizer(body, kind=kind)
 
-    def _schedule_bridge(self, delivery: Delivery) -> None:
-        """官方通道发不出去时，用宿主插件总线走浏览器（不阻塞当前线程）。"""
-        import asyncio
-        import os as _os
+        # 按 Capabilities 决定是否附带卡片（根治微信/QQ 收到 card 超时 20s）
+        effective_card = card if (card and (getattr(caps, "buttons", False) or getattr(caps, "cards", False))) else None
 
-        detail = str(delivery.last_error or "")
-        meta = delivery.meta or {}
-        chat_name = str(meta.get("chat_name") or "")
-        tenant = _os.environ.get("SUGAR_WEB_TENANT", "")
-        if not tenant:
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
+        # 12.1-12.3 长文本分段（非卡片且超限时切段，不切断代码块）
+        max_chars = int(getattr(caps, "max_reply_chars", 3000) or 3000)
+        chunks = [body] if (effective_card or not body) else split_chunks(body, max_chars)
 
-        async def run() -> None:
-            try:
-                # Web API 与回查都是同步 HTTP/子进程，必须丢到线程里：
-                # 直接在事件循环里跑会把宿主 UI 的请求一起堵住。
-                if await asyncio.to_thread(self._try_webapi, delivery):
-                    return
-                try:
-                    import plugin_bus
-                except Exception:
-                    return
-                if not plugin_bus.available("browser"):
-                    return
-                if not any(code in detail for code in ("230002", "230027", "230038")):
-                    return
-                if not chat_name:
-                    return
-                attachment = (delivery.attachments or [None])[0]
-                if attachment is not None:
-                    await plugin_bus.call("sugar-assistant", "browser", "send_media",
-                                          {"tenant": tenant, "chat_name": chat_name,
-                                           "path": attachment.path, "kind": attachment.kind})
-                else:
-                    await plugin_bus.call("sugar-assistant", "browser", "send_text",
-                                          {"tenant": tenant, "chat_name": chat_name,
-                                           "text": delivery.text})
-                    from sugar_assistant.channels.feishu_worker import _readback_text
-                    seen = await asyncio.to_thread(_readback_text, delivery.conversation.chat_id,
-                                                   delivery.text, 8)
-                    if not seen:
-                        delivery.last_error = f"{delivery.last_error}；浏览器桥回查未见消息"
-                        self._log("bridge_unverified", chat=delivery.conversation.chat_id[-10:])
-                        return
-                delivery.status = "acked"
-                self._log("bridge_sent", chat=delivery.conversation.chat_id[-10:])
-            except Exception as exc:
-                delivery.last_error = f"{delivery.last_error}；浏览器桥失败：{exc}"
-                self._log("bridge_failed", error=str(exc)[:200])
-
-        loop.create_task(run())
-
-    def _try_webapi(self, delivery: Delivery) -> bool:
-        """先试 Web 内部接口（/im/gateway，纯 HTTP，不碰页面）；成功就不用开浏览器。"""
-        import os as _os
-
-        if delivery.attachments:
-            return False
-        # 不再只认 230xxx：sidecar 超时（"未回执"）也说明主通道没发出去，
-        # Web 接口是纯 HTTP，先试它比开浏览器快得多。
-        meta = delivery.meta or {}
-        chat_name = str(meta.get("chat_name") or "")
-        tenant = _os.environ.get("SUGAR_WEB_TENANT", "")
-        if not tenant:
-            return False
-        try:
-            from sugar_assistant import web_api
-            from sugar_assistant import web_sender
-            cdp = _os.environ.get("SUGAR_WEB_CDP", "")
-            if not cdp:
-                try:
-                    cdp = str(web_sender.load_config().get("cdp_url") or "")
-                except Exception:
-                    cdp = ""
-            result = web_api.send_text(
-                delivery.conversation.chat_id, delivery.text, chat_name,
-                {"tenant": tenant, "cdp_url": cdp},
+        last_delivery: Delivery | None = None
+        for idx, chunk in enumerate(chunks):
+            chunk_attachments = list(attachments or []) if idx == len(chunks) - 1 else []
+            idem = (f"{event_id}:{idx}" if event_id and len(chunks) > 1
+                    else (event_id or (f"{op.id}:{kind}:{idx}" if op else "")))
+            delivery = Delivery(
+                id=f"d-{int(self._clock() * 1000)}-{len(self.delivery.pending)}-{idx}",
+                channel=channel,
+                conversation=ConversationRef(chat_id=target_chat, kind=self.sessions.kind_of(conversation_key) or "p2p"),  # type: ignore[arg-type]
+                kind=kind,  # type: ignore[arg-type]
+                text=chunk,
+                attachments=chunk_attachments,
+                idempotency_key=idem,
+                meta={
+                    "context_token": ctx_token or "",
+                    "chat_name": self._chat_name_for(target_chat, channel.channel),
+                },
             )
-        except Exception as exc:
-            self._log("webapi_error", error=str(exc)[:200])
-            return False
-        if result.get("status") == "sent":
-            # 接口说成功不算数，必须只读回查到原文
-            try:
-                from sugar_assistant.channels.feishu_worker import _readback_text
-                seen = _readback_text(delivery.conversation.chat_id, delivery.text, timeout=8)
-            except Exception:
-                seen = False
-            if seen:
-                delivery.status = "acked"
-                self._log("webapi_sent", chat=delivery.conversation.chat_id[-10:])
-                return True
-            self._log("webapi_unverified", chat=delivery.conversation.chat_id[-10:])
-            return False
-        self._log("webapi_failed", detail=str(result.get("detail") or "")[:160])
-        return False
+            if effective_card and idx == 0:
+                delivery.meta["card"] = effective_card
+            self.delivery.enqueue(delivery)
+            self.delivery.pump()
+            self._log("delivery", status=delivery.status, channel=delivery.channel.channel,
+                      via=delivery.via or delivery.channel.channel, message_kind=kind,
+                      chat=target_chat[-10:], detail=(delivery.last_error or "")[:200])
+            last_delivery = delivery
+
+        if kind == "final" and last_delivery is not None and last_delivery.status in {"acked", "readback"}:
+            # 7.1 标签回执：轮末完成打标
+            ref = self._last_inbound_ref.get(session_id)
+            if ref:
+                self._maybe_react(ref[0], ref[1], ref[2], "done")
+            if op is not None:
+                try:
+                    self.ops.transition(op, "done")
+                except ValueError:
+                    pass
+        return last_delivery
+
+    def expire_prompts(self) -> list[Prompt]:
+        """8.3.6 / 8.4 处理过期审批与提问：私聊审批自动拒绝并告知，群聊静默取消。"""
+        expired = self.prompts.expire_due()
+        for prompt in expired:
+            if prompt.kind == "approval":
+                submit = getattr(self.host, "resolve_prompt", None)
+                if callable(submit):
+                    try:
+                        submit(prompt, {"decision": "deny"})
+                    except Exception:
+                        pass
+                if prompt.tool_key:
+                    self._rejected_approvals.setdefault(prompt.session_id, set()).add(prompt.tool_key)
+                self._log("approval_timeout", session_id=prompt.session_id, prompt_id=prompt.id, in_group=prompt.in_group)
+                # 8.3.6 群聊审批超时不往群里刷「审批超时」；私聊才告知
+                if not prompt.in_group:
+                    self.on_host_event(prompt.session_id, "审批已超时（180 秒无人响应），操作已自动拒绝。",
+                                       kind="status", event_id=f"approval-timeout:{prompt.id}")
+        return expired
 
     def answer(self, session_id: str, text: str, *, quoted: tuple[str, str] | None = None) -> ParseResult:
         pending = self.prompts.pending(session_id)
@@ -414,11 +596,13 @@ class TransportRuntime:
             submit(prompt, result.payload)
         except Exception as exc:
             return ParseResult(ok=False, error=str(exc))
+        if prompt.kind == "approval" and (result.payload or {}).get("decision") == "deny" and prompt.tool_key:
+            # 8.3.5 被拒后本轮不再重复弹同一操作
+            self._rejected_approvals.setdefault(session_id, set()).add(prompt.tool_key)
         self.prompts.close(prompt.id)
         return result
 
     def hydrate_prompts(self, session_id: str) -> int:
-        """插件重载会丢内存 prompt；这里从宿主把 pending 的 ask 重新装回来。"""
         lister = getattr(self.host, "list_pending_questions", None)
         if lister is None:
             return 0
@@ -434,6 +618,7 @@ class TransportRuntime:
                     text=str(item.get("question") or item.get("text") or ""),
                     options=[Option(str(opt.get("option_id")), str(opt.get("label") or opt.get("option_id")))
                              for opt in (item.get("options") or [])],
+                    multi_select=bool(item.get("multi_select")),
                 )
                 for i, item in enumerate(row.get("questions") or [])
             ]
@@ -469,20 +654,34 @@ class TransportRuntime:
                             reason=parsed.error, reply=parsed.error, level=level)
 
     # ------------------------------------------------------------------ 命令
-    def _run_command(self, inbound: Inbound, command, level: str, identity) -> str:
+    def _run_command(self, inbound: Inbound, command, level: str, identity, *, is_owner: bool = False) -> str:
+        need = command_tier(command.kind)
+        have = actor_command_tier(level, is_owner=is_owner)
+        if have < need:
+            self._log("command_denied", command=command.kind, need=need, have=have,
+                      by=inbound.sender.key(), level=level)
+            return (f"命令 /{command.kind} 需要{TIER_LABELS.get(need, str(need))}权限（{need} 档），"
+                    f"你当前身份为 {level}（命令 {have} 档）。")
+
         if command.kind == "help":
             return HELP
         if command.kind == "whoami":
             axes = identity.axes.as_dict() if identity else {}
-            return f"你是 {inbound.sender.key()}，身份：{level}；四轴 {axes}"
+            tag = "owner" if is_owner else level
+            return f"你是 {inbound.sender.key()}，身份：{tag}（命令 {have} 档）；四轴 {axes}"
         if command.kind == "new":
             key = self.sessions.key_for(inbound)
             self.sessions.drop(key)
             title = command.arg or "新对话"
-            session_id = self.host.create_session(title=title, subject=inbound.sender.key(),
-                                                  system_prompt=self._persona_text(
-                                                      "group" if inbound.conversation.kind == "group" else "private"))
-            self.sessions.bind(key, session_id, title=title, principal=inbound.sender.key())
+            work_dir = self.sessions.resolve_work_dir(inbound)
+            session_id = self.host.create_session(
+                title=title, subject="sugar-assistant:owner",
+                system_prompt=self._persona_text("group" if inbound.conversation.kind == "group" else "private"),
+                shared=inbound.conversation.kind == "group",
+                work_dir=work_dir,
+            )
+            self.sessions.bind(key, session_id, title=title, principal=inbound.sender.key(),
+                               kind=inbound.conversation.kind, work_dir=work_dir)
             return f"已开新对话：{title}"
         if command.kind == "list":
             sessions = self.host.list_sessions()
@@ -507,7 +706,8 @@ class TransportRuntime:
             if not session_id:
                 return "这个对话没有 id，切不过去"
             title = str(item.get("title") or "(无标题)")
-            self.sessions.bind(self.sessions.key_for(inbound), session_id, title=title, principal=inbound.sender.key())
+            self.sessions.bind(self.sessions.key_for(inbound), session_id, title=title,
+                               principal=inbound.sender.key(), kind=inbound.conversation.kind)
             if inbound.conversation.kind == "group":
                 self._ensure_shared(session_id)
             return f"已切到：{title}"
@@ -541,16 +741,13 @@ class TransportRuntime:
             arg = (command.arg or "").strip().lower()
             if not arg:
                 return f"当前发送身份：{identity_mode.current()}（可选 bot / user）"
-            is_self = bool((inbound.raw or {}).get("self")) if isinstance(inbound.raw, dict) else False
-            if level not in {"owner", "whitelist"} and not is_self:
-                return "切换身份需要机主或白名单权限"
             try:
                 result = identity_mode.set_mode(arg)
             except ValueError as exc:
                 return str(exc)
             self._log("identity", mode=result["mode"], chats=result.get("chats"), by=inbound.sender.key())
             if result.get("changed"):
-                identity_mode.request_reload(delay=1.5)  # 先让这条回复发出去，再重载换通道
+                identity_mode.request_reload(delay=1.5)
             hint = "" if result["mode"] == "bot" else "；user 模式需要配置要轮询的会话（CLI：identity set user --chat oc_xxx）"
             return f"身份已切到 {result['mode']}{hint}"
         return HELP
@@ -639,7 +836,6 @@ class TransportRuntime:
 
     # ------------------------------------------------------------------ 工具
     def _persona_text(self, mode: str = "private") -> str:
-        """全局提示词原样注入；再按会话类型追加该模式的「身份 / 风格 / 规则」。"""
         persona = self.console.persona() if self.console is not None else {}
         blocks: list[str] = []
         prompt = str(persona.get("prompt") or "").strip()
@@ -660,7 +856,6 @@ class TransportRuntime:
         return "\n\n".join(blocks)
 
     def reconcile_stale_ops(self, *, stale_seconds: float = 600.0) -> list[dict]:
-        """启动对账：卡住的 op 用会话历史核实，跑过就记 done，没跑过才 expired。"""
         report: list[dict] = []
         for op in self.ops.stale(stale_seconds):
             matched = False
@@ -679,7 +874,6 @@ class TransportRuntime:
         return report
 
     def _ensure_shared(self, session_id: str) -> None:
-        """群聊会话标记为共享：谁建的、/use 绑来的都一样，群成员都能进。"""
         if not session_id or session_id in self._shared_sessions:
             return
         try:
@@ -706,18 +900,26 @@ class TransportRuntime:
         self.on_host_event(session_id, "收到，正在处理…", kind="ack")
 
     @staticmethod
-    def _title_for(inbound: Inbound) -> str:
-        """命名规范：
-        私聊 → 「小Sugar私聊-<对方名>」；群聊 → 「小Sugar群聊-<群名>」。
-        名字拿不到时只保留前缀，不用 chat_id 兜底。
-        """
-        chat = inbound.conversation.chat_id or ""
+    def _title_for(inbound: Inbound, *, assistant_name: str = "", adapter: Any = None) -> str:
+        """1.1 / 1.4 会话名 = 助手界面名 + 会话类型 + 对象显示名（兜底推送发送者名）。"""
+        assistant = assistant_name
+        if not assistant and adapter is not None and hasattr(adapter, "assistant_display_name"):
+            try:
+                assistant = str(adapter.assistant_display_name() or "").strip()
+            except Exception:
+                assistant = ""
+        assistant = assistant or "小Sugar"
+
         name = ""
         if isinstance(inbound.raw, dict):
             name = str(inbound.raw.get("chatName") or "").strip()
+            if not name and inbound.conversation.kind != "group":
+                name = str(inbound.raw.get("peerName") or "").strip()
+        if not name and inbound.conversation.kind != "group":
+            name = (inbound.sender.display or "").strip()
         if inbound.conversation.kind == "group":
-            return f"小Sugar群聊-{name}" if name else "小Sugar群聊"
-        return f"小Sugar私聊-{name}" if name else "小Sugar私聊"
+            return f"{assistant}群聊-{name}" if name else f"{assistant}群聊"
+        return f"{assistant}私聊-{name}" if name else f"{assistant}私聊"
 
     @staticmethod
     def _split_key(conversation_key: str) -> tuple[ChannelId, str]:

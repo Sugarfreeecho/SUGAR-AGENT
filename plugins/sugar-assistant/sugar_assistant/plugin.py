@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Iterable
+from typing import Any
 
 from .admission import Admission
 from .config import Config
 from .delivery import DeliveryQueue
 from .opstore import OpStore
 from .prompts import PromptRegistry
-from .quota import quota_for
+from .quota import QuotaManager, quota_for
 from .runtime import TransportRuntime
 from .sessionmap import HostPort, SessionMap
 from .storage import JsonStore
@@ -28,8 +28,9 @@ def create_runtime(
     os.makedirs(base, exist_ok=True)
 
     adapters = adapters or {}
-    quota_kinds = {cfg.quota for cfg in config.channels.values()} or {"none"}
-    quota = quota_for("window10") if "window10" in quota_kinds else quota_for("rate" if "rate" in quota_kinds else "none")
+    # 按通道隔离配额，不再全局混用单一 QuotaModel
+    quota_by_channel = {name: quota_for(cfg.quota) for name, cfg in config.channels.items()}
+    quota = QuotaManager(quota_by_channel)
 
     admission = Admission(
         enabled_channels=config.enabled_channels(),
@@ -41,10 +42,25 @@ def create_runtime(
         lambda channel: _sender_for(channel, adapters),
         max_attempts=int(config.delivery.get("max_attempts") or 3),
         backoff=config.delivery.get("backoff") or (0.5, 2.0, 8.0),
-        sleeper=lambda _seconds: None,  # 宿主轮询里不等；退避交给 Adapter
+        sleeper=lambda _seconds: None,
         readback=bool(config.delivery.get("readback", True)),
     )
-    session_map = SessionMap(JsonStore(os.path.join(base, "sessions.json")), host, scope=config.session_scope)
+
+    def _normalize_account(channel: str, account: str) -> str:
+        adapter = adapters.get(channel)
+        if adapter is not None and hasattr(adapter, "normalize_account"):
+            try:
+                return str(adapter.normalize_account(account))
+            except Exception:
+                pass
+        return account or "default"
+
+    session_map = SessionMap(
+        JsonStore(os.path.join(base, "sessions.json")),
+        host,
+        scope=config.session_scope,
+        account_normalizer=_normalize_account,
+    )
     session_map.defaults = config.defaults
     runtime = TransportRuntime(
         host=host,
@@ -56,6 +72,10 @@ def create_runtime(
         delivery=delivery,
         adapters=adapters,
         console=console,
+        owner_principals=config.owner_principals(),
+        approval_principals=config.approval_principals(),
+        channel_configs=config.channels,
+        assistant_name=config.assistant_name,
     )
     runtime.defaults = config.defaults
     return runtime
@@ -69,13 +89,18 @@ def _sender_for(channel: str, adapters: dict[str, Any]) -> Any:
 
 
 def build_adapters(config: Config) -> dict[str, Any]:
-    """按 config 里启用的通道装配 Adapter。目前只有飞书（复用 feishu-transport 的连接方式）。"""
+    """按 config 里启用的通道装配 App/Adapter。"""
     adapters: dict[str, Any] = {}
     feishu_cfg = config.channels.get("feishu")
     if feishu_cfg is not None and feishu_cfg.enabled:
-        from .channels.feishu import build_channel
+        try:
+            from .apps.feishu import build_app as build_feishu
 
-        adapters["feishu"] = build_channel()
+            adapters["feishu"] = build_feishu(feishu_cfg)
+        except ImportError:
+            from .channels.feishu import build_channel
+
+            adapters["feishu"] = build_channel()
     wechat_cfg = config.channels.get("wechat")
     if wechat_cfg is not None and wechat_cfg.enabled:
         from .channels.sidecar import SidecarChannel, SidecarSpec
@@ -88,6 +113,7 @@ def build_adapters(config: Config) -> dict[str, Any]:
                 script=os.path.abspath(script),
                 capabilities=Capabilities(
                     text=True, markdown=False, threads=False, mentions=False,
+                    buttons=False, cards=False,
                     media_in=frozenset({"image", "file", "voice"}), media_out=frozenset({"image", "file"}),
                     proactive=True, group=True, quota="window10",
                 ),
@@ -105,8 +131,9 @@ def build_adapters(config: Config) -> dict[str, Any]:
                 script=os.path.abspath(script),
                 capabilities=Capabilities(
                     text=True, markdown=False, threads=False, mentions=False,
+                    buttons=False, cards=False,
                     media_in=frozenset({"image", "file", "voice"}), media_out=frozenset({"image", "file"}),
-                    proactive=True, group=False, quota="rate",  # 与 dsh-qq 一致：只做私聊
+                    proactive=True, group=False, quota="rate",
                 ),
             )
         )

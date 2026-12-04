@@ -646,7 +646,7 @@ class FeishuParseTests(unittest.TestCase):
         """飞书长连接跑在 worker 子进程里，宿主侧只是一个 SidecarChannel。"""
         channel = build_channel(FeishuSettings(enabled=True, app_id="a", app_secret="s"))
         argv = channel.spec.argv()
-        self.assertIn("feishu_worker.py", " ".join(argv))
+        self.assertIn("official_worker.py", " ".join(argv))
         self.assertEqual(channel.id, "feishu")
         self.assertEqual(channel.capabilities.quota, "rate")
         self.assertEqual(channel.spec.env["FEISHU_APP_ID"], "a")
@@ -933,7 +933,7 @@ class ServiceTests(unittest.TestCase):
 
             asyncio.run(scenario())
             self.assertEqual(len(host.submitted), 1)
-            self.assertEqual(host.submitted[0]["text"], "一\n\n二")
+            self.assertEqual(host.submitted[0]["text"], "【1】一\n\n【2】二")
 
 
 class BridgeTests(unittest.TestCase):

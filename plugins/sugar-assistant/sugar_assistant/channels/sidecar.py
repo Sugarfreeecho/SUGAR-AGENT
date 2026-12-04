@@ -1,20 +1,25 @@
-"""Node sidecar 通道：把「已经写好的连接层」当子进程用，不重写协议。
+"""子进程 Sidecar 通道（JSON Lines 协议 v2）。
 
-协议是 JSON Lines（一行一个 JSON），双向：
+协议（一行一个 JSON），双向：
 
     sidecar → Core
-      {"type":"ready"}
-      {"type":"inbound","peerId":..,"chatId":..,"groupId":..,"messageId":..,
-       "contextToken":..,"text":..,"receivedAt":..}
-      {"type":"sent","id":<请求 id>,"ok":true,"serverMessageId":..}
-      {"type":"sent","id":<请求 id>,"ok":false,"error":".."}
+      {"type":"ready","account":..,"displayName":..}
+      {"type":"inbound","peerId":..,"peerName":..,"chatId":..,"groupId":..,"messageId":..,
+       "contextToken":..,"text":..,"receivedAt":..,"chatName":..,"self":bool,
+       "attachments":[{"kind","path","size","name","fileKey","downloaded","mime","url"}],
+       "replyTo":..,"quotedText":..,"mentions":[..],"isMentionAll":bool,"senderMeta":{..}}
+      {"type":"sent","id":<req_id>,"ok":true,"status":"sent","serverMessageId":..,"via":..}
+      {"type":"sent","id":<req_id>,"ok":false,"status":"failed|retryable|unknown",
+       "code":..,"error":".."}
+      {"type":"rpc","id":<req_id>,"ok":true,"data":{..},"error":..}
 
     Core → sidecar
-      {"type":"send","id":..,"to":..,"text":..,"contextToken":..}
+      {"type":"send","id":..,"to":..,"text":..,"contextToken":..,"media":[..],"meta":{..}}
+      {"type":"card","id":..,"to":..,"card":{..},"text":..}
+      {"type":"react","id":..,"chatId":..,"messageId":..,"phase":"received|done"}
+      {"type":"download","id":..,"messageId":..,"fileKey":..,"kind":..,"fileName":..,"targetDir":..}
+      {"type":"rpc","id":..,"method":..,"params":{..}}
       {"type":"stop"}
-
-为什么用子进程而不是移植：微信那套长轮询、context_token、10 条窗口已经在
-`dsh-wechat/packages/core` 里跑通过；重写一遍等于重新踩一遍协议坑。
 """
 from __future__ import annotations
 
@@ -23,16 +28,27 @@ import logging
 import os
 import queue
 import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..models import Capabilities, ChannelId, ConversationRef, Delivery, Inbound, Principal, SendOutcome, SendResult
-from .base import AdapterError, InboundSink
+from ..models import (
+    Attachment,
+    Capabilities,
+    ChannelId,
+    ConversationRef,
+    Delivery,
+    Inbound,
+    Principal,
+    SendOutcome,
+    SendResult,
+)
+from .base import AdapterError, ChannelAppBase, InboundSink
 
 LOG = logging.getLogger("sugar_assistant.sidecar")
+
+_CURRENT_LOOP = None
 
 
 @dataclass
@@ -49,8 +65,8 @@ class SidecarSpec:
         return list(self.command) or [self.node, self.script]
 
 
-class SidecarChannel:
-    """一个通道 = 一个 Node 子进程 + 一套 JSON Lines。"""
+class SidecarChannel(ChannelAppBase):
+    """一个通道 = 一个子进程（Python/Node）+ JSON Lines v2 协议。"""
 
     def __init__(self, spec: SidecarSpec) -> None:
         self.spec = spec
@@ -67,14 +83,21 @@ class SidecarChannel:
         self.last_error = ""
         self.sent = 0
         self.failed = 0
+        self.display_name = ""
         self._stop = threading.Event()
+
+    def assistant_display_name(self) -> str:
+        return self.display_name
 
     # ------------------------------------------------------------------ 生命周期
     async def start(self, sink: InboundSink) -> None:
         import asyncio
+        global _CURRENT_LOOP
 
+        self._stop.clear()
         self._sink = sink
         self._loop = asyncio.get_running_loop()
+        _CURRENT_LOOP = self._loop
         env = {**os.environ, **self.spec.env}
         try:
             self._proc = subprocess.Popen(
@@ -108,7 +131,6 @@ class SidecarChannel:
             except Exception:
                 pass
         finally:
-            # 关掉管道，否则测试与长跑进程都会攒下未关闭的文件句柄
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 try:
                     if stream is not None:
@@ -134,7 +156,7 @@ class SidecarChannel:
                     continue
                 try:
                     self._dispatch(message)
-                except Exception as exc:  # 单条坏消息不能带走整个读循环
+                except Exception as exc:
                     LOG.warning("%s 分发失败：%s", self.id, exc)
         except Exception as exc:
             if not self._stop.is_set():
@@ -143,17 +165,18 @@ class SidecarChannel:
 
     def _dispatch(self, message: dict) -> None:
         kind = str(message.get("type") or "")
-        if kind == "sent":
+        if kind in {"sent", "rpc"}:
             request_id = str(message.get("id") or "")
             waiter = self._waiters.pop(request_id, None)
             if waiter is not None:
                 waiter.put(message)
             return
         if kind == "ready":
+            if message.get("displayName"):
+                self.display_name = str(message.get("displayName"))
             LOG.info("%s sidecar 就绪", self.id)
             return
         if kind == "recv":
-            # 每个入站都留痕：出问题时能数清"收到几条"，而不是靠猜
             LOG.info("%s 入站 message=%s chars=%s chat=%s",
                      self.id, str(message.get("messageId") or "")[-12:],
                      message.get("chars"), str(message.get("chatId") or "")[-8:])
@@ -171,9 +194,16 @@ class SidecarChannel:
         if inbound is None:
             return
         sink, loop = self._sink, self._loop
+        if loop is None or loop.is_closed():
+            loop = _CURRENT_LOOP
         if sink is None or loop is None:
             return
         import asyncio
+
+        if loop.is_closed() or not loop.is_running():
+            self.last_error = "事件循环已关闭，入站消息被丢弃"
+            LOG.warning("%s 分发失败：宿主事件循环不可用", self.id)
+            return
 
         asyncio.run_coroutine_threadsafe(sink(inbound), loop)
 
@@ -181,17 +211,97 @@ class SidecarChannel:
         peer = str(message.get("peerId") or message.get("from") or "")
         text = str(message.get("text") or "")
         chat = str(message.get("chatId") or message.get("groupId") or peer)
-        if not peer or not text:
+        raw_attachments = message.get("attachments") or []
+        attachments: list[Attachment] = []
+        for item in raw_attachments:
+            if not isinstance(item, dict):
+                continue
+            akind = str(item.get("kind") or "file")
+            if akind not in {"image", "file", "voice", "video", "sticker"}:
+                akind = "file"
+            attachments.append(Attachment(
+                kind=akind,  # type: ignore[arg-type]
+                path=str(item.get("path") or ""),
+                size=int(item.get("size") or 0),
+                name=str(item.get("name") or ""),
+                file_key=str(item.get("fileKey") or item.get("file_key") or ""),
+                message_id=str(item.get("messageId") or message.get("messageId") or ""),
+                downloaded=bool(item.get("downloaded", bool(item.get("path")))),
+                mime=str(item.get("mime") or ""),
+                url=str(item.get("url") or ""),
+            ))
+        # v2：纯媒体消息（无 text 但有 attachments）允许正常入站
+        if not peer or (not text and not attachments):
             return None
+        peer_name = str(message.get("peerName") or message.get("senderName") or "")
+        mentions = message.get("mentions") if isinstance(message.get("mentions"), list) else []
+        sender_meta = message.get("senderMeta") if isinstance(message.get("senderMeta"), dict) else {}
         return Inbound(
             channel=ChannelId(self.id, str(message.get("account") or "default")),
-            conversation=ConversationRef(chat_id=chat, kind="group" if message.get("groupId") else "p2p"),
-            sender=Principal(self.id, peer),
+            conversation=ConversationRef(
+                chat_id=chat,
+                kind="group" if message.get("groupId") else "p2p",
+                thread_id=str(message.get("threadId") or "") or None,
+            ),
+            sender=Principal(self.id, peer, display=peer_name),
             message_id=str(message.get("messageId") or f"{peer}:{message.get('receivedAt') or time.time()}"),
             text=text,
-            raw={"contextToken": message.get("contextToken"), "self": bool(message.get("self")),
-                 "chatName": str(message.get("chatName") or "")},
+            attachments=attachments,
+            reply_to=str(message.get("replyTo") or "") or None,
+            quoted_text=str(message.get("quotedText") or ""),
+            mentions=mentions,
+            is_mention_all=bool(message.get("isMentionAll")),
+            sender_meta=sender_meta,
+            raw={
+                "contextToken": message.get("contextToken"),
+                "self": bool(message.get("self")),
+                "chatName": str(message.get("chatName") or ""),
+                "peerName": peer_name,
+                "cardAction": bool(message.get("cardAction")),
+                "botMentioned": bool(message.get("botMentioned", True)),
+                "messageType": str(message.get("messageType") or ""),
+            },
         )
+
+    # ------------------------------------------------------------------ 通用 RPC
+    def request(self, payload: dict, *, timeout: float | None = None) -> dict:
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return {"ok": False, "status": "unreachable", "error": "sidecar 未运行"}
+        request_id = self._next_id()
+        waiter: queue.Queue = queue.Queue(maxsize=1)
+        self._waiters[request_id] = waiter
+        envelope = {**payload, "id": request_id}
+        try:
+            self._write(envelope)
+        except Exception as exc:
+            self._waiters.pop(request_id, None)
+            return {"ok": False, "status": "unreachable", "error": f"写入 sidecar 失败：{exc}"}
+        try:
+            return waiter.get(timeout=timeout or self.spec.send_timeout)
+        except queue.Empty:
+            self._waiters.pop(request_id, None)
+            return {"ok": False, "status": "unknown", "error": "sidecar 未回执"}
+
+    def react(self, chat_id: str, message_id: str, phase: str) -> bool:
+        if not self.capabilities.reactions or not message_id:
+            return False
+        resp = self.request({"type": "react", "chatId": chat_id, "messageId": message_id, "phase": phase}, timeout=5.0)
+        return bool(resp.get("ok"))
+
+    def download_attachment(self, message_id: str, file_key: str, *, kind: str = "file",
+                            file_name: str = "", target_dir: str = "") -> str:
+        resp = self.request({
+            "type": "download",
+            "messageId": message_id,
+            "fileKey": file_key,
+            "kind": kind,
+            "fileName": file_name,
+            "targetDir": target_dir,
+        }, timeout=120.0)
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("error") or "下载附件失败"))
+        return str((resp.get("data") or {}).get("path") or resp.get("path") or "")
 
     # ------------------------------------------------------------------ 出站
     def send(self, delivery: Delivery) -> SendResult:
@@ -199,45 +309,54 @@ class SidecarChannel:
         if proc is None or proc.poll() is not None:
             self.failed += 1
             return SendResult(SendOutcome.UNREACHABLE, "sidecar 未运行")
-        request_id = self._next_id()
-        waiter: queue.Queue = queue.Queue(maxsize=1)
-        self._waiters[request_id] = waiter
         started = time.perf_counter()
-        payload = {
+        meta = delivery.meta or {}
+        payload: dict[str, Any] = {
             "type": "send",
-            "id": request_id,
             "to": delivery.conversation.chat_id,
             "text": delivery.text,
+            "kind": delivery.kind,
         }
-        card = (delivery.meta or {}).get("card")
-        if card:
+        if delivery.attachments:
+            payload["media"] = [att.to_wire() for att in delivery.attachments]
+            if len(delivery.attachments) == 1:
+                # 兼容旧 worker 单附件字段
+                payload["mediaItem"] = delivery.attachments[0].to_wire()
+        card = meta.get("card")
+        if card and (self.capabilities.buttons or self.capabilities.cards):
             payload.update({"type": "card", "card": card})
-        meta = delivery.meta or {}
         token = meta.get("context_token") or meta.get("contextToken")
         if token:
             payload["contextToken"] = token
-        try:
-            self._write(payload)
-        except Exception as exc:
-            self._waiters.pop(request_id, None)
-            self.failed += 1
-            return SendResult(SendOutcome.UNREACHABLE, f"写入 sidecar 失败：{exc}")
-        try:
-            result = waiter.get(timeout=self.spec.send_timeout)
-        except queue.Empty:
-            self._waiters.pop(request_id, None)
-            self.failed += 1
-            return SendResult(SendOutcome.UNREACHABLE, "sidecar 未回执")
+        if meta.get("post"):
+            payload["post"] = meta["post"]
+        if meta.get("sticker_key"):
+            payload["stickerKey"] = meta["sticker_key"]
+
+        result = self.request(payload, timeout=self.spec.send_timeout)
         total_ms = round((time.perf_counter() - started) * 1000)
         api_ms = result.get("apiMs")
         timing = f"api={api_ms}ms pipe={total_ms - int(api_ms)}ms" if isinstance(api_ms, int) else f"total={total_ms}ms"
         if result.get("ok"):
             self.sent += 1
-            return SendResult(SendOutcome.ACKED, timing)
+            return SendResult(
+                SendOutcome.ACKED,
+                timing,
+                via=str(result.get("via") or self.id),
+                message_id=str(result.get("serverMessageId") or result.get("messageId") or ""),
+            )
         detail = str(result.get("error") or "发送失败")
+        code = str(result.get("code") or "")
+        status = str(result.get("status") or "").lower()
         self.failed += 1
         self.last_error = detail
-        return SendResult(SendOutcome.UNREACHABLE, self.last_error)
+        if status == "unknown":
+            return SendResult(SendOutcome.UNKNOWN, detail, code=code)
+        if status == "failed":
+            return SendResult(SendOutcome.FAILED, detail, code=code)
+        if status == "retryable":
+            return SendResult(SendOutcome.RETRYABLE, detail, code=code)
+        return SendResult(SendOutcome.UNREACHABLE, detail, code=code)
 
     def verify(self, delivery: Delivery) -> SendResult:
         return SendResult(SendOutcome.UNREACHABLE, "sidecar 通道不做回读确认")
@@ -274,7 +393,6 @@ class SidecarChannel:
         for line in proc.stderr:
             line = line.strip()
             if line:
-                # lark 的连接状态只走 stderr：把它提到 info，日志里能看出"连上没连上"
                 if "connected" in line.lower() or "error" in line.lower():
                     LOG.info("%s: %s", self.id, line[:300])
                 else:

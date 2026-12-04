@@ -1,7 +1,7 @@
 """配置：一个文件管多通道；密钥只从环境变量读，不进配置文件。
 
 权限不在这里配：身份四轴由 `levels.py` 按当轮身份现算，
-配置里只有"谁算白名单/白名单群"这类判定证据。
+配置里只有"谁算白名单/白名单群/群触发策略"这类判定证据。
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 from . import paths
 
 SECRET_MARKERS = ("secret", "token", "password", "apikey", "api_key")
+OWNER_LABELS = frozenset({"机主", "owner", "admin", "主人", "账户主"})
 
 
 @dataclass
@@ -21,9 +22,13 @@ class ChannelConfig:
     enabled: bool = False
     account: str = "default"
     quota: str = "none"
-    allow: list[str] = field(default_factory=list)        # 白名单个人（UID / open_id）
-    allow_groups: list[str] = field(default_factory=list)  # 白名单群（整群提权到 private 档）
+    allow: list[str] = field(default_factory=list)            # 白名单个人（UID / open_id）
+    allow_groups: list[str] = field(default_factory=list)     # 白名单群（全员三档 private，高权限以高为准）
     group_members: dict[str, int] = field(default_factory=dict)  # 已知群人数；未知则不填
+    # v2 群聊触发策略（3.1 / 3.1.1）
+    group_trigger: str = "at"                                 # at | all | off
+    allow_mention_all: bool = False                           # @所有人 默认不回复
+    approval_allow: list[str] = field(default_factory=list)   # 审批白名单（8.3.2）
 
     def to_json(self) -> dict:
         return {
@@ -33,6 +38,9 @@ class ChannelConfig:
             "allow": list(self.allow),
             "allow_groups": list(self.allow_groups),
             "group_members": dict(self.group_members),
+            "group_trigger": self.group_trigger,
+            "allow_mention_all": self.allow_mention_all,
+            "approval_allow": list(self.approval_allow),
         }
 
 
@@ -40,19 +48,19 @@ class ChannelConfig:
 class Config:
     enabled: bool = True
     session_scope: str = "chat"
+    assistant_name: str = ""                                  # 可覆盖默认助手显示名（1.1）
     channels: dict[str, ChannelConfig] = field(default_factory=dict)
-    principals: dict[str, str] = field(default_factory=dict)  # principal key → 备注（谁是主人）
+    principals: dict[str, str] = field(default_factory=dict)  # principal key → 备注（如 机主）
     delivery: dict = field(default_factory=lambda: {"max_attempts": 3, "backoff": [0.5, 2.0, 8.0], "readback": True})
-    # 新会话默认值：workspace / model 各自可跟随宿主或手动指定
+    # 新会话默认值：workspace / model 各自可跟随宿主或手动指定（per_chat=True 按对象 ID 建子目录）
     defaults: dict = field(default_factory=lambda: {
-        "workspace": {"mode": "host", "path": ""},
+        "workspace": {"mode": "host", "path": "", "per_chat": False},
         "model": {"mode": "host", "profile_id": ""},
     })
 
     # ------------------------------------------------------------------ 载入
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None) -> "Config":
-        # 默认读宿主分配的 data 目录；首次启动会把插件目录里的旧 config.json 搬过去
         paths.migrate_legacy()
         target = Path(path) if path else Path(paths.config_path())
         raw: dict = {}
@@ -63,6 +71,9 @@ class Config:
         channels = {}
         for name, item in (raw.get("channels") or {}).items():
             if isinstance(item, dict):
+                trigger = str(item.get("group_trigger") or "at").strip().lower()
+                if trigger not in {"at", "all", "off"}:
+                    trigger = "at"
                 channels[str(name)] = ChannelConfig(
                     name=str(name),
                     enabled=bool(item.get("enabled", False)),
@@ -71,15 +82,21 @@ class Config:
                     allow=[str(x) for x in (item.get("allow") or [])],
                     allow_groups=[str(x) for x in (item.get("allow_groups") or [])],
                     group_members={str(k): int(v) for k, v in (item.get("group_members") or {}).items()},
+                    group_trigger=trigger,
+                    allow_mention_all=bool(item.get("allow_mention_all", False)),
+                    approval_allow=[str(x) for x in (item.get("approval_allow") or [])],
                 )
+        raw_defaults = raw.get("defaults") or {}
+        ws_defaults = {"mode": "host", "path": "", "per_chat": False, **(raw_defaults.get("workspace") or {})}
+        model_defaults = {"mode": "host", "profile_id": "", **(raw_defaults.get("model") or {})}
         return cls(
             enabled=bool(raw.get("enabled", True)),
             session_scope=str(raw.get("session_scope") or "chat"),
+            assistant_name=str(raw.get("assistant_name") or "").strip(),
             channels=channels,
             principals=dict(raw.get("principals") or {}),
             delivery={**{"max_attempts": 3, "backoff": [0.5, 2.0, 8.0], "readback": True}, **(raw.get("delivery") or {})},
-            defaults={**{"workspace": {"mode": "host", "path": ""}, "model": {"mode": "host", "profile_id": ""}},
-                      **(raw.get("defaults") or {})},
+            defaults={"workspace": ws_defaults, "model": model_defaults},
         )
 
     # ------------------------------------------------------------------ 查询
@@ -91,6 +108,32 @@ class Config:
         keys: set[str] = set()
         for name, cfg in self.channels.items():
             for entry in cfg.allow:
+                keys.add(entry)
+                if ":" not in entry:
+                    keys.add(f"{name}:{entry}")
+        return keys
+
+    def owner_principals(self) -> set[str]:
+        """账户主/机主标识集合（用于命令最高档与审批判定）。"""
+        owners: set[str] = set()
+        for key, label in (self.principals or {}).items():
+            if str(label or "").strip().lower() in OWNER_LABELS:
+                owners.add(str(key))
+                if ":" in str(key):
+                    owners.add(str(key).split(":", 1)[1])
+        return owners
+
+    def approval_principals(self) -> set[str]:
+        """审批白名单（三级：环境变量 -> 通道配置 -> 机主兜底，8.3.2）。"""
+        keys: set[str] = set(self.owner_principals())
+        env_raw = os.getenv("SUGAR_APPROVAL_ALLOW", "").strip()
+        if env_raw:
+            for item in env_raw.replace("，", ",").split(","):
+                val = item.strip()
+                if val:
+                    keys.add(val)
+        for name, cfg in self.channels.items():
+            for entry in cfg.approval_allow:
                 keys.add(entry)
                 if ":" not in entry:
                     keys.add(f"{name}:{entry}")

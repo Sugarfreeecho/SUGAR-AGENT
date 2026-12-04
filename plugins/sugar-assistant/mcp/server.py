@@ -135,5 +135,62 @@ def sugar_wechat_login() -> dict:
     return {"ok": True, **cli.wechat_login_start()}
 
 
+@mcp.tool()
+def feishu_file_download(message_id: str, file_key: str, kind: str = "file", chat_id: str = "") -> dict:
+    """下载飞书消息里的图片/文件到本地，返回绝对路径。需要 1 档（只读）。
+
+    message_id: om_ 开头的消息 ID
+    file_key: 消息体里的 image_key 或 file_key
+    kind: image | file
+    chat_id: 可选；给定时按该会话归属选择 bot/user 身份，缺省按 user
+    """
+    import json
+    import shutil
+    import subprocess
+    import time
+
+    denied = _guard("logs")
+    if denied:
+        return denied
+    if not message_id or not file_key:
+        return {"ok": False, "error": "message_id 与 file_key 必填"}
+    kind = "image" if str(kind).lower() == "image" else "file"
+    data_root = Path(os.getenv("SUGAR_DATA_DIR") or (ROOT / "data"))
+    owner = "user"
+    if chat_id:
+        try:
+            owners = json.loads((data_root / "chat-owner.json").read_text(encoding="utf-8"))
+            owner = str(owners.get(chat_id) or "user")
+        except Exception:
+            owner = "user"
+    cli_path = os.path.join(os.environ.get("APPDATA", ""), "npm", "lark-cli.cmd")
+    if not os.path.exists(cli_path):
+        cli_path = shutil.which("lark-cli") or ""
+    if not cli_path:
+        return {"ok": False, "error": "未找到 lark-cli"}
+    inbound = data_root / "inbound"
+    inbound.mkdir(parents=True, exist_ok=True)
+    target = inbound / f"{message_id}-{int(time.time())}.{'jpg' if kind == 'image' else 'bin'}"
+    args = [cli_path, "im", "+messages-resources-download", "--as", owner,
+            "--message-id", message_id, "--file-key", file_key,
+            "--type", kind, "--output", str(target)]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+    except Exception as exc:
+        return {"ok": False, "error": f"下载失败：{exc}"}
+    out = (result.stdout or "").strip()
+    try:
+        data = json.loads(out[out.find("{"):]) if "{" in out else {}
+    except ValueError:
+        data = {}
+    path = str((data.get("data") or {}).get("path") or "").strip()
+    if path and os.path.exists(path):
+        return {"ok": True, "path": path, "identity": owner, "bytes": os.path.getsize(path)}
+    if target.exists():
+        return {"ok": True, "path": str(target), "identity": owner, "bytes": target.stat().st_size}
+    return {"ok": False, "error": (result.stdout or result.stderr or "下载失败")[:300]}
+
+
 if __name__ == "__main__":
     mcp.run()
