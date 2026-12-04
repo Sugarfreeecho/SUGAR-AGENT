@@ -53,8 +53,16 @@ READ_TOOLS = frozenset({
     "history_context", "scheduled_tasks", "tool_status", "agent_browser_get_context",
 })
 
-# 仅机主（tools 档 4）可调用的宿主控制面工具：会重载宿主进程代码或重启后端。
-OWNER_ONLY_TOOLS = frozenset({"reload_plugin", "request_restart"})
+# 身份序：owner > whitelist > private > group > stranger。工具轴区分不了
+# whitelist 与 private（同为 3 档），这类按身份判的工具必须用序比较。
+LEVEL_RANK: dict[str, int] = {name: len(LEVELS) - index for index, name in enumerate(LEVELS)}
+
+# 信任面工具：private 及以下（private/group/stranger）不可用，仅机主与白名单可调。
+# 它们改的是宿主级状态：定时任务、会话工作目录、重启后端、重载插件代码。
+TRUSTED_ONLY_TOOLS = frozenset({
+    "manage_scheduled_task", "switch_work_dir", "request_restart", "reload_plugin",
+})
+TRUSTED_MIN_RANK = LEVEL_RANK[WHITELIST]
 
 # 控制面方法 → 所需"会话控制"档；未列出的方法按 4 档处理（fail closed）。
 CONTROL_LEVELS: dict[str, int] = {
@@ -82,6 +90,16 @@ def normalize_level(value: object, *, default: str = STRANGER) -> str:
 
 def axes_for(level: object) -> Axes:
     return MATRIX[normalize_level(level)]
+
+
+def level_rank(level: object) -> int:
+    """身份序位：owner 5、whitelist 4、private 3、group 2、stranger 1。"""
+    return LEVEL_RANK[normalize_level(level)]
+
+
+def trusted_tools_allowed(level: object) -> bool:
+    """信任面工具只有机主与白名单可调；private 及以下一律拒绝。"""
+    return level_rank(level) >= TRUSTED_MIN_RANK
 
 
 def describe(level: object) -> dict:
@@ -200,8 +218,8 @@ def tool_decision(
     deny_set = {str(item) for item in (deny or []) if str(item or "").strip()}
     if name in deny_set:
         return False, "identity.tool_denied.denylist", available_tools(level, allow=allow, deny=deny)
-    if name in OWNER_ONLY_TOOLS and axis < 4:
-        return False, "identity.tool_denied.owner_only", available_tools(level, allow=allow, deny=deny)
+    if name in TRUSTED_ONLY_TOOLS and not trusted_tools_allowed(level):
+        return False, "identity.tool_denied.trusted_only", available_tools(level, allow=allow, deny=deny)
     if allowset is None:
         return True, "", available_tools(level, allow=allow, deny=deny)
     if name in allowset:
@@ -222,8 +240,8 @@ def available_tools(level: object, *, allow: list | None = None, deny: list | No
         base = set(allow or READ_TOOLS)
     else:
         base = set(allow or READ_TOOLS)
-    if axis < 4:
-        base -= OWNER_ONLY_TOOLS
+    if not trusted_tools_allowed(level):
+        base -= TRUSTED_ONLY_TOOLS
     base -= {str(item) for item in (deny or []) if str(item or "").strip()}
     return sorted(base)
 
@@ -231,6 +249,11 @@ def available_tools(level: object, *, allow: list | None = None, deny: list | No
 def denial_payload(tool_name: str, level: object, rule: str) -> dict:
     """给模型的拒绝回执：说明谁被拒、还能用什么。"""
     normalized = normalize_level(level)
+    hint = ("该身份无权调用此工具；限制只作用于本轮，下一轮按新的发言者身份重新判定。"
+            "需要确认当前可用范围时调用 `tool_status`；如需提权，请让机主把发起者加入白名单或改用本机入口。")
+    if rule == "identity.tool_denied.trusted_only":
+        hint = ("该工具仅机主与白名单身份可用（private 及以下不可用）；本轮已拒绝，"
+                "下一轮按新的发言者身份重新判定。需要时请让机主把发起者加入白名单或改用本机入口。")
     return {
         "error": "tool_denied_by_identity",
         "tool": str(tool_name or ""),
@@ -238,6 +261,5 @@ def denial_payload(tool_name: str, level: object, rule: str) -> dict:
         "rule": rule,
         "axes": axes_for(normalized).as_dict(),
         "available_tools": available_tools(normalized),
-        "hint": "该身份无权调用此工具；限制只作用于本轮，下一轮按新的发言者身份重新判定。"
-                "需要确认当前可用范围时调用 `tool_status`；如需提权，请让机主把发起者加入白名单或改用本机入口。",
+        "hint": hint,
     }

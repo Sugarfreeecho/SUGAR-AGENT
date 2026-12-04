@@ -352,7 +352,9 @@ def _iter_archive_paths(session_dir: Path) -> Iterable[Path]:
         return ()
 
 
-def _session_dirs(session_manager: Any, current_session_id: str, scope: str) -> list[tuple[str, Path]]:
+def _session_dirs(
+    session_manager: Any, current_session_id: str, scope: str, level: str | None = None
+) -> list[tuple[str, Path]]:
     if scope == "current":
         return [(current_session_id, Path(session_manager._resolve_session_path(current_session_id)).resolve())]
     root = Path(session_manager.sessions_dir).resolve()
@@ -383,6 +385,14 @@ def _session_dirs(session_manager: Any, current_session_id: str, scope: str) -> 
             found.append((current_session_id, current_dir, 0))
         except (OSError, ValueError):
             pass
+    # Identity filter: the scope axis only allows own/shared sessions below
+    # tier 3, and the root scandir above deliberately sees every directory.
+    from session_visibility import visible_session_ids
+
+    visible = visible_session_ids(
+        session_manager, current_session_id, [sid for sid, _path, _stamp in found], level=level
+    )
+    found = [item for item in found if item[0] in visible]
     found.sort(key=lambda item: item[2], reverse=True)
     return [(sid, path) for sid, path, _stamp in found]
 
@@ -688,6 +698,7 @@ def _read_ref(
     max_chars: int,
     *,
     include_source: bool,
+    level: str | None = None,
 ) -> dict[str, Any]:
     match = _REF_RE.match(str(ref or "").strip())
     if not match:
@@ -695,6 +706,11 @@ def _read_ref(
     session_id = str(match.group("session") or "")
     if scope != "global" and session_id != current_session_id:
         raise ValueError("current scope cannot read another session")
+    if session_id != current_session_id:
+        from session_visibility import can_see_session
+
+        if not can_see_session(session_manager, current_session_id, session_id, level=level):
+            raise ValueError("history_context cannot read another session")
     session_dir = Path(session_manager._resolve_session_path(session_id)).resolve()
     rendered = ""
     source_file = ""
@@ -890,6 +906,7 @@ def history_context(
     offset: int = 0,
     max_chars: int = 8_000,
     include_source: bool = False,
+    level: str | None = None,
 ) -> dict[str, Any]:
     action_name = str(action or "search").strip().lower()
     scope_name = str(scope or "current").strip().lower()
@@ -904,6 +921,7 @@ def history_context(
             offset,
             max_chars,
             include_source=bool(include_source),
+            level=level,
         )
     if action_name != "search":
         raise ValueError("action must be search or read")
@@ -913,7 +931,7 @@ def history_context(
     terms = [term.casefold() for term in normalized_query.split() if term]
     result_limit = min(50, max(1, int(limit or 10)))
     results: list[dict[str, Any]] = []
-    session_dirs = _session_dirs(session_manager, current_session_id, scope_name)
+    session_dirs = _session_dirs(session_manager, current_session_id, scope_name, level=level)
     if scope_name == "global":
         root = Path(session_manager.sessions_dir)
         _maintenance_once(root)

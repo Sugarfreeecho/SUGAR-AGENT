@@ -53,6 +53,35 @@ def test_denylist_blocks_even_owner():
     assert ok is False and rule.endswith("denylist")
 
 
+@pytest.mark.parametrize("tool", [
+    "manage_scheduled_task", "switch_work_dir", "request_restart", "reload_plugin",
+])
+@pytest.mark.parametrize("level", ["private", "group", "stranger"])
+def test_trusted_tools_denied_from_private_and_below(tool, level):
+    ok, rule, available = sp.tool_decision(tool, level)
+    assert ok is False
+    assert rule == "identity.tool_denied.trusted_only"
+    assert tool not in available
+
+
+@pytest.mark.parametrize("tool", [
+    "manage_scheduled_task", "switch_work_dir", "request_restart", "reload_plugin",
+])
+@pytest.mark.parametrize("level", ["owner", "whitelist"])
+def test_trusted_tools_stay_available_to_owner_and_whitelist(tool, level):
+    ok, rule, _ = sp.tool_decision(tool, level)
+    assert ok is True and rule == ""
+
+
+def test_trusted_allowlist_cannot_reopen_tools_for_private():
+    ok, rule, _ = sp.tool_decision("switch_work_dir", "private", allow=["switch_work_dir"])
+    assert ok is False and rule == "identity.tool_denied.trusted_only"
+
+
+def test_level_rank_orders_five_levels():
+    assert [sp.level_rank(name) for name in sp.LEVELS] == [5, 4, 3, 2, 1]
+
+
 def test_allowlist_limits_custom_tools():
     ok, _, available = sp.tool_decision("run_shell", "whitelist", allow=["web_fetch"])
     assert ok is False and available == ["web_fetch"]

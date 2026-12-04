@@ -1153,12 +1153,15 @@ def _directory_denial(axis: int, decision: SecurityDecision, request: Capability
     """目录档 1/2 的补充判定。
 
     档 3 及以上沿用 app_restricted（区外写需审批）；档 2 把区外写/删直接拒绝；
-    档 1 连区内写与进程执行也拒绝，只保留读取。
+    档 1 连区内写与进程执行也拒绝。会话目录（`sessions/*`）在 1/2 档连读也一并
+    拒绝：那是全机会话存储，`read_file`/`grep` 直读等于绕过 `history_context` 的身份过滤。
     """
     if axis >= 3:
         return ""
     action = str(getattr(request, "action", "") or "")
     rule = str(decision.rule_id or "")
+    if action == "fs.read":
+        return _sessions_dir_read_denial(axis, request)
     if axis <= 1:
         if action in {"fs.write", "fs.delete", "process.exec"}:
             return "当前身份目录档为 1（会话目录只读），不允许写入、删除或执行进程。"
@@ -1167,6 +1170,38 @@ def _directory_denial(axis: int, decision: SecurityDecision, request: Capability
         return "当前身份目录档为 2（仅会话目录可写），工作区外的写入需升级到目录档 3。"
     if action == "fs.delete" and rule not in {"app_restricted.delete"}:
         return "当前身份目录档为 2（仅会话目录可写），工作区外的删除需升级到目录档 3。"
+    return ""
+
+
+def _sessions_dir_read_denial(axis: int, request: CapabilityRequest | None) -> str:
+    """Tier 1/2 may not read the session store through the raw file tools."""
+    try:
+        # Lazy import: agent_harness pulls in this module at load time.
+        from agent_harness import SESSIONS_DIR
+
+        sessions_root = Path(SESSIONS_DIR).resolve()
+    except Exception:
+        return ""
+    metadata = dict(getattr(request, "metadata", None) or {})
+    tool = str(metadata.get("tool") or "")
+    raw_paths = [str(item) for item in (metadata.get("paths") or []) if str(item or "").strip()]
+    if not raw_paths and request is not None:
+        raw_paths = [str(request.resource or "")]
+    for raw in raw_paths:
+        try:
+            target = Path(raw).resolve()
+        except (OSError, ValueError):
+            continue
+        if target == sessions_root or sessions_root in target.parents:
+            return (
+                f"当前身份目录档为 {axis}，不允许读取会话目录 `{sessions_root}` 下的内容"
+                f"（{tool or 'fs.read'}）；需要历史请用 `history_context`，它按身份过滤可见会话。"
+            )
+        if tool == "grep" and target in sessions_root.parents:
+            return (
+                f"当前身份目录档为 {axis}，不能用 `grep` 以会话目录的上级目录（{target}）为根递归；"
+                "请把 path 指到具体子目录，或改用 `history_context`。"
+            )
     return ""
 
 

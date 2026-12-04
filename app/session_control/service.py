@@ -275,21 +275,21 @@ class SessionControlService:
         if axis >= 3:
             return
         meta = self.manager._load_metadata(sid) or {}
-        owner = str(meta.get("created_by") or "")
-        subject = fields["subject"]
-        allowed = owner == subject
-        if not allowed and meta.get("shared"):
-            # 会话被显式标记为共享（IM 群聊）：谁建的、怎么绑的都不影响，
-            # 群成员各自带 _level/_subject 进入同一会话。共享标记由创建者设置。
-            allowed = True
-        if not allowed and fields["level"] == "group":
-            # 同一来源的群成员：插件创建的群会话允许同来源身份进入，
-            # 来源不同仍按归属拒绝。
-            source = str((params.get("_source") or {}).get("id") or "")
-            allowed = bool(source) and source == str(meta.get("origin") or "")
-        if axis <= 1:
-            current = str(principal.policy.get("current_session") or "")
-            allowed = allowed or (bool(current) and current == sid)
+        # 判据与内置读工具（history_context / ls / read_file / grep）共用同一个函数，
+        # 避免两套规则再次漂移：档 2 认本人 + shared + 同来源群，档 1 额外只认当前会话。
+        from session_visibility import can_see_session
+
+        current = str(principal.policy.get("current_session") or "")
+        anchor = current if axis <= 1 else ""
+        allowed = can_see_session(
+            self.manager,
+            anchor,
+            sid,
+            level=fields["level"],
+            subject=fields["subject"],
+            channel=str((params.get("_source") or {}).get("id") or ""),
+            meta=meta,
+        )
         if not allowed:
             raise ControlError("scope_denied", "Session belongs to another identity", status=403)
 

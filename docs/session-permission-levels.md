@@ -64,6 +64,8 @@
 | 3 | 白/黑名单 | `tools.mode=custom` + `allow/deny/bindings`（可锁参数、限根目录、限 host）；**未配置任何名单时等同 4 档** |
 | 4 | 全部 | `tools.mode=inherit`，读写工具均可 |
 
+> **信任面工具（按身份判，不看工具轴）**：`manage_scheduled_task`、`switch_work_dir`、`request_restart`、`reload_plugin` 改的是宿主级状态（定时任务、会话工作目录、后端重启、插件代码重载），**private 及以下（private / group / stranger）不可用**，仅机主与白名单可调；即使配置了 `allow` 名单也不能把它们放回 private，拒绝规则为 `identity.tool_denied.trusted_only`。判定用身份序（`owner 5 > whitelist 4 > private 3 > group 2 > stranger 1`）：白名单与私聊的工具轴同为 3 档，轴比较分不开这两者。
+
 ### 2.3 作用域
 
 | 档 | 名称 | 实现 |
@@ -198,6 +200,7 @@
 | 轮次身份不残留：每轮派发覆盖写入，运行结束即清除 | `service._apply_turn_actor`、`service._run` 的 finally |
 | 拒绝记录不污染上下文：模型侧文本中性化（只说"本轮未执行、工具未禁用"），真实原因只留在 UI/审计 | `agent_loop._blocked_tool_result` |
 | `tool_status` 工具：模型随时查询本轮身份、四轴档位与可用工具；拒绝文案改为指向它 | `agent_tools.py`、`builtin_host_tools.py` |
+| 信任面工具身份门槛：`manage_scheduled_task`/`switch_work_dir`/`request_restart`/`reload_plugin` 在 private 及以下拒绝，仅机主与白名单可用 | `session_permissions.TRUSTED_ONLY_TOOLS`、`level_rank` |
 
 待落地：
 
