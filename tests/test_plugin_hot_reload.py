@@ -264,12 +264,13 @@ def test_security_policy_and_identity_gate_reload_plugin(tmp_path):
     )
     assert readonly.outcome is DecisionOutcome.DENY
 
-    ok_owner, _, _ = sp.tool_decision("reload_plugin", "owner")
-    assert ok_owner is True
-    for level in ("whitelist", "private", "group", "stranger"):
+    for level in ("owner", "whitelist"):
+        ok_trusted, rule_trusted, _ = sp.tool_decision("reload_plugin", level)
+        assert ok_trusted is True and rule_trusted == ""
+    for level in ("private", "group", "stranger"):
         ok, rule, available = sp.tool_decision("reload_plugin", level)
         assert ok is False, f"{level} must not be allowed to reload plugins"
-        assert rule == "identity.tool_denied.owner_only"
+        assert rule == "identity.tool_denied.trusted_only"
         assert "reload_plugin" not in available
 
 

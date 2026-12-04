@@ -48,3 +48,30 @@ def test_call_passes_and_audits():
     result = asyncio.run(plugin_bus.call("sugar-assistant", "browser", "send_text", {"text": "hi"}))
     assert result == {"echo": "hi"}
     assert plugin_bus.audit()[-1]["method"] == "send_text"
+
+
+def test_browser_bridge_only_exposes_generic_primitives():
+    import importlib.util
+
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "plugins", "browser-use", "bridge.py",
+    )
+    spec = importlib.util.spec_from_file_location("browser_use_bridge_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    assert {"status", "tabs", "navigate", "find", "snapshot", "click", "type", "file_upload"}.issubset(
+        mod.PRIMITIVE_METHODS
+    )
+    assert "open_chat" not in mod.PRIMITIVE_METHODS
+    assert "send_text" not in mod.PRIMITIVE_METHODS
+    status = asyncio.run(mod.execute("sugar-assistant", "status", {}))
+    assert status["ok"] is False
+    try:
+        asyncio.run(mod.execute("sugar-assistant", "open_chat", {}))
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("通用浏览器桥不应再暴露飞书专属 open_chat 方法")
