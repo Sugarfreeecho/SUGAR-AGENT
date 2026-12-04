@@ -31,18 +31,21 @@ function isApplicationUrl(value) {
 }
 const browserGuests = require('./browser-guests').createBrowserGuests({ session, hostUrl: baseUrl })
 
+const IS_WINDOWS = process.platform === 'win32'
 const RUNTIME_DIR = path.join(process.resourcesPath, 'runtime')
-const PYTHON_EXE = path.join(RUNTIME_DIR, 'python', process.platform === 'win32' ? 'python.exe' : 'python3')
+// Windows 载荷是嵌入式 CPython（python/python.exe）；macOS 载荷是
+// python-build-standalone 布局（python/bin/python3）。
+const PYTHON_EXE = path.join(RUNTIME_DIR, 'python', IS_WINDOWS ? 'python.exe' : path.join('bin', 'python3'))
 const APP_ENTRY = path.join(RUNTIME_DIR, 'app', 'main.py')
 const SKILL_TEMPLATE = path.join(RUNTIME_DIR, 'workspace-template', 'skills')
-const TRAY_ICON = path.join(process.resourcesPath, 'tray.ico')
+// macOS 菜单栏要求单色模板图（文件名以 Template 结尾由系统自动反色）。
+const TRAY_ICON = path.join(process.resourcesPath, IS_WINDOWS ? 'tray.ico' : 'trayTemplate.png')
 const USER_DIR = app.getPath('userData')
 const LOG_DIR = path.join(USER_DIR, 'logs')
 const OPEN_UI_PROTOCOL = 'sugaragent-desktop'
 const ACTIVATION_PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/
 const ACTIVATION_SECTION = /^(?:general|models|skills|plugins|hooks|mcp|usage|security|schedules|env|paths|plugin:[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9][a-z0-9._-]{0,127})$/
 
-const IS_WINDOWS = process.platform === 'win32'
 const IS_DEV = process.env.SUGARAGENT_DEV === '1'
 
 let mainWindow = null
@@ -204,6 +207,19 @@ function openBackendLog() {
 
 /** 与源码版“运行日志”一致：在独立终端中实时追踪后端输出并按级别着色。 */
 function openBackendLogs() {
+  if (!IS_WINDOWS) {
+    // macOS 没有 PowerShell 彩色查看器，用“控制台”应用打开当前日志文件。
+    ensureLogDir()
+    const logFile = backendLogFile || path.join(LOG_DIR, `backend-${new Date().toISOString().slice(0, 10)}.log`)
+    fs.appendFileSync(logFile, '', 'utf8')
+    const launcher = spawn('open', ['-a', 'Console', logFile], { stdio: 'ignore' })
+    launcher.on('error', error => {
+      log(`日志查看器启动失败：${error.message}；改用默认应用打开`)
+      shell.openPath(logFile).catch(() => {})
+    })
+    launcher.unref()
+    return true
+  }
   const viewer = path.join(RUNTIME_DIR, 'app', 'colored_log_viewer.ps1')
   if (!fs.existsSync(viewer)) {
     dialog.showErrorBox('无法打开后台日志', `缺少日志查看器：${viewer}`)
@@ -917,8 +933,15 @@ if (!gotLock) {
         try { return require('electron-devtools-installer') } catch { return { default: null } }
       })()
       if (installExtension) installExtension(REACT_DEVELOPER_TOOLS).catch(() => {})
-    } else {
+    } else if (IS_WINDOWS) {
       Menu.setApplicationMenu(null)
+    } else {
+      // macOS 必须有应用菜单，否则 Cmd+C / Cmd+V / Cmd+Q 全部失效。
+      Menu.setApplicationMenu(Menu.buildFromTemplate([
+        { role: 'appMenu' },
+        { role: 'editMenu' },
+        { role: 'windowMenu' },
+      ]))
     }
     await showStartup()
     if (quitting) return
