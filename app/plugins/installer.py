@@ -16,6 +16,11 @@ try:  # 生产环境按扁平模块导入（app/ 在 sys.path 上）
 except ImportError:  # 以 app.* 包路径导入时（测试 / 工具脚本）
     from app.proc_flags import hidden_flags
 
+try:
+    from host_site import host_site_dir
+except ImportError:  # pragma: no cover - 以 app.* 包路径导入时
+    from app.host_site import host_site_dir
+
 from .loader import discover_plugins, load_plugin
 from .models import PluginDefinition
 from .security import PluginError, PluginValidationError, is_path_within, safe_plugin_path
@@ -372,6 +377,55 @@ class PluginInstaller:
             requested = True
         return packages, requirements, requested
 
+    def _install_host_python_dependencies(
+        self,
+        plugin: PluginDefinition,
+        packages: list[str],
+        requirements: Optional[Path],
+    ) -> list[Dict[str, Any]]:
+        """把进程内插件的依赖装进机主依赖区（覆盖安装与卸载都保留）。"""
+
+        target = host_site_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        base = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--target",
+            str(target),
+            "--upgrade",
+            "--no-warn-script-location",
+        ]
+        operations: list[Dict[str, Any]] = []
+        if requirements is not None:
+            self._run(
+                [*base, "-r", str(requirements)],
+                plugin.root,
+                label="Python requirements installation",
+            )
+            operations.append(
+                {
+                    "type": "python_host_requirements",
+                    "path": str(requirements),
+                    "target": str(target),
+                }
+            )
+        if packages:
+            self._run(
+                [*base, *packages],
+                plugin.root,
+                label="Python package installation",
+            )
+            operations.append(
+                {
+                    "type": "python_host_packages",
+                    "packages": packages,
+                    "target": str(target),
+                }
+            )
+        return operations
+
     def install_dependencies(self, plugin_id: str) -> Dict[str, Any]:
         plugin = self._find_installed(plugin_id)
         if not is_path_within(plugin.root, self.install_root):
@@ -382,7 +436,13 @@ class PluginInstaller:
         operations = []
 
         packages, requirements, python_requested = self._python_dependency_spec(plugin)
-        if python_requested:
+        if python_requested and plugin.runtime is None:
+            # 进程内插件（trusted host）的依赖必须能被主解释器直接导入；
+            # 装进内置 site-packages 会随覆盖安装被删，因此落到机主依赖区。
+            operations.extend(
+                self._install_host_python_dependencies(plugin, packages, requirements)
+            )
+        elif python_requested:
             runtime_root = plugin.root / ".myagent-runtime" / "python"
             python_path = (
                 runtime_root / "Scripts" / "python.exe"

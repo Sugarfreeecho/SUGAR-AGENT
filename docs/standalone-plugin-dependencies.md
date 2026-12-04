@@ -20,11 +20,14 @@
 
 | 场景 | 解释器 | 说明 |
 |---|---|---|
-| 应用内置运行时（推荐） | `<安装目录>\resources\runtime\python\python.exe`；源码环境 `python\python.exe` | `trusted_host` 插件在应用进程内运行，依赖必须装到这里 |
+| 桌面版机主依赖区（推荐） | `<安装目录>\resources\runtime\python\python.exe` + `--target <安装目录>\resources\runtime\.config\python-site` | `trusted_host` 插件在应用进程内运行；`.config` 在覆盖安装与卸载时都保留，依赖不会随升级丢失 |
+| 源码环境内置运行时 | `python\python.exe`（装进 `python\Lib\site-packages`） | 仅限源码/开发环境；桌面版这样装会被下次覆盖安装删除 |
 | 插件本地 venv | 安装器自动创建 `plugins/<id>/.myagent-runtime/python` | 仅 `runtime` worker 插件需要；安装器读 `requirements.txt` 自动装 |
-| 源码开发 | 仓库自带 `python\python.exe` | 与“应用内置运行时”相同 |
 
 `requirements.txt` 只有注释时，安装器不会创建 venv（按“无依赖”处理）。
+
+进程内（无 `runtime` 声明）插件的依赖由应用内“安装依赖”按钮安装时，会自动落到
+`.config\python-site`；该目录在启动时追加到 `sys.path` 末尾，内置包优先、机主包补位。
 
 ## 3. 获取方式
 
@@ -53,12 +56,18 @@ python\python.exe -m pip install -r plugins\sugar-bili-scroll\requirements.txt
 
 - 插件安装器创建的本地 venv 也继承 `PIP_INDEX_URL` / `PIP_TRUSTED_HOST`，无需额外参数。
 - 离线环境可先在有网机器 `pip download -r requirements.txt -d wheels`，再拷贝目录并 `--no-index --find-links wheels` 安装。
-- 桌面版补装依赖同样用内置 pip：
+- 桌面版补装依赖同样用内置 pip，但必须 `--target` 到 `.config\python-site`（升级、卸载都保留）：
 
 ```powershell
 "%LOCALAPPDATA%\Programs\SugarAgent\resources\runtime\python\python.exe" -m pip install ^
-  -r "plugins\sugar-bili-scroll\requirements.txt" --index-url https://mirrors.huaweicloud.com/repository/pypi/simple
+  --target "%LOCALAPPDATA%\Programs\SugarAgent\resources\runtime\.config\python-site" ^
+  --upgrade --no-warn-script-location ^
+  -r "%LOCALAPPDATA%\Programs\SugarAgent\resources\runtime\plugins\sugar-bili-scroll\requirements.txt" ^
+  --index-url https://mirrors.huaweicloud.com/repository/pypi/simple
 ```
+
+`--target` 会把整条依赖链都装进该目录，与内置 site-packages 同名的包不会覆盖内置版本
+（`sys.path` 里排在后面），只是多占一份磁盘；不想要重复可加 `--no-deps` 只补缺的包。
 
 ## 4. 安装后自检
 
@@ -70,6 +79,13 @@ python\python.exe -c "import aiohttp, bilibili_api, PIL, faster_whisper; print('
 ```
 
 `game-arena` / `repo-engineering` 无第三方依赖，跳过即可。
+
+桌面版自检要走机主依赖区（不在默认 site-packages），先把它加进 `PYTHONPATH`：
+
+```powershell
+$env:PYTHONPATH = "$LOCALAPPDATA\Programs\SugarAgent\resources\runtime\.config\python-site"
+& "$LOCALAPPDATA\Programs\SugarAgent\resources\runtime\python\python.exe" -c "import lark_oapi; print('feishu ok')"
+```
 
 ## 5. 版本口径
 

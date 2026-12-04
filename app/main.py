@@ -16,8 +16,12 @@ from pathlib import Path
 
 import uvicorn
 
+from host_site import ensure_host_site_on_path
 from python_runtime import configure_agent_python_environment
 
+
+# 机主依赖区（<root>/.config/python-site）不随升级删除，须在导入插件前挂到 sys.path。
+ensure_host_site_on_path()
 
 # Establish one Python runtime policy for the whole agent and all inherited subprocesses.
 configure_agent_python_environment()

@@ -234,11 +234,15 @@ class _PersistentPluginWorker:
             explicit=explicit,
         )
         app_dir = str(Path(__file__).resolve().parent.parent)
+        try:
+            from host_site import host_site_dir
+
+            host_site = str(host_site_dir())
+        except ImportError:  # pragma: no cover - 独立运行的插件 SDK 场景
+            host_site = ""
         existing_pythonpath = str(env.get("PYTHONPATH") or "")
-        env["PYTHONPATH"] = (
-            app_dir + os.pathsep + existing_pythonpath
-            if existing_pythonpath
-            else app_dir
+        env["PYTHONPATH"] = os.pathsep.join(
+            part for part in (app_dir, host_site, existing_pythonpath) if part
         )
         env.setdefault("PYTHONUTF8", "1")
         env["PYTHONDONTWRITEBYTECODE"] = "1"

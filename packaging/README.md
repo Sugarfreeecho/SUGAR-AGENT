@@ -1,6 +1,6 @@
 # SugarAgent 桌面版打包工程
 
-把 SugarAgent（Python 后端 + Vite 前端）打包成 **Windows x64 一键安装的桌面应用**：内置便携 Python 运行时与全部必需依赖，用户下载安装包双击安装即可使用，无需自行安装 Python、pip 或联网装依赖。
+把 SugarAgent（Python 后端 + Vite 前端）打包成 **Windows x64 一键安装的桌面应用**，并支持 **macOS（arm64 / x64）的 dmg / zip**：内置便携 Python 运行时与全部必需依赖，用户下载安装包双击安装即可使用，无需自行安装 Python、pip 或联网装依赖。
 
 ## 产物
 
@@ -10,6 +10,7 @@
 | 安装包差分块 | `packaging/build/dist/SugarAgent-Setup-<版本>-x64.exe.blockmap` | 随安装包生成 |
 | 未打包目录版 | `packaging/build/dist/win-unpacked/` | 调试与安装前验证用 |
 | 运行时载荷 | `packaging/build/payload/` | 中间产物；下次准备时按需合并飞书 SDK、合并 PPT 图标 |
+| macOS 安装包（可选） | `packaging/build/dist-mac/SugarAgent-<版本>-<arch>.dmg` / `.zip` | 必须在 Mac 上构建，见 [HOWTO-macOS打包.md](HOWTO-macOS打包.md) |
 
 2026-10-14 的 1.5.4 优化包位于 `build/dist-1.5.4/SugarAgent-Setup-1.5.4-x64.exe`（224.5 MiB）；载荷 8,130 个文件、应用 8,152 个文件、松散字节码为 0。构建与验证记录见 `docs/desktop-release-1.5.4-2026-10-14.md`。
 
@@ -40,10 +41,12 @@ packaging/
 │  └─ preload.js                 # 最小渲染进程桥接
 ├─ scripts/
 │  ├─ prepare-payload.mjs        # 组装运行时载荷（拷贝 + 裁剪 + pip 安装 + 自检 + 清单）
+│  ├─ prepare-payload-macos.mjs  # macOS 载荷（uv Python 3.10 + darwin Node + 浏览器组件）
 │  ├─ archive-runtime.py         # 按需合并飞书 SDK、合并 PPT 图标，并适配载荷中的图标读取脚本
 │  ├─ runtime-archives.cjs       # 拒绝未优化或已展开图标的旧载荷
-│  ├─ make-icons.py              # PNG → 多尺寸 ICO（应用图标 / 托盘图标）
+│  ├─ make-icons.py              # PNG → ICO / ICNS / macOS 模板托盘图
 │  ├─ build.mjs                  # 一键构建：图标 → 载荷 → electron-builder
+│  ├─ build-mac.mjs              # macOS 一键出包：载荷 → .app → ad-hoc 签名 → dmg/zip
 │  ├─ smoke-payload.mjs          # 载荷自检：用内置 Python 真启动后端并探活
 │  └─ smoke-desktop.ps1          # 端到端自检：启动打包产物，校验窗口目标与后端健康
 └─ build/                        # 构建输出（已 gitignore）
@@ -73,6 +76,28 @@ node scripts\build.mjs --all-skills                # 忽略白名单，全量打
 node scripts\build.mjs --all-plugins               # 连独立功能插件一起打包
 $env:SUGARAGENT_MAX_COMPRESSION='1'; node scripts\build.mjs   # 极限压缩（安装包更小、构建更慢）
 $env:SUGARAGENT_PIP_INDEX='https://pypi.tuna.tsinghua.edu.cn/simple'  # 国内镜像装依赖
+```
+
+### macOS（arm64 / x64）
+
+`.dmg` 只能在 Mac 上构建：`hdiutil`、`codesign` 都是 macOS 命令，electron-builder 在
+非 macOS 主机会直接抛 `Build for macOS is supported only on macOS`。仓库已补齐 macOS 打包链：
+
+```bash
+cd packaging
+npm install
+npm run dist:mac                 # 当前架构
+npm run dist:mac -- --arch x64   # Intel
+npm run dist:mac -- --arch both  # 两种架构各一份
+```
+
+产物在 `build/dist-mac/`（先 `--dir` 打包 → ad-hoc 签名 → `hdiutil` 出 dmg、`ditto` 出 zip）。
+前置条件、签名/公证与排错见 **[HOWTO-macOS打包.md](HOWTO-macOS打包.md)**。
+
+把 Mac 构建所需的全部文件（app、技能、插件、扩展 dist、frontend 源码、packaging 工程）打成一个可拷贝的压缩包：
+
+```bash
+npm run kit:mac            # → ../outputs/SugarAgent-mac-build-kit-<版本>.zip
 ```
 
 ### 浏览器扩展随主程序分发
@@ -218,6 +243,7 @@ resources/runtime/
 | 退出 | 退出时按进程树结束内置 Python（`taskkill /T /F`）；后端异常退出会弹恢复对话框 |
 | 配置目录 | 模型档案、MCP 与启停状态保存在 `resources/runtime/.config`；工作区内的附件、缓存也使用 `.config`，启动时自动迁移旧 `.sugaragent`，已有新配置优先，冲突旧文件保留；打包时排除载荷内的用户配置和工作区 |
 | 数据保留 | 覆盖安装与卸载均保留 `resources/runtime/workspace`、`resources/runtime/.config` 和尚未迁移的 `.sugaragent`；此前在“文档”下的自定义工作目录既不迁移、也不受卸载影响 |
+| 机主依赖区 | `.config/python-site`：机主用 `pip --target` 自装的插件依赖放这里，升级不删；启动时由 `app/host_site.py` 追加到 `sys.path` 末尾（内置包优先）。装进 `python/Lib/site-packages` 的包会随覆盖安装被删 |
 | 卸载清理 | 用户主动卸载会一并清掉 `%APPDATA%\SugarAgent`（`deleteAppDataOnUninstall`）、`%LOCALAPPDATA%\SugarAgent`（安全库/用户插件）、`%LOCALAPPDATA%\sugaragent*-updater`、`%TEMP%\sugaragent-*`，以及 `sugaragent-desktop` 协议和通知设置注册表键；覆盖安装（安装器用 `--updated` 调用旧卸载器）只换程序文件，这些用户数据与状态全部保留 |
 | 安装器仓库 | 默认**不生成** `%LOCALAPPDATA%\sugaragent-updater\installer.exe`；electron-builder 原本会在这里复制一份 ≈250MB 的安装包，只有带更新渠道（`resources/app-update.yml`，即配置了 `publish`）时才需要它来做差分/修复。条件由 `scripts/patch-nsis.mjs` 第 5 条补丁注入，卸载/升级的回收逻辑保留 |
 | 状态文件 | `%APPDATA%\SugarAgent\desktop-status.json` 记录端口、后端 PID、窗口目标，便于排查与自动化校验 |
@@ -233,7 +259,7 @@ resources/runtime/
 
 1. **未做代码签名**：安装包没有证书，Windows SmartScreen 会提示"未知发布者"。对外分发建议购买 OV/EV 代码签名证书，在 `electron-builder.config.cjs` 的 `win.signtoolOptions` 里配置后重打。
 2. **无内置自动更新**：目前靠重新下载安装包覆盖安装（同目录升级会保留用户数据）。需要自动更新可加 `electron-updater` + 固定更新源。
-3. **仅 Windows x64**：macOS/Linux 需要另做托盘适配与签名公证（`app/platform_tray_macos.py`、`platform_tray_linux.py` 已存在）。
+3. **macOS 需在 Mac 上构建**：`npm run dist:mac` 可出 arm64/x64 的 dmg 与 zip（ad-hoc 签名），但必须使用 macOS 主机；未做 Developer ID 签名与公证，对外分发按 [HOWTO-macOS打包.md](HOWTO-macOS打包.md) 配置。Linux 仍未提供打包链。
 4. **应用内自更新（git pull 那套）不适用于桌面版**：`app/agent_updater.py` 针对源码运行方式，桌面版更新走安装包。
 5. **审计脚本**：可在打包后复查载荷是否混入密钥/用户数据（检查 `app/.env`、`model_profiles.json`、`sk-` 形态字符串）。
 
