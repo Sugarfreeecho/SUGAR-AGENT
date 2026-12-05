@@ -119,6 +119,8 @@ xcrun stapler staple build/dist-mac/SugarAgent-1.5.6-arm64.dmg
 | 启动器 | 无 `SugarAgent.exe` 那套原生启动反馈，直接由 Electron 启动 |
 | 体积优化 | 未做飞书 SDK / PPT 图标归档，载荷比 Windows 略大 |
 | 常驻 | 关闭窗口＝隐藏到菜单栏；退出 Electron 即结束内置后端 |
+| 签名后校验 | 应用会把工作区写到 `.app` 内 `runtime/workspace`，首次运行后 `codesign --verify` 会报 sealed resource 变化，属既有设计，不影响启动 |
+| 命令行启动 | 如果 shell 里带 `ELECTRON_RUN_AS_NODE=1`，直接执行 `.app/Contents/MacOS/SugarAgent` 会以纯 Node 模式闪退；用 `env -u ELECTRON_RUN_AS_NODE …` 或从 Finder 启动 |
 
 ## 8. 故障排查
 
@@ -131,6 +133,15 @@ xcrun stapler staple build/dist-mac/SugarAgent-1.5.6-arm64.dmg
 | 浏览器组件自检失败 | 删 `build/browser-cache` 重试；确认 `npm ci` 可执行 |
 | dmg 里 app 打不开 | `codesign --verify --deep --strict <app>`；必要时重新 `codesign --force --deep --sign - <app>` |
 | 页面空白/后端没起来 | 看 `~/Library/Application Support/SugarAgent/logs/backend-*.log` |
+| `unzip` 报 write error / 中文名乱码 | macOS 自带 `unzip` 不支持非 ASCII 名，改用 `ditto -x -k <zip> <dir>` |
+| 写 `invalid destination for symbolic link in bundle` | 载荷里混入了指向构建机的绝对符号链接；检查 `prepare-payload-macos.mjs` 的 `relativizeSymlinks` 是否生效（应为 0 个绝对链接） |
+
+## 10. 已修的 macOS 构建坑（2026-12-05 真机验证）
+
+1. `beforePack` 原先把 Windows 载荷断言（`assertRuntimeArchives` / `assertBrowserBundle`，写死 `node/node.exe`）也用在 macOS 上 → 改为仅非 darwin 执行。
+2. uv 的 Python 是「真实目录 + 版本短名符号链接」两层，`sys.base_prefix` 可能指向链接 → 复制前统一 `fs.realpathSync`。
+3. `fs.cpSync` 会把相对符号链接解析成构建机绝对路径 → 复制后用 `relativizeSymlinks()` 改回相对链接。
+4. npm 在 macOS 生成的 `node_modules/.bin` 是符号链接，发布清单拒绝符号链接 → 安装后删除 `.bin`（运行时只用 `node` 直接跑 `server.mjs`/`engine.mjs`）。
 
 ## 9. 相关文件
 

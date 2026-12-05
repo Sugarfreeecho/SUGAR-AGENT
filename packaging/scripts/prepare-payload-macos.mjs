@@ -179,18 +179,50 @@ function resolvePython() {
   ].join('\n'))
 }
 
+/**
+ * Node 的 fs.cpSync 会把相对符号链接解析成绝对链接（指向构建机路径）。
+ * .app 里的 Python 会被判定为 “invalid destination for symbolic link in bundle”，
+ * 且搬到别的机器后链接全断。这里把落在 origin 内的绝对链接改回相对链接。
+ */
+function relativizeSymlinks(root, origin) {
+  let changed = 0
+  const walk = directory => {
+    for (const name of fs.readdirSync(directory)) {
+      const full = path.join(directory, name)
+      const stat = fs.lstatSync(full)
+      if (stat.isSymbolicLink()) {
+        const target = fs.readlinkSync(full)
+        const resolved = path.isAbsolute(target) ? target : path.resolve(path.dirname(full), target)
+        if (resolved !== origin && !resolved.startsWith(origin + path.sep)) continue
+        const mapped = path.join(root, path.relative(origin, resolved))
+        fs.rmSync(full)
+        fs.symlinkSync(path.relative(path.dirname(full), mapped) || '.', full)
+        changed += 1
+      } else if (stat.isDirectory()) {
+        walk(full)
+      }
+    }
+  }
+  walk(root)
+  return changed
+}
+
 function copyPythonBase(exe, info, destination) {
   const version = info.version.split('.').slice(0, 2).join('.')
+  // uv 用 <版本全名> 的真实目录 + <版本短名> 的符号链接两层布局；sys.base_prefix 可能返回
+  // 符号链接那一层，直接 cpSync（dereference:false）会把载荷做成指向构建机绝对路径的坏链接。
+  // 这里始终按真实目录复制，保证 .app 里的 Python 是可整体搬移的实体。
+  const basePrefix = fs.realpathSync(info.base_prefix)
   const excludedPrefixes = new Set([
     `lib/python${version}/test`, `lib/python${version}/idle_test`,
     `lib/python${version}/tkinter/test`, 'share/man', 'share/doc',
   ])
-  log(`· 复制 Python ${info.version} 基座（${info.base_prefix}）…`)
-  fs.cpSync(info.base_prefix, destination, {
+  log(`· 复制 Python ${info.version} 基座（${basePrefix}）…`)
+  fs.cpSync(basePrefix, destination, {
     recursive: true,
     dereference: false,
     filter: source => {
-      const rel = path.relative(info.base_prefix, source).split(path.sep).join('/')
+      const rel = path.relative(basePrefix, source).split(path.sep).join('/')
       if (!rel) return true
       if (rel.split('/').includes('__pycache__')) return false
       if (rel.endsWith('.pyc') || rel.endsWith('.pyo')) return false
@@ -198,6 +230,8 @@ function copyPythonBase(exe, info, destination) {
       return true
     },
   })
+  const relinked = relativizeSymlinks(destination, basePrefix)
+  if (relinked) log(`  · 修正符号链接为相对路径 ${relinked} 个`)
   const binary = path.join(destination, 'bin', 'python3')
   if (!fs.existsSync(binary)) throw new Error(`Python 基座复制后缺少 bin/python3：${binary}`)
   fs.chmodSync(binary, 0o755)
@@ -298,6 +332,10 @@ function productionDependencies(repo, mcpVersion) {
     })
     fs.writeFileSync(stamp, JSON.stringify({ lockDigest }))
   }
+  // npm 在 macOS 上会生成 node_modules/.bin 符号链接，而发布清单不允许任何符号链接
+  // （assertBrowserBundle 会直接报错）；运行时是 node 直连脚本，删掉不影响功能。
+  // 放在缓存判定之外：旧缓存里已经生成的 .bin 也要清掉。
+  fs.rmSync(path.join(cache, 'node_modules', '.bin'), { recursive: true, force: true })
   return { cache, lockDigest }
 }
 

@@ -157,9 +157,12 @@ npm run dist:mac
 
 ## 出问题看哪里
 
-- 详细步骤与排错：\`packaging/HOWTO-macOS打包.md\`
+- 详细步骤与排错：\`packaging/HOWTO-macOS-build.md\`
 - 构建脚本：\`packaging/scripts/build-mac.mjs\`、\`prepare-payload-macos.mjs\`
 - 后端日志：\`~/Library/Application Support/SugarAgent/logs/\`
+
+> 解压提示：macOS 自带 \`unzip\` 对非 ASCII 文件名不友好（会报 “write error”）。
+> 本包内文件名已全部改为 ASCII；若仍异常，用 \`ditto -x -k <zip> <目标目录>\` 解压。
 `
 
 const BUILD_SH = `#!/usr/bin/env bash
@@ -239,9 +242,11 @@ function stage() {
   }
   for (const file of ['package.json', 'package-lock.json', 'electron-builder.config.cjs', 'requirements.desktop.txt',
     'skills.allowlist.txt', 'browser-runtime.lock.json', 'browser-runtime-darwin.lock.json',
-    'HOWTO-macOS打包.md', 'README.md']) {
+    'README.md']) {
     copyFile(path.join(PACKAGING, file), path.join(root, 'packaging', file))
   }
+  // 包内文件名保持纯 ASCII：macOS 自带 unzip 遇到中文名会解压失败。
+  copyFile(path.join(PACKAGING, 'HOWTO-macOS打包.md'), path.join(root, 'packaging', 'HOWTO-macOS-build.md'))
 
   fs.writeFileSync(path.join(root, 'README-FIRST.md'), README, 'utf8')
   fs.writeFileSync(path.join(root, 'build.sh'), BUILD_SH, 'utf8')

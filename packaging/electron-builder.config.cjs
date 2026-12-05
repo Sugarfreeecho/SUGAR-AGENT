@@ -101,8 +101,13 @@ module.exports = {
   },
   compression: process.env.SUGARAGENT_MAX_COMPRESSION === '1' ? 'maximum' : 'normal',
   beforePack: async () => {
-    assertRuntimeArchives(path.join(__dirname, 'build', 'payload'))
-    assertBrowserBundle(path.join(__dirname, 'build', 'payload'), { repo: path.resolve(__dirname, '..') })
+    // assertRuntimeArchives / assertBrowserBundle 都以 Windows 载荷布局为准
+    // （runtime-archives.json、node/node.exe）；macOS 载荷由
+    // prepare-payload-macos.mjs 生成并在 afterPack 的 isMac 分支里校验。
+    if (process.platform !== 'darwin') {
+      assertRuntimeArchives(path.join(__dirname, 'build', 'payload'))
+      assertBrowserBundle(path.join(__dirname, 'build', 'payload'), { repo: path.resolve(__dirname, '..') })
+    }
   },
   afterPack: async context => {
     // 用 electron-builder 解析出的目标平台（而不是构建主机）判断，便于在任意主机上验证。
