@@ -1,7 +1,7 @@
 {
   "name": "sugaragent",
   "productName": "SugarAgent",
-  "version": "1.5.6",
+  "version": "1.5.7",
   "private": true,
   "description": "SugarAgent 桌面版：Electron 外壳 + 便携 Python 运行时（Windows NSIS / macOS dmg）",
   "author": "SugarAgent",
