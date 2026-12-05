@@ -5359,6 +5359,15 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 }
 .composer-model-menu.is-open { display: grid; gap: 0.12rem; }
 .composer-model-list { display: grid; gap: 0.28rem; }
+.composer-model-group-label {
+    padding: 0.32rem 0.5rem 0.1rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-tertiary);
+    letter-spacing: 0.02em;
+    border-top: 1px solid var(--border-subtle, rgba(127, 127, 127, 0.16));
+}
+.composer-model-group-label:first-child { padding-top: 0.12rem; border-top: none; }
 .composer-model-cell,
 .composer-model-effort-option {
     box-sizing: border-box;

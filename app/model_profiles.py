@@ -1225,6 +1225,154 @@ def _migrate_legacy_profile_store(project_root: Path) -> None:
         return
 
 
+def _validate_headers(headers: Any) -> dict[str, str]:
+    if not isinstance(headers, dict):
+        raise ValueError("headers must be a JSON object")
+    clean: dict[str, str] = {}
+    for key, value in headers.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key):
+            raise ValueError("headers contains an invalid HTTP header name")
+        if not isinstance(value, str) or "\r" in value or "\n" in value:
+            raise ValueError("header values must be strings without line breaks")
+        clean[key] = value
+    return clean
+
+
+def infer_provider_name(base_url: str, llm_type: str = "") -> str:
+    """Derive a readable default provider label from its endpoint URL."""
+    base = _normalize_base_url(base_url)
+    if not base:
+        return "默认服务商"
+    if is_huawei_api_domain(base):
+        return "华为 Ascend"
+    parsed = urlsplit(base if "://" in base else "//" + base)
+    host = str(parsed.hostname or "").strip().lower()
+    path = str(parsed.path or "")
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        if re.fullmatch(r"/accounts/[a-f0-9]{24}/v1/?", path):
+            return "ChatGPT 订阅"
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"本地服务 ({host}{port})"
+    known_hosts = (
+        ("openai.com", "OpenAI"),
+        ("anthropic.com", "Anthropic"),
+        ("deepseek.com", "DeepSeek"),
+        ("openrouter.ai", "OpenRouter"),
+        ("generativelanguage.googleapis.com", "Google Gemini"),
+        ("dashscope.aliyuncs.com", "阿里云百炼"),
+        ("volces.com", "火山方舟"),
+        ("volcengine.com", "火山方舟"),
+        ("moonshot.cn", "Moonshot"),
+        ("moonshot.ai", "Moonshot"),
+        ("bigmodel.cn", "智谱 AI"),
+        ("siliconflow.cn", "SiliconFlow"),
+        ("x.ai", "xAI"),
+        ("groq.com", "Groq"),
+        ("mistral.ai", "Mistral"),
+    )
+    for domain, label in known_hosts:
+        if host == domain or host.endswith("." + domain):
+            return label
+    return host or base
+
+
+def _safe_canonical_llm_type(raw_llm_type: Any) -> str:
+    try:
+        return canonical_llm_type(resolve_profile_provider({"llm_type": raw_llm_type}))
+    except Exception:
+        return str(raw_llm_type or "openai-compatible").strip().lower() or "openai-compatible"
+
+
+def _implicit_provider_key(profile: dict) -> tuple[str, str]:
+    base_url = _normalize_base_url(str(profile.get("base_url") or ""))
+    api_key = str(profile.get("api_key") or "").strip()
+    return base_url, api_key
+
+
+def _implicit_provider_id(profile: dict) -> str:
+    base_url, api_key = _implicit_provider_key(profile)
+    digest = hashlib.sha256(f"{base_url}\0{api_key}".encode("utf-8")).hexdigest()[:12]
+    return f"implicit-{digest}"
+
+
+def _parse_extra_body_dict(raw: Any) -> dict[str, Any]:
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def merge_extra_body_json(provider_raw: Any, profile_raw: Any) -> str:
+    """Merge provider-level extra_body_json with optional legacy model-level overrides."""
+    prov_text = str(provider_raw or "").strip()
+    prof_text = str(profile_raw or "").strip()
+    if not prov_text:
+        return prof_text
+    if not prof_text:
+        return prov_text
+    prov_obj = _parse_extra_body_dict(prov_text)
+    prof_obj = _parse_extra_body_dict(prof_text)
+    if not prov_obj:
+        return prof_text
+    if not prof_obj:
+        return prov_text
+    merged = dict(prov_obj)
+    merged.update(prof_obj)
+    return json.dumps(merged, ensure_ascii=False)
+
+
+def _hydrate_profile(profile: dict, providers_by_id: dict[str, dict]) -> dict:
+    """Attach shared connection fields from the bound provider onto a profile copy."""
+    out = dict(profile)
+    provider_id = str(out.get("provider_id") or "").strip()
+    prov = providers_by_id.get(provider_id) if provider_id else None
+    if prov is None:
+        return out
+    prov_base_url = _normalize_base_url(str(prov.get("base_url") or ""))
+    out["provider_id"] = str(prov.get("id") or provider_id)
+    out["provider_name"] = str(
+        prov.get("name") or infer_provider_name(prov_base_url)
+    ).strip()
+    if not str(out.get("llm_type") or "").strip() and str(prov.get("llm_type") or "").strip():
+        out["llm_type"] = _safe_canonical_llm_type(prov.get("llm_type"))
+    out["base_url"] = prov_base_url
+    out["api_key"] = str(prov.get("api_key") or "").strip()
+    if isinstance(prov.get("headers"), dict) and prov["headers"]:
+        out["provider_headers"] = dict(prov["headers"])
+    else:
+        out.pop("provider_headers", None)
+    own_extra = str(out.get("extra_body_json") or "").strip()
+    prov_extra = str(prov.get("extra_body_json") or "").strip()
+    out["_own_extra_body_json"] = own_extra
+    if prov_extra:
+        out["provider_extra_body_json"] = prov_extra
+    else:
+        out.pop("provider_extra_body_json", None)
+    out["extra_body_json"] = merge_extra_body_json(prov_extra, own_extra)
+    return out
+
+
+def _dehydrate_profile_for_store(profile: dict, providers_by_id: dict[str, dict]) -> dict:
+    """Strip provider-inherited connection fields when persisting a bound profile."""
+    out = dict(profile)
+    out.pop("provider_name", None)
+    out.pop("provider_headers", None)
+    out.pop("provider_extra_body_json", None)
+    has_own_extra = "_own_extra_body_json" in out
+    own_extra = str(out.pop("_own_extra_body_json", "") or "").strip()
+    provider_id = str(out.get("provider_id") or "").strip()
+    if provider_id and provider_id in providers_by_id:
+        out.pop("api_key", None)
+        out.pop("base_url", None)
+        if has_own_extra:
+            out["extra_body_json"] = own_extra
+    return out
+
+
 def load_store(project_root: Path) -> dict:
     path = profile_store_path(project_root)
     if not path.is_file():
@@ -1237,33 +1385,296 @@ def load_store(project_root: Path) -> dict:
         return {"profiles": []}
     if not isinstance(data, dict):
         return {"profiles": []}
-    profiles = data.get("profiles")
-    if not isinstance(profiles, list):
-        data["profiles"] = []
+    raw_profiles = data.get("profiles")
+    if not isinstance(raw_profiles, list):
+        raw_profiles = []
+    raw_providers = data.get("providers")
+    providers = [dict(p) for p in raw_providers if isinstance(p, dict)] if isinstance(raw_providers, list) else []
+    profiles = [dict(p) for p in raw_profiles if isinstance(p, dict)]
     migrated = False
-    for profile in data["profiles"]:
-        if isinstance(profile, dict) and _migrate_legacy_auto_protocol(profile):
+    for provider in providers:
+        if _migrate_legacy_auto_protocol(provider):
+            migrated = True
+    for profile in profiles:
+        if _migrate_legacy_auto_protocol(profile):
             migrated = True
     if migrated:
-        save_store(project_root, data)
-    return {"profiles": data["profiles"]}
+        to_save: dict[str, Any] = {"profiles": profiles}
+        if providers:
+            to_save["providers"] = providers
+        save_store(project_root, to_save)
+    if not providers:
+        return {"profiles": profiles}
+    providers_by_id = {
+        str(p.get("id") or "").strip(): p
+        for p in providers
+        if str(p.get("id") or "").strip()
+    }
+    hydrated = [_hydrate_profile(p, providers_by_id) for p in profiles]
+    return {"providers": providers, "profiles": hydrated}
 
 
 def save_store(project_root: Path, data: dict) -> None:
     path = profile_store_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    out = {
-        "profiles": [p for p in data.get("profiles", []) if isinstance(p, dict)],
+    providers = [dict(p) for p in data.get("providers", []) if isinstance(p, dict)]
+    providers_by_id = {
+        str(p.get("id") or "").strip(): p
+        for p in providers
+        if str(p.get("id") or "").strip()
     }
+    profiles = [
+        _dehydrate_profile_for_store(p, providers_by_id)
+        for p in data.get("profiles", [])
+        if isinstance(p, dict)
+    ]
+    out: dict[str, Any] = {}
+    if providers:
+        out["providers"] = providers
+    out["profiles"] = profiles
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
 
 
+def public_provider(provider: dict, model_count: int = 0) -> dict:
+    base_url = _normalize_base_url(str(provider.get("base_url") or ""))
+    headers = provider.get("headers") if isinstance(provider.get("headers"), dict) else {}
+    return {
+        "id": str(provider.get("id") or ""),
+        "name": str(provider.get("name") or infer_provider_name(base_url)).strip(),
+        "base_url": base_url,
+        "api_key_set": bool(str(provider.get("api_key") or "").strip()),
+        "headers": dict(headers),
+        "extra_body_json": str(provider.get("extra_body_json") or "").strip(),
+        "implicit": bool(provider.get("implicit")),
+        "model_count": int(model_count),
+        "created_at": str(provider.get("created_at") or ""),
+        "updated_at": str(provider.get("updated_at") or ""),
+    }
+
+
+def list_providers(project_root: Path) -> list[dict]:
+    """Return explicit providers plus implicit groups derived from legacy flat profiles."""
+    store = load_store(project_root)
+    explicit_list = [dict(p) for p in store.get("providers", []) if isinstance(p, dict) and str(p.get("id") or "").strip()]
+    explicit_by_id = {str(p["id"]).strip(): p for p in explicit_list}
+    profiles = sorted_profiles(project_root)
+
+    counts: dict[str, int] = {pid: 0 for pid in explicit_by_id}
+    first_rank: dict[str, int] = {}
+    implicit_map: dict[str, dict] = {}
+
+    for rank, profile in enumerate(profiles):
+        pid = str(profile.get("provider_id") or "").strip()
+        if pid and pid in explicit_by_id:
+            counts[pid] = counts.get(pid, 0) + 1
+            first_rank.setdefault(pid, rank)
+            continue
+        imp_id = _implicit_provider_id(profile)
+        if imp_id not in implicit_map:
+            base_url, api_key = _implicit_provider_key(profile)
+            implicit_map[imp_id] = {
+                "id": imp_id,
+                "name": infer_provider_name(base_url),
+                "base_url": base_url,
+                "api_key": api_key,
+                "implicit": True,
+                "created_at": str(profile.get("created_at") or ""),
+                "updated_at": str(profile.get("updated_at") or ""),
+            }
+            first_rank[imp_id] = rank
+        counts[imp_id] = counts.get(imp_id, 0) + 1
+
+    combined: list[dict] = []
+    for idx, prov in enumerate(explicit_list):
+        pid = str(prov["id"]).strip()
+        item = dict(prov)
+        item["implicit"] = False
+        item["model_count"] = counts.get(pid, 0)
+        item["_sort_key"] = (
+            0 if pid in first_rank else 1,
+            first_rank.get(pid, idx),
+            idx,
+        )
+        combined.append(item)
+    for idx, (imp_id, prov) in enumerate(implicit_map.items()):
+        item = dict(prov)
+        item["model_count"] = counts.get(imp_id, 0)
+        item["_sort_key"] = (0, first_rank.get(imp_id, 999999), len(explicit_list) + idx)
+        combined.append(item)
+
+    combined.sort(key=lambda item: item["_sort_key"])
+    for item in combined:
+        item.pop("_sort_key", None)
+    return combined
+
+
+def get_provider(project_root: Path, provider_id: str) -> Optional[dict]:
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return None
+    for provider in list_providers(project_root):
+        if str(provider.get("id") or "").strip() == pid:
+            return dict(provider)
+    return None
+
+
+def materialize_provider(project_root: Path, provider_id: str) -> Optional[dict]:
+    """Promote an implicit provider group into a persisted provider entry."""
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return None
+    data = load_store(project_root)
+    providers = [dict(p) for p in data.get("providers", []) if isinstance(p, dict)]
+    existing = next((p for p in providers if str(p.get("id") or "").strip() == pid), None)
+    if existing is not None:
+        return dict(existing)
+    if not pid.startswith("implicit-"):
+        return None
+    explicit_ids = {str(p.get("id") or "").strip() for p in providers}
+    profiles = [dict(p) for p in data.get("profiles", []) if isinstance(p, dict)]
+    matched_indices = [
+        idx
+        for idx, prof in enumerate(profiles)
+        if str(prof.get("provider_id") or "").strip() not in explicit_ids
+        and _implicit_provider_id(prof) == pid
+    ]
+    if not matched_indices:
+        return None
+    sample = profiles[matched_indices[0]]
+    base_url, api_key = _implicit_provider_key(sample)
+    now = _now()
+    base_new_id = "prov-" + pid[len("implicit-"):]
+    new_id = base_new_id if base_new_id not in explicit_ids else f"prov-{uuid.uuid4().hex[:12]}"
+    new_provider: dict[str, Any] = {
+        "id": new_id,
+        "name": infer_provider_name(base_url),
+        "base_url": base_url,
+        "api_key": api_key,
+        "created_at": str(sample.get("created_at") or now),
+        "updated_at": now,
+    }
+    providers.append(new_provider)
+    for idx in matched_indices:
+        profiles[idx]["provider_id"] = new_id
+    data["providers"] = providers
+    data["profiles"] = profiles
+    save_store(project_root, data)
+    return dict(new_provider)
+
+
+def upsert_provider(project_root: Path, payload: dict) -> dict:
+    requested_id = str(payload.get("id") or "").strip()
+    if requested_id.startswith("implicit-"):
+        materialized = materialize_provider(project_root, requested_id)
+        if materialized is not None:
+            requested_id = str(materialized["id"])
+    data = load_store(project_root)
+    providers = [dict(p) for p in data.get("providers", []) if isinstance(p, dict)]
+    profiles = [dict(p) for p in data.get("profiles", []) if isinstance(p, dict)]
+    pid = requested_id or f"prov-{uuid.uuid4().hex[:12]}"
+    old_index = next((i for i, p in enumerate(providers) if str(p.get("id") or "").strip() == pid), -1)
+    old = providers[old_index] if old_index >= 0 else None
+    now = _now()
+    base_url = _normalize_base_url(str(payload.get("base_url") if "base_url" in payload else (old or {}).get("base_url") or ""))
+    if not base_url:
+        raise ValueError("missing base_url")
+    incoming_api_key = str(payload.get("api_key") or "").strip() if "api_key" in payload else ""
+    existing_api_key = str((old or {}).get("api_key") or "").strip()
+    name = str(payload.get("name") or "").strip() or infer_provider_name(base_url)
+    entry = dict(old or {})
+    entry.pop("llm_type", None)
+    entry.update(
+        {
+            "id": pid,
+            "name": name,
+            "base_url": base_url,
+            "updated_at": now,
+        }
+    )
+    if incoming_api_key:
+        entry["api_key"] = incoming_api_key
+    elif "api_key" not in entry:
+        entry["api_key"] = existing_api_key
+    if "headers" in payload:
+        clean_headers = _validate_headers(payload["headers"])
+        if clean_headers:
+            entry["headers"] = clean_headers
+        else:
+            entry.pop("headers", None)
+    if "extra_body_json" in payload:
+        clean_extra = _clean_extra_body_json(payload.get("extra_body_json"))
+        if clean_extra:
+            entry["extra_body_json"] = clean_extra
+        else:
+            entry.pop("extra_body_json", None)
+    if not entry.get("created_at"):
+        entry["created_at"] = now
+    if old_index >= 0:
+        providers[old_index] = entry
+    else:
+        providers.append(entry)
+    data["providers"] = providers
+    data["profiles"] = profiles
+    save_store(project_root, data)
+    return dict(entry)
+
+
+def delete_provider(project_root: Path, provider_id: str, *, delete_models: bool = False) -> dict:
+    pid = str(provider_id or "").strip()
+    if not pid:
+        return {"ok": False, "deleted": False, "deleted_models": 0}
+    data = load_store(project_root)
+    providers = [dict(p) for p in data.get("providers", []) if isinstance(p, dict)]
+    profiles = [dict(p) for p in data.get("profiles", []) if isinstance(p, dict)]
+    explicit_ids = {str(p.get("id") or "").strip() for p in providers}
+
+    is_explicit = pid in explicit_ids
+    if is_explicit:
+        attached_ids = {
+            str(p.get("id") or "")
+            for p in profiles
+            if str(p.get("provider_id") or "").strip() == pid
+        }
+    elif pid.startswith("implicit-"):
+        attached_ids = {
+            str(p.get("id") or "")
+            for p in profiles
+            if str(p.get("provider_id") or "").strip() not in explicit_ids
+            and _implicit_provider_id(p) == pid
+        }
+        if not attached_ids:
+            return {"ok": False, "deleted": False, "deleted_models": 0}
+    else:
+        return {"ok": False, "deleted": False, "deleted_models": 0}
+
+    if attached_ids and not delete_models:
+        raise ValueError("provider still has models")
+
+    if is_explicit:
+        providers = [p for p in providers if str(p.get("id") or "").strip() != pid]
+    if attached_ids:
+        profiles = [p for p in profiles if str(p.get("id") or "") not in attached_ids]
+
+    data["providers"] = providers
+    data["profiles"] = profiles
+    save_store(project_root, data)
+    return {"ok": True, "deleted": True, "deleted_models": len(attached_ids)}
+
+
 def public_profile(profile: dict) -> dict:
     out = dict(profile)
+    out.pop("provider_headers", None)
+    out.pop("provider_extra_body_json", None)
+    out.pop("_own_extra_body_json", None)
     effective_provider = resolve_profile_provider(profile)
     out["llm_type"] = canonical_llm_type(effective_provider)
+    base_url = _normalize_base_url(str(profile.get("base_url") or ""))
+    if not str(out.get("provider_id") or "").strip() and base_url:
+        out["provider_id"] = _implicit_provider_id(profile)
+    if not str(out.get("provider_name") or "").strip() and base_url:
+        out["provider_name"] = infer_provider_name(base_url, out["llm_type"])
     out["system_prompt_mode"] = normalize_system_prompt_mode(
         profile.get("system_prompt_mode")
     )
@@ -1462,7 +1873,8 @@ def register_legacy_env_model_profile(project_root: Path, env: dict[str, Any]) -
         model = str(already_imported.get("model") or "").strip()
         if str(already_imported.get("name") or "").strip() == f"{model}（从 .env 导入）":
             already_imported["name"] = model
-            save_store(project_root, {"profiles": profiles})
+            data["profiles"] = profiles
+            save_store(project_root, data)
         return {"ok": True, "action": "already_imported", "profile": dict(already_imported)}
 
     payload = _legacy_env_profile_payload(env)
@@ -1478,7 +1890,8 @@ def register_legacy_env_model_profile(project_root: Path, env: dict[str, Any]) -
         existing[LEGACY_ENV_IMPORT_MARKER] = True
         existing.setdefault("source", "legacy_env_import")
         existing.setdefault("legacy_env_imported_at", _now())
-        save_store(project_root, {"profiles": profiles})
+        data["profiles"] = profiles
+        save_store(project_root, data)
         return {"ok": True, "action": "matched_existing", "profile": dict(existing)}
 
     digest = hashlib.sha256("\0".join(identity).encode("utf-8")).hexdigest()[:16]
@@ -1513,7 +1926,20 @@ def normalize_image_request_policy(value):
 
 
 def upsert_profile(project_root: Path, payload: dict) -> dict:
+    requested_provider_id = str(payload.get("provider_id") or "").strip()
+    if requested_provider_id.startswith("implicit-"):
+        materialized = materialize_provider(project_root, requested_provider_id)
+        if materialized is None:
+            raise ValueError("unknown provider_id")
+        requested_provider_id = str(materialized["id"])
+
     data = load_store(project_root)
+    providers = [dict(p) for p in data.get("providers", []) if isinstance(p, dict)]
+    providers_by_id = {
+        str(p.get("id") or "").strip(): p
+        for p in providers
+        if str(p.get("id") or "").strip()
+    }
     profiles = data.setdefault("profiles", [])
     pid = str(payload.get("id") or "").strip()
     if not pid:
@@ -1523,23 +1949,62 @@ def upsert_profile(project_root: Path, payload: dict) -> dict:
     now = _now()
     model = str(payload.get("model") or "").strip()
     name = str(payload.get("name") or model).strip()
-    base_url = _normalize_base_url(str(payload.get("base_url") or ""))
-    incoming_api_key = str(payload.get("api_key") or "").strip() if "api_key" in payload else ""
-    existing_api_key = str((old or {}).get("api_key") or "").strip()
     if not model:
         raise ValueError("missing model")
-    if not base_url:
-        raise ValueError("missing base_url")
+
+    bound_provider: Optional[dict] = None
+    if requested_provider_id:
+        bound_provider = providers_by_id.get(requested_provider_id)
+        if bound_provider is None:
+            raise ValueError("unknown provider_id")
+    elif old and str(old.get("provider_id") or "").strip() in providers_by_id:
+        candidate = providers_by_id[str(old.get("provider_id") or "").strip()]
+        cand_base = _normalize_base_url(str(candidate.get("base_url") or ""))
+        cand_key = str(candidate.get("api_key") or "").strip()
+        inc_base = _normalize_base_url(str(payload.get("base_url") or "")) if "base_url" in payload else ""
+        inc_key = str(payload.get("api_key") or "").strip() if "api_key" in payload else ""
+        changed_connection = (
+            (inc_base and inc_base != cand_base)
+            or (inc_key and inc_key != cand_key)
+        )
+        if not changed_connection:
+            bound_provider = candidate
+
     raw_llm_type = payload.get("llm_type", (old or {}).get("llm_type"))
-    provider = resolve_profile_provider({"llm_type": raw_llm_type})
-    llm_type = canonical_llm_type(provider)
-    if (
-        provider is not LLMProvider.OPENAI_COMPATIBLE
-        and not incoming_api_key
-        and not existing_api_key
-    ):
-        raise ValueError("missing api_key")
+    if bound_provider is not None:
+        base_url = _normalize_base_url(str(bound_provider.get("base_url") or ""))
+        if not str(raw_llm_type or "").strip() and str(bound_provider.get("llm_type") or "").strip():
+            raw_llm_type = bound_provider.get("llm_type")
+        provider = resolve_profile_provider({"llm_type": raw_llm_type})
+        llm_type = canonical_llm_type(provider)
+        incoming_api_key = ""
+        existing_api_key = str(bound_provider.get("api_key") or "").strip()
+        if not base_url:
+            raise ValueError("missing base_url")
+        if (
+            provider is not LLMProvider.OPENAI_COMPATIBLE
+            and not existing_api_key
+        ):
+            raise ValueError("missing api_key")
+    else:
+        base_url = _normalize_base_url(str(payload.get("base_url") or ""))
+        incoming_api_key = str(payload.get("api_key") or "").strip() if "api_key" in payload else ""
+        existing_api_key = str((old or {}).get("api_key") or "").strip()
+        if not base_url:
+            raise ValueError("missing base_url")
+        provider = resolve_profile_provider({"llm_type": raw_llm_type})
+        llm_type = canonical_llm_type(provider)
+        if (
+            provider is not LLMProvider.OPENAI_COMPATIBLE
+            and not incoming_api_key
+            and not existing_api_key
+        ):
+            raise ValueError("missing api_key")
     profile = dict(old or {})
+    if bound_provider is not None:
+        profile["provider_id"] = str(bound_provider["id"])
+    else:
+        profile.pop("provider_id", None)
     priority_default = _safe_int((old or {}).get("priority"), len(profiles) + 1)
     enabled = payload.get("enabled") if "enabled" in payload else (old or {}).get("enabled", True)
     inferred_limits = infer_model_limits(model, base_url=base_url)
@@ -1598,7 +2063,11 @@ def upsert_profile(project_root: Path, payload: dict) -> dict:
             "reasoning_effort": _clean_reasoning_effort(payload.get("reasoning_effort"))
             or (HUAWEI_DEFAULT_REASONING_EFFORT if is_huawei_api_domain(base_url) else ""),
             "temperature": str(payload.get("temperature") or "").strip(),
-            "extra_body_json": _clean_extra_body_json(payload.get("extra_body_json")),
+            "extra_body_json": (
+                _clean_extra_body_json(payload.get("extra_body_json"))
+                if "extra_body_json" in payload
+                else str((old or {}).get("_own_extra_body_json", (old or {}).get("extra_body_json")) or "").strip()
+            ),
             "multimodal_mode": normalize_multimodal_mode(
                 payload.get("multimodal_mode"),
                 normalize_multimodal_mode((old or {}).get("multimodal_mode")),
@@ -1638,20 +2107,15 @@ def upsert_profile(project_root: Path, payload: dict) -> dict:
             profile["capability_description"] = capability_description
         else:
             profile.pop("capability_description", None)
+    if "extra_body_json" in payload:
+        profile["_own_extra_body_json"] = profile["extra_body_json"]
     if "headers" in payload:
-        headers = payload["headers"]
-        if not isinstance(headers, dict):
-            raise ValueError("headers must be a JSON object")
-        for key, value in headers.items():
-            if not isinstance(key, str) or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key):
-                raise ValueError("headers contains an invalid HTTP header name")
-            if not isinstance(value, str) or "\r" in value or "\n" in value:
-                raise ValueError("header values must be strings without line breaks")
-        if headers:
-            profile["headers"] = dict(headers)
+        clean_headers = _validate_headers(payload["headers"])
+        if clean_headers:
+            profile["headers"] = clean_headers
         else:
             profile.pop("headers", None)
-    if incoming_api_key:
+    if bound_provider is None and incoming_api_key:
         profile["api_key"] = incoming_api_key
     if not profile.get("created_at"):
         profile["created_at"] = now
@@ -1659,8 +2123,10 @@ def upsert_profile(project_root: Path, payload: dict) -> dict:
         profiles[old_index] = profile
     else:
         profiles.append(profile)
+    if providers:
+        data["providers"] = providers
     save_store(project_root, data)
-    return profile
+    return _hydrate_profile(profile, providers_by_id)
 
 
 def sorted_profiles(project_root: Path) -> list[dict]:
@@ -1797,23 +2263,21 @@ def profile_cache_key(profile: dict) -> str:
 
 
 def profile_request_headers(profile: dict) -> Optional[Dict[str, str]]:
-    """Resolve optional custom HTTP headers declared on a model profile.
+    """Resolve optional custom HTTP headers declared on a provider and model profile.
 
-    A profile may carry a ``headers`` object whose keys are sent verbatim as
-    request headers on every LLM call of that profile (for example the
-    ``x-opencode-*`` headers some OpenCode endpoints require).  Returns None
-    when the profile declares none, so callers can omit ``default_headers``
-    entirely for every other provider.
+    Provider-level headers (``provider_headers``) are applied first and may be
+    overridden per model by the profile's own ``headers`` object.  Returns None
+    when neither declares any headers.
     """
-    raw = profile.get("headers")
-    if not isinstance(raw, dict) or not raw:
-        return None
     out: Dict[str, str] = {}
-    for key, value in raw.items():
-        key = str(key or "").strip()
-        if not key or value is None:
+    for source in (profile.get("provider_headers"), profile.get("headers")):
+        if not isinstance(source, dict) or not source:
             continue
-        out[key] = str(value)
+        for key, value in source.items():
+            key = str(key or "").strip()
+            if not key or value is None:
+                continue
+            out[key] = str(value)
     return out or None
 
 
@@ -1830,17 +2294,18 @@ def profile_with_session_request_headers(profile: dict, session_id: str) -> dict
     The original profile object is returned unchanged (no copy) when nothing
     needs to change, so callers never mutate the shared profile catalog.
     """
-    raw = profile.get("headers")
-    if not isinstance(raw, dict) or "x-opencode-session" not in raw:
+    merged = profile_request_headers(profile)
+    if not isinstance(merged, dict) or "x-opencode-session" not in merged:
         return profile
     sid = str(session_id or "").strip()
     if not sid:
         return profile
     digest = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:12]
     clone = dict(profile)
-    headers = dict(raw)
+    headers = dict(merged)
     headers["x-opencode-session"] = "ses-myagent-" + digest
     clone["headers"] = headers
+    clone.pop("provider_headers", None)
     return clone
 
 
@@ -1900,15 +2365,32 @@ def mark_profile_modalities_failed(
     return None
 
 
-def discover_models(base_url: str, api_key: str, timeout: float = 20.0) -> List[Dict[str, Any]]:
+def discover_models(
+    base_url: str,
+    api_key: str,
+    timeout: float = 20.0,
+    llm_type: Optional[str] = None,
+    headers: Optional[dict] = None,
+) -> List[Dict[str, Any]]:
     url = models_url_for_base(base_url)
     if not url:
         raise ValueError("missing base_url")
-    headers = {}
-    if str(api_key or "").strip():
-        headers["Authorization"] = "Bearer " + str(api_key).strip()
+    provider = resolve_profile_provider({"llm_type": llm_type or "openai-compatible"})
+    request_headers: Dict[str, str] = {}
+    key = str(api_key or "").strip()
+    if key:
+        if provider is LLMProvider.ANTHROPIC:
+            request_headers["x-api-key"] = key
+            request_headers["anthropic-version"] = "2023-06-01"
+        else:
+            request_headers["Authorization"] = "Bearer " + key
+    if isinstance(headers, dict):
+        for name, value in headers.items():
+            name = str(name or "").strip()
+            if name and value is not None:
+                request_headers[name] = str(value)
     with httpx.Client(timeout=timeout) as client:
-        resp = client.get(url, headers=headers)
+        resp = client.get(url, headers=request_headers)
         resp.raise_for_status()
         data = resp.json()
         items = data.get("data") if isinstance(data, dict) else data

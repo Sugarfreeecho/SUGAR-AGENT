@@ -4978,6 +4978,10 @@ async def change_session_work_dir(session_id: str, request: Request):
 
 
 def _model_profiles_response() -> dict:
+    providers = [
+        model_profiles.public_provider(p, model_count=p.get("model_count", 0))
+        for p in model_profiles.list_providers(PROJECT_ROOT)
+    ]
     profiles = [
         model_profiles.public_profile(p)
         for p in model_profiles.sorted_profiles(PROJECT_ROOT)
@@ -4987,6 +4991,7 @@ def _model_profiles_response() -> dict:
         "ok": True,
         "default_profile": top or {},
         "new_session_default_profile_id": str((top or {}).get("id") or ""),
+        "providers": providers,
         "profiles": profiles,
     }
 
@@ -4998,6 +5003,63 @@ def _validate_model_name_in_discovered_list(data: dict, model_name: str) -> None
     ids = {str(item or "").strip() for item in discovered if str(item or "").strip()}
     if ids and str(model_name or "").strip() not in ids:
         raise ValueError("模型名称必须与已获取模型列表中的模型 ID 完全一致")
+
+
+@fastapi_app.get("/api/model_providers")
+async def get_model_providers():
+    def _load():
+        return {
+            "ok": True,
+            "providers": [
+                model_profiles.public_provider(p, model_count=p.get("model_count", 0))
+                for p in model_profiles.list_providers(PROJECT_ROOT)
+            ],
+        }
+    return JSONResponse(await asyncio.to_thread(_load))
+
+
+@fastapi_app.post("/api/model_providers")
+async def save_model_provider(req: Request):
+    try:
+        data = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
+    if not isinstance(data, dict):
+        return JSONResponse({"ok": False, "error": "body must be object"}, status_code=400)
+    try:
+        provider = model_profiles.upsert_provider(PROJECT_ROOT, data)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+    _invalidate_executor_config_cache()
+    refresh_executor_client_from_env()
+    response = _model_profiles_response()
+    response["provider"] = model_profiles.public_provider(provider)
+    return JSONResponse(response)
+
+
+@fastapi_app.delete("/api/model_providers/{provider_id}")
+async def delete_model_provider(provider_id: str, req: Request):
+    delete_models_raw = str(req.query_params.get("delete_models") or "").strip().lower()
+    delete_models = delete_models_raw in {"1", "true", "yes"}
+    if not delete_models:
+        try:
+            body = await req.json()
+            if isinstance(body, dict) and body.get("delete_models") is True:
+                delete_models = True
+        except Exception:
+            pass
+    try:
+        result = model_profiles.delete_provider(
+            PROJECT_ROOT,
+            (provider_id or "").strip(),
+            delete_models=delete_models,
+        )
+    except ValueError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+    if result.get("deleted"):
+        _invalidate_executor_config_cache()
+        refresh_executor_client_from_env()
+    return JSONResponse(result)
 
 
 @fastapi_app.get("/api/model_profiles")
@@ -5019,13 +5081,15 @@ async def save_model_profile(req: Request):
         _validate_model_name_in_discovered_list(data, str(data.get("model") or "").strip())
     except ValueError as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
-    if not str(data.get("base_url") or "").strip():
-        return JSONResponse({"ok": False, "error": "missing base_url"}, status_code=400)
+    provider_id = str(data.get("provider_id") or "").strip()
     old_profile = model_profiles.get_profile(PROJECT_ROOT, str(data.get("id") or "").strip())
-    incoming_key = str(data.get("api_key") or "").strip() if "api_key" in data else ""
-    llm_type = str(data.get("llm_type") or "openai").strip().lower()
-    if llm_type != "local" and not incoming_key and not str((old_profile or {}).get("api_key") or "").strip():
-        return JSONResponse({"ok": False, "error": "missing api_key"}, status_code=400)
+    if not provider_id:
+        if not str(data.get("base_url") or "").strip() and not str((old_profile or {}).get("provider_id") or "").strip():
+            return JSONResponse({"ok": False, "error": "missing base_url"}, status_code=400)
+        incoming_key = str(data.get("api_key") or "").strip() if "api_key" in data else ""
+        llm_type = str(data.get("llm_type") or "openai").strip().lower()
+        if llm_type != "local" and not incoming_key and not str((old_profile or {}).get("api_key") or "").strip():
+            return JSONResponse({"ok": False, "error": "missing api_key"}, status_code=400)
     try:
         profile = model_profiles.upsert_profile(PROJECT_ROOT, data)
     except Exception as e:
@@ -5076,16 +5140,17 @@ async def delete_model_profile(profile_id: str):
     return JSONResponse({"ok": ok})
 
 
-def _profile_api_key_for(profile_id, api_key) -> str:
-    """档案密钥只写不回显：编辑态留空时回落到存档里的那份。
-
-    不这样做的话，前端只能发一个空 Key，`discover_models` 就不带 Authorization，
-    已经配好的接口会直接回 401 —— 这正是「编辑模型时不重新填一次 Key 就报错」
-    的来源。前端把 profile_id 一起传来即可复用。
-    """
+def _profile_api_key_for(profile_id, api_key, provider_id="") -> str:
+    """档案/服务商密钥只写不回显：编辑或同服务商新增模型时留空自动复用已存密钥。"""
     key = str(api_key or "").strip()
     if key:
         return key
+    prov_id = str(provider_id or "").strip()
+    if prov_id:
+        provider = model_profiles.get_provider(PROJECT_ROOT, prov_id) or {}
+        prov_key = str(provider.get("api_key") or "").strip()
+        if prov_key:
+            return prov_key
     pid = str(profile_id or "").strip()
     if not pid:
         return ""
@@ -5093,12 +5158,64 @@ def _profile_api_key_for(profile_id, api_key) -> str:
     return str(saved.get("api_key") or "").strip()
 
 
+def _resolve_model_endpoint_credentials(payload: dict) -> dict:
+    """Resolve endpoint credentials from explicit fields, provider_id, and profile_id."""
+    provider_id = str(payload.get("provider_id") or "").strip()
+    profile_id = str(payload.get("profile_id") or payload.get("id") or "").strip()
+    base_url = str(payload.get("base_url") or "").strip()
+    api_key = str(payload.get("api_key") or "").strip()
+    llm_type = str(payload.get("llm_type") or "").strip()
+    model_id = str(payload.get("model") or "").strip()
+    explicit_headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else None
+    explicit_extra_body = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else None
+
+    merged_headers: dict[str, str] = {}
+    merged_extra_body: dict = {}
+    if provider_id:
+        provider = model_profiles.get_provider(PROJECT_ROOT, provider_id) or {}
+        base_url = base_url or str(provider.get("base_url") or "").strip()
+        api_key = api_key or str(provider.get("api_key") or "").strip()
+        if isinstance(provider.get("headers"), dict):
+            merged_headers.update({str(k): str(v) for k, v in provider["headers"].items()})
+        prov_extra = model_profiles._parse_extra_body_dict(provider.get("extra_body_json"))
+        if prov_extra:
+            merged_extra_body.update(prov_extra)
+
+    if profile_id:
+        saved = model_profiles.get_profile(PROJECT_ROOT, profile_id) or {}
+        base_url = base_url or str(saved.get("base_url") or "").strip()
+        api_key = api_key or str(saved.get("api_key") or "").strip()
+        llm_type = llm_type or str(saved.get("llm_type") or "").strip()
+        model_id = model_id or str(saved.get("model") or "").strip()
+        if not merged_headers and isinstance(saved.get("provider_headers"), dict):
+            merged_headers.update({str(k): str(v) for k, v in saved["provider_headers"].items()})
+        if explicit_headers is None and isinstance(saved.get("headers"), dict):
+            merged_headers.update({str(k): str(v) for k, v in saved["headers"].items()})
+        saved_extra = model_profiles._parse_extra_body_dict(saved.get("extra_body_json"))
+        if saved_extra and explicit_extra_body is None:
+            merged_extra_body.update(saved_extra)
+
+    if explicit_headers is not None:
+        merged_headers.update({str(k): str(v) for k, v in explicit_headers.items()})
+    if explicit_extra_body is not None:
+        merged_extra_body.update(explicit_extra_body)
+
+    return {
+        "base_url": base_url,
+        "api_key": api_key,
+        "llm_type": llm_type,
+        "model": model_id,
+        "headers": merged_headers or None,
+        "extra_body": merged_extra_body or None,
+    }
+
+
 def _model_endpoint_error(exc: Exception) -> str:
     """把 httpx 的 "Client error '401 Unauthorized' for url ..." 换成人话。"""
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
     if status == 401:
-        return "接口返回 401：API Key 缺失或无效。编辑已有模型时可留空，直接用已保存的密钥。"
+        return "接口返回 401：API Key 缺失或无效。编辑已有模型或同服务商新增时可留空，直接用已保存的密钥。"
     if status == 403:
         return "接口返回 403：当前密钥没有访问该接口的权限。"
     if status is not None:
@@ -5113,10 +5230,16 @@ async def discover_model_profiles(req: Request):
     except Exception:
         return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
     payload = data if isinstance(data, dict) else {}
-    base_url = str(payload.get("base_url") or "").strip()
-    api_key = _profile_api_key_for(payload.get("profile_id"), payload.get("api_key"))
+    creds = _resolve_model_endpoint_credentials(payload)
     try:
-        models = await run_in_threadpool(model_profiles.discover_models, base_url, api_key)
+        models = await run_in_threadpool(
+            model_profiles.discover_models,
+            creds["base_url"],
+            creds["api_key"],
+            20.0,
+            creds["llm_type"] or None,
+            creds["headers"],
+        )
     except Exception as e:
         return JSONResponse({"ok": False, "error": _model_endpoint_error(e)}, status_code=400)
     return JSONResponse({"ok": True, "models": models})
@@ -5130,12 +5253,13 @@ async def probe_model_profile(req: Request):
         return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
     if not isinstance(data, dict):
         return JSONResponse({"ok": False, "error": "body must be object"}, status_code=400)
-    base_url = str(data.get("base_url") or "").strip()
-    api_key = _profile_api_key_for(data.get("profile_id"), data.get("api_key"))
-    model_id = str(data.get("model") or data.get("id") or "").strip()
+    creds = _resolve_model_endpoint_credentials(data)
+    base_url = creds["base_url"]
+    api_key = creds["api_key"]
+    model_id = str(data.get("model") or creds["model"] or data.get("id") or "").strip()
     fallback = dict(data.get("metadata")) if isinstance(data.get("metadata"), dict) else dict(data)
-    if data.get("llm_type"):
-        fallback["llm_type"] = str(data.get("llm_type") or "").strip()
+    if creds["llm_type"]:
+        fallback["llm_type"] = creds["llm_type"]
     try:
         model = await run_in_threadpool(model_profiles.probe_model_context, base_url, api_key, model_id, fallback)
     except Exception as e:
@@ -5159,23 +5283,13 @@ async def model_profile_connectivity(req: Request):
     if not isinstance(data, dict):
         return JSONResponse({"ok": False, "error": "body must be object"}, status_code=400)
 
-    profile_id = str(data.get("id") or "").strip()
-    base_url = str(data.get("base_url") or "").strip()
-    api_key = str(data.get("api_key") or "").strip()
-    model_id = str(data.get("model") or "").strip()
-    llm_type = str(data.get("llm_type") or "").strip()
-    headers = data.get("headers") if isinstance(data.get("headers"), dict) else None
-    extra_body = data.get("extra_body") if isinstance(data.get("extra_body"), dict) else None
-
-    # 编辑已有档案时密钥留空是常态：拿存档里的那份补齐，不必为了测一次连通性再敲一遍。
-    if profile_id and (not api_key or not base_url or not model_id or not llm_type):
-        saved = model_profiles.get_profile(PROJECT_ROOT, profile_id) or {}
-        api_key = api_key or str(saved.get("api_key") or "")
-        base_url = base_url or str(saved.get("base_url") or "")
-        model_id = model_id or str(saved.get("model") or "")
-        llm_type = llm_type or str(saved.get("llm_type") or "")
-        if headers is None and isinstance(saved.get("headers"), dict):
-            headers = saved.get("headers")
+    creds = _resolve_model_endpoint_credentials(data)
+    base_url = creds["base_url"]
+    api_key = creds["api_key"]
+    model_id = creds["model"]
+    llm_type = creds["llm_type"]
+    headers = creds["headers"]
+    extra_body = creds["extra_body"]
 
     if not base_url or not model_id:
         return JSONResponse({"ok": False, "error": "missing base_url or model"}, status_code=400)
@@ -11350,11 +11464,12 @@ async def _config_check(req: _Request, call_next):
         "/api/extensions",
         "/api/model_profiles",
         "/api/model_profiles/discover",
+        "/api/model_providers",
         "/api/pick-path",
         "/api/upload-chat-files",
         "/api/workspace-files",
         "/api/workspace-info",
-    ) or p.startswith("/static/") or p.startswith("/assets/") or p.startswith("/api/model_profiles/") or p.startswith("/api/plugins/") or p.startswith("/api/extensions/") or p.startswith("/api/skills/") or p.startswith("/api/security/") or p.startswith("/api/mcp/tools/") or p.startswith("/api/mcp/servers/") or p.startswith("/api/features/") or p.startswith("/api/remote/v1/"):
+    ) or p.startswith("/static/") or p.startswith("/assets/") or p.startswith("/api/model_profiles/") or p.startswith("/api/model_providers/") or p.startswith("/api/plugins/") or p.startswith("/api/extensions/") or p.startswith("/api/skills/") or p.startswith("/api/security/") or p.startswith("/api/mcp/tools/") or p.startswith("/api/mcp/servers/") or p.startswith("/api/features/") or p.startswith("/api/remote/v1/"):
         return await call_next(req)
     if not _setup_deferred(req) and not await asyncio.to_thread(_is_configured):
         return _RedirectResponse(url="/setup")

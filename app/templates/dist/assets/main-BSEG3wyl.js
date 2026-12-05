@@ -7696,13 +7696,18 @@ function modelProfileHoverDetail(profile) {\r
     var english = modelProfileUiLanguage() === 'en';\r
     var lines = [\r
         (english ? 'Model profile: ' : '模型配置：') + profileLabel(p),\r
+    ];\r
+    if (p.provider_name) {\r
+        lines.push((english ? 'Provider: ' : '服务商：') + String(p.provider_name));\r
+    }\r
+    lines.push(\r
         'model_porfile_id: ' + String(p.id || (english ? 'Not set' : '未设置')),\r
         (english ? 'Model ID: ' : '模型 ID：') + String(p.model || (english ? 'Not set' : '未设置')),\r
         (english ? 'API type: ' : '接口类型：') + String(p.llm_type || 'openai'),\r
         (english ? 'Context window: ' : '上下文窗口：') + (p.context_window ? formatContextWindow(p.context_window) : (english ? 'Not set' : '未设置')),\r
         (english ? 'Max output: ' : '最大输出：') + String(p.max_output_tokens || (english ? 'Not set' : '未设置')),\r
-        (english ? 'Thinking effort: ' : '思考强度：') + profileEffortValue(p),\r
-    ];\r
+        (english ? 'Thinking effort: ' : '思考强度：') + profileEffortValue(p)\r
+    );\r
     var capability = modelProfileCapabilityDescription(p);\r
     if (capability) lines.push((english ? 'Capability: ' : '能力：') + capability);\r
     lines.push((english ? 'Status: ' : '状态：') + (\r
@@ -7872,18 +7877,39 @@ function renderModelProfileControl() {\r
             }).join('');\r
     } else {\r
         html = '<div class="composer-model-list" role="group" aria-label="' + (english ? 'Model profiles' : '模型配置') + '">';\r
-        for (var i = 0; i < profiles.length; i += 1) {\r
-            var p = profiles[i] || {};\r
-            var id = String(p.id || '');\r
-            var enabled = p.enabled !== false;\r
-            var activeCls = id === String(activeModelProfileId || '') ? ' is-active' : '';\r
-            html += '<div class="composer-model-option-row' + (enabled ? '' : ' is-disabled') + '" data-ui-tip="' + h(modelProfileHoverDetail(p)) + '">'\r
-                + '<button type="button" class="composer-model-option' + activeCls + '" role="menuitemradio" aria-checked="' + (id === String(activeModelProfileId || '')) + '" data-profile-id="' + h(id) + '"' + (enabled && !busy ? '' : ' disabled') + '>'\r
-                + '<span class="composer-model-option-name">' + h(profileLabel(p)) + '</span>'\r
-                + '<span class="composer-model-option-meta">' + h(profileMeta(p)) + '</span>'\r
-                + '</button>'\r
-                + '<button type="button" class="composer-model-toggle" data-toggle-profile-id="' + h(id) + '" data-enabled="' + (enabled ? 'true' : 'false') + '" data-ui-tip="' + (enabled ? '禁用' : '启用') + '" aria-label="' + (enabled ? '禁用' : '启用') + '">' + modelToggleHtml(enabled) + '</button>'\r
-                + '</div>';\r
+        var providerKeys = [];\r
+        var providerGroups = Object.create(null);\r
+        for (var gi = 0; gi < profiles.length; gi += 1) {\r
+            var gp = profiles[gi] || {};\r
+            var gkey = String(gp.provider_id || gp.provider_name || '');\r
+            if (!providerGroups[gkey]) {\r
+                providerGroups[gkey] = { label: String(gp.provider_name || ''), items: [] };\r
+                providerKeys.push(gkey);\r
+            }\r
+            providerGroups[gkey].items.push(gp);\r
+        }\r
+        var showGroups = providerKeys.length > 1 && providerKeys.some(function (k) { return !!providerGroups[k].label; });\r
+        var orderedGroups = showGroups\r
+            ? providerKeys.map(function (k) { return providerGroups[k]; })\r
+            : [{ label: '', items: profiles }];\r
+        for (var g = 0; g < orderedGroups.length; g += 1) {\r
+            var grp = orderedGroups[g];\r
+            if (showGroups && grp.label) {\r
+                html += '<div class="composer-model-group-label" role="presentation">' + h(grp.label) + '</div>';\r
+            }\r
+            for (var i = 0; i < grp.items.length; i += 1) {\r
+                var p = grp.items[i] || {};\r
+                var id = String(p.id || '');\r
+                var enabled = p.enabled !== false;\r
+                var activeCls = id === String(activeModelProfileId || '') ? ' is-active' : '';\r
+                html += '<div class="composer-model-option-row' + (enabled ? '' : ' is-disabled') + '" data-ui-tip="' + h(modelProfileHoverDetail(p)) + '">'\r
+                    + '<button type="button" class="composer-model-option' + activeCls + '" role="menuitemradio" aria-checked="' + (id === String(activeModelProfileId || '')) + '" data-profile-id="' + h(id) + '"' + (enabled && !busy ? '' : ' disabled') + '>'\r
+                    + '<span class="composer-model-option-name">' + h(profileLabel(p)) + '</span>'\r
+                    + '<span class="composer-model-option-meta">' + h(profileMeta(p)) + '</span>'\r
+                    + '</button>'\r
+                    + '<button type="button" class="composer-model-toggle" data-toggle-profile-id="' + h(id) + '" data-enabled="' + (enabled ? 'true' : 'false') + '" data-ui-tip="' + (enabled ? '禁用' : '启用') + '" aria-label="' + (enabled ? '禁用' : '启用') + '">' + modelToggleHtml(enabled) + '</button>'\r
+                    + '</div>';\r
+            }\r
         }\r
         html += '</div>';\r
     }\r

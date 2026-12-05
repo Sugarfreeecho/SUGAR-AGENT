@@ -88,6 +88,7 @@ def settings_page(browser_page):
         "/api/skills": {"skills": [{"name": "alpha", "description": "Read PDFs", "enabled": True},
                                     {"name": "beta", "description": "Other skill", "enabled": True}]},
         "/api/model_profiles": {"profiles": [profile]},
+        "/api/model_providers": {"provider": {"id": "prov-new", "name": "New Provider", "llm_type": "openai-compatible", "base_url": "https://new.example/v1", "api_key_set": True}},
         "/api/model_profiles/probe": {"model": {"model_context_window": 32000, "probe_error": "HTTP 400: fixture detail"}},
         "/api/model_profiles/connectivity": {"probe": {
             "state": "available", "label": "可用", "ttft_ms": 321, "latency_ms": 987,
@@ -526,22 +527,36 @@ def test_drag_batches_geometry_and_cancel_restores_before_drag(settings_page):
 
 
 def test_model_form_shows_metadata_required_fields_and_fixed_efforts(settings_page):
-    page, _ = settings_page
+    page, requests = settings_page
     page.evaluate("MyAgentSettings.showSection('models',{force:true})")
     page.locator('[data-act="model-edit"]').wait_for()
-    page.evaluate("Object.assign(__lastProfiles[0],{capability_source:'automatic:models-table',capability_description:'Automatic content',headers:{'X-Example':'value'}})")
+    page.evaluate("Object.assign(__lastProfiles[0],{capability_source:'automatic:models-table',capability_description:'Automatic content'}); Object.assign(__lastProviders[0],{headers:{'X-Example':'value'},extra_body_json:'{\"route\":\"fast\"}'})")
     page.locator('[data-act="model-edit"]').click()
     page.locator("#st-dlg-body details summary").click()
     assert page.locator('[data-field="capability_description"]').input_value() == "Automatic content"
-    assert json.loads(page.locator('[data-field="headers_json"]').input_value()) == {"X-Example": "value"}
+    assert page.locator('[data-field="headers_json"]').count() == 0
+    assert page.locator('[data-field="extra_body_json"]').count() == 0
     assert page.locator('[data-field="thinking_mode"]').count() == 0
     assert page.locator('[data-field="reasoning_effort"] option').evaluate_all("options=>options.map(option=>option.value)") == ["low", "medium", "high", "xhigh", "max"]
     assert page.locator('[data-field="model"]').get_attribute("aria-required") == "true"
-    assert page.locator('[data-field="api_key"]').get_attribute("aria-required") == "false"
-    labels = page.locator("#st-dlg-body .st-label").all_text_contents()
-    assert next(i for i, label in enumerate(labels) if "模型总窗口" in label) < next(i for i, label in enumerate(labels) if "上下文长度（压缩阈值）" in label)
+    assert page.locator('[data-provider-summary]').is_visible()
+    assert page.locator('[data-new-provider-fields]').is_hidden()
     assert page.locator("#st-dlg-body").evaluate("el=>getComputedStyle(el).scrollbarGutter") == "stable"
     assert page.locator("#st-dlg-body").evaluate("el=>getComputedStyle(el,'::-webkit-scrollbar').width") == "5px"
+    labels = page.locator("#st-dlg-body .st-label").all_text_contents()
+    assert next(i for i, label in enumerate(labels) if "模型总窗口" in label) < next(i for i, label in enumerate(labels) if "上下文长度（压缩阈值）" in label)
+    # Editing the provider exposes api_key (optional), headers_json, and extra_body_json.
+    page.locator('[data-act="model-edit-provider"]').click()
+    assert page.locator('[data-field="api_key"]').get_attribute("aria-required") == "false"
+    assert page.locator('[data-field="llm_type"]').count() == 0
+    page.locator("#st-dlg-body details summary").click()
+    assert json.loads(page.locator('[data-field="headers_json"]').input_value()) == {"X-Example": "value"}
+    assert json.loads(page.locator('[data-field="extra_body_json"]').input_value()) == {"route": "fast"}
+    page.locator("#st-dlg-ok").click()
+    page.locator("#st-dialog").wait_for(state="hidden")
+    saved_provider = json.loads(next(r["body"] for r in requests if r["path"] == "/api/model_providers" and r["method"] == "POST"))
+    assert saved_provider["headers"] == {"X-Example": "value"}
+    assert json.loads(saved_provider["extra_body_json"]) == {"route": "fast"}
 
 
 def test_model_protocol_is_visible_explicit_and_saved(settings_page):
@@ -561,6 +576,80 @@ def test_model_protocol_is_visible_explicit_and_saved(settings_page):
                             if request["path"] == "/api/model_profiles" and request["method"] == "POST"))
     assert saved["llm_type"] == "anthropic"
     assert saved["base_url"] == "https://example.invalid/v1"
+
+
+def test_provider_grouping_and_add_model_without_reentering_credentials(settings_page):
+    """按服务商分组展示，并在同一服务商下新增模型时免重输 API 与密钥。"""
+    page, requests = settings_page
+    providers = [
+        {"id": "prov-ds", "name": "DeepSeek", "llm_type": "openai-compatible",
+         "base_url": "https://api.deepseek.com/v1", "api_key_set": True, "headers": {}, "model_count": 2},
+        {"id": "prov-oa", "name": "OpenAI", "llm_type": "openai-responses",
+         "base_url": "https://api.openai.com/v1", "api_key_set": True, "headers": {}, "model_count": 1},
+    ]
+    profiles = [
+        {"id": "m1", "provider_id": "prov-ds", "provider_name": "DeepSeek", "name": "DeepSeek Chat",
+         "model": "deepseek-chat", "llm_type": "openai-compatible", "base_url": "https://api.deepseek.com/v1",
+         "api_key_set": True, "context_window": 128000, "max_output_tokens": 8192},
+        {"id": "m2", "provider_id": "prov-ds", "provider_name": "DeepSeek", "name": "DeepSeek Reasoner",
+         "model": "deepseek-reasoner", "llm_type": "openai-compatible", "base_url": "https://api.deepseek.com/v1",
+         "api_key_set": True, "context_window": 128000, "max_output_tokens": 8192},
+        {"id": "m3", "provider_id": "prov-oa", "provider_name": "OpenAI", "name": "GPT-5",
+         "model": "gpt-5", "llm_type": "openai-responses", "base_url": "https://api.openai.com/v1",
+         "api_key_set": True, "context_window": 200000, "max_output_tokens": 16384},
+    ]
+    _mock_json(page, "/api/model_profiles", {"providers": providers, "profiles": profiles})
+    discovered_posts = []
+
+    def handle_discover(route):
+        discovered_posts.append(json.loads(route.request.post_data))
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"ok": True, "models": [{"id": "deepseek-v4", "context_window": 128000}]}),
+        )
+
+    page.route("**/api/model_profiles/discover", handle_discover)
+    try:
+        page.evaluate("MyAgentSettings.showSection('models',{force:true})")
+        groups = page.locator(".st-provider-group")
+        groups.first.wait_for()
+        assert groups.count() == 2
+        assert groups.nth(0).locator(".st-provider-name").inner_text() == "DeepSeek"
+        assert groups.nth(0).locator(".st-profile-row").count() == 2
+        assert groups.nth(1).locator(".st-provider-name").inner_text() == "OpenAI"
+        assert groups.nth(1).locator(".st-profile-row").count() == 1
+
+        # Click "+ Add model" on DeepSeek provider: credentials stay hidden and reused automatically.
+        groups.nth(0).locator('[data-act="provider-add-model"]').click()
+        assert page.locator('[data-field="provider_id"]').input_value() == "prov-ds"
+        assert page.locator('[data-provider-summary]').is_visible()
+        assert page.locator('[data-new-provider-fields]').is_hidden()
+
+        # Fetch models under this provider sends provider_id with empty api_key.
+        page.locator('[data-act="model-fetch"]').click()
+        page.locator(".st-model-option").first.click()
+        assert page.locator('[data-field="model"]').input_value() == "deepseek-v4"
+        assert discovered_posts and discovered_posts[0]["provider_id"] == "prov-ds"
+        assert discovered_posts[0]["api_key"] == ""
+
+        # Save without entering base_url or api_key.
+        page.locator("#st-dlg-ok").click()
+        page.locator("#st-dialog").wait_for(state="hidden")
+        saved_model = json.loads(next(r["body"] for r in requests
+                                      if r["path"] == "/api/model_profiles" and r["method"] == "POST"))
+        assert saved_model["provider_id"] == "prov-ds"
+        assert saved_model["model"] == "deepseek-v4"
+        assert "api_key" not in saved_model
+
+        # Reorder providers via move-down button sends global ordered_ids.
+        groups.nth(0).locator('[data-act="provider-move-down"]').click()
+        page.wait_for_function("document.querySelectorAll('.st-provider-group')[0].dataset.providerId === 'prov-oa'")
+        page.wait_for_timeout(200)
+        reorder_req = json.loads(next(r["body"] for r in requests if r["path"] == "/api/model_profiles/reorder"))
+        assert reorder_req["ordered_ids"] == ["m3", "m1", "m2"]
+    finally:
+        page.unroute("**/api/model_profiles/discover", handle_discover)
 
 
 def test_auto_add_opens_model_dialog_with_ascend_and_huawei_defaults(settings_page):
@@ -1011,7 +1100,7 @@ def test_model_automatic_preview_and_manual_edit_are_not_overwritten(settings_pa
     saved = json.loads(next(request["body"] for request in requests if request["path"] == "/api/model_profiles" and request["method"] == "POST"))
     assert saved["capability_description"] == "Manual description"
     assert saved["thinking_mode"] == "enabled" and saved["reasoning_effort"] == "max"
-    assert saved["headers"] == {} and saved["extra_body_json"] == ""
+    assert "headers" not in saved and "extra_body_json" not in saved
 
 
 def test_model_fetch_opens_its_own_filterable_menu(settings_page):

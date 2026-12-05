@@ -55,9 +55,11 @@
     zhSub: '界面和两个常用默认值，改完立即生效。', enSub: 'Appearance and everyday defaults. Applied instantly.',
     async load() {
       const [modelResult, permissionResult] = await Promise.allSettled([api('/api/model_profiles'), api('/api/security/permissions')]);
+      const providers = Array.isArray(modelResult.status === 'fulfilled' && modelResult.value.providers) ? modelResult.value.providers : [];
       const profiles = modelResult.status === 'fulfilled' ? modelResult.value.profiles || [] : [];
       const defaultPermission = permissionResult.status === 'fulfilled' ? permissionResult.value.mode || 'ask_for_approval' : 'ask_for_approval';
       return {
+        providers,
         profiles,
         theme: themeValue(),
         fontPx: A.storedFontPx(),
@@ -75,8 +77,12 @@
         { v: 'dark', t: t('深色', 'Dark') },
       ];
       const permLabel = Object.fromEntries(A.permissionOptions().map((option) => [option.v, option.t]));
-      const profileOptions = d.profiles.map((p) => '<option value="' + esc(p.id) + '"' + (d.model === p.id ? ' selected' : '') + '>' +
-        esc(p.name || p.model) + '</option>').join('');
+      const multiProvider = new Set((d.profiles || []).map((p) => p.provider_name || '').filter(Boolean)).size > 1;
+      const profileOptions = d.profiles.map((p) => {
+        const label = (p.name || p.model) + (multiProvider && p.provider_name ? ' · ' + p.provider_name : '');
+        return '<option value="' + esc(p.id) + '"' + (d.model === p.id ? ' selected' : '') + '>' +
+          esc(label) + '</option>';
+      }).join('');
       return W.card(t('界面', 'Interface'), t('与聊天页共享', 'Shared with chat'),
         W.row(t('界面风格', 'Theme'), '', W.seg('theme', d.theme, themeOpts)) +
         W.row(t('字号', 'Font size'),
@@ -152,6 +158,7 @@
      （llm.transport / model_profiles）会把它归一到 openai-compatible 存档。 */
   const LLM_TYPES = ['openai-completions', 'openai-responses', 'anthropic'];
   const DEFAULT_BASE_URL = 'http://models.ascend.huawei.com/v1';
+  const NEW_PROVIDER_VALUE = '__new__';
   /* 华为域名没有上报窗口时的默认值：200K 窗口 / 180K 压缩阈值 / 20K 输出。 */
   const HUAWEI_LIMITS = { model_context_window: 200000, context_window: 180000, max_output_tokens: 20000 };
   const REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -161,6 +168,87 @@
     if (key === 'openai-compatible' || key === 'openai_compatible' || key === 'openai'
       || key === 'compatible' || key === 'chat-completions' || key === 'local') return 'openai-completions';
     return LLM_TYPES.indexOf(key) >= 0 ? key : 'openai-completions';
+  }
+
+  function normalizeBaseUrlForUi(url) {
+    const text = String(url || '').trim().replace(/\/+$/, '');
+    return text.endsWith('/models') ? text.slice(0, -'/models'.length) : text;
+  }
+
+  function inferProviderNameForUi(baseUrl) {
+    const base = normalizeBaseUrlForUi(baseUrl);
+    if (!base) return t('默认服务商', 'Default provider');
+    if (isHuaweiBaseUrl(base)) return t('华为 Ascend', 'Huawei Ascend');
+    try {
+      const parsed = new URL(base);
+      const host = parsed.hostname.toLowerCase();
+      if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+        if (/^\/accounts\/[a-f0-9]{24}\/v1\/?$/.test(parsed.pathname)) return t('ChatGPT 订阅', 'ChatGPT Subscription');
+        return t('本地服务', 'Local') + ' (' + host + (parsed.port ? ':' + parsed.port : '') + ')';
+      }
+      const known = [
+        ['openai.com', 'OpenAI'], ['anthropic.com', 'Anthropic'], ['deepseek.com', 'DeepSeek'],
+        ['openrouter.ai', 'OpenRouter'], ['generativelanguage.googleapis.com', 'Google Gemini'],
+        ['dashscope.aliyuncs.com', t('阿里云百炼', 'DashScope')],
+        ['volces.com', t('火山方舟', 'Volcengine Ark')], ['volcengine.com', t('火山方舟', 'Volcengine Ark')],
+        ['moonshot.cn', 'Moonshot'], ['moonshot.ai', 'Moonshot'],
+        ['bigmodel.cn', t('智谱 AI', 'Zhipu AI')], ['siliconflow.cn', 'SiliconFlow'],
+        ['x.ai', 'xAI'], ['groq.com', 'Groq'], ['mistral.ai', 'Mistral'],
+      ];
+      for (let i = 0; i < known.length; i += 1) {
+        if (host === known[i][0] || host.endsWith('.' + known[i][0])) return known[i][1];
+      }
+      return host || base;
+    } catch (error) {
+      return base;
+    }
+  }
+
+  function normalizeModelCatalog(data) {
+    const profiles = Array.isArray(data && data.profiles) ? data.profiles.filter(Boolean) : [];
+    const rawProviders = Array.isArray(data && data.providers) ? data.providers.filter(Boolean) : [];
+    const providers = rawProviders.map((prov) => Object.assign({}, prov));
+    const byId = new Map(providers.map((prov) => [String(prov.id || ''), prov]));
+    const fallbackByKey = new Map();
+    const groupsMap = new Map(providers.map((prov) => [String(prov.id || ''), { provider: prov, profiles: [] }]));
+
+    profiles.forEach((profile) => {
+      let pid = String(profile.provider_id || '').trim();
+      if (pid && groupsMap.has(pid)) {
+        groupsMap.get(pid).profiles.push(profile);
+        return;
+      }
+      const base = normalizeBaseUrlForUi(profile.base_url);
+      const key = base;
+      let prov = fallbackByKey.get(key);
+      if (!prov) {
+        pid = pid || ('implicit-ui-' + fallbackByKey.size);
+        prov = {
+          id: pid,
+          name: String(profile.provider_name || inferProviderNameForUi(base)),
+          base_url: base,
+          api_key_set: !!profile.api_key_set,
+          headers: {},
+          extra_body_json: '',
+          implicit: true,
+          model_count: 0,
+        };
+        fallbackByKey.set(key, prov);
+        if (!byId.has(prov.id)) {
+          byId.set(prov.id, prov);
+          providers.push(prov);
+          groupsMap.set(prov.id, { provider: prov, profiles: [] });
+        }
+      }
+      groupsMap.get(prov.id).profiles.push(profile);
+    });
+
+    const groups = providers.map((prov) => {
+      const group = groupsMap.get(String(prov.id || '')) || { provider: prov, profiles: [] };
+      prov.model_count = group.profiles.length;
+      return group;
+    });
+    return { providers, profiles, groups };
   }
 
   function isHuaweiBaseUrl(url) {
@@ -235,31 +323,176 @@
     return value;
   }
 
-  function modelDialog(profile) {
+  function wireDialogFieldA11y(body) {
+    if (!body) return;
+    body.querySelectorAll('.st-row').forEach((row, index) => {
+      const label = row.querySelector('.st-label');
+      if (!label) return;
+      label.id = 'st-model-label-' + index;
+      const required = !!row.querySelector('[data-field-status="required"]');
+      row.querySelectorAll('[data-field]').forEach((field) => {
+        field.setAttribute('aria-labelledby', label.id);
+        field.required = required;
+        field.setAttribute('aria-required', String(required));
+      });
+    });
+  }
+
+  function providerDialog(provider) {
+    const prov = provider || {};
+    const isNew = !provider || !prov.id;
+    const initialBaseUrl = String(prov.base_url || DEFAULT_BASE_URL);
+    openDialog({
+      title: isNew ? t('添加服务商', 'Add provider') : t('编辑服务商', 'Edit provider') + ' · ' + (prov.name || prov.base_url),
+      sub: isNew
+        ? t('先配置服务商的 API 地址、密钥和公共请求参数，后续可在同一服务商下添加不同协议的模型。',
+          'Configure endpoint, API key, and shared request parameters once; models under this provider can use any API type.')
+        : t('修改服务商的 API 地址、密钥或请求头/请求体后，其下所有模型会自动同步生效。',
+          'Updates to endpoint, API key, headers, or extra body apply to all models under this provider.'),
+      okText: t('保存', 'Save'),
+      body:
+        modelField(t('服务商名称', 'Provider name'), t('留空则按 API 地址自动识别', 'Auto-detected from endpoint if empty'),
+          '<input class="st-input" data-field="name" value="' + esc(prov.name || '') + '" placeholder="' + esc(t('例如：华为 Ascend / DeepSeek', 'e.g. OpenAI / DeepSeek')) + '">') +
+        modelField(t('API 地址', 'API base URL'), t('该服务商下所有模型共用的接口地址', 'Shared API endpoint for models under this provider'),
+          '<input class="st-input" data-field="base_url" value="' + esc(initialBaseUrl) + '" placeholder="' + esc(DEFAULT_BASE_URL) + '">', true) +
+        modelField('API Key', prov.api_key_set ? t('已配置，留空表示不修改', 'Configured — leave empty to keep') : t('密钥只写，保存后不再回显；本地无鉴权服务可留空', 'Write-only; leave empty for keyless local endpoints'),
+          '<input class="st-input" type="password" data-field="api_key" placeholder="' + (prov.api_key_set ? '••••••' : 'sk-…') + '">', false) +
+        W.adv(t('高级设置', 'Advanced'),
+          modelField(t('额外请求头 JSON', 'Extra headers JSON'),
+            t('JSON 对象；自动应用于该服务商下所有模型，留空或 {} 表示不添加', 'JSON object applied to all models under this provider; empty or {} adds none'),
+            '<textarea class="st-input st-mono" data-field="headers_json" spellcheck="false">' + esc(JSON.stringify(prov.headers || {}, null, 2)) + '</textarea>') +
+          modelField(t('额外请求体 JSON', 'Extra body JSON'),
+            t('JSON 对象；自动附加到该服务商下所有模型的请求体，留空或 {} 表示不添加', 'JSON object merged into requests for all models under this provider'),
+            '<textarea class="st-input st-mono" data-field="extra_body_json" spellcheck="false">' + esc(prov.extra_body_json || '{}') + '</textarea>')),
+      onOk: async () => {
+        const baseUrl = dialogValue('base_url');
+        if (!baseUrl) { toast(t('请填写 API 地址', 'API base URL is required'), true); return true; }
+        const key = dialogValue('api_key');
+        const headers = modelJson('headers_json', t('额外请求头', 'Extra headers'));
+        const extraBody = modelJson('extra_body_json', t('额外请求体', 'Extra body'));
+        const payload = {
+          id: prov.id || '',
+          name: dialogValue('name'),
+          base_url: baseUrl,
+          headers,
+          extra_body_json: Object.keys(extraBody).length ? dialogValue('extra_body_json') : '',
+        };
+        if (key) payload.api_key = key;
+        await api('/api/model_providers', { method: 'POST', body: payload });
+        toast(isNew ? t('服务商已添加', 'Provider added') : t('服务商已保存并同步生效', 'Provider saved'));
+        reload();
+      },
+      onSeg: () => false,
+    });
+    wireDialogFieldA11y(document.getElementById('st-dlg-body'));
+  }
+
+  function shortLlmTypeLabel(raw) {
+    const full = llmTypeForUi(raw);
+    if (full === 'openai-completions') return 'completions';
+    if (full === 'openai-responses') return 'responses';
+    return full;
+  }
+
+  function formatTokenShort(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n >= 1000000) return String(Math.round((n / 1000000) * 10) / 10).replace(/\.0$/, '') + 'M';
+    if (n >= 1000) return String(Math.round((n / 1000) * 10) / 10).replace(/\.0$/, '') + 'K';
+    return String(Math.round(n));
+  }
+
+  const UI_ICONS = {
+    plus: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>',
+    up: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 10 8 6.5 11.5 10"/></svg>',
+    down: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6 8 9.5 11.5 6"/></svg>',
+    edit: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6.2 12l-2.9.8.8-2.9 7.2-7.2Z"/></svg>',
+    trash: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 4.4h10.4M6 4.4V3.1a.9.9 0 0 1 .9-.9h2.2a.9.9 0 0 1 .9.9v1.3M4.4 4.4l.6 8.3a1 1 0 0 0 1 .9h4a1 1 0 0 0 1-.9l.6-8.3"/></svg>',
+  };
+
+  function renderProviderSummaryHtml(provider) {
+    if (!provider) return '';
+    const headerCount = provider.headers && typeof provider.headers === 'object' ? Object.keys(provider.headers).length : 0;
+    const hasExtraBody = !!String(provider.extra_body_json || '').trim();
+    return '<div class="st-provider-summary-main">' +
+      '<div class="st-provider-summary-meta">' +
+        '<span class="st-key-dot ' + (provider.api_key_set ? 'is-ok' : 'is-warn') + '"><i></i>' +
+          esc(provider.api_key_set ? t('已配置密钥', 'Key saved') : t('未配置密钥', 'No key')) + '</span>' +
+        (headerCount ? '<span class="st-proto-tag">' + headerCount + t(' 请求头', ' headers') + '</span>' : '') +
+        (hasExtraBody ? '<span class="st-proto-tag">' + t('自定义请求体', 'Extra body') + '</span>' : '') +
+      '</div>' +
+      '<div class="st-provider-summary-url st-mono" title="' + esc(provider.base_url || '') + '">' + esc(provider.base_url || '') + '</div>' +
+    '</div>' +
+    '<button type="button" class="st-btn sm text" data-act="model-edit-provider">' + t('编辑服务商', 'Edit provider') + '</button>';
+  }
+
+  function modelDialog(profile, options) {
     const p = profile || {};
+    const opts = options || {};
     const isNew = !profile;
-    /* 新档案：API 地址预填当前向导用的华为 ascend 网关，窗口/阈值/输出按域名给默认值。 */
-    const initialBaseUrl = String(p.base_url || DEFAULT_BASE_URL);
+    const providers = (window.__lastProviders || []).slice();
+    const providerMap = new Map(providers.map((item) => [String(item.id || ''), item]));
+
+    let initialProviderId = NEW_PROVIDER_VALUE;
+    if (opts.forceNewProvider) {
+      initialProviderId = NEW_PROVIDER_VALUE;
+    } else if (opts.providerId && providerMap.has(String(opts.providerId))) {
+      initialProviderId = String(opts.providerId);
+    } else if (!isNew && p.provider_id && providerMap.has(String(p.provider_id))) {
+      initialProviderId = String(p.provider_id);
+    } else if (providers.length) {
+      initialProviderId = String(providers[0].id);
+    }
+
+    const activeProvider = () => (initialProviderId !== NEW_PROVIDER_VALUE ? providerMap.get(initialProviderId) || null : null);
+    const initialProvider = activeProvider();
+    /* 新档案：按当前服务商或默认华为 ascend 网关推导窗口默认值。 */
+    const initialBaseUrl = String((initialProvider && initialProvider.base_url) || p.base_url || DEFAULT_BASE_URL);
     const autoLimits = isNew ? huaweiLimitDefaults(initialBaseUrl) : null;
     const selectedEffort = REASONING_EFFORTS.includes(p.reasoning_effort) ? p.reasoning_effort : 'high';
     let capabilityAutomatic = p.capability_source !== 'manual';
     const capabilityText = A.lang === 'en' && p.capability_description_en
       ? p.capability_description_en : p.capability_description || '';
+
+    const providerSelectOptions = providers.map((prov) =>
+      '<option value="' + esc(prov.id) + '"' + (initialProviderId === String(prov.id) ? ' selected' : '') + '>' +
+        esc(prov.name || prov.base_url) + '</option>'
+    ).join('') +
+      '<option value="' + NEW_PROVIDER_VALUE + '"' + (initialProviderId === NEW_PROVIDER_VALUE ? ' selected' : '') + '>' +
+        esc(t('+ 新建服务商…', '+ New provider…')) + '</option>';
+
+    const dialogSub = () => {
+      const prov = providerMap.get(dialogValue('provider_id') || initialProviderId);
+      if (prov) {
+        return isNew
+          ? t('将复用「', 'Reusing credentials from "') + (prov.name || prov.base_url) + t('」的 API 与密钥，选择协议并填写模型名称即可。', '" — choose API type and enter the model name.')
+          : t('API 地址、密钥及公共请求头/请求体由所属服务商统一管理；模型可独立选择 API 类型。', 'Endpoint, key, headers and extra body are managed by the provider; each model chooses its own API type.');
+      }
+      return t('填写新服务商的 API 地址、密钥，以及模型的 API 类型和模型名称；其他选填。',
+        'Enter the new provider endpoint and API key, plus the model API type and name.');
+    };
+
     openDialog({
       title: isNew ? t('添加模型', 'Add model') : t('编辑模型', 'Edit model') + ' · ' + (p.name || p.model),
-      sub: isNew
-        ? t('API 地址、密钥和模型名称必填；其他选填，可保持默认。', 'Endpoint, API key and model name are required; other fields are optional.')
-        : t('API 地址和模型名称必填；已配置的密钥可留空保留。其他字段按标识填写。', 'Endpoint and model name are required; leave a configured key empty to keep it.'),
+      sub: dialogSub(),
       okText: t('保存', 'Save'),
       body:
-        modelField(t('API 类型', 'API type'), t('按服务商要求选择协议', 'Select the protocol required by your provider'),
+        modelField(t('所属服务商', 'Provider'), t('同服务商下的模型共用 API 地址、密钥和请求头/体', 'Models under a provider share endpoint, key, headers and extra body'),
+          '<select class="st-input" data-field="provider_id">' + providerSelectOptions + '</select>', true) +
+        '<div class="st-provider-summary" data-provider-summary' + (initialProvider ? '' : ' hidden') + '>' +
+          renderProviderSummaryHtml(initialProvider) + '</div>' +
+        '<div class="st-new-provider-fields" data-new-provider-fields' + (initialProvider ? ' hidden' : '') + '>' +
+          modelField(t('服务商名称', 'Provider name'), t('留空则按 API 地址自动识别', 'Auto-detected from endpoint if empty'),
+            '<input class="st-input" data-field="provider_name" value="' + esc((!initialProvider && p.provider_name) || '') + '" placeholder="' + esc(t('例如：华为 Ascend / DeepSeek', 'e.g. OpenAI / DeepSeek')) + '">') +
+          modelField(t('API 地址', 'API base URL'), t('模型服务的接口地址', 'Model service endpoint'),
+            '<input class="st-input" data-field="base_url" value="' + esc(p.base_url || DEFAULT_BASE_URL) + '" placeholder="' + esc(DEFAULT_BASE_URL) + '">', true) +
+          modelField('API Key', p.api_key_set && !initialProvider ? t('已配置，留空表示不修改', 'Configured — leave empty to keep') : t('密钥只写，保存后不再回显', 'Write-only'),
+            '<input class="st-input" type="password" data-field="api_key" placeholder="' + (p.api_key_set && !initialProvider ? '••••••' : 'sk-…') + '">', !(p.api_key_set && !initialProvider)) +
+        '</div>' +
+        modelField(t('API 类型', 'API type'), t('按该模型使用的接口协议选择', 'Select the protocol used by this model'),
           '<select class="st-input" data-field="llm_type">' +
           LLM_TYPES.map((v) => '<option value="' + v + '"' + (llmTypeForUi(p.llm_type) === v ? ' selected' : '') + '>' + v + '</option>').join('') +
           '</select>', true) +
-        modelField(t('API 地址', 'API base URL'), t('模型服务的接口地址', 'Model service endpoint'),
-          '<input class="st-input" data-field="base_url" value="' + esc(initialBaseUrl) + '" placeholder="' + esc(DEFAULT_BASE_URL) + '">', true) +
-        modelField('API Key', p.api_key_set ? t('已配置，留空表示不修改', 'Configured — leave empty to keep') : t('密钥只写，保存后不再回显', 'Write-only'),
-          '<input class="st-input" type="password" data-field="api_key" placeholder="' + (p.api_key_set ? '••••••' : 'sk-…') + '">', !p.api_key_set) +
         modelField(t('模型名称', 'Model name'), t('实际发送给接口的 model', 'Sent as the "model" field'),
           '<div class="st-model-field-stack">' +
             '<input class="st-input" data-field="model" value="' + esc(p.model || '') + '">' +
@@ -292,21 +525,44 @@
           modelField(t('能力说明', 'Capabilities'), t('自动生成内容已填入；可修改或恢复自动', 'Automatic description is shown; edit it or restore automatic mode'),
             '<div class="st-model-field-stack"><textarea class="st-input" data-field="capability_description" placeholder="' +
             t('模型表暂无能力信息，可自行填写', 'No model-table metadata; enter a description') + '">' + esc(capabilityText) + '</textarea>' +
-            W.btn(t('恢复自动', 'Restore automatic'), 'model-capability-auto', 'sm text') + '</div>') +
-          modelField(t('额外请求头 JSON', 'Extra headers JSON'), t('JSON 对象；留空或 {} 表示不添加请求头', 'JSON object; empty or {} adds no custom headers'),
-            '<textarea class="st-input st-mono" data-field="headers_json" spellcheck="false">' + esc(JSON.stringify(p.headers || {}, null, 2)) + '</textarea>') +
-          modelField(t('额外请求体 JSON', 'Extra body JSON'), t('JSON 对象；用于接口额外参数', 'JSON object for additional request parameters'),
-            '<textarea class="st-input st-mono" data-field="extra_body_json" spellcheck="false">' + esc(p.extra_body_json || '{}') + '</textarea>')) +
+            W.btn(t('恢复自动', 'Restore automatic'), 'model-capability-auto', 'sm text') + '</div>')) +
         '<div data-model-probe-status role="status"></div>',
       onOk: async () => {
         const model = dialogValue('model');
-        const baseUrl = dialogValue('base_url');
         if (!model) { toast(t('请填写模型名称', 'Model name is required'), true); return true; }
-        if (!baseUrl) { toast(t('请填写 API 地址', 'API base URL is required'), true); return true; }
-        const payload = { model, base_url: baseUrl, id: p.id, name: dialogValue('name') || model, llm_type: dialogValue('llm_type') || 'openai-completions' };
-        const key = dialogValue('api_key');
-        if (!key && !p.api_key_set) { toast(t('请填写 API Key', 'API key is required'), true); return true; }
-        if (key) payload.api_key = key;
+        const chosenProviderId = dialogValue('provider_id') || NEW_PROVIDER_VALUE;
+        const llmType = dialogValue('llm_type') || 'openai-completions';
+        let finalProviderId = '';
+        let baseUrl = '';
+        let key = '';
+
+        if (chosenProviderId !== NEW_PROVIDER_VALUE && providerMap.has(chosenProviderId)) {
+          finalProviderId = chosenProviderId;
+          const prov = providerMap.get(chosenProviderId);
+          baseUrl = String(prov.base_url || '');
+        } else {
+          baseUrl = dialogValue('base_url');
+          if (!baseUrl) { toast(t('请填写 API 地址', 'API base URL is required'), true); return true; }
+          key = dialogValue('api_key');
+          if (!key && !(p.api_key_set && !initialProvider)) { toast(t('请填写 API Key', 'API key is required'), true); return true; }
+          const provPayload = {
+            name: dialogValue('provider_name'),
+            base_url: baseUrl,
+          };
+          if (key) provPayload.api_key = key;
+          const createdProvider = await api('/api/model_providers', { method: 'POST', body: provPayload });
+          finalProviderId = String((createdProvider && createdProvider.provider && createdProvider.provider.id) || '');
+        }
+
+        const payload = {
+          id: p.id,
+          model,
+          name: dialogValue('name') || model,
+          llm_type: llmType,
+          base_url: baseUrl,
+        };
+        if (finalProviderId) payload.provider_id = finalProviderId;
+        else if (key) payload.api_key = key;
         const cw = dialogValue('context_window'); if (cw) payload.context_window = Number(cw);
         const mo = dialogValue('max_output_tokens'); if (mo) payload.max_output_tokens = Number(mo);
         const windowLimit = dialogValue('model_context_window'); if (windowLimit) payload.model_context_window = Number(windowLimit);
@@ -318,9 +574,6 @@
         payload.input_modalities = Array.from(document.querySelectorAll('#st-dlg-body [data-input-modality]:checked')).map((el) => el.dataset.inputModality);
         payload.capability_description = dialogValue('capability_description');
         if (capabilityAutomatic) payload.capability_description = '';
-        payload.headers = modelJson('headers_json', t('额外请求头', 'Extra headers'));
-        const extraBody = modelJson('extra_body_json', t('额外请求体', 'Extra body'));
-        payload.extra_body_json = Object.keys(extraBody).length ? dialogValue('extra_body_json') : '';
         payload.responses_store_disabled = document.querySelector('#st-dlg-body [data-field="responses_store_disabled"]').checked;
         await api('/api/model_profiles', { method: 'POST', body: payload });
         toast(t('已保存并生效', 'Saved'));
@@ -329,29 +582,57 @@
       onSeg: () => false,
     });
     const body = document.getElementById('st-dlg-body');
-    body.querySelectorAll('.st-row').forEach((row, index) => {
-      const label = row.querySelector('.st-label');
-      label.id = 'st-model-label-' + index;
-      const required = !!row.querySelector('[data-field-status="required"]');
-      row.querySelectorAll('[data-field]').forEach((field) => {
-        field.setAttribute('aria-labelledby', label.id);
-        field.required = required;
-        field.setAttribute('aria-required', String(required));
+    wireDialogFieldA11y(body);
+
+    const providerSelect = body.querySelector('[data-field="provider_id"]');
+    const providerSummary = body.querySelector('[data-provider-summary]');
+    const newProviderFields = body.querySelector('[data-new-provider-fields]');
+    const baseInput = body.querySelector('[data-field="base_url"]');
+    let appliedLimits = autoLimits;
+
+    const selectedProvider = () => {
+      const value = providerSelect ? providerSelect.value : initialProviderId;
+      return value && value !== NEW_PROVIDER_VALUE ? (providerMap.get(value) || null) : null;
+    };
+    const effectiveBaseUrl = () => {
+      const prov = selectedProvider();
+      return prov ? String(prov.base_url || '') : dialogValue('base_url');
+    };
+    const effectiveLlmType = () => dialogValue('llm_type') || 'openai-completions';
+    const syncAutoLimits = (url) => {
+      if (!isNew || !appliedLimits) return;
+      const nextLimits = huaweiLimitDefaults(url);
+      ['model_context_window', 'context_window', 'max_output_tokens'].forEach((field) => {
+        const input = body.querySelector('[data-field="' + field + '"]');
+        if (!input) return;
+        const current = String(input.value || '').trim();
+        if (current === '' || current === appliedLimits[field]) input.value = nextLimits[field];
       });
-    });
-    /* 新建档案时随 API 地址切换默认窗口：只覆盖自动填进去的值，用户手改过的保持不动。 */
-    if (isNew) {
-      const baseInput = body.querySelector('[data-field="base_url"]');
-      let appliedLimits = autoLimits;
+      appliedLimits = nextLimits;
+    };
+    const syncProviderUi = () => {
+      const prov = selectedProvider();
+      if (providerSummary) {
+        providerSummary.hidden = !prov;
+        if (prov) providerSummary.innerHTML = renderProviderSummaryHtml(prov);
+      }
+      if (newProviderFields) newProviderFields.hidden = !!prov;
+      const subEl = document.getElementById('st-dlg-sub');
+      if (subEl) subEl.textContent = dialogSub();
+      syncAutoLimits(effectiveBaseUrl());
+    };
+    if (providerSelect) providerSelect.addEventListener('change', syncProviderUi);
+    if (providerSummary) {
+      providerSummary.addEventListener('click', (event) => {
+        const editBtn = event.target.closest('[data-act="model-edit-provider"]');
+        if (!editBtn) return;
+        const prov = selectedProvider();
+        if (prov) providerDialog(prov);
+      });
+    }
+    if (isNew && baseInput) {
       baseInput.addEventListener('change', () => {
-        const nextLimits = huaweiLimitDefaults(baseInput.value);
-        ['model_context_window', 'context_window', 'max_output_tokens'].forEach((field) => {
-          const input = body.querySelector('[data-field="' + field + '"]');
-          if (!input) return;
-          const current = String(input.value || '').trim();
-          if (current === '' || current === appliedLimits[field]) input.value = nextLimits[field];
-        });
-        appliedLimits = nextLimits;
+        if (!selectedProvider()) syncAutoLimits(baseInput.value);
       });
     }
     const capability = body.querySelector('[data-field="capability_description"]');
@@ -384,13 +665,18 @@
     const probeBtn = body && body.querySelector('[data-act="model-probe"]');
     if (probeBtn) probeBtn.addEventListener('click', async () => {
       const status = body.querySelector('[data-model-probe-status]');
+      const prov = selectedProvider();
       probeBtn.disabled = true;
       status.textContent = t('正在探测…', 'Probing…');
       try {
         const response = await api('/api/model_profiles/probe', { method: 'POST', body: {
+          provider_id: prov ? prov.id : '',
           profile_id: p.id || '',
-          base_url: dialogValue('base_url'), api_key: dialogValue('api_key'), model: dialogValue('model'),
-          llm_type: dialogValue('llm_type'), model_context_window: dialogValue('model_context_window'),
+          base_url: effectiveBaseUrl(),
+          api_key: prov ? '' : dialogValue('api_key'),
+          model: dialogValue('model'),
+          llm_type: effectiveLlmType(),
+          model_context_window: dialogValue('model_context_window'),
         } });
         const result = response.model || {};
         const limit = body.querySelector('[data-field="model_context_window"]');
@@ -408,22 +694,21 @@
     const connectBtn = body && body.querySelector('[data-act="model-connect"]');
     if (connectBtn) connectBtn.addEventListener('click', async () => {
       const status = body.querySelector('[data-model-test-status]');
+      const prov = selectedProvider();
       const model = dialogValue('model');
-      const baseUrl = dialogValue('base_url');
+      const baseUrl = effectiveBaseUrl();
       if (!model) { toast(t('请填写模型名称', 'Model name is required'), true); return; }
       if (!baseUrl) { toast(t('请填写 API 地址', 'API base URL is required'), true); return; }
-      let headers = {};
-      let extraBody = {};
-      try {
-        headers = modelJson('headers_json', t('额外请求头', 'Extra headers'));
-        extraBody = modelJson('extra_body_json', t('额外请求体', 'Extra body'));
-      } catch (error) { toast(String(error.message || error), true); return; }
       connectBtn.disabled = true;
       if (status) status.innerHTML = W.status('warn', esc(t('正在测试…', 'Testing…')));
       try {
         const response = await api('/api/model_profiles/connectivity', { method: 'POST', body: {
-          id: p.id, base_url: baseUrl, api_key: dialogValue('api_key'), model: model,
-          llm_type: dialogValue('llm_type'), headers: headers, extra_body: extraBody,
+          id: p.id,
+          provider_id: prov ? prov.id : '',
+          base_url: baseUrl,
+          api_key: prov ? '' : dialogValue('api_key'),
+          model: model,
+          llm_type: effectiveLlmType(),
         } });
         renderConnectivity(status, response.probe || {});
       } catch (error) {
@@ -431,11 +716,7 @@
       } finally { connectBtn.disabled = false; }
     });
     const fetchBtn = body && body.querySelector('[data-act="model-fetch"]');
-    /* ── 「从接口获取」：模型列表放进自绘菜单，筛选框属于菜单本身 ─────────────
-       旧做法是给「模型名称」输入框挂 <datalist>：浏览器会拿框里已有的文字去筛
-       选项，编辑已有档案时框里本来就填着模型名，列表几乎被筛空；而且真正能筛
-       的地方是模型名称框，用户没法在列表里搜。现在筛选框独立在菜单里，模型名
-       称框只负责最终取值。 */
+    /* ── 「从接口获取」：模型列表放进自绘菜单，筛选框属于菜单本身 ───────────── */
     const modelInput = body.querySelector('[data-field="model"]');
     let modelMenu = null;
     let discoveredModels = [];
@@ -455,14 +736,10 @@
       const width = Math.max(rect.width, 300);
       modelMenu.style.width = width + 'px';
       modelMenu.style.left = Math.max(MARGIN, Math.min(rect.left, window.innerWidth - width - MARGIN)) + 'px';
-      /* 高度必须先松开上一次的上限再量：否则收缩过一次后就再也长不回去。
-         模型名称框在档案弹窗里靠近窗口底部，写死 288px 的列表会直接顶出可视区，
-         底部选项和脚注都看不见，所以这里按上下真实剩余空间决定朝哪边、能有多高。 */
       modelMenu.style.maxHeight = '';
       const natural = modelMenu.offsetHeight || 288;
       const below = window.innerHeight - rect.bottom - GAP - MARGIN;
       const above = rect.top - GAP - MARGIN;
-      /* 下方放不下整张菜单、且上方更宽裕时向上翻；两边都不够就压到放得下的高度 */
       const openUp = below < natural && above > below;
       const room = Math.max(openUp ? above : below, 0);
       const height = Math.min(natural, Math.max(room, 96), window.innerHeight - MARGIN * 2);
@@ -480,7 +757,6 @@
     function pickDiscoveredModel(id) {
       if (!modelInput) return;
       modelInput.value = id;
-      /* 走一遍 input 事件，能力说明等联动逻辑照常刷新 */
       modelInput.dispatchEvent(new Event('input', { bubbles: true }));
       closeModelMenu();
       modelInput.focus();
@@ -498,7 +774,6 @@
         : '<div class="st-model-menu-empty">' + esc(t('没有匹配的模型', 'No matching models')) + '</div>';
       const count = modelMenu.querySelector('[data-model-count]');
       if (count) count.textContent = rows.length + ' / ' + discoveredModels.length;
-      /* 筛完列表变短了，高度上限和上下朝向都要跟着重算，别留下半屏空白 */
       placeModelMenu();
     }
     function openModelMenu(models) {
@@ -536,10 +811,12 @@
         window.addEventListener('resize', placeModelMenu);
         body.addEventListener('scroll', placeModelMenu);
       }
+      const prov = selectedProvider();
       const hint = modelMenu.querySelector('[data-model-hint]');
       if (hint) {
-        hint.textContent = p.api_key_set && !dialogValue('api_key')
-          ? t('使用已保存的密钥', 'Using the saved key') : '';
+        hint.textContent = (prov && prov.api_key_set)
+          ? t('使用当前服务商已保存的密钥', 'Using the provider’s saved key')
+          : (p.api_key_set && !dialogValue('api_key') ? t('使用已保存的密钥', 'Using the saved key') : '');
       }
       const filter = modelMenu.querySelector('[data-model-filter]');
       if (filter) filter.value = '';
@@ -551,16 +828,21 @@
 
     if (fetchBtn) {
       fetchBtn.addEventListener('click', async () => {
-        const baseUrl = dialogValue('base_url');
+        const prov = selectedProvider();
+        const baseUrl = effectiveBaseUrl();
         if (!baseUrl) { toast(t('请先填写 API 地址', 'Fill the API base URL first'), true); return; }
         fetchBtn.disabled = true;
         fetchBtn.textContent = t('获取中…', 'Fetching…');
         try {
-          /* 编辑已有档案且没重新填密钥时带上 profile_id：后端用存档里的那份，
-             不必为了列一次模型再敲一遍 Key（留空发请求就是那个 401 的来源）。 */
           const res = await api('/api/model_profiles/discover', {
             method: 'POST',
-            body: { base_url: baseUrl, api_key: dialogValue('api_key'), profile_id: p.id || '' },
+            body: {
+              provider_id: prov ? prov.id : '',
+              base_url: baseUrl,
+              api_key: prov ? '' : dialogValue('api_key'),
+              llm_type: effectiveLlmType(),
+              profile_id: p.id || '',
+            },
           });
           const models = res.models || [];
           if (!models.length) { toast(t('接口没有返回模型', 'No models returned'), true); return; }
@@ -573,7 +855,7 @@
     }
   }
 
-  /* ── 模型档案排序：拖手柄 / ↑↓ 键（旧「高级设置」页的 drag-drop 平移过来）───── */
+  /* ── 模型档案排序：拖手柄 / ↑↓ 键（支持按服务商分组内的实时排序 + 服务商整体排序） ── */
   const GRIP_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">' +
     '<circle cx="6" cy="4" r="1.25"/><circle cx="10" cy="4" r="1.25"/>' +
     '<circle cx="6" cy="8" r="1.25"/><circle cx="10" cy="8" r="1.25"/>' +
@@ -596,24 +878,35 @@
   }
 
   function wireProfileReorder(root, d) {
-    const list = root.querySelector('[data-profile-list]');
-    if (!list) return;
-    const rows = () => Array.from(list.children);
-    const domIds = () => rows().map((row) => row.dataset.profileId);
-    let savedIds = domIds(), pendingIds = null, saving = false, saveTimer = null;
-    let dragFrame = null, dragY = 0;
+    const lists = Array.from(root.querySelectorAll('[data-profile-list]'));
+    if (!lists.length) return;
+    const allRows = () => Array.from(root.querySelectorAll('[data-profile-list] > [data-profile-id]'));
+    const allDomIds = () => allRows().map((row) => row.dataset.profileId);
+    let savedIds = allDomIds(), pendingIds = null, saving = false, saveTimer = null;
+
     const syncOrder = () => {
       const byId = new Map((d.profiles || []).map((profile) => [String(profile.id), profile]));
-      d.profiles = domIds().map((id, index) => {
+      d.profiles = allDomIds().map((id, index) => {
         const profile = byId.get(id);
         if (profile) profile.priority = index + 1;
         return profile;
       }).filter(Boolean);
-      if (list.isConnected) window.__lastProfiles = d.profiles;
-      rows().forEach((row, index) => { row.querySelector('[data-profile-default]').hidden = index !== 0; });
+      if (root.isConnected) window.__lastProfiles = d.profiles;
+      allRows().forEach((row, index) => {
+        const badge = row.querySelector('[data-profile-default]');
+        if (badge) badge.hidden = index !== 0;
+      });
     };
-    const restore = (ids = savedIds) => {
-      const all = rows();
+
+    const setListsBusy = (busy) => {
+      lists.forEach((list) => {
+        if (busy) list.setAttribute('aria-busy', 'true');
+        else list.removeAttribute('aria-busy');
+      });
+    };
+
+    const restoreList = (list, ids) => {
+      const all = Array.from(list.children);
       const before = new Map(all.map((row) => [row, row.getBoundingClientRect()]));
       all.forEach((row) => { const animation = profileAnimations.get(row); if (animation) animation.cancel(); });
       const byId = new Map(all.map((row) => [row.dataset.profileId, row]));
@@ -621,24 +914,28 @@
       animateProfileRows(all, before);
       syncOrder();
     };
+
     const savePending = async () => {
       if (saving || !pendingIds) return;
       const ids = pendingIds;
       pendingIds = null;
       if (JSON.stringify(ids) === JSON.stringify(savedIds)) return;
       saving = true;
-      list.setAttribute('aria-busy', 'true');
+      setListsBusy(true);
       try {
         await api('/api/model_profiles/reorder', { method: 'POST', body: { ordered_ids: ids } });
         savedIds = ids;
-        if (!pendingIds && list.isConnected) toast(t('顺序已保存', 'Order saved'));
+        if (!pendingIds && root.isConnected) toast(t('顺序已保存', 'Order saved'));
       } catch (error) {
         pendingIds = null;
-        restore();
-        if (list.isConnected) reportError(error);
+        lists.forEach((list) => {
+          const listSet = new Set(Array.from(list.children).map((row) => row.dataset.profileId));
+          restoreList(list, savedIds.filter((id) => listSet.has(id)));
+        });
+        if (root.isConnected) reportError(error);
       } finally {
         saving = false;
-        list.removeAttribute('aria-busy');
+        setListsBusy(false);
         if (pendingIds) savePending();
       }
     };
@@ -647,118 +944,213 @@
       clearTimeout(saveTimer);
       saveTimer = setTimeout(savePending, 120);
     };
-    const moveRow = (row, target, after) => {
-      if (row === target || (after ? row.previousElementSibling === target : row.nextElementSibling === target)) return;
-      const all = rows();
-      const before = new Map(all.map((r) => [r, r.getBoundingClientRect()]));
-      all.forEach((r) => { const animation = profileAnimations.get(r); if (animation) animation.cancel(); });
-      if (after) list.insertBefore(row, target.nextSibling);
-      else list.insertBefore(row, target);
-      animateProfileRows(all, before);
+
+    root.__persistProfileOrder = () => {
       syncOrder();
-    };
-    const moveDraggedRow = () => {
-      dragFrame = null;
-      if (!profileDrag || profileDrag.row.parentNode !== list) return;
-      const others = rows().filter((row) => row !== profileDrag.row);
-      const top = list.getBoundingClientRect().top + list.clientTop;
-      const target = others.find((row) => dragY < top + row.offsetTop + row.offsetHeight / 2);
-      if (target) moveRow(profileDrag.row, target, false);
-      else if (others.length) moveRow(profileDrag.row, others[others.length - 1], true);
+      persist(allDomIds());
     };
 
-    rows().forEach((row) => {
-      const handle = row.querySelector('.st-drag-handle');
-      if (!handle) return;
-      handle.draggable = true;
-      handle.addEventListener('dragstart', (ev) => {
-        profileDrag = { row, dropped: false, beforeIds: domIds() };
-        row.classList.add('is-dragging');
-        if (!ev.dataTransfer) return;
-        ev.dataTransfer.effectAllowed = 'move';
-        try { ev.dataTransfer.setData('text/plain', row.dataset.profileId || ''); } catch (e) { /* ignore */ }
-        if (!ev.dataTransfer.setDragImage) return;
-        const rect = row.getBoundingClientRect();
-        const ox = Math.max(0, Math.min(rect.width, (ev.clientX || rect.left) - rect.left));
-        const oy = Math.max(0, Math.min(rect.height, (ev.clientY || rect.top) - rect.top));
-        try { ev.dataTransfer.setDragImage(row, ox, oy); } catch (e) { /* ignore */ }
-      });
-      handle.addEventListener('dragend', () => {
-        const state = profileDrag;
-        if (dragFrame !== null) cancelAnimationFrame(dragFrame);
-        dragFrame = null;
-        profileDrag = null;
-        if (!state) return;
-        state.row.classList.remove('is-dragging');
-        if (!state.dropped) { restore(state.beforeIds); return; }
-        const ids = domIds();
-        if (JSON.stringify(ids) !== JSON.stringify(state.beforeIds)) persist(ids);
-      });
-      handle.addEventListener('keydown', (ev) => {
-        const up = ev.key === 'ArrowUp';
-        const down = ev.key === 'ArrowDown';
-        if (!up && !down) return;
-        ev.preventDefault();
+    lists.forEach((list) => {
+      const rows = () => Array.from(list.children);
+      const domIds = () => rows().map((row) => row.dataset.profileId);
+      let dragFrame = null, dragY = 0;
+
+      const restore = (ids = savedIds) => restoreList(list, ids);
+      const moveRow = (row, target, after) => {
+        if (row === target || (after ? row.previousElementSibling === target : row.nextElementSibling === target)) return;
         const all = rows();
-        const index = all.indexOf(row);
-        const target = up ? index - 1 : index + 1;
-        if (index < 0 || target < 0 || target >= all.length) return;
-        moveRow(row, all[target], !up);
-        handle.focus({ preventScroll: true });
-        const ids = domIds();
-        persist(ids);
-      });
-    });
+        const before = new Map(all.map((r) => [r, r.getBoundingClientRect()]));
+        all.forEach((r) => { const animation = profileAnimations.get(r); if (animation) animation.cancel(); });
+        if (after) list.insertBefore(row, target.nextSibling);
+        else list.insertBefore(row, target);
+        animateProfileRows(all, before);
+        syncOrder();
+      };
+      const moveDraggedRow = () => {
+        dragFrame = null;
+        if (!profileDrag || profileDrag.row.parentNode !== list) return;
+        const others = rows().filter((row) => row !== profileDrag.row);
+        const top = list.getBoundingClientRect().top + list.clientTop;
+        const target = others.find((row) => dragY < top + row.offsetTop + row.offsetHeight / 2);
+        if (target) moveRow(profileDrag.row, target, false);
+        else if (others.length) moveRow(profileDrag.row, others[others.length - 1], true);
+      };
 
-    list.addEventListener('dragover', (ev) => {
-      if (!profileDrag || profileDrag.row.parentNode !== list) return;
-      ev.preventDefault();
-      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-      dragY = ev.clientY;
-      if (dragFrame === null) dragFrame = requestAnimationFrame(moveDraggedRow);
-    });
-    list.addEventListener('drop', (ev) => {
-      if (!profileDrag || profileDrag.row.parentNode !== list) return;
-      ev.preventDefault();
-      if (dragFrame !== null) { cancelAnimationFrame(dragFrame); moveDraggedRow(); }
-      profileDrag.dropped = true;
+      rows().forEach((row) => {
+        const handle = row.querySelector('.st-drag-handle');
+        if (!handle) return;
+        handle.draggable = true;
+        handle.addEventListener('dragstart', (ev) => {
+          profileDrag = { row, dropped: false, beforeIds: domIds() };
+          row.classList.add('is-dragging');
+          if (!ev.dataTransfer) return;
+          ev.dataTransfer.effectAllowed = 'move';
+          try { ev.dataTransfer.setData('text/plain', row.dataset.profileId || ''); } catch (e) { /* ignore */ }
+          if (!ev.dataTransfer.setDragImage) return;
+          const rect = row.getBoundingClientRect();
+          const ox = Math.max(0, Math.min(rect.width, (ev.clientX || rect.left) - rect.left));
+          const oy = Math.max(0, Math.min(rect.height, (ev.clientY || rect.top) - rect.top));
+          try { ev.dataTransfer.setDragImage(row, ox, oy); } catch (e) { /* ignore */ }
+        });
+        handle.addEventListener('dragend', () => {
+          const state = profileDrag;
+          if (dragFrame !== null) cancelAnimationFrame(dragFrame);
+          dragFrame = null;
+          profileDrag = null;
+          if (!state) return;
+          state.row.classList.remove('is-dragging');
+          if (!state.dropped) { restore(state.beforeIds); return; }
+          const ids = domIds();
+          if (JSON.stringify(ids) !== JSON.stringify(state.beforeIds)) persist(allDomIds());
+        });
+        handle.addEventListener('keydown', (ev) => {
+          const up = ev.key === 'ArrowUp';
+          const down = ev.key === 'ArrowDown';
+          if (!up && !down) return;
+          ev.preventDefault();
+          const all = rows();
+          const index = all.indexOf(row);
+          const target = up ? index - 1 : index + 1;
+          if (index < 0 || target < 0 || target >= all.length) return;
+          moveRow(row, all[target], !up);
+          handle.focus({ preventScroll: true });
+          persist(allDomIds());
+        });
+      });
+
+      list.addEventListener('dragover', (ev) => {
+        if (!profileDrag || profileDrag.row.parentNode !== list) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+        dragY = ev.clientY;
+        if (dragFrame === null) dragFrame = requestAnimationFrame(moveDraggedRow);
+      });
+      list.addEventListener('drop', (ev) => {
+        if (!profileDrag || profileDrag.row.parentNode !== list) return;
+        ev.preventDefault();
+        if (dragFrame !== null) { cancelAnimationFrame(dragFrame); moveDraggedRow(); }
+        profileDrag.dropped = true;
+      });
     });
   }
 
   A.registerSection({
     id: 'models', icon: 'model', zh: '模型', en: 'Models', mode: 'instant',
-    zhSub: '点开关可临时停用；列表第一项是新会话默认。', enSub: 'Toggle to disable; the first row is the default.',
+    zhSub: '先按服务商配置 API 与密钥，再在服务商下添加模型；排在最前的可用模型是新会话默认。',
+    enSub: 'Configure providers (endpoint & API key) first, then add models under them; the first enabled model is default.',
     async load() { return api('/api/model_profiles'); },
     render(d) {
-      const profiles = d.profiles || [];
-      const rows = profiles.map((p, i) =>
-        '<div class="st-lrow st-profile-row" data-profile-id="' + esc(p.id) + '">' +
-          '<button type="button" class="st-drag-handle" aria-label="' + esc(t('拖动排序', 'Drag to reorder')) +
-            '" title="' + esc(t('拖动调整顺序，或选中后按 ↑ / ↓', 'Drag to reorder, or focus and press ↑ / ↓')) + '">' +
-            GRIP_SVG + '</button>' +
-          '<div class="st-li-main">' +
-            '<div class="st-li-t">' + esc(p.name || p.model) + '<span data-profile-default' + (i === 0 ? '' : ' hidden') + '>' + W.chip(t('默认', 'Default')) + '</span>' +
-              (p.enabled === false ? ' ' + W.chip(t('已停用', 'Off')) : '') + '</div>' +
-            '<div class="st-li-s">model <span class="st-mono">' + esc(p.model) + '</span>' +
-              (p.context_window ? ' · ctx ' + p.context_window : '') +
-              (p.max_output_tokens ? ' · out ' + p.max_output_tokens : '') +
-              (p.base_url ? ' · ' + esc(p.base_url) : '') + '</div>' +
+      const catalog = normalizeModelCatalog(d);
+      let globalIndex = 0;
+      const multipleGroups = catalog.groups.length > 1;
+      const groupsHtml = catalog.groups.map((group, groupIndex) => {
+        const prov = group.provider;
+        const headerCount = prov.headers && typeof prov.headers === 'object' ? Object.keys(prov.headers).length : 0;
+        const hasExtraBody = !!String(prov.extra_body_json || '').trim();
+        const modelRows = group.profiles.map((p) => {
+          const isFirst = globalIndex === 0;
+          globalIndex += 1;
+          const ctxText = formatTokenShort(p.context_window);
+          const outText = formatTokenShort(p.max_output_tokens);
+          const fullProto = llmTypeForUi(p.llm_type);
+          const metaParts = [
+            '<span class="st-proto-tag is-sm" title="' + esc(fullProto) + '">' + esc(shortLlmTypeLabel(fullProto)) + '</span>',
+            '<span class="st-mono">' + esc(p.model) + '</span>',
+            ctxText ? esc(ctxText) + ' ctx' : '',
+            outText ? esc(outText) + ' out' : '',
+          ].filter(Boolean);
+          const metaTitle = [fullProto, p.model, p.context_window ? 'ctx ' + p.context_window : '', p.max_output_tokens ? 'out ' + p.max_output_tokens : ''].filter(Boolean).join(' · ');
+          const isOff = p.enabled === false;
+          return '<div class="st-lrow st-profile-row" data-profile-id="' + esc(p.id) + '"' + (isOff ? ' data-disabled="1"' : '') + '>' +
+            '<button type="button" class="st-drag-handle" aria-label="' + esc(t('拖动排序', 'Drag to reorder')) +
+              '" title="' + esc(t('拖动调整顺序，或选中后按 ↑ / ↓', 'Drag to reorder, or focus and press ↑ / ↓')) + '">' +
+              GRIP_SVG + '</button>' +
+            '<div class="st-li-main">' +
+              '<div class="st-li-t">' +
+                '<span class="st-profile-name" title="' + esc(p.name || p.model) + '">' + esc(p.name || p.model) + '</span>' +
+                '<span data-profile-default' + (isFirst ? '' : ' hidden') + '><span class="st-chip is-default">' + t('默认', 'Default') + '</span></span>' +
+                (isOff ? '<span class="st-chip is-muted">' + t('已停用', 'Off') + '</span>' : '') +
+              '</div>' +
+              '<div class="st-li-s st-profile-meta" title="' + esc(metaTitle) + '">' + metaParts[0] + ' ' + metaParts.slice(1).join(' <span class="st-dot">·</span> ') + '</div>' +
+            '</div>' +
+            '<div class="st-li-act">' +
+              W.sw('profile:' + p.id, !isOff) +
+              '<button type="button" class="st-btn sm text" data-act="model-connect-row" data-id="' + esc(p.id) + '">' + t('测试', 'Test') + '</button>' +
+              '<button type="button" class="st-btn sm text" data-act="model-edit" data-id="' + esc(p.id) + '">' + t('编辑', 'Edit') + '</button>' +
+              '<button type="button" class="st-btn sm text st-danger-subtle" data-act="model-del" data-id="' + esc(p.id) + '" data-name="' + esc(p.name || p.model) + '">' + t('删除', 'Delete') + '</button>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+
+        const orderButtons = multipleGroups
+          ? '<span class="st-provider-order">' +
+              '<button type="button" class="st-icon-btn" data-act="provider-move-up" data-provider-id="' + esc(prov.id) + '"' +
+                (groupIndex === 0 ? ' disabled' : '') + ' aria-label="' + esc(t('上移服务商', 'Move provider up')) + '" title="' + esc(t('上移服务商优先级', 'Move provider up')) + '">' + UI_ICONS.up + '</button>' +
+              '<button type="button" class="st-icon-btn" data-act="provider-move-down" data-provider-id="' + esc(prov.id) + '"' +
+                (groupIndex === catalog.groups.length - 1 ? ' disabled' : '') + ' aria-label="' + esc(t('下移服务商', 'Move provider down')) + '" title="' + esc(t('下移服务商优先级', 'Move provider down')) + '">' + UI_ICONS.down + '</button>' +
+            '</span>'
+          : '';
+
+        const countText = group.profiles.length + t(' 个模型', group.profiles.length === 1 ? ' model' : ' models');
+        const extraTags = [
+          headerCount ? headerCount + t(' 请求头', ' headers') : '',
+          hasExtraBody ? t('请求体', 'extra body') : '',
+        ].filter(Boolean).join(' · ');
+        return '<section class="st-card st-provider-group" data-provider-id="' + esc(prov.id) + '">' +
+          '<div class="st-provider-head">' +
+            '<div class="st-provider-top">' +
+              '<div class="st-provider-title">' +
+                '<span class="st-provider-name" title="' + esc(prov.name || prov.base_url) + '">' + esc(prov.name || prov.base_url) + '</span>' +
+              '</div>' +
+              '<div class="st-provider-acts">' +
+                orderButtons +
+                '<button type="button" class="st-btn sm' + (group.profiles.length ? '' : ' primary') + '" data-act="provider-add-model" data-provider-id="' + esc(prov.id) + '">' +
+                  UI_ICONS.plus + '<span>' + t('添加模型', 'Add model') + '</span></button>' +
+                '<button type="button" class="st-icon-btn" data-act="provider-edit" data-provider-id="' + esc(prov.id) + '" aria-label="' + esc(t('编辑服务商', 'Edit provider')) + '" title="' + esc(t('编辑服务商', 'Edit provider')) + '">' + UI_ICONS.edit + '</button>' +
+                '<button type="button" class="st-icon-btn st-danger-subtle" data-act="provider-del" data-provider-id="' + esc(prov.id) + '" data-name="' + esc(prov.name || prov.base_url) + '" data-count="' + group.profiles.length + '" aria-label="' + esc(t('删除服务商', 'Delete provider')) + '" title="' + esc(t('删除服务商', 'Delete provider')) + '">' + UI_ICONS.trash + '</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="st-provider-meta">' +
+              '<span class="st-key-dot ' + (prov.api_key_set ? 'is-ok' : 'is-warn') + '"><i></i>' +
+                esc(prov.api_key_set ? t('已配置密钥', 'Key saved') : t('未配置密钥', 'No key')) + '</span>' +
+              '<span class="st-dot">·</span>' +
+              '<span class="st-provider-url st-mono" title="' + esc(prov.base_url || '') + '">' + esc(prov.base_url || '') + '</span>' +
+              '<span class="st-dot">·</span>' +
+              '<span class="st-provider-count">' + esc(countText) +
+                (extraTags ? ' · ' + esc(extraTags) : '') + '</span>' +
+            '</div>' +
           '</div>' +
-          '<div class="st-li-act">' +
-            W.sw('profile:' + p.id, p.enabled !== false) +
-            '<button type="button" class="st-btn sm text" data-act="model-connect-row" data-id="' + esc(p.id) + '">' + t('测试', 'Test') + '</button>' +
-            '<button type="button" class="st-btn sm text" data-act="model-edit" data-id="' + esc(p.id) + '">' + t('编辑', 'Edit') + '</button>' +
-            '<button type="button" class="st-btn sm text danger" data-act="model-del" data-id="' + esc(p.id) + '" data-name="' + esc(p.name || p.model) + '">' + t('删除', 'Delete') + '</button>' +
+          '<div class="st-provider-models">' +
+            (modelRows
+              ? '<div class="st-profile-list" data-profile-list data-provider-id="' + esc(prov.id) + '">' + modelRows + '</div>'
+              : '<div class="st-provider-empty">' + esc(t('暂无模型，点击右上角「添加模型」即可复用当前 API 与密钥。',
+                'No models yet — click Add model above to reuse this endpoint and key.')) + '</div>') +
           '</div>' +
-        '</div>').join('');
-      return W.card(t('模型档案', 'Model profiles'), t('越靠上优先级越高，可拖动排序', 'Higher rows win — drag to reorder'),
-        (rows ? '<div class="st-profile-list" data-profile-list>' + rows + '</div>' : '') ||
-          W.empty(t('还没有模型，点「添加模型」开始。', 'No models yet — click Add model.')),
-        W.btn(t('添加模型', 'Add model'), 'model-add', 'primary')) +
-        W.note(t('模型档案保存在 <span class="st-mono">.config/model_profiles.json</span>；密钥只写不回显。' +
-          '拖左侧手柄调整优先级，也可以选中手柄后按 <span class="st-mono">↑</span> / <span class="st-mono">↓</span>。',
-          'Profiles live in <span class="st-mono">.config/model_profiles.json</span>; keys are write-only. ' +
-          'Drag the handle — or focus it and press <span class="st-mono">↑</span> / <span class="st-mono">↓</span> — to change priority.'));
+        '</section>';
+      }).join('');
+
+      const summary = catalog.groups.length
+        ? catalog.groups.length + t(' 个服务商', catalog.groups.length === 1 ? ' provider' : ' providers') +
+          ' · ' + catalog.profiles.length + t(' 个模型', catalog.profiles.length === 1 ? ' model' : ' models')
+        : t('按服务商分组配置', 'Grouped by provider');
+
+      const toolbar = '<div class="st-models-toolbar">' +
+        '<span class="st-models-summary">' + esc(summary) + '</span>' +
+        '<div class="st-models-toolbar-acts">' +
+          W.btn(t('添加服务商', 'Add provider'), 'provider-add') +
+          W.btn(t('添加模型', 'Add model'), 'model-add', 'primary') +
+        '</div>' +
+      '</div>';
+
+      const bodyHtml = groupsHtml
+        ? '<div class="st-provider-groups" data-provider-groups>' + groupsHtml + '</div>'
+        : '<div class="st-card">' + W.empty(t('还没有服务商或模型，点「添加服务商」或「添加模型」开始。', 'No providers or models yet — click Add provider or Add model.')) + '</div>';
+
+      return toolbar + bodyHtml +
+        W.note(t('模型档案保存在 <span class="st-mono">.config/model_profiles.json</span>；密钥保存在服务商下且只写不回显。' +
+          '同服务商下新增模型无需重复填写 API 与密钥；拖左侧手柄（或选中按 <span class="st-mono">↑</span> / <span class="st-mono">↓</span>）可调整优先级。',
+          'Profiles live in <span class="st-mono">.config/model_profiles.json</span>; keys are stored per provider and write-only. ' +
+          'Add models under a provider without re-entering credentials, and drag handles (or press <span class="st-mono">↑</span> / <span class="st-mono">↓</span>) to change priority.'));
     },
     onToggle(key, on) {
       if (key.indexOf('profile:') !== 0) return;
@@ -768,6 +1160,50 @@
         .catch((err) => { reportError(err); reload(); });
     },
     onAction(act, el) {
+      if (act === 'provider-add') { providerDialog(null); return; }
+      if (act === 'provider-edit') {
+        const providers = window.__lastProviders || [];
+        const target = providers.find((item) => String(item.id) === String(el.dataset.providerId));
+        if (target) providerDialog(target);
+        return;
+      }
+      if (act === 'provider-add-model') {
+        modelDialog(null, { providerId: el.dataset.providerId });
+        return;
+      }
+      if (act === 'provider-move-up' || act === 'provider-move-down') {
+        const container = document.querySelector('[data-provider-groups]');
+        const group = el.closest('.st-provider-group');
+        if (!container || !group) return;
+        const sibling = act === 'provider-move-up' ? group.previousElementSibling : group.nextElementSibling;
+        if (!sibling) return;
+        if (act === 'provider-move-up') container.insertBefore(group, sibling);
+        else container.insertBefore(sibling, group);
+        const groups = Array.from(container.querySelectorAll('.st-provider-group'));
+        groups.forEach((node, idx) => {
+          const up = node.querySelector('[data-act="provider-move-up"]');
+          const down = node.querySelector('[data-act="provider-move-down"]');
+          if (up) up.disabled = idx === 0;
+          if (down) down.disabled = idx === groups.length - 1;
+        });
+        const root = document.getElementById('st-body');
+        if (root && typeof root.__persistProfileOrder === 'function') root.__persistProfileOrder();
+        return;
+      }
+      if (act === 'provider-del') {
+        const name = el.dataset.name || '';
+        const count = Number(el.dataset.count || 0);
+        const msg = count > 0
+          ? t('删除服务商「', 'Delete provider "') + name + t('」及其下 ', '" and its ') + count + t(' 个模型档案？', ' model profiles?')
+          : t('删除服务商「', 'Delete provider "') + name + t('」？', '"?');
+        askConfirm(msg, () => {
+          const query = count > 0 ? '?delete_models=1' : '';
+          api('/api/model_providers/' + encodeURIComponent(el.dataset.providerId) + query, { method: 'DELETE' })
+            .then(() => { toast(t('已删除服务商', 'Provider deleted')); reload(); })
+            .catch(reportError);
+        });
+        return;
+      }
       if (act === 'model-add') { modelDialog(null); return; }
       if (act === 'model-edit') {
         const profiles = window.__lastProfiles || [];
@@ -799,10 +1235,12 @@
       }
     },
     after(root, d) {
-      window.__lastProfiles = (d && d.profiles) || [];
+      const catalog = normalizeModelCatalog(d);
+      window.__lastProviders = catalog.providers;
+      window.__lastProfiles = catalog.profiles;
       wireProfileReorder(root, d);
-      /* 欢迎页「立即配置首个模型」带 add=1 进来：渲染完直接弹添加模型对话框。 */
-      if (A.consumeAutoAddModel && A.consumeAutoAddModel()) modelDialog(null);
+      /* 欢迎页「立即配置首个模型」带 add=1 进来：渲染完直接弹添加模型对话框（新建服务商模式）。 */
+      if (A.consumeAutoAddModel && A.consumeAutoAddModel()) modelDialog(null, { forceNewProvider: true });
     },
   });
 

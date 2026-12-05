@@ -1303,3 +1303,219 @@ def test_discover_keeps_a_typed_key_and_explains_401_in_plain_words(monkeypatch)
     error = response.json()["error"]
     assert "401" in error
     assert "Client error" not in error
+
+
+def test_provider_crud_and_models_inherit_connection_updates(tmp_path):
+    provider = model_profiles.upsert_provider(
+        tmp_path,
+        {
+            "name": "My Gateway",
+            "base_url": "https://api.deepseek.com/v1/",
+            "api_key": "sk-provider-1",
+            "headers": {"X-Provider": "one", "X-Shared": "from-provider"},
+            "extra_body_json": '{"route": "fast", "provider_flag": true}',
+        },
+    )
+    assert provider["id"].startswith("prov-")
+    assert provider["base_url"] == "https://api.deepseek.com/v1"
+    assert provider["extra_body_json"] == '{"route": "fast", "provider_flag": true}'
+
+    # Models under the same provider can each choose their own API protocol (llm_type).
+    m1 = model_profiles.upsert_profile(
+        tmp_path,
+        {
+            "provider_id": provider["id"],
+            "llm_type": "openai-completions",
+            "model": "deepseek-chat",
+            "headers": {"X-Shared": "from-model", "X-Model": "only-m1"},
+        },
+    )
+    m2 = model_profiles.upsert_profile(
+        tmp_path,
+        {
+            "provider_id": provider["id"],
+            "llm_type": "anthropic",
+            "model": "claude-sonnet-4",
+        },
+    )
+
+    assert m1["base_url"] == "https://api.deepseek.com/v1"
+    assert m1["api_key"] == "sk-provider-1"
+    assert m1["llm_type"] == "openai-compatible"
+    assert m1["provider_name"] == "My Gateway"
+    assert m2["llm_type"] == "anthropic"
+    assert m2["api_key"] == "sk-provider-1"
+    assert json.loads(m2["extra_body_json"]) == {"route": "fast", "provider_flag": True}
+    assert model_profiles.profile_request_headers(m1) == {
+        "X-Provider": "one",
+        "X-Shared": "from-model",
+        "X-Model": "only-m1",
+    }
+    assert model_profiles.profile_request_headers(m2) == {
+        "X-Provider": "one",
+        "X-Shared": "from-provider",
+    }
+
+    # On disk, bound profiles store provider_id and their own llm_type, without duplicating api_key/base_url.
+    raw = json.loads(model_profiles.profile_store_path(tmp_path).read_text(encoding="utf-8"))
+    assert len(raw["providers"]) == 1
+    for stored_profile in raw["profiles"]:
+        assert stored_profile["provider_id"] == provider["id"]
+        assert "api_key" not in stored_profile
+        assert "base_url" not in stored_profile
+        assert stored_profile["llm_type"] in {"openai-compatible", "anthropic"}
+        assert stored_profile["extra_body_json"] == ""
+
+    before_cache_key = model_profiles.profile_cache_key(m2)
+
+    # Updating the provider rotates credentials, endpoint, and extra_body for every model under it,
+    # while keeping each model's own llm_type untouched.
+    updated_provider = model_profiles.upsert_provider(
+        tmp_path,
+        {
+            "id": provider["id"],
+            "name": "My Gateway Proxy",
+            "base_url": "https://proxy.deepseek.test/v1",
+            "api_key": "sk-provider-2",
+            "extra_body_json": '{"route": "cheap"}',
+        },
+    )
+    assert updated_provider["id"] == provider["id"]
+
+    reloaded_m1 = model_profiles.get_profile(tmp_path, m1["id"])
+    reloaded_m2 = model_profiles.get_profile(tmp_path, m2["id"])
+    assert reloaded_m1["base_url"] == "https://proxy.deepseek.test/v1"
+    assert reloaded_m1["api_key"] == "sk-provider-2"
+    assert reloaded_m1["llm_type"] == "openai-compatible"
+    assert reloaded_m1["provider_name"] == "My Gateway Proxy"
+    assert reloaded_m2["llm_type"] == "anthropic"
+    assert reloaded_m2["api_key"] == "sk-provider-2"
+    assert json.loads(reloaded_m2["extra_body_json"]) == {"route": "cheap"}
+    assert model_profiles.profile_cache_key(reloaded_m2) != before_cache_key
+
+
+def test_legacy_flat_profiles_group_implicitly_and_materialize_on_new_model(tmp_path):
+    p1 = model_profiles.upsert_profile(
+        tmp_path,
+        {"model": "qwen-a", "base_url": "http://models.ascend.huawei.com/v1", "api_key": "sk-hw"},
+    )
+    p2 = model_profiles.upsert_profile(
+        tmp_path,
+        {"model": "qwen-b", "base_url": "http://models.ascend.huawei.com/v1", "api_key": "sk-hw"},
+    )
+    p3 = model_profiles.upsert_profile(
+        tmp_path,
+        {"model": "gpt-5", "llm_type": "openai-responses", "base_url": "https://api.openai.com/v1", "api_key": "sk-oa"},
+    )
+
+    providers = model_profiles.list_providers(tmp_path)
+    assert len(providers) == 2
+    assert providers[0]["implicit"] is True
+    assert providers[0]["name"] == "华为 Ascend"
+    assert providers[0]["model_count"] == 2
+    assert providers[1]["name"] == "OpenAI"
+    assert providers[1]["model_count"] == 1
+
+    # Adding a third model under the implicit provider materializes it and links p1/p2/p4.
+    p4 = model_profiles.upsert_profile(
+        tmp_path,
+        {"provider_id": providers[0]["id"], "model": "qwen-c"},
+    )
+    assert p4["provider_id"].startswith("prov-")
+    assert p4["api_key"] == "sk-hw"
+    assert p4["base_url"] == "http://models.ascend.huawei.com/v1"
+
+    updated_p1 = model_profiles.get_profile(tmp_path, p1["id"])
+    updated_p2 = model_profiles.get_profile(tmp_path, p2["id"])
+    updated_p3 = model_profiles.get_profile(tmp_path, p3["id"])
+    assert updated_p1["provider_id"] == p4["provider_id"]
+    assert updated_p2["provider_id"] == p4["provider_id"]
+    assert not updated_p3.get("provider_id")
+
+
+def test_delete_provider_protects_models_until_confirmed(tmp_path):
+    provider = model_profiles.upsert_provider(
+        tmp_path,
+        {"name": "Demo", "base_url": "https://api.example.com/v1", "api_key": "sk-1"},
+    )
+    model_profiles.upsert_profile(tmp_path, {"provider_id": provider["id"], "model": "demo-1"})
+
+    with pytest.raises(ValueError, match="provider still has models"):
+        model_profiles.delete_provider(tmp_path, provider["id"], delete_models=False)
+
+    result = model_profiles.delete_provider(tmp_path, provider["id"], delete_models=True)
+    assert result == {"ok": True, "deleted": True, "deleted_models": 1}
+    assert model_profiles.list_providers(tmp_path) == []
+    assert model_profiles.sorted_profiles(tmp_path) == []
+
+
+def test_provider_http_api_and_discover_connectivity_reuse(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import webui
+
+    monkeypatch.setattr(webui, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(webui, "_invalidate_executor_config_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(webui, "refresh_executor_client_from_env", lambda: None)
+    client = TestClient(webui.fastapi_app)
+
+    create_resp = client.post(
+        "/api/model_providers",
+        json={
+            "name": "Gateway",
+            "llm_type": "openai-completions",
+            "base_url": "https://gw.example.test/v1",
+            "api_key": "sk-gw-secret",
+        },
+    )
+    assert create_resp.status_code == 200
+    created_provider = create_resp.json()["provider"]
+    assert created_provider["api_key_set"] is True
+    assert "api_key" not in created_provider
+
+    # Add a model by provider_id alone — no base_url or api_key required.
+    model_resp = client.post(
+        "/api/model_profiles",
+        json={"provider_id": created_provider["id"], "model": "gw-model-1"},
+    )
+    assert model_resp.status_code == 200
+    assert model_resp.json()["profile"]["provider_id"] == created_provider["id"]
+    assert model_resp.json()["profile"]["provider_name"] == "Gateway"
+
+    catalog = client.get("/api/model_profiles").json()
+    assert len(catalog["providers"]) == 1
+    assert catalog["providers"][0]["model_count"] == 1
+    assert "api_key" not in catalog["providers"][0]
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("authorization")))
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "gw-model-1"}, {"id": "gw-model-2"}]})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    _mock_http(monkeypatch, handler)
+
+    disc = client.post("/api/model_profiles/discover", json={"provider_id": created_provider["id"]})
+    assert disc.status_code == 200
+    assert [m["id"] for m in disc.json()["models"]] == ["gw-model-1", "gw-model-2"]
+
+    conn = client.post(
+        "/api/model_profiles/connectivity",
+        json={"provider_id": created_provider["id"], "model": "gw-model-2"},
+    )
+    assert conn.status_code == 200
+    assert conn.json()["probe"]["state"] == "available"
+    assert all(auth == "Bearer sk-gw-secret" for _, auth in seen)
+
+    # Deleting provider with models returns 400 unless delete_models=1 is supplied.
+    blocked = client.delete(f"/api/model_providers/{created_provider['id']}")
+    assert blocked.status_code == 400
+    deleted = client.delete(f"/api/model_providers/{created_provider['id']}?delete_models=1")
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted_models"] == 1
