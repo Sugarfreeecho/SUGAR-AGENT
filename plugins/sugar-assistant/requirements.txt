@@ -1,3 +1,4 @@
 # 小Sugar助手 · Python 依赖
-# 只有飞书通道需要它；微信/QQ 走 Node sidecar（见 sidecar/package.json）
+# 飞书通道 1（Bot）需要 lark-oapi，通道 3（个人号实时连接）需要 websockets；微信/QQ 走 Node sidecar（见 sidecar/package.json）
 lark-oapi>=1.4.0
+websockets>=11.0

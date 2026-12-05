@@ -8,6 +8,7 @@
       "default_tool_effect": "read",
       "env_allowlist": [
         "SYSTEMDRIVE", "SYSTEMROOT", "OS", "PATH", "TEMP", "TMP",
+        "HOME", "USER", "TMPDIR", "LANG", "LC_ALL",
         "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_BOT_NAME",
         "SUGAR_API_BASE", "SUGAR_DATA_DIR", "SUGAR_ACTOR_LEVEL"
       ],

@@ -168,12 +168,21 @@ def channel_set(name: str, enabled: bool) -> dict:
 
 def wechat_login_start() -> dict:
     script = os.path.join(PLUGIN_ROOT, "sidecar", "wechat-login.mjs")
-    creation = 0
-    if sys.platform == "win32":
-        creation = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     env = {**os.environ, "SUGAR_DATA_DIR": STATE_DIR}
-    subprocess.Popen(["node", script], cwd=PLUGIN_ROOT, creationflags=creation, env=env,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    popen_kwargs: dict[str, Any] = {
+        "cwd": PLUGIN_ROOT,
+        "env": env,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    subprocess.Popen(["node", script], **popen_kwargs)
     store().log("cli_wechat_login")
     return {"started": True, "hint": "在手机微信里扫码；成功后 state/wechat-account.json 会出现"}
 

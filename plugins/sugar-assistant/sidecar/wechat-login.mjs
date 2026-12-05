@@ -96,7 +96,11 @@ async function submitCode(){
   await new Promise((resolve) => server.listen(8787, "127.0.0.1", resolve))
   const url = "http://127.0.0.1:8787/"
   console.log(`登录页面：${url}`)
-  if (process.platform === "win32" && !process.env.SUGAR_NO_OPEN) exec(`start "" "${url}"`)
+  if (!process.env.SUGAR_NO_OPEN) {
+    if (process.platform === "win32") exec(`start "" "${url}"`)
+    else if (process.platform === "darwin") exec(`open "${url}"`)
+    else exec(`xdg-open "${url}"`)
+  }
 }
 
 // ---------------------------------------------------------------- 登录流程
