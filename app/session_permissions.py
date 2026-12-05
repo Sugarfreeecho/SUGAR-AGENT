@@ -41,7 +41,7 @@ class Axes:
 MATRIX: dict[str, Axes] = {
     OWNER: Axes(4, 4, 4, 4),
     WHITELIST: Axes(3, 3, 3, 3),
-    PRIVATE: Axes(3, 3, 2, 2),
+    PRIVATE: Axes(2, 3, 2, 2),
     GROUP: Axes(2, 2, 2, 2),
     STRANGER: Axes(1, 1, 1, 1),
 }

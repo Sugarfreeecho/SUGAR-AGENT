@@ -10,7 +10,7 @@ from security.models import DecisionOutcome, SecurityDecision
 def test_matrix_matches_agreed_levels():
     assert sp.axes_for("owner").as_dict() == {"control": 4, "tools": 4, "scope": 4, "directory": 4}
     assert sp.axes_for("whitelist").as_dict() == {"control": 3, "tools": 3, "scope": 3, "directory": 3}
-    assert sp.axes_for("private").as_dict() == {"control": 3, "tools": 3, "scope": 2, "directory": 2}
+    assert sp.axes_for("private").as_dict() == {"control": 2, "tools": 3, "scope": 2, "directory": 2}
     assert sp.axes_for("group").as_dict() == {"control": 2, "tools": 2, "scope": 2, "directory": 2}
     assert sp.axes_for("stranger").as_dict() == {"control": 1, "tools": 1, "scope": 1, "directory": 1}
 
@@ -91,6 +91,8 @@ def test_allowlist_limits_custom_tools():
 
 def test_control_levels_gate_destructive_methods():
     assert sp.control_allowed("whitelist", "session.create") is True
+    assert sp.control_allowed("private", "session.send") is True
+    assert sp.control_allowed("private", "session.create") is False
     assert sp.control_allowed("group", "session.create") is False
     assert sp.control_allowed("owner", "session.config.update") is True
     assert sp.control_allowed("whitelist", "session.config.update") is False
@@ -313,7 +315,7 @@ def test_tool_status_reports_level_and_scope():
         outcome = asyncio.run(_invoke_tool_status(Context(), {}))
         payload = json.loads(outcome.content)
         assert payload["level"] == "private"
-        assert payload["axes"] == {"control": 3, "tools": 3, "scope": 2, "directory": 2}
+        assert payload["axes"] == {"control": 2, "tools": 3, "scope": 2, "directory": 2}
         assert "工具" not in payload["note"] or "本轮" in payload["note"]
         detail = json.loads(asyncio.run(_invoke_tool_status(Context(), {"tool": "write_file"})).content)
         assert detail["allowed"] is True and detail["tool"] == "write_file"
