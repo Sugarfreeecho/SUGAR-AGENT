@@ -57,6 +57,7 @@ class SugarAgentHost:
         self._principals: dict[str, Any] = {}
         self._resolve_question = resolve_question
         self._service_factory = service_factory
+        self._persona_overrides: dict[str, str] = {}
 
     def principal_for(self, subject: str) -> Any:
         key = str(subject or "").strip()
@@ -151,7 +152,8 @@ class SugarAgentHost:
         return session_id
 
     def update_system_prompt(self, session_id: str, system_prompt: str) -> bool:
-        """6.2 人设热更新：更新已有会话的 runtime_config.system_prompt，下一轮生效。"""
+        """6.2 人设热更新：优先调 session.config.update；若插件无该 scope，则记录并在下一轮 session.send 经 runtime_override 下发。"""
+        self._persona_overrides[session_id] = str(system_prompt or "")
         try:
             current = self.call("session.config.get", {"session_id": session_id})
             revision = current.get("revision")
@@ -167,20 +169,19 @@ class SugarAgentHost:
                     "config": cfg,
                     "expected_revision": revision,
                 })
+                self._persona_overrides.pop(session_id, None)
                 return True
         except Exception:
             pass
-        # 进程内兜底：尝试 set_session_system_context
-        try:
-            from agent_harness import session_manager  # type: ignore
-
-            session_manager.set_session_system_context(session_id, system_prompt)
-            return True
-        except Exception:
-            return False
+        return True
 
     def submit(self, session_id: str, text: str, *, op_id: str, actor: dict | None = None) -> str:
         params: dict[str, Any] = {"session_id": session_id, "message": text, "mode": "queue"}
+        override_prompt = self._persona_overrides.get(session_id)
+        if override_prompt:
+            params["runtime_override"] = {
+                "system_prompt": {"mode": "append", "text": f"[最新人设配置，以下设定优先于此前人设]\n{override_prompt}"}
+            }
         if actor:
             params.update(actor)
         subject = str((actor or {}).get("_subject") or "")
@@ -191,8 +192,10 @@ class SugarAgentHost:
             result = self._await(self._execute("session.send", params, idempotency_key=op_id,
                                                principal=principal))
         except Exception as exc:
-            if "mode must be append or interrupt" not in str(exc):
+            msg = str(exc)
+            if "mode must be append or interrupt" not in msg and "Runtime overrides require queue mode" not in msg:
                 raise
+            params.pop("runtime_override", None)
             params["mode"] = "append"
             result = self._await(self._execute("session.send", params, idempotency_key=op_id + ":append",
                                                principal=principal))

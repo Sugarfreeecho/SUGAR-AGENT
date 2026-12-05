@@ -32,11 +32,29 @@ def current() -> str:
 
 
 def chats() -> list[str]:
-    """user 身份需要轮询的会话（飞书没有"列出我全部会话"的接口，只能显式给）。"""
+    """user 身份显式配置的会话列表（通道 3 已支持实时 WS + Feed 自动发现，留空即可收全部会话）。"""
     return [str(item) for item in (_read().get("chats") or []) if str(item).strip()]
 
 
-def set_mode(mode: str, *, chats: list[str] | None = None) -> dict:
+def prefer_bot_channel() -> bool:
+    """user 模式下，当通道 1（Bot）可用且响应更快更稳时是否优先走通道 1 加速。"""
+    env = os.getenv("SUGAR_PREFER_BOT_CHANNEL", "").strip().lower()
+    if env in {"0", "false", "no", "off"}:
+        return False
+    if env in {"1", "true", "yes", "on"}:
+        return True
+    raw = _read()
+    if "prefer_bot_channel" in raw:
+        return bool(raw["prefer_bot_channel"])
+    return True
+
+
+def set_mode(
+    mode: str,
+    *,
+    chats: list[str] | None = None,
+    prefer_bot_channel: bool | None = None,
+) -> dict:
     value = str(mode or "").strip().lower()
     if value not in _MODES:
         raise ValueError(f"identity 只能是 bot 或 user，收到：{mode}")
@@ -45,9 +63,16 @@ def set_mode(mode: str, *, chats: list[str] | None = None) -> dict:
     payload["mode"] = value
     if chats is not None:
         payload["chats"] = [str(item).strip() for item in chats if str(item).strip()]
+    if prefer_bot_channel is not None:
+        payload["prefer_bot_channel"] = bool(prefer_bot_channel)
     _path().parent.mkdir(parents=True, exist_ok=True)
     _path().write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"mode": value, "chats": payload.get("chats") or [], "changed": previous != value}
+    return {
+        "mode": value,
+        "chats": payload.get("chats") or [],
+        "prefer_bot_channel": bool(payload.get("prefer_bot_channel", True)),
+        "changed": previous != value,
+    }
 
 
 def request_reload(delay: float = 1.5) -> None:

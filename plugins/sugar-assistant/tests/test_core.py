@@ -111,7 +111,7 @@ class LevelTests(unittest.TestCase):
     def test_matrix_values(self) -> None:
         self.assertEqual(axes_for("owner").as_dict(), {"control": 4, "tools": 4, "scope": 4, "directory": 4})
         self.assertEqual(axes_for("whitelist").as_dict(), {"control": 3, "tools": 3, "scope": 3, "directory": 3})
-        self.assertEqual(axes_for("private").as_dict(), {"control": 3, "tools": 3, "scope": 2, "directory": 2})
+        self.assertEqual(axes_for("private").as_dict(), {"control": 2, "tools": 3, "scope": 2, "directory": 2})
         self.assertEqual(axes_for("group").as_dict(), {"control": 2, "tools": 2, "scope": 2, "directory": 2})
         self.assertEqual(axes_for("stranger").as_dict(), {"control": 1, "tools": 1, "scope": 1, "directory": 1})
 

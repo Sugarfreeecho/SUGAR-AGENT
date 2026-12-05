@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -35,18 +36,19 @@ if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
 
 from sugar_assistant import identity as identity_mode  # noqa: E402
+from sugar_assistant.apps.feishu import openapi as feishu_openapi  # noqa: E402
 from sugar_assistant.apps.feishu.errors import is_retryable_error, parse_code  # noqa: E402
-from sugar_assistant.channels.feishu import FeishuSettings, parse_event, split_reply  # noqa: E402
+from sugar_assistant.channels.feishu import FeishuSettings, extract_post_image_keys, parse_event, split_reply  # noqa: E402
 from sugar_assistant.paths import data_dir  # noqa: E402
 
 MAX_REPLY_CHARS = int(os.getenv("FEISHU_MAX_REPLY_CHARS", "3000") or 3000)
 INBOUND_DIR = os.path.join(data_dir(), "inbound")
-AUTO_IMAGE_MAX_BYTES = 10 * 1024 * 1024     # 图片 ≤10MB 默认自动下载
+AUTO_IMAGE_MAX_BYTES = 30 * 1024 * 1024     # 直接触发消息中的图片/文件 <30MB 自动下载
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024      # 15.6 单文件上限 200MB
 
-# 7.1 飞书官方支持的 Reaction emoji_type 候选池（随机挑选避免机械感）
+# 7.1 飞书官方支持的 Reaction emoji_type 候选池（经真机验证全部为有效飞书表情码）
 REACTION_RECEIVED_POOL = ("OK", "THUMBSUP", "SMILE", "GET")
-REACTION_DONE_POOL = ("DONE", "APPLAUSE", "JIAYI", "CHECKMARK")
+REACTION_DONE_POOL = ("DONE", "APPLAUSE", "JIAYI", "THUMBSUP")
 
 _recent_sent: dict[tuple[str, str], float] = {}
 _reacted_phases: set[tuple[str, str]] = set()
@@ -60,7 +62,13 @@ def _is_echo(chat_id: str, text: str) -> bool:
     for key, ts in list(_recent_sent.items()):
         if now - ts > 8:
             _recent_sent.pop(key, None)
-    return _recent_sent.get((chat_id, (text or "").strip())) is not None
+    if _recent_sent.get((chat_id, (text or "").strip())) is not None:
+        return True
+    try:
+        from sugar_assistant.apps.feishu.channels import web_api as feishu_web_api
+        return feishu_web_api.is_outbound_echo(chat_id, text)
+    except Exception:
+        return False
 
 
 def _cli_path() -> str:
@@ -159,7 +167,30 @@ def effective_identity_for(chat_id: str) -> str:
     owner = chat_owner(chat_id)
     if owner in {"bot", "user"}:
         return owner
+    # user token 丢了就别硬用 user 查，否则永远 items=0
+    if not user_identity_ready():
+        return "bot"
+    if owner in {"bot", "user"}:
+        return owner
     return identity_mode.current()
+
+
+_user_ready_cache: dict[str, float] = {"ts": 0.0, "ok": False}
+
+
+def user_identity_ready() -> bool:
+    """lark-cli 用户身份是否可用；60 秒缓存，避免每轮都起一个 CLI。"""
+    now = time.time()
+    if now - _user_ready_cache["ts"] < 60:
+        return bool(_user_ready_cache["ok"])
+    try:
+        data = _cli_json(["auth", "status", "--json"], timeout=10)
+        ident = (data.get("identities") or {}).get("user") or {}
+        ok = str(ident.get("status") or "") == "ready"
+    except Exception:
+        ok = False
+    _user_ready_cache.update({"ts": now, "ok": ok})
+    return ok
 
 
 def mark_processed(message_id: str) -> bool:
@@ -306,26 +337,71 @@ def latest_sticker_key() -> str:
         return ""
 
 
-def card_payload_10(card: dict) -> dict:
-    """卡片 1.0 结构：header + elements（2.0 不支持 action 块）。"""
+def card_payload_10(card: dict, *, selected: dict[int, str] | None = None, locked: bool = False) -> dict:
+    """卡片 1.0 结构：header + elements（支持中性初始态、点按原地高亮选中态与提交后锁定摘要态）。"""
     sections = card.get("sections") or [{"body": card.get("body"), "options": card.get("options") or []}]
+    raw_opts = card.get("options") or []
+    is_approval = (not card.get("sections")) and any(
+        str(o.get("label") or "").startswith(("同意", "拒绝", "允许", "始终允许")) for o in raw_opts
+    )
+    chosen_map = selected or {}
     elements: list[dict] = []
-    for section in sections:
+    for s_idx, section in enumerate(sections):
         elements.append({"tag": "markdown", "content": str(section.get("body") or "")})
-        actions = [
-            {
+        opts = section.get("options") or []
+        chosen_val = str(chosen_map.get(s_idx) or "")
+        if locked:
+            chosen_label = next(
+                (str(o.get("label") or o.get("value")) for o in opts if str(o.get("value")) == chosen_val),
+                chosen_val or "已处理",
+            )
+            elements.append({"tag": "markdown", "content": f"✅ **已选择**：{chosen_label}"})
+            continue
+        actions = []
+        for opt in opts:
+            val = str(opt.get("value"))
+            label = str(opt.get("label") or val)
+            if chosen_val and chosen_val == val:
+                btn_type = "primary"
+                btn_label = f"✓ {label}"
+            elif is_approval and not chosen_val:
+                if label.startswith(("同意", "允许")):
+                    btn_type = "primary"
+                elif label.startswith("拒绝"):
+                    btn_type = "danger"
+                else:
+                    btn_type = "default"
+                btn_label = label
+            else:
+                btn_type = "default"
+                btn_label = label
+            actions.append({
                 "tag": "button",
-                "text": {"tag": "plain_text", "content": str(opt.get("label") or opt.get("value"))},
-                "type": "primary" if index == 0 else "default",
-                "value": {"choice": str(opt.get("value"))},
-            }
-            for index, opt in enumerate(section.get("options") or [])
-        ]
+                "text": {"tag": "plain_text", "content": btn_label},
+                "type": btn_type,
+                "value": {"choice": val},
+            })
         if actions:
             elements.append({"tag": "action", "actions": actions})
+    if locked:
+        elements.append({"tag": "note", "elements": [{"tag": "plain_text", "content": "已提交，无需重复点击"}]})
+    elif chosen_map and len(sections) > 1:
+        elements.append({
+            "tag": "note",
+            "elements": [{"tag": "plain_text", "content": f"已选 {len(chosen_map)}/{len(sections)} 题，请继续选择其余题目"}],
+        })
+    base_title = str(card.get("title") or "小Sugar助手")
+    if locked:
+        is_rejected = is_approval and str(chosen_map.get(0) or "") == "2"
+        header = {
+            "title": {"tag": "plain_text", "content": f"{base_title}（已提交）"},
+            "template": "red" if is_rejected else "green",
+        }
+    else:
+        header = {"title": {"tag": "plain_text", "content": base_title}, "template": "blue"}
     return {
         "config": {"wide_screen_mode": True},
-        "header": {"title": {"tag": "plain_text", "content": str(card.get("title") or "小Sugar助手")}},
+        "header": header,
         "elements": elements,
     }
 
@@ -389,15 +465,23 @@ def download_media_bot(api, message_id: str, message_type: str, file_key: str,
     if not file_key:
         return ""
     name = (file_name or "").strip()
+    is_generated_name = not name or name.startswith(f"{message_id}.")
     if not name:
         ext = {"image": ".jpg", "audio": ".opus", "video": ".mp4", "media": ".bin"}.get(message_type, ".bin")
         name = f"{message_id}{ext}"
-    safe = "".join(ch for ch in name if ch not in '\\/:*?"<>|')[:80] or f"{message_id}.bin"
+    safe = "".join(ch for ch in name if ch not in '\\/:*?"<>|').strip()[:120] or f"{message_id}.bin"
     dest_dir = target_dir or INBOUND_DIR
     os.makedirs(dest_dir, exist_ok=True)
-    target = os.path.join(dest_dir, f"{message_id}-{safe}")
-    if os.path.exists(target) and os.path.getsize(target) > 0:
+    target = os.path.join(dest_dir, safe)
+    if is_generated_name and os.path.exists(target) and os.path.getsize(target) > 0:
         return target  # 15.3 命中已有本地文件去重
+    if not is_generated_name and os.path.exists(target):
+        stem, ext = os.path.splitext(safe)
+        for idx in range(2, 1000):
+            cand = os.path.join(dest_dir, f"{stem} ({idx}){ext}")
+            if not os.path.exists(cand):
+                target = cand
+                break
     request = (
         GetMessageResourceRequest.builder()
         .message_id(message_id)
@@ -417,24 +501,27 @@ def download_media_bot(api, message_id: str, message_type: str, file_key: str,
 
 
 def add_reaction_bot(api, message_id: str, phase: str) -> bool:
-    """7.1 标签回执：随机挑一个飞书表情贴在用户消息下，自动判重避免重复打标。"""
+    """7.1 标签回执：随机挑一个飞书表情贴在用户消息下，自动判重，首候选失败则退默认安全表情。"""
     if not message_id or (message_id, phase) in _reacted_phases:
         return False
     pool = REACTION_DONE_POOL if phase == "done" else REACTION_RECEIVED_POOL
-    emoji_type = random.choice(pool)
+    first = random.choice(pool)
+    fallback = "DONE" if phase == "done" else "OK"
+    candidates = [first] + ([fallback] if fallback != first else [])
     try:
         from lark_oapi.api.im.v1 import CreateMessageReactionRequest, CreateMessageReactionRequestBody, Emoji
 
-        body = CreateMessageReactionRequestBody.builder().reaction_type(
-            Emoji.builder().emoji_type(emoji_type).build()
-        ).build()
-        req = CreateMessageReactionRequest.builder().message_id(message_id).request_body(body).build()
-        resp = api.im.v1.message_reaction.create(req)
-        if resp is not None and resp.success():
-            _reacted_phases.add((message_id, phase))
-            if len(_reacted_phases) > 2000:
-                _reacted_phases.clear()
-            return True
+        for emoji_type in candidates:
+            body = CreateMessageReactionRequestBody.builder().reaction_type(
+                Emoji.builder().emoji_type(emoji_type).build()
+            ).build()
+            req = CreateMessageReactionRequest.builder().message_id(message_id).request_body(body).build()
+            resp = api.im.v1.message_reaction.create(req)
+            if resp is not None and resp.success():
+                _reacted_phases.add((message_id, phase))
+                if len(_reacted_phases) > 2000:
+                    _reacted_phases.clear()
+                return True
     except Exception:
         pass
     return False
@@ -510,8 +597,25 @@ def main() -> int:
     globals()["_api"] = api
 
     _chat_names: dict[str, str] = {}
+    _user_names: dict[str, str] = {}
+    _card_states: dict[str, dict] = {}  # open_message_id -> {card, selected, locked, ts}
     _self_cli_id = ""
     _bot_name = os.getenv("FEISHU_BOT_NAME", "").strip()
+
+    def _user_name(user_id: str) -> str:
+        uid = str(user_id or "").strip()
+        if not uid:
+            return ""
+        if uid in _user_names:
+            return _user_names[uid]
+        try:
+            profile = feishu_openapi.get_user_profile(uid)
+            name = str(profile.get("name") or profile.get("nickname") or "").strip()
+        except Exception:
+            name = ""
+        if name:
+            _user_names[uid] = name
+        return name
 
     def _cli_self_id() -> str:
         nonlocal _self_cli_id
@@ -568,17 +672,18 @@ def main() -> int:
                 request = GetChatMembersRequest.builder().chat_id(chat_id).member_id_type("open_id").page_size(20).build()
                 response = api.im.v1.chat_members.get(request)
                 if response is not None and response.success():
-                    me = _cli_self_id()
+                    # Bot 私聊中对端就是人类成员（含与 lark-cli 登录号相同的账户主本人），不能按 _cli_self_id 过滤
                     for item in (getattr(response.data, "items", None) or []):
-                        member_id = str(getattr(item, "member_id", "") or "")
-                        if member_id and member_id != me:
-                            name = str(getattr(item, "name", "") or "")
+                        cand = str(getattr(item, "name", "") or "").strip()
+                        if cand:
+                            name = cand
                             break
         except Exception:
             name = ""
         if not name and kind != "group":
             name = _cli_p2p_name(chat_id) or _cli_sender_name(chat_id)
-        _chat_names[chat_id] = name
+        if name:
+            _chat_names[chat_id] = name
         return name
 
     def on_event(data) -> None:
@@ -609,25 +714,31 @@ def main() -> int:
 
         attachments: list[dict] = []
         text = inbound.text
-        if not text and kind and kind not in {"text", "post"}:
+        if text and re.match(r"^\s*<p>.*</p>\s*$", text, re.DOTALL):
+            text = re.sub(r"^\s*<p>|</p>\s*$", "", text).strip()
+        if kind == "post":
+            # 11.1 #3 图文混排：按顺序提取 post 里的图片元数据（由 Core 在准入后对触发消息自动下载 <30MB）
+            raw_content = getattr(getattr(getattr(data, "event", None), "message", None), "content", "")
+            for idx, img_key in enumerate(extract_post_image_keys(raw_content), start=1):
+                attachments.append({"kind": "image", "path": "", "fileKey": img_key,
+                                    "name": f"post_{idx}.png",
+                                    "messageId": inbound.message_id, "downloaded": False})
+        elif kind == "merge_forward":
+            # 11.1 #8 合并转发：调 Bot OpenAPI 展开子消息
+            expanded = feishu_openapi.format_merge_forward(inbound.message_id)
+            text = expanded or "[合并转发消息（展开失败）]"
+        elif not text and kind and kind not in {"text", "post", "interactive"}:
             content = _message_content(data)
             file_key = str(content.get("image_key") or content.get("file_key") or "")
             file_name = str(content.get("file_name") or "").strip()
             akind = {"image": "image", "audio": "voice", "video": "video"}.get(kind, "file")
-            if kind == "image" and file_key:
-                # 确认策略：图片默认自动下载供视觉读图（≤10MB）
-                try:
-                    path = download_media_bot(api, inbound.message_id, kind, file_key, file_name,
-                                              max_bytes=AUTO_IMAGE_MAX_BYTES)
-                    attachments.append({"kind": "image", "path": path, "fileKey": file_key,
-                                        "name": file_name or os.path.basename(path),
-                                        "messageId": inbound.message_id, "downloaded": bool(path)})
-                except Exception as exc:
-                    text = f"[收到图片，下载失败：{exc}]"
-            elif file_key:
-                # 确认策略：普通文件/音视频按需下载，默认只登记元数据（15.1）
+            if file_key:
+                # 附件统一交由 Core 在准入通过后执行策略：直接触发消息 <30MB 自动下载，≥30MB 或非触发消息按需调工具
+                if kind == "audio":
+                    text = "[语音消息（暂不支持自动转文字，请改发文字或说明要点）]"
+                default_ext = {"image": ".jpg", "voice": ".opus", "video": ".mp4"}.get(akind, ".bin")
                 attachments.append({"kind": akind, "path": "", "fileKey": file_key,
-                                    "name": file_name or f"{inbound.message_id}.{akind}",
+                                    "name": file_name or f"{inbound.message_id}{default_ext}",
                                     "messageId": inbound.message_id, "downloaded": False})
 
         if not text and not attachments:
@@ -635,65 +746,131 @@ def main() -> int:
         if text and _is_echo(inbound.conversation.chat_id, text):
             return
 
+        # 11.1 #7 / 11.2 引用回复原文与附件元数据反查
+        quoted_text = ""
+        quoted_attachments: list[dict] = []
+        if inbound.reply_to:
+            try:
+                qdetail = feishu_openapi.get_quoted_message_detail(inbound.reply_to)
+                quoted_text = str(qdetail.get("text") or "")
+                quoted_attachments = list(qdetail.get("attachments") or [])
+            except Exception:
+                quoted_text = ""
+                quoted_attachments = []
+
         last_message[inbound.conversation.chat_id] = inbound.message_id
+        sender_lookup_id = str((inbound.raw or {}).get("senderOpenId") or inbound.sender.user_id or "").strip()
+        peer_name = inbound.sender.display or _user_name(sender_lookup_id)
+        resolved_chat_name = chat_name(
+            inbound.conversation.chat_id,
+            "group" if inbound.conversation.kind == "group" else "p2p",
+        )
+        if not resolved_chat_name and inbound.conversation.kind != "group":
+            resolved_chat_name = peer_name
         emit({
             "type": "inbound",
             "peerId": inbound.sender.user_id,
-            "peerName": inbound.sender.display,
+            "peerName": peer_name,
             "chatId": inbound.conversation.chat_id,
             "groupId": inbound.conversation.chat_id if inbound.conversation.kind == "group" else "",
             "threadId": inbound.conversation.thread_id or "",
             "messageId": inbound.message_id,
             "replyTo": inbound.reply_to or "",
+            "quotedText": quoted_text,
+            "quotedAttachments": quoted_attachments,
             "text": text,
             "attachments": attachments,
             "mentions": inbound.mentions,
             "isMentionAll": inbound.is_mention_all,
             "botMentioned": bool((inbound.raw or {}).get("botMentioned")),
             "messageType": kind,
-            "chatName": chat_name(inbound.conversation.chat_id,
-                                  "group" if inbound.conversation.kind == "group" else "p2p"),
+            "chatName": resolved_chat_name,
         })
 
-    def send_text(to: str, text: str, message_id: str) -> str:
+    def _send_bot_payload(to: str, msg_type: str, content_obj: dict, message_id: str) -> None:
         from lark_oapi.api.im.v1 import (CreateMessageRequest, CreateMessageRequestBody,
                                          ReplyMessageRequest, ReplyMessageRequestBody)
 
-        who = effective_identity_for(to)
-        if who == "user":
-            _send_as_user(to, text)
-            return "user_cli"
-
+        serialized = json.dumps(content_obj, ensure_ascii=False)
         if not message_id:
             body = (CreateMessageRequestBody.builder()
-                    .receive_id(to).msg_type("text")
-                    .content(json.dumps({"text": text}, ensure_ascii=False))
+                    .receive_id(to).msg_type(msg_type)
+                    .content(serialized)
                     .uuid(uuid.uuid4().hex).build())
             response = api.im.v1.message.create(
                 CreateMessageRequest.builder().receive_id_type("chat_id").request_body(body).build()
             )
             if response is None or not response.success():
                 raise RuntimeError(f"[{getattr(response, 'code', 'unknown')}] {getattr(response, 'msg', 'create failed')}")
-            return "bot"
-
+            return
         body = (ReplyMessageRequestBody.builder()
-                .content(json.dumps({"text": text}, ensure_ascii=False))
-                .msg_type("text").uuid(uuid.uuid4().hex).build())
+                .content(serialized)
+                .msg_type(msg_type).uuid(uuid.uuid4().hex).build())
         response = api.im.v1.message.reply(
             ReplyMessageRequest.builder().message_id(message_id).request_body(body).build()
         )
-        if response is None or not response.success():
-            raise RuntimeError(f"[{getattr(response, 'code', 'unknown')}] {getattr(response, 'msg', 'reply failed')}")
+        if response is not None and response.success():
+            return
+        code = getattr(response, "code", None)
+        # 230011: 被回复的原消息已撤回 → 清除失效引用并退回直接发会话消息，避免回复丢失
+        if str(code) == "230011":
+            if last_message.get(to) == message_id:
+                last_message.pop(to, None)
+            cbody = (CreateMessageRequestBody.builder()
+                     .receive_id(to).msg_type(msg_type)
+                     .content(serialized)
+                     .uuid(uuid.uuid4().hex).build())
+            cresp = api.im.v1.message.create(
+                CreateMessageRequest.builder().receive_id_type("chat_id").request_body(cbody).build()
+            )
+            if cresp is not None and cresp.success():
+                return
+            raise RuntimeError(f"[{getattr(cresp, 'code', 'unknown')}] {getattr(cresp, 'msg', 'create fallback failed')}")
+        raise RuntimeError(f"[{code or 'unknown'}] {getattr(response, 'msg', 'reply failed')}")
+
+    def _normalize_feishu_md(md_text: str) -> str:
+        """飞书 post 的 md 标签不支持 # 标题与本机文件路径链接，统一转成原生可渲染写法。"""
+        out: list[str] = []
+        in_code = False
+        local_link_re = re.compile(r"\[([^\]]+)\]\((?!https?://)(?:[^()\n]|\([^()\n]*\))+\)")
+        for line in (md_text or "").split("\n"):
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                out.append(line)
+                continue
+            if not in_code:
+                line = local_link_re.sub(r"\1", line)
+                m = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+                if m:
+                    title_inner = m.group(1).strip()
+                    out.append(title_inner if title_inner.startswith("**") else f"**{title_inner}**")
+                    continue
+            out.append(line)
+        return "\n".join(out)
+
+    def send_text(to: str, text: str, message_id: str, *, rich_post: bool = False,
+                  post_content: dict | None = None) -> str:
+        # 通道 1 专注 Bot OpenAPI（User 模式由通道 3 Web API 独立负责，不再走 lark-cli 写接口）
+        # 12.4 富文本发送失败自动降级纯文本，绝不因格式错误丢消息
+        if rich_post:
+            try:
+                post_payload = post_content or {
+                    "zh_cn": {
+                        "title": "",
+                        "content": [[{"tag": "md", "text": _normalize_feishu_md(text)}]],
+                    }
+                }
+                _send_bot_payload(to, "post", post_payload, message_id)
+                return "bot:post"
+            except Exception:
+                _send_bot_payload(to, "text", {"text": text}, message_id)
+                return "bot:text_fallback"
+        _send_bot_payload(to, "text", {"text": text}, message_id)
         return "bot"
 
     def send_card(to: str, card: dict, message_id: str) -> str:
         from lark_oapi.api.im.v1 import (CreateMessageRequest, CreateMessageRequestBody,
                                          ReplyMessageRequest, ReplyMessageRequestBody)
-
-        who = effective_identity_for(to)
-        if who == "user":
-            send_card_as_user(to, card)
-            return "user_cli"
 
         content = json.dumps(card_payload_10(card), ensure_ascii=False)
         if not message_id:
@@ -705,14 +882,22 @@ def main() -> int:
             )
             if response is None or not response.success():
                 raise RuntimeError(f"[{getattr(response, 'code', 'unknown')}] {getattr(response, 'msg', 'card create failed')}")
-            return "bot"
-        body = (ReplyMessageRequestBody.builder()
-                .content(content).msg_type("interactive").uuid(uuid.uuid4().hex).build())
-        response = api.im.v1.message.reply(
-            ReplyMessageRequest.builder().message_id(message_id).request_body(body).build()
-        )
-        if response is None or not response.success():
-            raise RuntimeError(f"[{getattr(response, 'code', 'unknown')}] {getattr(response, 'msg', 'card failed')}")
+        else:
+            body = (ReplyMessageRequestBody.builder()
+                    .content(content).msg_type("interactive").uuid(uuid.uuid4().hex).build())
+            response = api.im.v1.message.reply(
+                ReplyMessageRequest.builder().message_id(message_id).request_body(body).build()
+            )
+            if response is None or not response.success():
+                raise RuntimeError(f"[{getattr(response, 'code', 'unknown')}] {getattr(response, 'msg', 'card failed')}")
+        sent_mid = str(getattr(getattr(response, "data", None), "message_id", "") or "")
+        if sent_mid:
+            _card_states[sent_mid] = {"card": card, "selected": {}, "locked": False, "ts": time.time()}
+            if len(_card_states) > 300:
+                cutoff = time.time() - 3600
+                for k, v in list(_card_states.items()):
+                    if float(v.get("ts") or 0) < cutoff:
+                        _card_states.pop(k, None)
         return "bot"
 
     def send_media(to: str, path: str, kind: str = "file", file_key: str = "") -> str:
@@ -720,18 +905,14 @@ def main() -> int:
                                          CreateImageRequest, CreateImageRequestBody,
                                          CreateMessageRequest, CreateMessageRequestBody)
 
-        who = effective_identity_for(to)
         if kind == "sticker":
-            if who == "user":
-                send_sticker_as_user(to, file_key)
-                return "user_cli"
             key = file_key
             if not key and path and os.path.exists(path):
                 with open(path, "rb") as fh:
                     req = CreateImageRequest.builder().request_body(
                         CreateImageRequestBody.builder().image_type("message").image(fh).build()
                     ).build()
-                resp = api.im.v1.image.create(req)
+                    resp = api.im.v1.image.create(req)
                 if resp is None or not resp.success():
                     raise RuntimeError(f"[{getattr(resp, 'code', 'unknown')}] 上传表情失败")
                 key = resp.data.image_key
@@ -748,16 +929,13 @@ def main() -> int:
 
         if not path or not os.path.exists(path):
             raise RuntimeError(f"附件不存在：{path}")
-        if who == "user":
-            _send_media_as_user(to, path, kind)
-            return "user_cli"
 
         if kind == "image":
             with open(path, "rb") as fh:
                 req = CreateImageRequest.builder().request_body(
                     CreateImageRequestBody.builder().image_type("message").image(fh).build()
                 ).build()
-            resp = api.im.v1.image.create(req)
+                resp = api.im.v1.image.create(req)
             if resp is None or not resp.success():
                 raise RuntimeError(f"[{getattr(resp, 'code', 'unknown')}] 上传图片失败")
             payload, msg_type = {"image_key": resp.data.image_key}, "image"
@@ -767,7 +945,7 @@ def main() -> int:
                     CreateFileRequestBody.builder().file_type("stream")
                     .file_name(os.path.basename(path)).file(fh).build()
                 ).build()
-            resp = api.im.v1.file.create(req)
+                resp = api.im.v1.file.create(req)
             if resp is None or not resp.success():
                 raise RuntimeError(f"[{getattr(resp, 'code', 'unknown')}] 上传文件失败")
             payload, msg_type = {"file_key": resp.data.file_key}, "file"
@@ -783,13 +961,16 @@ def main() -> int:
             raise RuntimeError(f"[{getattr(resp, 'code', 'unknown')}] 发送 {msg_type} 失败")
         return "bot"
 
-    def _card_toast(toast_type: str, content: str):
+    def _card_toast(toast_type: str, content: str, card_data: dict | None = None):
+        payload: dict = {"toast": {"type": toast_type, "content": content}}
+        if card_data is not None:
+            payload["card"] = {"type": "raw", "data": card_data}
         try:
             from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTriggerResponse
 
-            return P2CardActionTriggerResponse({"toast": {"type": toast_type, "content": content}})
+            return P2CardActionTriggerResponse(payload)
         except Exception:
-            return {"toast": {"type": toast_type, "content": content}}
+            return payload
 
     def on_card_action(data):
         try:
@@ -801,10 +982,14 @@ def main() -> int:
             context = event.context or {}
             chat_id = str(getattr(context, "open_chat_id", "") or "") or operator
             message_id = str(getattr(context, "open_message_id", "") or f"card-{chat_id}")
-            dedupe_key = (message_id, choice, operator)
             now = time.time()
-            if now - _card_clicks.get(dedupe_key, 0.0) < 120:
-                return _card_toast("info", "已处理过该选项")
+            state = _card_states.get(message_id)
+            if state and state.get("locked"):
+                locked_card = card_payload_10(state["card"], selected=state["selected"], locked=True)
+                return _card_toast("info", "该卡片已提交", card_data=locked_card)
+            dedupe_key = (message_id, choice, operator)
+            if now - _card_clicks.get(dedupe_key, 0.0) < 1.5:
+                return _card_toast("info", "已处理该点击")
             _card_clicks[dedupe_key] = now
             for k, ts in list(_card_clicks.items()):
                 if now - ts > 600:
@@ -817,11 +1002,31 @@ def main() -> int:
                 "chatId": chat_id,
                 "groupId": "",
                 "messageId": f"{message_id}:{choice}:{int(now * 1000)}",
+                "cardMessageId": message_id,
                 "text": choice,
                 "cardAction": True,
-                "chatName": chat_name(chat_id),
+                "chatName": _chat_names.get(chat_id, ""),
             })
-            return _card_toast("success", f"已选择：{choice}")
+            m_q = re.match(r"^q(\d+):(\d+)$", choice)
+            toast_msg = f"已选第 {m_q.group(1)} 题（选项 {m_q.group(2)}）" if m_q else f"已选择：{choice}"
+            updated_card = None
+            if state is not None:
+                sections = state["card"].get("sections") or [state["card"]]
+                if m_q:
+                    s_idx = max(0, min(len(sections) - 1, int(m_q.group(1)) - 1))
+                else:
+                    s_idx = 0
+                    for idx, sec in enumerate(sections):
+                        if any(str(o.get("value")) == choice for o in (sec.get("options") or [])):
+                            s_idx = idx
+                            break
+                state["selected"][s_idx] = choice
+                all_done = len(state["selected"]) >= len(sections)
+                if all_done:
+                    state["locked"] = True
+                    toast_msg = "已提交"
+                updated_card = card_payload_10(state["card"], selected=state["selected"], locked=all_done)
+            return _card_toast("success", toast_msg, card_data=updated_card)
         except Exception as exc:
             emit({"type": "error", "error": f"card action: {exc}"})
             return _card_toast("error", "提交失败，请重试")
@@ -882,8 +1087,10 @@ def main() -> int:
                     text = str(command.get("text") or "")
                     chunks = 0
                     if text:
+                        use_rich = bool(command.get("richPost"))
+                        post_content = command.get("postContent") if isinstance(command.get("postContent"), dict) else None
                         for chunk in split_reply(text, MAX_REPLY_CHARS):
-                            via = send_text(chat, chunk, message_id)
+                            via = send_text(chat, chunk, message_id, rich_post=use_rich, post_content=post_content)
                             chunks += 1
                     media_list = command.get("media") or []
                     if isinstance(media_list, dict):
@@ -941,14 +1148,17 @@ def main() -> int:
                     for chat in _discover_chats(probes):
                         if chat not in identity_mode.chats():
                             identity_mode.add_chat(chat)
-                all_chats = identity_mode.chats()
+                all_chats = [c for c in identity_mode.chats() if chat_owner(c) != "bot"]
+                if not all_chats:
+                    time.sleep(2.0)
+                    continue
                 batch = all_chats if tick % 6 == 0 else list(all_chats[:3])
                 tick += 1
                 from concurrent.futures import ThreadPoolExecutor
 
                 def _safe_poll(c: str):
                     try:
-                        who = "bot" if chat_owner(c) == "bot" else "user"
+                        who = effective_identity_for(c)
                         return c, _poll_messages(c, as_identity=who)
                     except Exception as exc:
                         emit({"type": "error", "error": f"poll {c[-8:]}: {exc}"})
@@ -990,7 +1200,7 @@ def main() -> int:
                         bot_mentioned = bool(self_id and self_id in mention_ids)
                         text = str(content.get("text") or "").strip()
                         is_self = str(sender.get("id") or "") == self_id
-                        if is_self and not text.startswith("/"):
+                        if is_self and chat_owner(chat) != "bot" and not text.startswith("/"):
                             continue
 
                         attachments: list[dict] = []
@@ -1007,18 +1217,24 @@ def main() -> int:
                                 fkey = str(content.get("image_key") or content.get("file_key") or "")
                                 fname = str(content.get("file_name") or "").strip()
                                 akind = {"image": "image", "audio": "voice", "video": "video"}.get(msg_type, "file")
-                                if msg_type == "image" and fkey:
+                                path = ""
+                                if fkey:
+                                    who = effective_identity_for(chat)
                                     try:
-                                        path = _download_as_user(mid, msg_type, fkey, fname)
-                                        attachments.append({"kind": "image", "path": path, "fileKey": fkey,
-                                                            "name": fname or os.path.basename(path),
-                                                            "messageId": mid, "downloaded": bool(path)})
-                                    except Exception as exc:
-                                        text = f"[收到图片，下载失败：{exc}]"
-                                elif fkey:
-                                    attachments.append({"kind": akind, "path": "", "fileKey": fkey,
-                                                        "name": fname or f"{mid}.{akind}",
-                                                        "messageId": mid, "downloaded": False})
+                                        if who == "bot":
+                                            path = download_media_bot(api, mid, msg_type, fkey, fname)
+                                        else:
+                                            path = _download_as_user(mid, msg_type, fkey, fname)
+                                    except Exception:
+                                        # 身份下载失败时换另一个身份再试一次
+                                        try:
+                                            path = (download_media_bot(api, mid, msg_type, fkey, fname)
+                                                    if who != "bot" else _download_as_user(mid, msg_type, fkey, fname))
+                                        except Exception as exc:
+                                            text = f"[收到{akind}，下载失败：{exc}]"
+                                attachments.append({"kind": akind, "path": path or "", "fileKey": fkey,
+                                                    "name": fname or (os.path.basename(path) if path else f"{mid}.{akind}"),
+                                                    "messageId": mid, "downloaded": bool(path)})
                             if not text and not attachments:
                                 continue
 
@@ -1041,16 +1257,33 @@ def main() -> int:
                 emit({"type": "error", "error": f"poll: {exc}"})
             time.sleep(0.8)
 
-    threading.Thread(target=poll_loop, name="feishu-user-poll", daemon=True).start()
+    # 通道 2 (lark-cli poll_loop) 已退役：User 模式收发已全面切换至通道 3（Web API 实时 WS + HTTP）
+    if os.getenv("SUGAR_LEGACY_USER_CLI_POLL", "0") == "1":
+        threading.Thread(target=poll_loop, name="feishu-user-poll", daemon=True).start()
 
-    handler = (
+    def on_recalled(data) -> None:
+        """11.1 #9 消息撤回事件：记录撤回日志，避免误触发新一轮对话。"""
+        try:
+            event = getattr(data, "event", None)
+            mid = str(getattr(event, "message_id", "") or "")
+            cid = str(getattr(event, "chat_id", "") or "")
+            if cid and mid and last_message.get(cid) == mid:
+                last_message.pop(cid, None)
+            emit({"type": "recalled", "chatId": cid, "messageId": mid, "ts": int(time.time() * 1000)})
+        except Exception:
+            pass
+
+    builder = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(on_event)
         .register_p2_card_action_trigger(on_card_action)
-        .build()
     )
+    if hasattr(builder, "register_p2_im_message_recalled_v1"):
+        builder = builder.register_p2_im_message_recalled_v1(on_recalled)
+    handler = builder.build()
     ws = lark.ws.Client(settings.app_id, settings.app_secret, event_handler=handler, log_level=lark.LogLevel.INFO)
-    emit({"type": "ready", "displayName": _bot_name})
+    display_name = _bot_name or str((feishu_openapi.get_bot_info() or {}).get("app_name") or "")
+    emit({"type": "ready", "displayName": display_name})
     try:
         ws.start()
     except Exception as exc:

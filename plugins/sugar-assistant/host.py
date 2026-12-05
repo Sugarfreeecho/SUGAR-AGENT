@@ -120,7 +120,12 @@ def _boot() -> tuple[SugarAssistantService | None, dict, ConsoleStore]:
 
 
 async def start(context, _plugin):
-    if globals().get("_service") is not None or globals().get("_adapters"):
+    if (
+        globals().get("_service") is not None
+        or globals().get("_adapters")
+        or getattr(_shared(), "service", None) is not None
+        or getattr(_shared(), "adapters", None)
+    ):
         try:
             await stop(context, _plugin)
         except Exception as exc:
@@ -140,6 +145,18 @@ async def start(context, _plugin):
     failures = await start_channels(adapters, service.handle)
     for name, reason in failures:
         console.log("channel_failed", channel=name, reason=reason)
+    # 14.3 恢复启动前持久化的忙时排队消息
+    try:
+        resumed = await service.resume_queued()
+        if resumed:
+            console.log("queue_resumed", sessions=resumed)
+    except Exception as exc:
+        LOG.warning("小Sugar助手：恢复排队队列失败（%s）", exc)
+    # 10.5.4 / 16.7 挂载后台/续跑补推监听（四道闸隔离桌面端）
+    try:
+        service.attach_background_listener()
+    except Exception as exc:
+        LOG.warning("小Sugar助手：后台补推监听挂载失败（%s）", exc)
     console.log("boot", channels=sorted(adapters), failures=[name for name, _ in failures])
     LOG.info("小Sugar助手：Core 已装配（通道 %s）", sorted(adapters) or "无")
 
@@ -159,8 +176,10 @@ def _reload_plugin_modules() -> None:
 
 
 async def stop(_context, _plugin):
-    service = globals().pop("_service", None)
-    adapters = globals().pop("_adapters", {}) or {}
+    service = globals().pop("_service", None) or getattr(_shared(), "service", None)
+    adapters = globals().pop("_adapters", None) or getattr(_shared(), "adapters", None) or {}
+    _shared().service = None
+    _shared().adapters = {}
     for name, adapter in adapters.items():
         try:
             await adapter.stop()
@@ -260,10 +279,17 @@ def install(app, context, plugin) -> None:
             "enabled": config.enabled,
             "session_scope": config.session_scope,
             "assistant_name": config.assistant_name,
+            "push_intermediate": config.push_intermediate,
+            "max_private_progress": config.max_private_progress,
+            "max_group_progress": config.max_group_progress,
             "defaults": config.defaults,
             "host_workspace": panel.host_workspace(),
             "models": panel.list_models(),
-            "identity": {"mode": identity_mode.current(), "chats": identity_mode.chats()},
+            "identity": {
+                "mode": identity_mode.current(),
+                "chats": identity_mode.chats(),
+                "prefer_bot_channel": identity_mode.prefer_bot_channel(),
+            },
             "channels": {
                 name: {
                     "enabled": cfg.enabled,
@@ -288,6 +314,36 @@ def install(app, context, plugin) -> None:
         saved = save_web_config(payload)
         return {"ok": True, "web": saved}
 
+    @router.post("/notify")
+    async def notify_status(request: Request):
+        """15.2 轻量行为回执接口（仅允许向已绑定目标发短状态文案，受 16.4 白名单约束）。"""
+        from sugar_assistant.models import ChannelId, ConversationRef, Delivery
+
+        service = _svc()
+        if service is None:
+            return JSONResponse({"ok": False, "error": "Core 未运行"}, status_code=503)
+        payload = await request.json()
+        channel_name = str(payload.get("channel") or "feishu")
+        chat_id = str(payload.get("chat_id") or "").strip()
+        text = str(payload.get("text") or "").strip()[:300]
+        if not chat_id or not text:
+            return JSONResponse({"ok": False, "error": "chat_id 与 text 必填"}, status_code=400)
+        if not service.runtime.sessions.is_bound_target(channel_name, chat_id) and chat_id != service.runtime.owner_chat_id:
+            return JSONResponse({"ok": False, "error": "目标未绑定，已拒绝发送"}, status_code=403)
+        adapter = service.runtime.adapters.get(channel_name)
+        if adapter is None:
+            return JSONResponse({"ok": False, "error": f"通道 {channel_name} 未装配"}, status_code=400)
+        delivery = Delivery(
+            id=f"notify-{int(time.time() * 1000)}",
+            channel=ChannelId(channel_name, "default"),
+            conversation=ConversationRef(chat_id=chat_id, kind="p2p"),
+            kind="status",
+            text=text,
+            idempotency_key=f"notify:{chat_id}:{abs(hash(text)) % 10**6}:{int(time.time())}",
+        )
+        res = await asyncio.to_thread(adapter.send, delivery)
+        return {"ok": True, "outcome": getattr(res.outcome, "value", "sent"), "via": getattr(res, "via", "")}
+
     @router.post("/attachments/download")
     async def attachment_download(request: Request):
         """15.1 / 15.4 按需下载附件到本会话工作目录的 downloads/。"""
@@ -301,11 +357,12 @@ def install(app, context, plugin) -> None:
         kind = str(payload.get("kind") or "file")
         file_name = str(payload.get("file_name") or "")
         session_id = str(payload.get("session_id") or "")
+        chat_id = str(payload.get("chat_id") or "")
+        target_dir = str(payload.get("target_dir") or "").strip()
         adapter = service.runtime.adapters.get(channel)
         if adapter is None or not hasattr(adapter, "download_attachment"):
             return JSONResponse({"ok": False, "error": f"通道 {channel} 不支持按需下载"}, status_code=400)
-        target_dir = ""
-        if session_id:
+        if not target_dir and session_id:
             try:
                 state = service.runtime.host.session_state(session_id)
                 wd = str(state.get("work_dir") or state.get("cwd") or "").strip()
@@ -314,17 +371,17 @@ def install(app, context, plugin) -> None:
             except Exception:
                 pass
         try:
-            path = await asyncio.to_thread(
-                adapter.download_attachment,
-                message_id,
-                file_key,
-                kind=kind,
-                file_name=file_name,
-                target_dir=target_dir,
-            )
-            return {"ok": True, "path": path}
+            kwargs = {"kind": kind, "file_name": file_name, "target_dir": target_dir}
+            if chat_id:
+                kwargs["chat_id"] = chat_id
+            if payload.get("max_bytes"):
+                kwargs["max_bytes"] = int(payload["max_bytes"])
+            path = await asyncio.to_thread(adapter.download_attachment, message_id, file_key, **kwargs)
+            return {"ok": True, "path": os.path.abspath(path) if path else ""}
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            err_msg = str(exc) or "下载失败"
+            is_client_err = any(tok in err_msg for tok in ("234003", "File not in msg", "缺少", "超过", "HTTP 400", "HTTP 403", "HTTP 404"))
+            return JSONResponse({"ok": False, "error": err_msg}, status_code=400 if is_client_err else 502)
 
     @router.put("/config")
     async def config_put(request: Request):
@@ -339,6 +396,24 @@ def install(app, context, plugin) -> None:
         if "assistant_name" in payload:
             raw["assistant_name"] = str(payload["assistant_name"] or "").strip()
             touched.append("assistant_name")
+        if "push_intermediate" in payload:
+            val = bool(payload["push_intermediate"])
+            raw["push_intermediate"] = val
+            touched.append("push_intermediate")
+            service = _svc()
+            if service is not None:
+                service.runtime.push_intermediate = val
+        for limit_key in ("max_private_progress", "max_group_progress"):
+            if limit_key in payload:
+                try:
+                    n = max(0, int(payload[limit_key]))
+                except (TypeError, ValueError):
+                    n = 0 if limit_key == "max_private_progress" else 2
+                raw[limit_key] = n
+                touched.append(limit_key)
+                service = _svc()
+                if service is not None:
+                    setattr(service.runtime, limit_key, n)
         if isinstance(payload.get("defaults"), dict):
             defaults = raw.setdefault("defaults", {})
             for key in ("workspace", "model"):
@@ -351,6 +426,9 @@ def install(app, context, plugin) -> None:
                     if "per_chat" in change:
                         entry["per_chat"] = bool(change["per_chat"])
                     touched.append(f"defaults.{key}")
+            service = _svc()
+            if service is not None:
+                service.runtime.defaults = dict(defaults)
         if payload.get("session_scope") in {"chat", "thread", "user"}:
             raw["session_scope"] = payload["session_scope"]
             touched.append("session_scope")
@@ -371,14 +449,31 @@ def install(app, context, plugin) -> None:
         with open(_config_path(), "w", encoding="utf-8") as fh:
             json.dump(raw, fh, ensure_ascii=False, indent=2)
         identity_payload = payload.get("identity") or {}
-        if identity_payload.get("mode") in {"bot", "user"}:
+        hot_switched = False
+        if identity_payload.get("mode") in {"bot", "user"} or "prefer_bot_channel" in identity_payload:
             chats = identity_payload.get("chats")
             if isinstance(chats, str):
                 chats = [line.strip() for line in chats.splitlines() if line.strip()]
-            identity_mode.set_mode(identity_payload["mode"], chats=chats)
+            mode_val = identity_payload.get("mode") or identity_mode.current()
+            prefer_bot = identity_payload.get("prefer_bot_channel")
+            identity_mode.set_mode(
+                mode_val,
+                chats=chats,
+                prefer_bot_channel=bool(prefer_bot) if prefer_bot is not None else None,
+            )
             touched.append("identity")
-        console().log("config_saved", fields=touched)
-        return {"ok": True, "restart_required": True, "changed": touched}
+            service = _svc()
+            feishu_adapter = (service.runtime.adapters.get("feishu") if service is not None else None)
+            reconf = getattr(feishu_adapter, "reconfigure_mode", None)
+            if callable(reconf):
+                try:
+                    await reconf()
+                    hot_switched = True
+                except Exception as exc:
+                    LOG.warning("小Sugar助手：热切换飞书模式失败（%s）", exc)
+        console().log("config_saved", fields=touched, hot_switched=hot_switched)
+        restart_needed = not (hot_switched and set(touched) <= {"identity", "push_intermediate", "max_private_progress", "max_group_progress", "defaults.workspace", "defaults.model"})
+        return {"ok": True, "restart_required": restart_needed, "hot_switched": hot_switched, "changed": touched}
 
     # ------------------------------------------------------------ 微信扫码登录
     @router.post("/login/wechat/start")
@@ -456,6 +551,45 @@ def install(app, context, plugin) -> None:
         return {"ok": result.ok, "status": result.status, "reason": result.reason,
                 "session_id": result.session_id, "chat_id": chat_id}
 
+    @router.post("/selftest/webdom")
+    async def selftest_webdom(request: Request):
+        """通过已绑定的飞书会话经 browser-use Web DOM 触发真实文本/富媒体/@消息自检（受 16.4 绑定白名单约束）。"""
+        service = _svc()
+        if service is None:
+            return JSONResponse({"ok": False, "error": "Core 未运行"}, status_code=503)
+        payload = await request.json()
+        chat_id = str(payload.get("chat_id") or "").strip()
+        if not chat_id or not service.runtime.sessions.is_bound_target("feishu", chat_id):
+            return JSONResponse({"ok": False, "error": "仅允许对已绑定飞书会话执行 Web DOM 自检"}, status_code=403)
+        binding = service.runtime.sessions.find_by_chat(chat_id, channel="feishu")
+        chat_name = str(payload.get("chat_name") or (binding.chat_name if binding else "") or "").strip()
+        adapter = service.runtime.adapters.get("feishu")
+        dom = getattr(adapter, "_web_dom", None)
+        if dom is None:
+            return JSONResponse({"ok": False, "error": "飞书 Web DOM 通道未挂载"}, status_code=400)
+        action = str(payload.get("action") or "text").lower()
+        if action == "snapshot":
+            cfg = dom._load_config()
+            try:
+                res = await dom.open_chat_async(str(cfg.get("tenant") or ""), chat_name)
+                snap = (await dom._bus_call("snapshot", {})).get("text", "")
+                return {"ok": True, "open": res, "snapshot": snap}
+            except Exception as exc:
+                snap = ""
+                try:
+                    snap = (await dom._bus_call("snapshot", {})).get("text", "")
+                except Exception:
+                    pass
+                return {"ok": False, "error": str(exc), "chat_name": chat_name, "snapshot": snap}
+        if action == "media":
+            res = await dom.send_media_async(chat_id, chat_name, str(payload.get("path") or ""), str(payload.get("kind") or "image"))
+        elif action == "mention":
+            res = await dom.send_mention_text_async(chat_id, chat_name, str(payload.get("mention") or ""), str(payload.get("text") or ""))
+        else:
+            res = await dom.send_text_async(chat_id, chat_name, str(payload.get("text") or ""))
+        return {"ok": res.outcome.value in {"acked", "readback"}, "outcome": res.outcome.value,
+                "detail": res.detail, "via": res.via, "message_id": res.message_id}
+
     @router.post("/selftest/ask")
     async def selftest_ask(request: Request):
         import uuid
@@ -499,6 +633,59 @@ def install(app, context, plugin) -> None:
         await asyncio.to_thread(service.relay.handle_event, session_id, event)
         return {"ok": True, "interaction_id": iid, "session_id": session_id, "chat_id": chat_id,
                 "principal": principal_id}
+
+    @router.post("/selftest/bg-push")
+    async def selftest_bg_push(request: Request):
+        """10.5.4 / 10.5.5 / 10.5.9 / 16.7 向真实宿主 session_event_bus 发布后台事件验证四道闸补推。"""
+        from session_event_bus import publish_session_event  # type: ignore
+
+        service = _svc()
+        if service is None:
+            return JSONResponse({"ok": False, "error": "Core 未运行"}, status_code=503)
+        payload = await request.json()
+        chat_id = str(payload.get("chat_id") or "").strip()
+        if not chat_id or not service.runtime.sessions.is_bound_target("feishu", chat_id):
+            return JSONResponse({"ok": False, "error": "仅允许对已绑定飞书会话执行后台补推自检"}, status_code=403)
+        binding = service.runtime.sessions.find_by_chat(chat_id, channel="feishu")
+        if binding is None:
+            return JSONResponse({"ok": False, "error": "未找到绑定会话"}, status_code=404)
+        event = dict(payload.get("event") or {})
+        listener_attached = bool(service._bg_listener is not None)
+        await publish_session_event(binding.session_id, event)
+        return {"ok": True, "session_id": binding.session_id, "listener_attached": listener_attached,
+                "event_type": event.get("type"), "source": event.get("source")}
+
+    @router.post("/selftest/rich-fallback")
+    async def selftest_rich_fallback(request: Request):
+        """12.4 真机验证富文本 post 发送失败自动降级纯文本（绝不丢消息）。"""
+        from sugar_assistant.models import ChannelId, ConversationRef, Delivery
+
+        service = _svc()
+        if service is None:
+            return JSONResponse({"ok": False, "error": "Core 未运行"}, status_code=503)
+        payload = await request.json()
+        chat_id = str(payload.get("chat_id") or "").strip()
+        text = str(payload.get("text") or "12.4 富文本降纯文本实测消息").strip()
+        if not chat_id or not service.runtime.sessions.is_bound_target("feishu", chat_id):
+            return JSONResponse({"ok": False, "error": "仅允许对已绑定飞书会话执行富文本降级自检"}, status_code=403)
+        adapter = service.runtime.adapters.get("feishu")
+        if adapter is None:
+            return JSONResponse({"ok": False, "error": "飞书通道未装配"}, status_code=400)
+        delivery = Delivery(
+            id=f"richfb-{int(time.time() * 1000)}",
+            channel=ChannelId("feishu", "default"),
+            conversation=ConversationRef(chat_id=chat_id, kind="p2p"),
+            kind="final",
+            text=text,
+            idempotency_key=f"richfb:{chat_id}:{int(time.time() * 1000)}",
+            meta={
+                "rich_post": True,
+                "post_content": payload.get("post_content"),
+            },
+        )
+        res = await asyncio.to_thread(adapter.send, delivery)
+        return {"ok": res.outcome.value in {"acked", "readback"}, "outcome": res.outcome.value,
+                "via": res.via, "detail": res.detail}
 
     prefix = "/api/sugar-assistant"
     app.routes[:] = [r for r in app.routes

@@ -80,6 +80,7 @@ class SidecarChannel(ChannelAppBase):
         self._lock = threading.Lock()
         self._seq = 0
         self.started = False
+        self.ready = False
         self.last_error = ""
         self.sent = 0
         self.failed = 0
@@ -95,6 +96,7 @@ class SidecarChannel(ChannelAppBase):
         global _CURRENT_LOOP
 
         self._stop.clear()
+        self.ready = False
         self._sink = sink
         self._loop = asyncio.get_running_loop()
         _CURRENT_LOOP = self._loop
@@ -116,10 +118,14 @@ class SidecarChannel(ChannelAppBase):
         self._stop.set()
         proc, self._proc = self._proc, None
         self.started = False
+        self.ready = False
+        self._waiters.clear()
         if proc is None:
             return
         try:
-            self._write({"type": "stop"})
+            if proc.stdin is not None:
+                proc.stdin.write(json.dumps({"type": "stop"}) + "\n")
+                proc.stdin.flush()
         except Exception:
             pass
         try:
@@ -137,6 +143,10 @@ class SidecarChannel(ChannelAppBase):
                         stream.close()
                 except Exception:
                     pass
+            reader = self._reader
+            self._reader = None
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=1.0)
 
     # ------------------------------------------------------------------ 入站
     def _read_loop(self) -> None:
@@ -172,6 +182,7 @@ class SidecarChannel(ChannelAppBase):
                 waiter.put(message)
             return
         if kind == "ready":
+            self.ready = True
             if message.get("displayName"):
                 self.display_name = str(message.get("displayName"))
             LOG.info("%s sidecar 就绪", self.id)
@@ -183,6 +194,10 @@ class SidecarChannel(ChannelAppBase):
             return
         if kind == "poll":
             LOG.info("%s 轮询 chat=%s items=%s", self.id, message.get("chat"), message.get("items"))
+            return
+        if kind == "recalled":
+            LOG.info("%s 消息撤回 chat=%s message=%s",
+                     self.id, str(message.get("chatId") or "")[-8:], str(message.get("messageId") or "")[-12:])
             return
         if kind == "error":
             self.last_error = str(message.get("error") or message.get("message") or "sidecar error")
@@ -260,6 +275,7 @@ class SidecarChannel(ChannelAppBase):
                 "cardAction": bool(message.get("cardAction")),
                 "botMentioned": bool(message.get("botMentioned", True)),
                 "messageType": str(message.get("messageType") or ""),
+                "quotedAttachments": message.get("quotedAttachments") if isinstance(message.get("quotedAttachments"), list) else [],
             },
         )
 
@@ -319,6 +335,10 @@ class SidecarChannel(ChannelAppBase):
         }
         if delivery.attachments:
             payload["media"] = [att.to_wire() for att in delivery.attachments]
+        if meta.get("rich_post"):
+            payload["richPost"] = True
+        if isinstance(meta.get("post_content"), dict):
+            payload["postContent"] = meta["post_content"]
             if len(delivery.attachments) == 1:
                 # 兼容旧 worker 单附件字段
                 payload["mediaItem"] = delivery.attachments[0].to_wire()
@@ -366,6 +386,7 @@ class SidecarChannel(ChannelAppBase):
         return {
             "channel": self.id,
             "started": self.started,
+            "ready": self.ready,
             "alive": bool(proc and proc.poll() is None),
             "sent": self.sent,
             "failed": self.failed,

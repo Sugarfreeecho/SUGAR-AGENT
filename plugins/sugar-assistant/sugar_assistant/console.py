@@ -75,7 +75,7 @@ class ConsoleStore:
         person = {
             "id": f"p-{uuid.uuid4().hex[:8]}",
             "name": str(payload.get("name") or "").strip()[:40],
-            "alias": str(payload.get("alias") or "").strip()[:40],
+            "alias": str(payload.get("alias") or "").strip()[:120],
             "relation": str(payload.get("relation") or "朋友")[:20],
             "note": str(payload.get("note") or "").strip()[:400],
             "created_at": time.time(),

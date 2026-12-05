@@ -104,6 +104,7 @@ class SugarAssistantService:
         self._buffers: dict[str, dict] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._relay_tasks: dict[str, asyncio.Task] = {}
+        self._bg_listener: Any = None
         self._queue_store: JsonStore | None = None
         if queue_path:
             self._queue_store = JsonStore(queue_path)
@@ -114,8 +115,9 @@ class SugarAssistantService:
 
     # ------------------------------------------------------------------ 入站
     async def handle(self, inbound: Inbound) -> HandleResult:
-        # 13.4 命令不参与合并窗口，立即执行
-        if self.merge_window and not parse_command(inbound.text):
+        # 13.4 命令与卡片按钮回调不参与 0.4s 合并窗口，立即执行（防连点两题被拼成一条或额外等 0.4s）
+        is_card_action = bool(isinstance(inbound.raw, dict) and inbound.raw.get("cardAction"))
+        if self.merge_window and not is_card_action and not parse_command(inbound.text):
             return await self._handle_batched(inbound)
         return await self._dispatch_one(inbound)
 
@@ -284,18 +286,98 @@ class SugarAssistantService:
             reason = await self.relay.consume(session_id)
             if reason == "timeout":
                 LOG.debug("会话 %s 的订阅看门狗超时结束", session_id)
+            if reason in {"timeout", "finished"}:
+                pending_op = self.runtime.ops.by_session(session_id)
+                if pending_op is not None and pending_op.status == "running":
+                    self.runtime._log("relay_ended", session_id=session_id, reason=reason, op_id=pending_op.id)
             if self.relay.delivered == 0:
                 LOG.info("会话 %s 这一轮没有消息转发到通道（reason=%s）", session_id[:8], reason)
         except Exception as exc:
             LOG.warning("会话 %s 的事件订阅失败：%s", session_id, exc)
+            self.runtime._log("relay_error", session_id=session_id, detail=str(exc)[:200])
         finally:
             try:
                 await self._drain_busy_queue(session_id)
             except Exception as exc:
                 LOG.warning("会话 %s 排队出队失败：%s", session_id, exc)
 
+    async def resume_queued(self) -> int:
+        """14.3 宿主重启后自动恢复消费 queue.json 中未过期的排队消息。"""
+        if self._queue_store is None:
+            return 0
+        queues = (self._queue_store.read().get("queues") or {})
+        resumed = 0
+        for session_id in list(queues.keys()):
+            if queues.get(session_id):
+                task = asyncio.create_task(self._drain_busy_queue(session_id), name=f"sugar-resume-{session_id[:8]}")
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+                resumed += 1
+        return resumed
+
+    def attach_background_listener(self) -> bool:
+        """10.5.4 / 10.5.5 / 16.7 监听宿主事件总线，捕获定时任务与子代理后台唤醒的终态并补推 IM。"""
+        if self._bg_listener is not None:
+            return True
+        try:
+            from session_event_bus import add_event_listener  # type: ignore
+        except Exception:
+            return False
+
+        loop: asyncio.AbstractEventLoop | None = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        def _on_bus_event(session_id: str, event: dict) -> None:
+            if not isinstance(event, dict):
+                return
+            kind = str(event.get("type") or "")
+            if kind not in {"final", "assistant_final_committed", "run_failed", "error"}:
+                return
+            # 闸门 ①：正在由实时 relay 消费的会话直接跳过，绝不重复推送
+            active = self._relay_tasks.get(session_id)
+            if active is not None and not active.done():
+                return
+            ev_copy = dict(event)
+            target_loop = loop
+            if target_loop is None or not target_loop.is_running():
+                try:
+                    target_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    target_loop = None
+
+            def _run_bg() -> None:
+                self.runtime.handle_background_event(
+                    session_id,
+                    ev_copy,
+                    realtime_active=bool(
+                        self._relay_tasks.get(session_id) and not self._relay_tasks[session_id].done()
+                    ),
+                )
+
+            if target_loop is not None and target_loop.is_running():
+                target_loop.call_soon_threadsafe(lambda: asyncio.create_task(asyncio.to_thread(_run_bg)))
+            else:
+                import threading
+
+                threading.Thread(target=_run_bg, name="sugar-bg-push", daemon=True).start()
+
+        add_event_listener(_on_bus_event)
+        self._bg_listener = _on_bus_event
+        return True
+
     # ------------------------------------------------------------------ 生命周期
     async def close(self) -> None:
+        if self._bg_listener is not None:
+            try:
+                from session_event_bus import remove_event_listener  # type: ignore
+
+                remove_event_listener(self._bg_listener)
+            except Exception:
+                pass
+            self._bg_listener = None
         for task in list(self._tasks):
             task.cancel()
         if self._tasks:

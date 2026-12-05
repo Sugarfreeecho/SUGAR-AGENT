@@ -171,7 +171,7 @@ class FeishuWebDomTests(unittest.IsolatedAsyncioTestCase):
             if method == "tabs":
                 return {"ok": True, "text": "0: https://t.feishu.cn/next/messenger/"}
             if method == "find":
-                return {"ok": True, "text": f"textbox {params.get('text')}"}
+                return {"ok": True, "text": f"textbox [ref=e1] {params.get('text')}"}
             if method == "snapshot":
                 return {"ok": True, "text": "发送给 王影"}
             return {"ok": True, "text": "ok"}
@@ -197,7 +197,7 @@ class FeishuWebDomTests(unittest.IsolatedAsyncioTestCase):
             if method == "tabs":
                 return {"ok": True, "text": "0: https://t.feishu.cn/next/messenger/"}
             if method == "find":
-                return {"ok": True, "text": f"textbox {params.get('text')}"}
+                return {"ok": True, "text": f"textbox [ref=e1] {params.get('text')}"}
             return {"ok": True, "text": "ok"}
 
         bus = types.SimpleNamespace(available=lambda name: name == "browser", call=fake_bus_call)
@@ -247,6 +247,228 @@ class FeishuWebDomTests(unittest.IsolatedAsyncioTestCase):
         finally:
             panel.web_status = old_web
             panel.web_api_status = old_api
+
+    def test_post_rich_text_preserves_image_order_and_card_summary(self) -> None:
+        from sugar_assistant.channels.feishu import extract_post_image_keys, parse_event
+
+        post_content = {
+            "zh_cn": {
+                "title": "巡检报告",
+                "content": [
+                    [{"tag": "text", "text": "先看第一张"}, {"tag": "img", "image_key": "img_a"}],
+                    [{"tag": "text", "text": "再看第二张"}, {"tag": "img", "image_key": "img_b"}],
+                ],
+            }
+        }
+        self.assertEqual(extract_post_image_keys(post_content), ["img_a", "img_b"])
+        inb = parse_event({
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_1"}, "sender_type": "user"},
+                "message": {
+                    "message_id": "om_post_1",
+                    "chat_id": "oc_1",
+                    "chat_type": "p2p",
+                    "message_type": "post",
+                    "content": post_content,
+                },
+            }
+        })
+        self.assertIn("巡检报告", inb.text)
+        self.assertIn("先看第一张[图片#1]", inb.text)
+        self.assertIn("再看第二张[图片#2]", inb.text)
+
+        card_inb = parse_event({
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_1"}, "sender_type": "user"},
+                "message": {
+                    "message_id": "om_card_1",
+                    "chat_id": "oc_1",
+                    "chat_type": "p2p",
+                    "message_type": "interactive",
+                    "content": {"title": "审批单", "elements": [{"tag": "markdown", "content": "预算 500 元", "url": "https://example.com/a"}]},
+                },
+            }
+        })
+        self.assertIn("[卡片] 审批单", card_inb.text)
+        self.assertIn("预算 500 元", card_inb.text)
+        self.assertIn("https://example.com/a", card_inb.text)
+
+    def test_feishu_history_fetch_pages_chronological_and_pagination(self) -> None:
+        from sugar_assistant.apps.feishu import history as feishu_history
+        from sugar_assistant.apps.feishu import openapi as feishu_openapi
+
+        calls = []
+
+        def fake_list(chat_id, *, page_size=20, page_token="", sort_type="ByCreateTimeDesc"):
+            calls.append((chat_id, page_token))
+            if not page_token:
+                return {
+                    "ok": True,
+                    "items": [
+                        {"create_time": "2000", "msg_type": "text", "sender": {"sender_type": "user", "id": "ou_u1"},
+                         "body": {"content": '{"text":"第二条"}'}},
+                    ],
+                    "page_token": "tok_p2",
+                    "has_more": True,
+                }
+            return {
+                "ok": True,
+                "items": [
+                    {"create_time": "1000", "msg_type": "text", "sender": {"sender_type": "app", "id": "cli_bot"},
+                     "body": {"content": '{"text":"第一条"}'}},
+                ],
+                "page_token": "",
+                "has_more": False,
+            }
+
+        old = feishu_openapi.list_messages
+        feishu_openapi.list_messages = fake_list
+        try:
+            res = feishu_history.fetch_pages("oc_hist", page_size=10, max_pages=5)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pages"], 2)
+            self.assertEqual(res["count"], 2)
+            self.assertLess(res["text"].find("第一条"), res["text"].find("第二条"))
+            # 源头 message_id 去重与结构化字段验证
+            deduped = feishu_history._format_entries("oc_hist", [
+                {"message_id": "om_dup", "create_time": "2000", "msg_type": "text",
+                 "sender": {"sender_type": "user", "id": "ou_u1"}, "body": {"content": '{"text":"重复消息"}'}},
+                {"message_id": "om_dup", "create_time": "2000", "msg_type": "text",
+                 "sender": {"sender_type": "user", "id": "ou_u1"}, "body": {"content": '{"text":"重复消息"}'}},
+                {"message_id": "om_bot", "create_time": "1000", "msg_type": "text",
+                 "sender": {"sender_type": "app", "id": ""}, "body": {"content": '{"text":"助手旧话"}'}},
+            ])
+            self.assertEqual(len(deduped), 2)
+            self.assertEqual(deduped[0]["id"], "om_bot")
+            self.assertTrue(deduped[0]["is_self"])
+            self.assertEqual(deduped[1]["id"], "om_dup")
+            self.assertFalse(deduped[1]["is_self"])
+        finally:
+            feishu_openapi.list_messages = old
+
+    def test_web_api_echo_confirmed_when_readback_unavailable(self) -> None:
+        official = types.SimpleNamespace(
+            send=lambda d: SendResult(SendOutcome.FAILED, "[230002] cross tenant", code="230002", via="user_cli"),
+            health=lambda: {"alive": True},
+        )
+        fake_web_api = types.SimpleNamespace(
+            send_text=lambda cid, txt, name, cfg: {"status": "sent", "detail": "webapi: http 200", "echo": True},
+            status=lambda: {"ready": True},
+        )
+        app = FeishuApp(
+            official=official,
+            web_api_module=fake_web_api,
+            web_config_loader=lambda: {"enabled": False, "tenant": "t.feishu.cn"},
+            readback_text_fn=lambda cid, txt, t: False,
+        )
+        d = Delivery(
+            id="d-echo",
+            channel=ChannelId("feishu"),
+            conversation=ConversationRef("oc_ext", kind="p2p"),
+            kind="final",
+            text="跨租户回显确认",
+            meta={"chat_name": "对方"},
+        )
+        res = app.send(d)
+        self.assertEqual(res.outcome, SendOutcome.ACKED)
+        self.assertEqual(res.via, "web_api")
+
+    def test_user_mode_strict_isolation_routes_directly_to_ch3_without_bot(self) -> None:
+        from sugar_assistant.models import Attachment
+
+        official = _FakeOfficial(SendResult(SendOutcome.ACKED, via="bot"))
+        calls = []
+        fake_web_api = types.SimpleNamespace(
+            send_text=lambda cid, txt, name, cfg: (calls.append(("text", cid, txt)) or {"status": "sent", "message_id": "7715001"}),
+            send_image=lambda cid, path, name, cfg: (calls.append(("image", cid, path)) or {"status": "sent", "message_id": "7715002"}),
+            send_card_text=lambda cid, card, name, cfg: (calls.append(("card", cid, card.get("title"))) or {"status": "sent", "message_id": "7715003"}),
+            status=lambda: {"ready": True, "cookies": 22, "chats": 3},
+        )
+        app = FeishuApp(
+            official=official,
+            web_api_module=fake_web_api,
+            web_config_loader=lambda: {"enabled": False, "tenant": "t.feishu.cn"},
+            identity_getter=lambda: "user",
+            prefer_bot_getter=lambda: False,
+        )
+        r1 = app.send(_delivery(chat_id="oc_any", text="纯通道3文本"))
+        self.assertEqual(r1.outcome, SendOutcome.ACKED)
+        self.assertEqual(r1.via, "web_api")
+        self.assertEqual(r1.message_id, "7715001")
+        self.assertEqual(len(official.sent), 0)
+
+        r2 = app.send(Delivery(
+            id="d-img", channel=ChannelId("feishu"),
+            conversation=ConversationRef("7672443693084724515", kind="p2p"),
+            text="", attachments=[Attachment(kind="image", path="C:/tmp/a.png", name="a.png")],
+        ))
+        self.assertEqual(r2.outcome, SendOutcome.ACKED)
+        self.assertEqual(r2.via, "web_api")
+
+        r3 = app.send(Delivery(
+            id="d-card", channel=ChannelId("feishu"),
+            conversation=ConversationRef("7672443693084724515", kind="p2p"),
+            text="", meta={"card": {"title": "审批", "body": "同意？", "options": [{"label": "同意", "value": "1"}]}},
+        ))
+        self.assertEqual(r3.outcome, SendOutcome.ACKED)
+        self.assertEqual(r3.via, "web_api")
+        self.assertEqual([c[0] for c in calls], ["text", "image", "card"])
+
+    def test_user_mode_prefer_bot_uses_ch1_for_oc_and_ch3_for_numeric(self) -> None:
+        official = _FakeOfficial(SendResult(SendOutcome.ACKED, via="bot"))
+        calls = []
+        fake_web_api = types.SimpleNamespace(
+            send_text=lambda cid, txt, name, cfg: (calls.append(cid) or {"status": "sent", "message_id": "7715009"}),
+            status=lambda: {"ready": True},
+        )
+        app = FeishuApp(
+            official=official,
+            web_api_module=fake_web_api,
+            web_config_loader=lambda: {"enabled": False, "tenant": "t.feishu.cn"},
+            identity_getter=lambda: "user",
+            prefer_bot_getter=lambda: True,
+        )
+        # Bot 可达 oc_xxx 会话 → 优选通道 1
+        r_bot = app.send(_delivery(chat_id="oc_bot_fast", text="走通道1"))
+        self.assertEqual(r_bot.via, "bot")
+        self.assertEqual(len(official.sent), 1)
+        self.assertEqual(len(calls), 0)
+        # 通道 3 原生数字 chatId → 直走通道 3
+        r_num = app.send(_delivery(chat_id="7708810438795856910", text="走通道3"))
+        self.assertEqual(r_num.via, "web_api")
+        self.assertEqual(calls, ["7708810438795856910"])
+        self.assertEqual(len(official.sent), 1)
+
+    def test_bot_owner_and_user_self_account_both_have_owner_and_whitelist(self) -> None:
+        from sugar_assistant.admission import Admission
+        from sugar_assistant.config import ChannelConfig, Config
+        from sugar_assistant.models import Inbound, Principal
+
+        cfg = Config(
+            channels={"feishu": ChannelConfig(name="feishu", enabled=True, allow=[])},
+            principals={"feishu:ou_bot_owner": "owner"},
+        )
+        self.assertIn("ou_bot_owner", cfg.allowed_principals())
+        adm = Admission(enabled_channels={"feishu"}, allowed_principals=cfg.allowed_principals())
+        # Bot 主人即使未重复填进 allow，也天然命中最高白名单档
+        d_owner = adm.check(Inbound(
+            channel=ChannelId("feishu", "default"),
+            conversation=ConversationRef("oc_g1", kind="group"),
+            sender=Principal("feishu", "ou_bot_owner"),
+            message_id="m1",
+            text="hi",
+        ))
+        self.assertEqual(d_owner.identity.level, "whitelist")
+        # User 模式当前登录账号本人（raw.self=True）天然命中最高档
+        d_self = adm.check(Inbound(
+            channel=ChannelId("feishu", "user"),
+            conversation=ConversationRef("7672443693084724515", kind="p2p"),
+            sender=Principal("feishu", "7672440554000518097"),
+            message_id="m2",
+            text="/whoami",
+            raw={"self": True},
+        ))
+        self.assertEqual(d_self.identity.level, "whitelist")
 
 
 if __name__ == "__main__":

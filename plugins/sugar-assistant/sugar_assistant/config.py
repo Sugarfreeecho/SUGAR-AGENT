@@ -49,6 +49,9 @@ class Config:
     enabled: bool = True
     session_scope: str = "chat"
     assistant_name: str = ""                                  # 可覆盖默认助手显示名（1.1）
+    push_intermediate: bool = True                            # 实时对话是否推送中途回复（默认开启；后台补推不受此项影响始终只发终态）
+    max_private_progress: int = 0                             # 私聊中途回复条数上限（0 表示不限制）
+    max_group_progress: int = 2                               # 群聊中途回复条数上限（默认 ≤2；0 表示不限制）
     channels: dict[str, ChannelConfig] = field(default_factory=dict)
     principals: dict[str, str] = field(default_factory=dict)  # principal key → 备注（如 机主）
     delivery: dict = field(default_factory=lambda: {"max_attempts": 3, "backoff": [0.5, 2.0, 8.0], "readback": True})
@@ -93,6 +96,9 @@ class Config:
             enabled=bool(raw.get("enabled", True)),
             session_scope=str(raw.get("session_scope") or "chat"),
             assistant_name=str(raw.get("assistant_name") or "").strip(),
+            push_intermediate=bool(raw.get("push_intermediate", True)),
+            max_private_progress=max(0, int(raw.get("max_private_progress", 0) or 0)),
+            max_group_progress=max(0, int(raw.get("max_group_progress", 2) if raw.get("max_group_progress") is not None else 2)),
             channels=channels,
             principals=dict(raw.get("principals") or {}),
             delivery={**{"max_attempts": 3, "backoff": [0.5, 2.0, 8.0], "readback": True}, **(raw.get("delivery") or {})},
@@ -104,8 +110,8 @@ class Config:
         return {name for name, cfg in self.channels.items() if cfg.enabled}
 
     def allowed_principals(self) -> set[str]:
-        """白名单个人：`channel:user_id` 与裸 user_id 两种写法都认。"""
-        keys: set[str] = set()
+        """白名单个人：`channel:user_id` 与裸 user_id 两种写法都认；机主（Bot 主人 / User 账号）天然具备白名单权限。"""
+        keys: set[str] = set(self.owner_principals())
         for name, cfg in self.channels.items():
             for entry in cfg.allow:
                 keys.add(entry)

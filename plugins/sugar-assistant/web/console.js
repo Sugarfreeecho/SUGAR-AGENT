@@ -80,10 +80,18 @@ function renderOverview(status) {
     const label = !ch.enabled ? "已停用" : ch.running ? "运行中" : "未连接";
     channels.append(row(ch.name, chip(label, tone)));
   }
-  const webApi = status.web_api;
+  const feishu = (status.channels || []).find((c) => c.name === "feishu");
+  const sub = (feishu && feishu.health && feishu.health.subchannels) || {};
+  if (sub.bot) {
+    const roleMap = { bot_primary: "Bot 主通道", preferred_accelerator: "优选加速", standby: "待命" };
+    const bLabel = `${sub.bot.alive ? "在线" : "未启动"}（${roleMap[sub.bot.role] || sub.bot.role || "Bot"}）`;
+    channels.append(row("飞书 · 通道 1（Bot）", chip(bLabel, sub.bot.alive ? "ok" : "")));
+  }
+  const webApi = sub.web_api || status.web_api;
   if (webApi) {
-    const label = webApi.ready ? `就绪（${webApi.chats} 会话映射）` : "未就绪（可选加速）";
-    channels.append(row("飞书 · Web API", chip(label, webApi.ready ? "ok" : "")));
+    const wsText = webApi.ws_alive ? `WS 实时在线${webApi.user_name ? " · " + webApi.user_name : ""}` : (webApi.ready ? "Cookie 就绪" : "缺少 Cookie");
+    const roleText = webApi.role === "user_primary" ? "User 主通道" : "备用";
+    channels.append(row("飞书 · 通道 3（Web API）", chip(`${wsText} · ${roleText}`, (webApi.ws_alive || webApi.ready) ? "ok" : "warn")));
   }
   const web = status.web;
   if (web) {
@@ -449,15 +457,67 @@ function renderConfig(config) {
   wsBlock.append(wsRow);
   base.append(wsBlock);
 
+  // 1.2 / 3.2 / 16.2 每会话/每群按对象 ID 建独立工作目录（改名不新建目录、群间强隔离）
+  const perChatRow = el("div", "row");
+  perChatRow.append(el("span", "k", "每会话 / 每群按 ID 建独立工作目录（强隔离，改名不新建）"));
+  const perChatToggle = document.createElement("input");
+  perChatToggle.type = "checkbox";
+  perChatToggle.checked = !!ws.per_chat;
+  perChatToggle.style.width = "auto";
+  perChatRow.append(perChatToggle);
+  base.append(perChatRow);
+
+  // 实时通道中途回复推送开关（默认开启，即时生效；后台补推/续跑仍始终只发最终结果）
+  const progRow = el("div", "row");
+  progRow.append(el("span", "k", "实时对话推送中途回复（后台补推始终只发最终结果）"));
+  const pushIntermediate = document.createElement("input");
+  pushIntermediate.type = "checkbox";
+  pushIntermediate.checked = config.push_intermediate !== false;
+  pushIntermediate.style.width = "auto";
+  progRow.append(pushIntermediate);
+  base.append(progRow);
+
+  const privLimitRow = el("div", "row");
+  privLimitRow.append(el("span", "k", "私聊中途回复上限（0 = 不限制）"));
+  const privLimit = document.createElement("input");
+  privLimit.type = "number";
+  privLimit.min = "0";
+  privLimit.max = "50";
+  privLimit.style.width = "76px";
+  privLimit.value = String(config.max_private_progress ?? 0);
+  privLimitRow.append(privLimit);
+  base.append(privLimitRow);
+
+  const grpLimitRow = el("div", "row");
+  grpLimitRow.append(el("span", "k", "群聊中途回复上限（0 = 不限制）"));
+  const grpLimit = document.createElement("input");
+  grpLimit.type = "number";
+  grpLimit.min = "0";
+  grpLimit.max = "50";
+  grpLimit.style.width = "76px";
+  grpLimit.value = String(config.max_group_progress ?? 2);
+  grpLimitRow.append(grpLimit);
+  base.append(grpLimitRow);
+
+  const syncLimitState = () => {
+    privLimit.disabled = !pushIntermediate.checked;
+    grpLimit.disabled = !pushIntermediate.checked;
+  };
+  syncLimitState();
+  pushIntermediate.addEventListener("change", syncLimitState);
+
   const actions = el("div", "actions");
   const save = el("button", "primary", "保存");
   save.addEventListener("click", () => {
     saveConfig({
       session_scope: "chat",
+      push_intermediate: pushIntermediate.checked,
+      max_private_progress: Math.max(0, parseInt(privLimit.value || "0", 10) || 0),
+      max_group_progress: Math.max(0, parseInt(grpLimit.value || "0", 10) || 0),
       defaults: {
         workspace: wsInput.value.trim()
-          ? { mode: "manual", path: wsInput.value.trim() }
-          : { mode: "host", path: "" },
+          ? { mode: "manual", path: wsInput.value.trim(), per_chat: perChatToggle.checked }
+          : { mode: "host", path: "", per_chat: perChatToggle.checked },
       },
     }, true);
   });
@@ -465,25 +525,39 @@ function renderConfig(config) {
   base.append(actions);
   pane.append(base);
 
-  // 发送身份
-  const who = card("发送身份", "切换后重载插件");
+  // 发送身份与主通道隔离（通道 1 = Bot，通道 3 = User Web API）
+  const who = card("发送身份与通道模式", "保存后即时热切换");
   const whoHead = el("div", "fieldhead");
-  whoHead.append(el("span", "", "发送身份"));
-  whoHead.append(modeSelect(identityMode, [["bot", "机器人"], ["user", "我的账号"]],
-    (value) => { cfgState.identityMode = value; renderConfig(state.data.config); }));
+  whoHead.append(el("span", "", "当前模式"));
+  whoHead.append(modeSelect(identityMode, [
+    ["bot", "机器人（通道 1：Bot WS + OpenAPI）"],
+    ["user", "我的账号（通道 3：Web API 实时 WS）"],
+  ], (value) => { cfgState.identityMode = value; renderConfig(state.data.config); }));
   who.append(whoHead);
-  const chatsWrap = el("label", "field");
-  chatsWrap.append(el("span", "", "user 模式轮询的会话（每行一个 chat_id）"));
-  const chats = document.createElement("textarea");
-  chats.rows = 3;
-  chats.value = (identity.chats || []).join("\n");
-  chats.disabled = identityMode !== "user";
-  chats.placeholder = "oc_xxx\noc_yyy";
-  chatsWrap.append(chats);
-  who.append(chatsWrap);
+
+  const preferRow = el("div", "row");
+  preferRow.append(el("span", "k", "User 模式下通道 1 可用时作为优选通道（更快且支持原生卡片，自动防重）"));
+  const preferBotToggle = document.createElement("input");
+  preferBotToggle.type = "checkbox";
+  preferBotToggle.checked = identity.prefer_bot_channel !== false;
+  preferBotToggle.disabled = identityMode !== "user";
+  preferBotToggle.style.width = "auto";
+  preferRow.append(preferBotToggle);
+  who.append(preferRow);
+
+  const modeHint = el("div", "m");
+  modeHint.textContent = identityMode === "bot"
+    ? "纯通道 1 隔离模式：仅启动 Bot 长连接与 OpenAPI，不启动个人号通道。"
+    : (preferBotToggle.checked
+      ? "通道 3 实时 WS 全栈接管个人号（零 lark-cli，自动发现会话与收发图/文件）；Bot 可达会话优先走通道 1 加速。"
+      : "纯通道 3 隔离模式：仅启动个人号 Web API 实时 WS + 收发/上传/历史，不启动通道 1。");
+  who.append(modeHint);
+
   const whoActions = el("div", "actions");
   const saveWho = el("button", "primary", "保存身份");
-  saveWho.addEventListener("click", () => saveConfig({ identity: { mode: identityMode, chats: chats.value } }, true));
+  saveWho.addEventListener("click", () => saveConfig({
+    identity: { mode: identityMode, prefer_bot_channel: preferBotToggle.checked },
+  }, true));
   whoActions.append(saveWho);
   who.append(whoActions);
   pane.append(who);
@@ -523,7 +597,7 @@ function renderConfig(config) {
     box.append(allRow);
 
     const allowField = el("label", "field");
-    allowField.append(el("span", "", "允许的人（白名单，逗号分隔）"));
+    allowField.append(el("span", "", "白名单个人（高权限，逗号分隔；不填他人照常按普通档接待）"));
     const allow = document.createElement("textarea");
     allow.rows = 2;
     allow.value = (cfg.allow || []).join(", ");
@@ -532,7 +606,7 @@ function renderConfig(config) {
     box.append(allowField);
 
     const groupField = el("label", "field");
-    groupField.append(el("span", "", "允许的群（全员三档，高权限以高为准）"));
+    groupField.append(el("span", "", "白名单群（全员三档，高权限以高为准；不填普通群照常接待）"));
     const groups = document.createElement("textarea");
     groups.rows = 2;
     groups.value = (cfg.allow_groups || []).join(", ");

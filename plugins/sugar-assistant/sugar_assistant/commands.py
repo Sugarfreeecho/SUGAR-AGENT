@@ -1,33 +1,42 @@
-"""通用命令层：沿用当前命令集，补齐三档权限分级（9.4）与群内 @ 前缀剥离（9.5）。"""
+"""通用命令层：与 5 档 4 轴的第 1 轴（会话控制 1～4 档）完全统一（9.4），支持群内 @ 前缀剥离（9.5）。"""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from typing import Literal
 
-CommandKind = Literal["reply", "new", "use", "stop", "whoami", "list", "models", "model",
-                      "dir", "history", "identity", "rename", "help"]
+from .levels import OWNER, axes_for
 
-# 9.4 命令三档权限：
-#   1 = 公开（白名单以下可用）
-#   2 = 白名单（仅操作当前自己会话）
-#   3 = 最高档（账户主 / 跨会话 / 改工作目录 / 切身份）
+CommandKind = Literal["reply", "new", "use", "stop", "whoami", "list", "models", "model",
+                      "dir", "history", "identity", "rename", "delete", "help"]
+
+# 9.4 直接复用第 1 轴（会话控制 1～4 档），不再另设平行命令档位：
+#   1 = 基础只读（stranger 及以上：/help /whoami）
+#   2 = 常规对话（private/group 及以上：/new /stop /history）
+#   3 = 白名单控制（whitelist 及以上：/model /models /rename）
+#   4 = 全部会话控制（owner：/list /use /dir /identity /delete）
 COMMAND_TIERS: dict[str, int] = {
     "help": 1,
     "whoami": 1,
     "new": 2,
     "stop": 2,
     "history": 2,
-    "models": 2,
-    "model": 2,
-    "rename": 2,
-    "list": 3,
-    "use": 3,
-    "dir": 3,
-    "identity": 3,
+    "models": 3,
+    "model": 3,
+    "rename": 3,
+    "list": 4,
+    "use": 4,
+    "dir": 4,
+    "identity": 4,
+    "delete": 4,
 }
 
-TIER_LABELS = {1: "公开", 2: "白名单", 3: "账户主（最高档）"}
+TIER_LABELS = {
+    1: "基础只读",
+    2: "常规对话",
+    3: "白名单及以上",
+    4: "账户主",
+}
 
 # 9.5 剥离群聊开头的一个或多个 @xxx（支持 `@助手 /help` 和 `@助手/help`）
 _LEADING_AT = re.compile(r"^(?:@[^\s/／]+[\s\u2005\u00a0]*)+")
@@ -43,6 +52,7 @@ HELP = (
     "/dir [路径]　看/切工作目录（账户主）\n"
     "/identity [bot|user]　看/切发送身份（账户主）\n"
     "/rename 名称　给当前会话改名\n"
+    "/delete　删除当前会话绑定（需二次确认，账户主）\n"
     "/help　看这份说明"
 )
 
@@ -62,15 +72,13 @@ def strip_leading_mentions(text: str) -> str:
 
 
 def command_tier(kind: str) -> int:
-    return COMMAND_TIERS.get(kind, 3)
+    return COMMAND_TIERS.get(kind, 4)
 
 
 def actor_command_tier(level: str, *, is_owner: bool = False) -> int:
-    if is_owner or level == "owner":
-        return 3
-    if level == "whitelist":
-        return 2
-    return 1
+    """直接返回 5 档 4 轴第 1 轴（会话控制 1～4 档）。"""
+    effective = OWNER if is_owner else level
+    return axes_for(effective).control
 
 
 def parse_command(text: str) -> Command | None:
@@ -107,4 +115,6 @@ def parse_command(text: str) -> Command | None:
         return Command("identity", rest)
     if name in {"rename", "title"}:
         return Command("rename", rest)
+    if name in {"delete", "del", "drop"}:
+        return Command("delete", rest)
     return Command("help")

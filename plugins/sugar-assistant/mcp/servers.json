@@ -6,13 +6,18 @@
       "cwd": ".",
       "tool_timeout": 120,
       "default_tool_effect": "read",
-      "env_allowlist": ["SYSTEMDRIVE", "SYSTEMROOT", "OS", "PATH", "TEMP", "TMP"],
+      "env_allowlist": [
+        "SYSTEMDRIVE", "SYSTEMROOT", "OS", "PATH", "TEMP", "TMP",
+        "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_BOT_NAME",
+        "SUGAR_API_BASE", "SUGAR_DATA_DIR", "SUGAR_ACTOR_LEVEL"
+      ],
       "tool_contracts": {
         "sugar_persona_set": { "effect": "workspace_write" },
         "sugar_person_add": { "effect": "workspace_write" },
         "sugar_person_remove": { "effect": "workspace_write" },
         "sugar_channel_set": { "effect": "workspace_write" },
-        "sugar_wechat_login": { "effect": "workspace_write" }
+        "sugar_wechat_login": { "effect": "workspace_write" },
+        "feishu_send_attachment": { "effect": "workspace_write" }
       }
     }
   }

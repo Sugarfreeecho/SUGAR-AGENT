@@ -85,14 +85,10 @@ def config_warnings(adapters: dict[str, Any] | None = None) -> list[str]:
     web = web_status()
     api = web_api_status()
     mode = identity.current()
-    if mode == "user" and not web.get("enabled") and not api.get("ready"):
-        warns.append("当前是账户主身份，飞书 Web 接口与内置浏览器兜底均不可用：跨租户单聊会发不出去")
+    if mode == "user" and not api.get("ready"):
+        warns.append("当前是我的账号（User）模式，通道 3 飞书 Web 接口缺少登录 Cookie（web-cookies.json），将无法收发消息")
     if web.get("enabled") and not web.get("available"):
         warns.append(f"飞书浏览器兜底已启用但不可用：{web.get('reason') or '请先配对内置浏览器插件'}")
-    if mode == "user" and not api.get("ready"):
-        warns.append("飞书 Web 接口未就绪（缺 Cookie 或数字 chatId 映射），跨租户单聊将降级到 browser-use DOM")
-    if mode == "user" and not web.get("enabled") and api.get("ready"):
-        warns.append("仅飞书 Web 接口可用：图片等附件兜底需启用内置 browser-use DOM")
     return warns
 
 

@@ -33,13 +33,21 @@ class ChannelAppBase:
         """归一化会话映射中的 account 键（如飞书将 bot/user 归并到 default）。"""
         return account or "default"
 
-    def assistant_display_name(self) -> str:
-        """助手在本平台的界面显示名（用于 1.1 会话命名）；空则回退全局默认。"""
+    def assistant_display_name(self, *, account: str = "") -> str:
+        """身份在本平台的显示名（用于 1.1 会话命名）：account='user' 取操作账号真实姓名，否则取机器人/助手显示名；空则回退全局默认。"""
         return ""
 
+    def normalize_peer_name(self, name: str) -> str:
+        """将平台回退占位名（如未生效国际化的默认账号名）归一为真实显示名；不支持则原样返回。"""
+        return name
+
     def fetch_recent_history(self, chat_id: str, limit: int = 20) -> str:
-        """新会话首轮可选拉取平台最近历史（正序文本）；不支持则返回空串。"""
+        """群聊拉取平台最近历史（正序文本）；不支持则返回空串。"""
         return ""
+
+    def fetch_recent_history_items(self, chat_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """群聊拉取结构化最近历史（含 id/ts/sender/is_self/line，用于去重与增量注入）；不支持则返回空列表。"""
+        return []
 
     def classify_error(self, detail: str) -> tuple[str, str]:
         """将平台错误原文归一为 (sent|unknown|failed, 建议)。"""
@@ -56,7 +64,8 @@ class ChannelAppBase:
         return False
 
     def download_attachment(self, message_id: str, file_key: str, *, kind: str = "file",
-                            file_name: str = "", target_dir: str = "") -> str:
+                            file_name: str = "", target_dir: str = "", chat_id: str = "",
+                            max_bytes: int = 0) -> str:
         """按需下载附件到指定目录（15.1/15.4）；返回本地路径，不支持则抛错。"""
         raise NotImplementedError(f"[{self.id}] 不支持按需下载附件")
 

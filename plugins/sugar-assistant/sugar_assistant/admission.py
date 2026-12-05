@@ -66,8 +66,9 @@ class Admission:
         principal = inbound.sender.key()
         chat = inbound.conversation.chat_id
         is_private = inbound.conversation.kind == "p2p"
+        is_self = bool(isinstance(inbound.raw, dict) and inbound.raw.get("self"))
         level = classify(
-            whitelisted=principal in self.allowed_principals or inbound.sender.user_id in self.allowed_principals,
+            whitelisted=is_self or principal in self.allowed_principals or inbound.sender.user_id in self.allowed_principals,
             is_private=is_private,
             members=None if is_private else self.group_members.get(chat),
             whitelisted_group=(not is_private) and chat in self.allowed_groups,

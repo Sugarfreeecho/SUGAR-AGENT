@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
 # 会话归属固定为插件自身：身份切换不改变归属，否则宿主判 another identity 而重建会话
@@ -46,9 +46,12 @@ class Binding:
     kind: str = "p2p"
     chat_name: str = ""
     work_dir: str = ""
+    history_seen_ids: list[str] = field(default_factory=list)
+    history_last_ts: int = 0
+    history_initialized: bool = False
 
     def to_json(self) -> dict:
-        return {
+        data = {
             "session_id": self.session_id,
             "title": self.title,
             "principal": self.principal,
@@ -58,6 +61,11 @@ class Binding:
             "chat_name": self.chat_name,
             "work_dir": self.work_dir,
         }
+        if self.history_initialized or self.history_seen_ids or self.history_last_ts:
+            data["history_seen_ids"] = list(self.history_seen_ids[-200:])
+            data["history_last_ts"] = int(self.history_last_ts or 0)
+            data["history_initialized"] = bool(self.history_initialized)
+        return data
 
 
 def workspace_dir_for(base_dir: str, inbound: Inbound) -> str:
@@ -112,6 +120,9 @@ class SessionMap:
             kind=str(raw.get("kind") or "p2p"),
             chat_name=str(raw.get("chat_name") or ""),
             work_dir=str(raw.get("work_dir") or ""),
+            history_seen_ids=[str(x) for x in (raw.get("history_seen_ids") or []) if str(x).strip()][-200:],
+            history_last_ts=int(raw.get("history_last_ts") or 0),
+            history_initialized=bool(raw.get("history_initialized") or False),
         )
 
     def session_for_conversation(self, key: str) -> str | None:
@@ -198,7 +209,10 @@ class SessionMap:
             if (name and name != existing.chat_name) or new_title != existing.title or new_dir != existing.work_dir:
                 self._write(key, Binding(existing.key, existing.session_id, new_title,
                                          existing.principal, existing.created_at, now,
-                                         existing.kind, name or existing.chat_name, new_dir))
+                                         existing.kind, name or existing.chat_name, new_dir,
+                                         history_seen_ids=list(existing.history_seen_ids),
+                                         history_last_ts=existing.history_last_ts,
+                                         history_initialized=existing.history_initialized))
                 existing = self.get(key) or existing
             self._touch(key, now)
             return existing, False
@@ -216,6 +230,27 @@ class SessionMap:
         def mutate(data):
             sessions = data.setdefault("sessions", {})
             sessions.pop(key, None)
+            return data
+
+        self._store.update(mutate)
+
+    def update_history_cursor(
+        self,
+        key: str,
+        *,
+        seen_ids: list[str],
+        last_ts: int,
+        initialized: bool = True,
+    ) -> None:
+        """持久化群聊历史注入去重游标（按会话独立，/new 与 /clear 重绑后会自然重置）。"""
+        capped = [str(x) for x in seen_ids if str(x).strip()][-200:]
+
+        def mutate(data):
+            raw = (data.get("sessions") or {}).get(key)
+            if isinstance(raw, dict):
+                raw["history_seen_ids"] = capped
+                raw["history_last_ts"] = int(last_ts or 0)
+                raw["history_initialized"] = bool(initialized)
             return data
 
         self._store.update(mutate)

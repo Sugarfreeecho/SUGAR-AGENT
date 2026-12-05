@@ -52,33 +52,108 @@ def _attr(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        val = json.loads(str(raw or "{}"))
+        return val if isinstance(val, dict) else {}
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
+
+def _post_locale(payload: dict[str, Any]) -> dict[str, Any]:
+    """兼容飞书入站顶层 {title, content} 与出站 {zh_cn: {title, content}} 两种 post 结构。"""
+    if isinstance(payload.get("content"), list):
+        return payload
+    return payload.get("zh_cn") or payload.get("en_us") or next(
+        (v for v in payload.values() if isinstance(v, dict)), {}
+    )
+
+
+def extract_post_image_keys(raw: Any) -> list[str]:
+    """11.1 #3 提取飞书 post 图文混排中的所有 image_key（按出现顺序）。"""
+    payload = _parse_json_dict(raw)
+    locale = _post_locale(payload)
+    keys: list[str] = []
+    for row in (locale or {}).get("content") or []:
+        for item in (row if isinstance(row, list) else []):
+            if isinstance(item, dict) and item.get("tag") == "img":
+                key = str(item.get("image_key") or "").strip()
+                if key:
+                    keys.append(key)
+    return keys
+
+
+def _extract_card_summary(payload: dict[str, Any]) -> str:
+    """11.1 #6 提取飞书卡片的结构化摘要（标题 + 正文片段 + 跳转链接）。"""
+    parts: list[str] = []
+    title = str(payload.get("title") or "").strip()
+    if title:
+        parts.append(f"[卡片] {title}")
+    links: list[str] = []
+    texts: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            tag = str(node.get("tag") or "")
+            if tag in {"text", "lark_md", "markdown"} and node.get("text"):
+                t = str(node["text"]).strip()
+                if t and t != title:
+                    texts.append(t)
+            if node.get("content") and isinstance(node.get("content"), str) and tag in {"markdown", "lark_md", "plain_text"}:
+                t = str(node["content"]).strip()
+                if t and t != title:
+                    texts.append(t)
+            href = node.get("href") or node.get("url")
+            if isinstance(href, str) and href.startswith(("http://", "https://")):
+                links.append(href)
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(node, list):
+            for it in node:
+                walk(it)
+
+    walk(payload)
+    if texts:
+        snippet = " / ".join(dict.fromkeys(texts))[:300]
+        parts.append(snippet)
+    if links:
+        parts.append("链接：" + " ".join(list(dict.fromkeys(links))[:3]))
+    return "\n".join(parts).strip() if parts else "[卡片消息]"
+
+
 def _text_of(raw: Any, message_type: str) -> str:
-    payload = raw if isinstance(raw, dict) else {}
-    if not payload:
-        try:
-            payload = json.loads(str(raw or "{}"))
-        except (TypeError, json.JSONDecodeError):
-            payload = {}
+    payload = _parse_json_dict(raw)
     if message_type == "text":
         return str(payload.get("text") or "").strip()
     if message_type == "post":
-        locale = payload.get("zh_cn") or payload.get("en_us") or next(
-            (v for v in payload.values() if isinstance(v, dict)), {}
-        )
+        locale = _post_locale(payload)
         lines: list[str] = []
         title = str((locale or {}).get("title") or "").strip()
         if title:
             lines.append(title)
+        img_idx = 0
         for row in (locale or {}).get("content") or []:
-            parts = [
-                str(item.get("text") or item.get("user_name") or "").strip()
-                for item in (row if isinstance(row, list) else [])
-                if isinstance(item, dict) and item.get("tag") in {"text", "a", "at"}
-            ]
-            joined = "".join(p for p in parts if p)
+            parts: list[str] = []
+            for item in (row if isinstance(row, list) else []):
+                if not isinstance(item, dict):
+                    continue
+                tag = item.get("tag")
+                if tag in {"text", "a", "at"}:
+                    val = str(item.get("text") or item.get("user_name") or "").strip()
+                    if val:
+                        parts.append(val)
+                elif tag == "img" and item.get("image_key"):
+                    img_idx += 1
+                    parts.append(f"[图片#{img_idx}]")
+            joined = "".join(parts)
             if joined:
                 lines.append(joined)
         return "\n".join(lines).strip()
+    if message_type == "interactive":
+        return _extract_card_summary(payload)
     return ""
 
 
@@ -131,6 +206,7 @@ def parse_event(payload: Any) -> Inbound:
             "mentions": bool(raw_mentions),
             "botMentioned": True if chat_type == "p2p" else bot_mentioned,
             "sender_type": str(_attr(sender, "sender_type", "") or ""),
+            "senderOpenId": open_id,
         },
     )
 

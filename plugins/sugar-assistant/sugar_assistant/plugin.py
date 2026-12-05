@@ -78,6 +78,9 @@ def create_runtime(
         assistant_name=config.assistant_name,
     )
     runtime.defaults = config.defaults
+    runtime.push_intermediate = bool(config.push_intermediate)
+    runtime.max_private_progress = max(0, int(config.max_private_progress))
+    runtime.max_group_progress = max(0, int(config.max_group_progress))
     return runtime
 
 

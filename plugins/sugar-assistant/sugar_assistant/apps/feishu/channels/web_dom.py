@@ -63,7 +63,21 @@ def self_open_id() -> str:
 
 
 def verify_sent(chat_id: str, text: str, since_ts: float) -> str:
-    """只读回查最近消息，返回命中的 message_id；未命中返回空串。"""
+    """只读回查最近消息，优先 Bot OpenAPI（~150ms），再回退 lark-cli；未命中返回空串。"""
+    try:
+        from .. import openapi as feishu_openapi
+
+        res = feishu_openapi.list_messages(chat_id, page_size=6, sort_type="ByCreateTimeDesc")
+        if res.get("ok"):
+            needle = text.strip()[:30]
+            for item in res.get("items") or []:
+                ct = int(item.get("create_time") or 0) / 1000.0
+                if ct and ct + 10 < since_ts:
+                    continue
+                if needle and needle in feishu_openapi.extract_message_text(item):
+                    return str(item.get("message_id") or "")
+    except Exception:
+        pass
     me = self_open_id()
     out = _cli(["im", "+chat-messages-list", "--as", "user", "--chat-id", chat_id,
                 "--page-size", "5", "--order", "desc"], timeout=20)
@@ -95,6 +109,20 @@ def verify_sent(chat_id: str, text: str, since_ts: float) -> str:
 
 def verify_media(chat_id: str, since_ts: float,
                  kinds: tuple[str, ...] = ("image", "file", "media")) -> str:
+    try:
+        from .. import openapi as feishu_openapi
+
+        res = feishu_openapi.list_messages(chat_id, page_size=6, sort_type="ByCreateTimeDesc")
+        if res.get("ok"):
+            for item in res.get("items") or []:
+                if str(item.get("msg_type") or "") not in kinds:
+                    continue
+                ct = int(item.get("create_time") or 0) / 1000.0
+                if ct and ct + 10 < since_ts:
+                    continue
+                return str(item.get("message_id") or "")
+    except Exception:
+        pass
     me = self_open_id()
     out = _cli(["im", "+chat-messages-list", "--as", "user", "--chat-id", chat_id,
                 "--page-size", "5", "--order", "desc"], timeout=20)
@@ -128,8 +156,13 @@ def _first_ref(text: str) -> str:
 
 
 def _chat_row_ref(found: str, name: str) -> str:
-    """取名字上方最近的 cursor=pointer 祖先作为会话行 ref（防误点外层容器）。"""
+    """优先取精确标题文本节点的 ref，退而取名字上方最近的 cursor=pointer 祖先 ref。"""
     lines = (found or "").splitlines()
+    exact_pat = re.compile(rf"\[ref=([A-Za-z0-9]+)\]:\s*{re.escape(name)}\s*$")
+    for line in lines:
+        m = exact_pat.search(line)
+        if m:
+            return m.group(1)
     for index, line in enumerate(lines):
         if name not in line:
             continue
@@ -140,6 +173,27 @@ def _chat_row_ref(found: str, name: str) -> str:
                 if match:
                     return match.group(1)
     return _first_ref(found)
+
+
+def _msg_subtab_ref(snap: str) -> str:
+    """定位聊天右侧顶部「消息 / 文件 / 群公告」中的「消息」子标签，避免误点左侧导航「消息」。"""
+    m = re.search(
+        r"generic \[ref=([A-Za-z0-9]+)\]:\s*消息\s*\n\s*-\s*generic \[ref=[A-Za-z0-9]+\]:\s*文件",
+        snap or "",
+    )
+    return m.group(1) if m else ""
+
+
+def _header_matches(snap: str, chat_name: str, subtab_ref: str) -> bool:
+    """判断右侧面板当前标题是否已经是 chat_name（仅停留在群公告/文件子标签页）。"""
+    if not subtab_ref or not chat_name:
+        return False
+    lines = (snap or "").splitlines()
+    for idx, line in enumerate(lines):
+        if f"[ref={subtab_ref}]" in line:
+            window = "\n".join(lines[max(0, idx - 25):idx])
+            return bool(re.search(rf":\s*{re.escape(chat_name)}\s*$", window, re.MULTILINE))
+    return False
 
 
 def _get_bus():
@@ -250,10 +304,22 @@ class FeishuWebDomChannel:
             await self._bus_call("navigate", {"url": url})
         marker = f"发送给 {chat_name}"
 
-        # 快路径：当前页已经停留在目标会话
+        # 快路径：当前页已经停留在目标会话（必须命中真实 [ref=...]，避免被 "No matches for ..." 误判）
         pre = (await self._bus_call("find", {"text": marker})).get("text", "")
-        if marker in pre:
+        if marker in pre and _REF.search(pre):
             return {"ok": True, "marker": marker, "reused": True}
+
+        # 检查右侧面板是否已经打开目标会话，只是停在「群公告 / 文件」子标签页
+        snap = (await self._bus_call("snapshot", {})).get("text", "")
+        if marker in snap:
+            return {"ok": True, "marker": marker, "reused": True}
+        subtab = _msg_subtab_ref(snap)
+        if subtab and _header_matches(snap, chat_name, subtab):
+            await self._bus_call("click", {"element": "消息子标签", "target": subtab})
+            await asyncio.sleep(1.2)
+            snap = (await self._bus_call("snapshot", {})).get("text", "")
+            if marker in snap:
+                return {"ok": True, "marker": marker, "reused": True}
 
         found = (await self._bus_call("find", {"text": chat_name})).get("text", "")
         ref = _chat_row_ref(found, chat_name)
@@ -262,6 +328,16 @@ class FeishuWebDomChannel:
         await self._bus_call("click", {"element": chat_name, "target": ref})
         await asyncio.sleep(1.5)
         snap = (await self._bus_call("snapshot", {})).get("text", "")
+        if marker not in snap:
+            # 群聊可能停留在「群公告/文件」子标签页，自动切回「消息」子标签页
+            msg_tab = _msg_subtab_ref(snap)
+            if msg_tab:
+                try:
+                    await self._bus_call("click", {"element": "消息子标签", "target": msg_tab})
+                    await asyncio.sleep(1.2)
+                    snap = (await self._bus_call("snapshot", {})).get("text", "")
+                except Exception:
+                    pass
         if marker not in snap:
             await asyncio.sleep(1.5)
             snap = (await self._bus_call("snapshot", {})).get("text", "")
@@ -371,6 +447,33 @@ class FeishuWebDomChannel:
             res = SendResult(SendOutcome.UNKNOWN, "web_dom 附件已上传但回查不到，按未知处理不重发", via="web_dom")
         _RECENT[key] = (time.time(), res)
         return res
+
+    async def send_mention_text_async(self, chat_id: str, chat_name: str, mention: str, text: str) -> SendResult:
+        """在群聊输入框中通过真实 @ 补全菜单发送结构化 @mention + 文本。"""
+        cfg = self._load_config()
+        if not cfg.get("enabled"):
+            return SendResult(SendOutcome.FAILED, "浏览器兜底未启用", via="web_dom")
+        tenant = str(cfg.get("tenant") or "").strip()
+        if not tenant or not chat_name:
+            return SendResult(SendOutcome.FAILED, "缺少租户或会话名", via="web_dom")
+        started = time.time()
+        try:
+            await self.open_chat_async(tenant, chat_name)
+            await self._bus_call("type", {"element": "消息输入框", "target": COMPOSER_SELECTOR, "text": f"@{mention}"})
+            await asyncio.sleep(1.0)
+            await self._bus_call("press_key", {"key": "Enter"})
+            await asyncio.sleep(0.5)
+            if text:
+                await self._bus_call("type", {"element": "消息输入框", "target": COMPOSER_SELECTOR, "text": f" {text}"})
+                await asyncio.sleep(0.4)
+            await self._click_send()
+            await asyncio.sleep(1.5)
+        except Exception as exc:
+            return SendResult(SendOutcome.FAILED, f"web_dom @发送失败：{exc}", via="web_dom")
+        mid = await asyncio.to_thread(self._verify_text, chat_id, text or mention, started)
+        if mid:
+            return SendResult(SendOutcome.READBACK, "web_dom @回查送达", via="web_dom", message_id=mid)
+        return SendResult(SendOutcome.UNKNOWN, "web_dom @已发送但回查未命中", via="web_dom")
 
     # ------------------------------------------------------------------ 同步入口（供 FeishuApp 路由器调用）
     def send_text(self, chat_id: str, chat_name: str, text: str) -> SendResult:

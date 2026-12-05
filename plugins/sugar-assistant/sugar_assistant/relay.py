@@ -21,8 +21,8 @@ LOG = logging.getLogger("sugar_assistant.relay")
 
 TERMINAL = {"final", "error", "run_failed", "run_interrupted", "run_finished"}
 DEFAULT_WATCHDOG_SEC = 900.0
-MAX_PRIVATE_PROGRESS = 2
-MAX_GROUP_PROGRESS = 1
+MAX_PRIVATE_PROGRESS = 0  # 默认 0 = 私聊不限制中途回复条数
+MAX_GROUP_PROGRESS = 2    # 默认群聊中途回复 ≤2 条
 GROUP_FINAL_SUMMARY_LIMIT = 500
 
 _OPENING_TEMPLATES = (
@@ -39,6 +39,7 @@ class EventRelay:
         *,
         timeout: float | None = None,
         watchdog_seconds: float | None = None,
+        poll_slice: float = 5.0,
         question_source=None,
         group_summary_limit: int = GROUP_FINAL_SUMMARY_LIMIT,
     ) -> None:
@@ -49,6 +50,7 @@ class EventRelay:
             else (timeout if timeout is not None else DEFAULT_WATCHDOG_SEC)
         )
         self.timeout = self.watchdog_seconds
+        self.poll_slice = max(0.01, float(poll_slice))
         self._question_source = question_source or _default_question_source
         self.group_summary_limit = int(group_summary_limit)
         self.delivered = 0
@@ -62,7 +64,17 @@ class EventRelay:
             "opening_ack_sent": False,
             "progress_count": 0,
             "last_progress": "",
+            "pending_llm": None,  # (text, run_id, source) 暂存顶层 llm_response，待确认后续仍有工具/步骤再发出
         })
+
+    def _flush_pending_llm(self, session_id: str, *, in_group: bool) -> None:
+        state = self._state(session_id)
+        pending = state.get("pending_llm")
+        if not pending:
+            return
+        state["pending_llm"] = None
+        text, run_id, source = pending
+        self._emit_progress(session_id, text, run_id=run_id, source=source, in_group=in_group)
 
     def _reset_turn(self, session_id: str) -> None:
         self._turn_state.pop(session_id, None)
@@ -83,7 +95,8 @@ class EventRelay:
         started = loop.time()
         last_activity = started
         first_seen = False
-        poll_slice = min(5.0, max(0.05, self.watchdog_seconds))
+        poll_slice = min(self.poll_slice, max(0.01, self.watchdog_seconds))
+        next_task: asyncio.Task | None = None
         try:
             while True:
                 # 周期检查审批/提问超时（60s 群聊静默取消 / 180s 私聊自动拒）
@@ -91,7 +104,9 @@ class EventRelay:
                 idle = loop.time() - last_activity
                 remaining = self.watchdog_seconds - idle
                 if remaining <= 0:
-                    # 14.5 看门狗触发：真正卡死才中止并告知可回「继续」
+                    # 14.5 看门狗触发：真正卡死才中止，并记录 timeout 断点供用户回「继续」续跑
+                    if getattr(self.runtime, "checkpoints", None) is not None:
+                        self.runtime.checkpoints.mark_interrupted(session_id, reason="timeout")
                     if self.watchdog_seconds >= 30:
                         try:
                             self.runtime.host.interrupt(session_id)
@@ -105,10 +120,18 @@ class EventRelay:
                         )
                     self._reset_turn(session_id)
                     return "timeout"
-                try:
-                    event = await asyncio.wait_for(stream.__anext__(), timeout=min(poll_slice, remaining))
-                except asyncio.TimeoutError:
+                # 切勿用 asyncio.wait_for 直接包 stream.__anext__()：超时取消会把
+                # CancelledError 抛进异步生成器（subscribe_session_events），触发其 finally
+                # 把订阅从事件总线摘除，下一拍立即 StopAsyncIteration 静默丢回复。
+                if next_task is None:
+                    next_task = asyncio.ensure_future(stream.__anext__())
+                done, _ = await asyncio.wait({next_task}, timeout=min(poll_slice, remaining))
+                if not done:
                     continue
+                task = next_task
+                next_task = None
+                try:
+                    event = task.result()
                 except StopAsyncIteration:
                     self._reset_turn(session_id)
                     return "finished"
@@ -124,6 +147,20 @@ class EventRelay:
                     self._reset_turn(session_id)
                     return ended
         finally:
+            if next_task is not None:
+                if not next_task.done():
+                    next_task.cancel()
+                    try:
+                        await next_task
+                    except (asyncio.CancelledError, StopAsyncIteration):
+                        pass
+                    except Exception:
+                        pass
+                elif not next_task.cancelled():
+                    try:
+                        next_task.exception()
+                    except Exception:
+                        pass
             closer = getattr(stream, "aclose", None)
             if closer is not None:
                 try:
@@ -143,10 +180,10 @@ class EventRelay:
         state = self._state(session_id)
         in_group = self._is_group(session_id)
 
-        # 7.2 开局消息回执：仅当「模型首步直接调工具、此前零正文」时补一句 ≤20 字短回执
-        if kind in {"tool_start", "tool_call", "tool_call_started"} or (
-            kind == "ui_event" and str(payload.get("type") or "") in {"tool_call", "tool_start"}
-        ):
+        # 7.2 开局消息回执：仅当「模型首步直接调工具、此前零正文」时补一句 ≤20 字短回执；
+        # 若此前模型已产出顶层 llm_response，则此处确认它属于「中途回复」并立即发出（不再补冗余开局回执）
+        if kind in {"tool_start", "tool_call", "tool_call_started", "tool_pending"}:
+            self._flush_pending_llm(session_id, in_group=in_group)
             if not state["has_spoken"] and not state["opening_ack_sent"]:
                 state["opening_ack_sent"] = True
                 sender_name = self.runtime._last_sender_name.get(session_id, "")
@@ -163,8 +200,16 @@ class EventRelay:
             text = str(event.get("content") or payload.get("content") or "")
             meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
             if kind == "assistant_final_committed" and not meta.get("is_final", True):
+                state["pending_llm"] = None
+                self._emit_progress(session_id, text.strip(), run_id=str(event.get("run_id") or ""),
+                                    source=source, in_group=in_group)
                 return ""
             stripped = text.strip()
+            # 若此前暂存的顶层 llm_response 与最终回复不同，先补发它作为过程回复；若一致则直接走完整 final 通道（保留群摘要与附件抽取）
+            pending = state.get("pending_llm")
+            state["pending_llm"] = None
+            if pending and pending[0] and pending[0] != stripped:
+                self._emit_progress(session_id, pending[0], run_id=pending[1], source=pending[2], in_group=in_group)
             # 2.6 中间说明已说过一模一样的内容，不重复发第二遍
             if stripped and stripped == (state["last_progress"] or self._pending_progress):
                 self._reset_turn(session_id)
@@ -179,6 +224,8 @@ class EventRelay:
             # 3.5 群聊结论精简（超 500 字给结论摘要并提示可展开）
             if in_group and self.group_summary_limit > 0 and len(text) > self.group_summary_limit:
                 self._expanded_cache[session_id] = text
+                if hasattr(self.runtime, "_expanded_replies"):
+                    self.runtime._expanded_replies[session_id] = text
                 cut = text[:self.group_summary_limit].rstrip()
                 text = f"{cut}…\n\n（群内已精简展示，共 {len(self._expanded_cache[session_id])} 字，如需展开请直接说「展开」）"
             self.runtime.on_host_event(session_id, text, kind="final",
@@ -187,22 +234,14 @@ class EventRelay:
             self.delivered += 1
             return "final"
 
-        if kind == "ui_event" and str(payload.get("type") or "") == "llm_response":
-            text = str(payload.get("content") or "").strip()
-            if not text or text == (state["last_progress"] or self._pending_progress):
-                return ""
-            # 2.5 / 3.5 中间说明条数上限：私聊 ≤2 条，群聊 ≤1 条
-            max_progress = MAX_GROUP_PROGRESS if in_group else MAX_PRIVATE_PROGRESS
-            if state["progress_count"] >= max_progress:
-                return ""
-            self.runtime.on_host_event(session_id, text, kind="progress",
-                                       event_id=f"prog:{event.get('run_id') or ''}:{state['progress_count']}",
-                                       source=source)
-            state["has_spoken"] = True
-            state["progress_count"] += 1
-            state["last_progress"] = text
-            self._pending_progress = text
-            self.delivered += 1
+        # 宿主实时事件总线发的顶层 llm_response：先暂存，待紧随工具调用/交互/下一轮文本时确认为过程回复立即发出；
+        # 若紧随 final 则直接交给 final 路径（不破坏群聊 500 字精简和附件自动抽取）
+        if kind == "llm_response":
+            text = str(event.get("content") or payload.get("content") or "").strip()
+            if text:
+                if state.get("pending_llm") and state["pending_llm"][0] != text:
+                    self._flush_pending_llm(session_id, in_group=in_group)
+                state["pending_llm"] = (text, str(event.get("run_id") or ""), source)
             return ""
 
         if kind == "run_finished":
@@ -221,14 +260,42 @@ class EventRelay:
             self.delivered += 1
             return "interrupted"
         if kind == "tool_approval_required":
+            self._flush_pending_llm(session_id, in_group=in_group)
             self._register_approval(session_id, event, seen_approvals)
             return ""
         if kind in {"question_requested", "interaction_requested"}:
+            self._flush_pending_llm(session_id, in_group=in_group)
             self._register_question(session_id, payload)
             return ""
         return ""
 
     # ------------------------------------------------------------------ 内部
+    def _emit_progress(self, session_id: str, text: str, *, run_id: str, source: str, in_group: bool) -> None:
+        """实时通道中途回复推送：受 runtime.push_intermediate 与私聊/群聊条数上限控制（0=不限，默认私聊不限、群聊 ≤2）。"""
+        if not bool(getattr(self.runtime, "push_intermediate", True)):
+            return
+        state = self._state(session_id)
+        if not text or text == (state["last_progress"] or self._pending_progress):
+            return
+        max_progress = (
+            int(getattr(self.runtime, "max_group_progress", MAX_GROUP_PROGRESS))
+            if in_group
+            else int(getattr(self.runtime, "max_private_progress", MAX_PRIVATE_PROGRESS))
+        )
+        if max_progress > 0 and state["progress_count"] >= max_progress:
+            return
+        self.runtime.on_host_event(
+            session_id,
+            text,
+            kind="progress",
+            event_id=f"prog:{run_id}:{state['progress_count']}",
+            source=source,
+        )
+        state["has_spoken"] = True
+        state["progress_count"] += 1
+        state["last_progress"] = text
+        self._pending_progress = text
+        self.delivered += 1
     def _register_approval(self, session_id: str, event: dict, seen: set[str] | None) -> None:
         approval_id = str(event.get("approval_id") or "")
         if not approval_id or (seen is not None and approval_id in seen):
@@ -251,6 +318,27 @@ class EventRelay:
             return
 
         in_group = self._is_group(session_id)
+        # 8.3.2 发卡前先判审批白名单（私聊若发信人不在审批白名单内，直接拒并说明，不发无效卡）
+        if not in_group and self.runtime.approval_principals:
+            conv_key = self.runtime.sessions.current_conversation(session_id)
+            binding = self.runtime.sessions.get(conv_key) if conv_key else None
+            sender_key = binding.principal if binding else ""
+            user_id = sender_key.split(":", 1)[1] if ":" in sender_key else sender_key
+            if sender_key and not self.runtime.can_approve(sender_key, user_id=user_id):
+                submit = getattr(self.runtime.host, "resolve_prompt", None)
+                if callable(submit):
+                    try:
+                        dummy = build_prompt(kind="approval", session_id=session_id, prompt_id=approval_id)
+                        submit(dummy, {"decision": "deny"})
+                    except Exception:
+                        pass
+                self.runtime.on_host_event(
+                    session_id,
+                    f"操作「{title}」需要审批权限，当前账号不在审批白名单内，已自动拒绝。",
+                    kind="status",
+                    event_id=f"approval-denied:{approval_id}",
+                )
+                return
         prompt = build_prompt(
             kind="approval",
             session_id=session_id,
@@ -326,8 +414,14 @@ class EventRelay:
             ]
             if not questions:
                 continue
+            op = self.runtime.ops.by_session(session_id)
+            initiator = (
+                getattr(self.runtime, "_last_sender_key", {}).get(session_id, "")
+                or (op.principal if op is not None else "")
+            )
             prompt = build_prompt(kind="question", session_id=session_id,
-                                  prompt_id=interaction_id, questions=questions, in_group=in_group)
+                                  prompt_id=interaction_id, questions=questions,
+                                  in_group=in_group, initiator=initiator)
             self.runtime.prompts.add(prompt)
             seen.add(interaction_id)
             card = None

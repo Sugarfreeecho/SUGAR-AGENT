@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Golden Line — 350 km/h</title>
+<style>
+  :root {
+    --ink: rgba(255,255,255,.94);
+    --dim: rgba(255,255,255,.62);
+    --faint: rgba(255,255,255,.38);
+    --glass: rgba(14,18,24,.38);
+    --line: rgba(255,255,255,.16);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #07090c; overflow: hidden; }
+  body { font-family: "Segoe UI", "Helvetica Neue", system-ui, sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; }
+  #stage, #stage canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #stage canvas { cursor: grab; }
+  body.director #stage canvas { cursor: none; }
+  #hud { position: fixed; inset: 0; pointer-events: none; z-index: 10; opacity: 1; transition: opacity .45s ease; }
+  body.director #hud, body.photo #hud { opacity: 0; }
+  #hud .tl, #hud .tr, #hud .bl, #hud .br { position: absolute; pointer-events: none; }
+  #hud .tl { left: 34px; top: 28px; }
+  #hud .tr { right: 34px; top: 28px; text-align: right; }
+  #hud .bl { left: 34px; bottom: 30px; display: flex; align-items: center; gap: 10px; }
+  #hud .br { right: 34px; bottom: 26px; text-align: right; }
+  .kicker { font-size: 10px; letter-spacing: .28em; text-transform: uppercase; color: var(--dim); margin-bottom: 7px; font-weight: 600; }
+  .kicker span { color: var(--faint); margin-left: 10px; letter-spacing: .12em; font-weight: 400; }
+  .clock { font-size: 34px; font-weight: 200; letter-spacing: .02em; line-height: 1; text-shadow: 0 1px 18px rgba(0,0,0,.35); }
+  .wx { margin-top: 7px; font-size: 10.5px; letter-spacing: .2em; color: var(--dim); font-weight: 500; }
+  .tr .label { font-size: 9px; letter-spacing: .32em; color: var(--faint); font-weight: 600; }
+  .tr .station { font-size: 15px; letter-spacing: .12em; font-weight: 500; margin-top: 8px; }
+  .tr .dist { font-size: 11px; letter-spacing: .14em; color: var(--dim); margin-top: 5px; font-variant-numeric: tabular-nums; }
+  .speedwrap { display: flex; align-items: baseline; justify-content: flex-end; gap: 10px; }
+  #speed { font-size: 54px; font-weight: 200; letter-spacing: -.02em; line-height: .9; font-variant-numeric: tabular-nums; text-shadow: 0 2px 24px rgba(0,0,0,.35); }
+  .unit { font-size: 10px; letter-spacing: .22em; color: var(--dim); font-weight: 600; }
+  .bar { width: 156px; height: 2px; background: rgba(255,255,255,.18); margin-top: 12px; margin-left: auto; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: rgba(255,255,255,.9); width: 100%; transition: width .5s ease; }
+  .icon { pointer-events: auto; width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--line); background: var(--glass); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); color: var(--ink); display: grid; place-items: center; cursor: pointer; transition: background .2s, transform .2s; padding: 0; }
+  .icon:hover { background: rgba(30,38,48,.6); transform: translateY(-1px); }
+  .icon svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+  .icon.off { opacity: .45; }
+  .mode { font-size: 9px; letter-spacing: .28em; color: var(--faint); margin-left: 6px; font-weight: 600; }
+  #hint { position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%); font-size: 9.5px; letter-spacing: .22em; color: rgba(255,255,255,.46); text-transform: uppercase; z-index: 10; transition: opacity 1.2s ease; pointer-events: none; text-align: center; }
+  body.director #hint, body.photo #hint { opacity: 0; }
+  #hint.gone { opacity: 0; }
+  .fade { position: fixed; inset: 0; background: #000; z-index: 30; pointer-events: none; opacity: 1; transition: opacity 1.4s ease; }
+  .fade.out { opacity: 0; }
+  @media (max-width: 760px) {
+    #hud .tl { left: 20px; top: 18px; } #hud .tr { right: 20px; top: 18px; }
+    #hud .bl { left: 20px; bottom: 20px; } #hud .br { right: 20px; bottom: 18px; }
+    .clock { font-size: 26px; } #speed { font-size: 40px; }
+    .tr .station { font-size: 12px; } .bar { width: 110px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+
+<div id="hud">
+  <div class="tl">
+    <div class="kicker">YUNXI DELTA <span>31.2N · 120.4E</span></div>
+    <div class="clock" id="clock">18:12</div>
+    <div class="wx" id="wx">CLEAR · 24°C</div>
+  </div>
+  <div class="tr">
+    <div class="label">NEXT STOP</div>
+    <div class="station" id="next">LINJIANG SOUTH</div>
+    <div class="dist" id="dist">5.2 km</div>
+  </div>
+  <div class="br">
+    <div class="speedwrap"><span id="speed">350</span><span class="unit">KM/H</span></div>
+    <div class="bar"><i id="speedbar"></i></div>
+  </div>
+  <div class="bl">
+    <button class="icon" id="soundbtn" title="Sound (M)" aria-label="Sound">
+      <svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/><path d="M19 6a8.5 8.5 0 0 1 0 12"/></svg>
+    </button>
+    <button class="icon" id="photobtn" title="Photo mode (P)" aria-label="Photo mode">
+      <svg viewBox="0 0 24 24"><path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.4"/></svg>
+    </button>
+    <div class="mode" id="mode">MANUAL</div>
+  </div>
+</div>
+<div id="hint">C director &nbsp;·&nbsp; 1–8 cameras &nbsp;·&nbsp; W/S speed &nbsp;·&nbsp; drag to look</div>
+<script src="src/three.min.js"></script>
+<script>THREE.ColorManagement.enabled = true;</script>
+<script src="src/util.js"></script>
+<script src="src/route.js"></script>
+<script src="src/gltree.js"></script>
+<script src="src/nature.js"></script>
+<script src="src/sky.js"></script>
+<script src="src/scenery.js"></script>
+<script src="src/track.js"></script>
+<script src="src/train.js"></script>
+<script src="src/post.js"></script>
+<script src="src/cameras.js"></script>
+<script src="src/audio.js"></script>
+<script src="src/main.js"></script>
+<script>
+  setTimeout(() => document.getElementById('hint').classList.add('gone'), 9000);
+  // sound button state is owned by main; reflect mute class from there
+</script>
+</body>
+</html>
