@@ -1,0 +1,37 @@
+{
+  "enabled": true,
+  "servers": {
+    "fs_stdio": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "cwd": null,
+      "env": {},
+      "tools": {
+        "include": [],
+        "exclude": [],
+        "pin": []
+      },
+      "tool_timeout": 120
+    },
+    "remote_sse_example": {
+      "transport": "sse",
+      "url": "https://example.com/your-mcp/sse",
+      "headers": {
+        "Authorization": "Bearer REPLACE_ME"
+      },
+      "timeout": 30,
+      "sse_read_timeout": 300,
+      "tool_timeout": 120
+    },
+    "remote_http_example": {
+      "transport": "streamable-http",
+      "url": "https://example.com/mcp",
+      "headers": {},
+      "timeout": 30,
+      "sse_read_timeout": 300,
+      "tool_timeout": 120,
+      "terminate_on_close": true
+    }
+  }
+}

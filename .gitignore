@@ -1,0 +1,19 @@
+# 构建产物（可重建）
+**/node_modules/
+packaging/build/
+.venv/
+__pycache__/
+*.py[cod]
+
+# 系统垃圾
+.DS_Store
+
+# 机密与用户数据：永远不要提交
+.env
+.env.*
+**/.config/
+**/credentials.json
+*.log
+
+# 构建脚本产出的安装包副本（只忽略仓库根的 dist/）
+/dist/

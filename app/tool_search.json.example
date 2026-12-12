@@ -1,0 +1,8 @@
+{
+  "enabled": "on",
+  "threshold_pct": 10,
+  "threshold_tokens": 20000,
+  "search_default_limit": 5,
+  "max_search_limit": 20,
+  "pinned_tools": []
+}

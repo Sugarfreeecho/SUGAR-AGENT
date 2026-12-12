@@ -1,0 +1,4 @@
+interface:
+  display_name: "SugarAgent 产品手册 / Product Manual"
+  short_description: "功能、设置、工具、插件与排障的中英手册"
+  default_prompt: "使用 $sugar-agent-manual 介绍 SugarAgent 的功能或排查问题；按我的语言回答，给出界面路径与验证步骤。"

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "comment": "macOS 专用的内置 Node 锁；单独成文件，避免改动 browser-runtime.lock.json 改变 Windows 浏览器组件摘要。",
+  "version": "24.15.0",
+  "licenseUrl": "https://raw.githubusercontent.com/nodejs/node/v24.15.0/LICENSE",
+  "licenseSha256": "4573185d56580da2b890ba34a85a409257640f1c5632eade4300137266194d18",
+  "targets": {
+    "arm64": {
+      "version": "24.15.0",
+      "platform": "darwin",
+      "arch": "arm64",
+      "url": "https://nodejs.org/dist/v24.15.0/node-v24.15.0-darwin-arm64.tar.gz",
+      "sha256": "372331b969779ab5d15b949884fc6eaf88d5afe87bde8ba881d6400b9100ffc4"
+    },
+    "x64": {
+      "version": "24.15.0",
+      "platform": "darwin",
+      "arch": "x64",
+      "url": "https://nodejs.org/dist/v24.15.0/node-v24.15.0-darwin-x64.tar.gz",
+      "sha256": "ffd5ee293467927f3ee731a553eb88fd1f48cf74eebc2d74a6babe4af228673b"
+    }
+  }
+}

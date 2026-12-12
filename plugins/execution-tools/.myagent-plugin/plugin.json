@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "execution-tools",
+  "name": "Execution Tools",
+  "version": "1.0.0",
+  "system_builtin": true,
+  "description": "DSH-compatible background jobs and persistent model/user terminals.",
+  "capabilities": {
+    "trusted_host": {"entry": "host.py"},
+    "web": {"entry": "web/index.html", "assets": "web"},
+    "ui": {
+      "navigation": [{"id": "main", "label": "执行与终端", "order": 65}],
+      "details.tab": [{"id": "main", "title": "执行与终端", "description": "后台任务、持久终端与 Computer Use。", "scope": "session", "order": 65}]
+    }
+  }
+}

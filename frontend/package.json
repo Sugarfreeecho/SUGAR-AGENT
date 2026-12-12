@@ -1,0 +1,23 @@
+{
+  "name": "myagent-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "verify:dist": "python ../scripts/check_frontend_dist_sync.py",
+    "verify:commit": "python ../scripts/check_frontend_commit_policy.py",
+    "install:hooks": "python ../scripts/install_git_hooks.py",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "vite": "^6.0.7"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "html2canvas": "1.4.1",
+    "marked": "15.0.12",
+    "mermaid": "10.9.6"
+  }
+}
