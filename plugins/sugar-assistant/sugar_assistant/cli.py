@@ -28,6 +28,7 @@ from typing import Any
 from .config import Config
 from .console import ConsoleStore
 from . import paths
+from .nodebin import node_bin
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_DIR = paths.data_dir()
@@ -48,6 +49,7 @@ COMMAND_LEVELS: dict[str, int] = {
     "identity.show": 1,
     "identity.set": 2,
     "wechat.login": 3,
+    "qq.login": 3,
 }
 
 
@@ -74,6 +76,12 @@ def status() -> dict:
 
     sessions = _read_json(os.path.join(STATE_DIR, "sessions.json"), {}).get("sessions") or {}
     ops = _read_json(os.path.join(STATE_DIR, "ops.json"), {}).get("ops") or {}
+    recent_events = store().events(200)
+    recent_deliveries = [
+        ev for ev in recent_events
+        if ev.get("kind") in {"delivery", "push_blocked", "outbound_blocked"}
+    ][-10:]
+    recent_deliveries.reverse()
     return {
         "plugin": "sugar-assistant",
         "config_enabled": config.enabled,
@@ -86,8 +94,11 @@ def status() -> dict:
         "ops": len(ops),
         "identity": identity_mode.current(),
         "wechat_logged_in": os.path.exists(os.path.join(STATE_DIR, "wechat-account.json")),
+        "qq_configured": bool(__import__("sugar_assistant.secrets", fromlist=["qq_credentials"]).qq_credentials().get("app_id")
+                              and __import__("sugar_assistant.secrets", fromlist=["qq_credentials"]).qq_credentials().get("app_secret")),
         "persona": store().persona().get("name") or "",
-        "note": "实时连接状态由宿主进程维护；CLI 只能看到落盘状态",
+        "recent_deliveries": recent_deliveries,
+        "note": "实时连接状态由宿主进程维护；recent_deliveries 展示最近投递与拦截结果（acked/readback 才代表已送达）",
     }
 
 
@@ -182,9 +193,30 @@ def wechat_login_start() -> dict:
         )
     else:
         popen_kwargs["start_new_session"] = True
-    subprocess.Popen(["node", script], **popen_kwargs)
+    subprocess.Popen([node_bin(), script], **popen_kwargs)
     store().log("cli_wechat_login")
     return {"started": True, "hint": "在手机微信里扫码；成功后 state/wechat-account.json 会出现"}
+
+
+def qq_login_start() -> dict:
+    script = os.path.join(PLUGIN_ROOT, "sidecar", "qq-login.mjs")
+    env = {**os.environ, "SUGAR_DATA_DIR": STATE_DIR}
+    popen_kwargs: dict[str, Any] = {
+        "cwd": PLUGIN_ROOT,
+        "env": env,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    subprocess.Popen([node_bin(), script, "--web"], **popen_kwargs)
+    store().log("cli_qq_login")
+    return {"started": True, "hint": "已启动 QQ 扫码绑定页（http://127.0.0.1:8788/），也可以直接在小Sugar控制台点「QQ 扫码绑定」"}
 
 
 # ---------------------------------------------------------------- 入口
@@ -219,6 +251,8 @@ def dispatch(args: argparse.Namespace, *, actor_level: int = 4) -> Any:
         return channel_set(args.name, False)
     if command == "wechat.login":
         return wechat_login_start()
+    if command == "qq.login":
+        return qq_login_start()
     if command == "identity.show":
         from . import identity as identity_mode
 
@@ -260,6 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_channel.add_argument("name", nargs="?")
 
     p_wechat = sub.add_parser("wechat", parents=[common]); p_wechat.add_argument("action", choices=["login"])
+    p_qq = sub.add_parser("qq", parents=[common]); p_qq.add_argument("action", choices=["login"])
     p_identity = sub.add_parser("identity", parents=[common])
     p_identity.add_argument("action", choices=["show", "set"])
     p_identity.add_argument("mode", nargs="?", choices=["bot", "user"])

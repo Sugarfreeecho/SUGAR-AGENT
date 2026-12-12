@@ -20,6 +20,7 @@ OWNER_LABELS = frozenset({"机主", "owner", "admin", "主人", "账户主"})
 class ChannelConfig:
     name: str
     enabled: bool = False
+    bot_enabled: bool = True
     account: str = "default"
     quota: str = "none"
     allow: list[str] = field(default_factory=list)            # 白名单个人（UID / open_id）
@@ -33,6 +34,7 @@ class ChannelConfig:
     def to_json(self) -> dict:
         return {
             "enabled": self.enabled,
+            "bot_enabled": self.bot_enabled,
             "account": self.account,
             "quota": self.quota,
             "allow": list(self.allow),
@@ -52,6 +54,10 @@ class Config:
     push_intermediate: bool = True                            # 实时对话是否推送中途回复（默认开启；后台补推不受此项影响始终只发终态）
     max_private_progress: int = 0                             # 私聊中途回复条数上限（0 表示不限制）
     max_group_progress: int = 2                               # 群聊中途回复条数上限（默认 ≤2；0 表示不限制）
+    attachment_merge_window_ms: int = 10_000                  # 纯附件合并等待窗（毫秒，默认 10 秒；0 = 仅走常规 0.4s 窗）
+    auto_reply_attachments: bool = True                       # 纯附件超时后是否自动触发回复（False = 先攒着，等用户发文字一起处理）
+    turn_budget_sec: float = 120.0                            # IM 单轮时间预算（秒，默认 120s；0 = 不限）
+    turn_max_tool_calls: int = 20                             # IM 单轮工具调用次数预算（默认 20 次；0 = 不限）
     channels: dict[str, ChannelConfig] = field(default_factory=dict)
     principals: dict[str, str] = field(default_factory=dict)  # principal key → 备注（如 机主）
     delivery: dict = field(default_factory=lambda: {"max_attempts": 3, "backoff": [0.5, 2.0, 8.0], "readback": True})
@@ -68,7 +74,7 @@ class Config:
         target = Path(path) if path else Path(paths.config_path())
         raw: dict = {}
         if target.exists():
-            with open(target, "r", encoding="utf-8") as fh:
+            with open(target, "r", encoding="utf-8-sig") as fh:
                 raw = json.load(fh)
             _reject_secrets(raw, str(target))
         channels = {}
@@ -80,6 +86,7 @@ class Config:
                 channels[str(name)] = ChannelConfig(
                     name=str(name),
                     enabled=bool(item.get("enabled", False)),
+                    bot_enabled=bool(item.get("bot_enabled", True)),
                     account=str(item.get("account") or "default"),
                     quota=str(item.get("quota") or "none"),
                     allow=[str(x) for x in (item.get("allow") or [])],
@@ -99,6 +106,22 @@ class Config:
             push_intermediate=bool(raw.get("push_intermediate", True)),
             max_private_progress=max(0, int(raw.get("max_private_progress", 0) or 0)),
             max_group_progress=max(0, int(raw.get("max_group_progress", 2) if raw.get("max_group_progress") is not None else 2)),
+            attachment_merge_window_ms=max(
+                0,
+                min(
+                    3_600_000,
+                    int(raw.get("attachment_merge_window_ms", 10_000) if raw.get("attachment_merge_window_ms") is not None else 10_000),
+                ),
+            ),
+            auto_reply_attachments=bool(raw.get("auto_reply_attachments", True)),
+            turn_budget_sec=max(
+                0.0,
+                float(raw.get("turn_budget_sec", 120.0) if raw.get("turn_budget_sec") is not None else 120.0),
+            ),
+            turn_max_tool_calls=max(
+                0,
+                int(raw.get("turn_max_tool_calls", 20) if raw.get("turn_max_tool_calls") is not None else 20),
+            ),
             channels=channels,
             principals=dict(raw.get("principals") or {}),
             delivery={**{"max_attempts": 3, "backoff": [0.5, 2.0, 8.0], "readback": True}, **(raw.get("delivery") or {})},

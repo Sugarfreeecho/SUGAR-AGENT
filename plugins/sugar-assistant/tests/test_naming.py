@@ -25,6 +25,9 @@ def _inbound(kind, chat_id, name="", *, account="default", via="", sender_displa
 
 
 class _DualIdentityAdapter:
+    def channel_display_name(self) -> str:
+        return "飞书"
+
     def assistant_display_name(self, *, account: str = "") -> str:
         if account == "user":
             return "吴淑舸"
@@ -37,28 +40,28 @@ class _DualIdentityAdapter:
 class NamingRuleTests(unittest.TestCase):
     def test_private_title_uses_contact_name(self):
         self.assertEqual(TransportRuntime._title_for(_inbound("p2p", "oc_abc", "王影")),
-                         "小Sugar私聊-王影")
+                         "飞书私聊-小Sugar→王影")
 
     def test_private_title_without_name_falls_back_to_id_tail(self):
         self.assertEqual(TransportRuntime._title_for(_inbound("p2p", "oc_123456789abcdef")),
-                         "小Sugar私聊-abcdef")
+                         "飞书私聊-小Sugar→abcdef")
 
     def test_group_title_uses_group_name(self):
         self.assertEqual(TransportRuntime._title_for(_inbound("group", "oc_123", "吴淑舸, 王影")),
-                         "小Sugar群聊-吴淑舸, 王影")
+                         "飞书群聊-小Sugar→吴淑舸, 王影")
 
     def test_group_title_without_name_falls_back_to_id_tail(self):
-        self.assertEqual(TransportRuntime._title_for(_inbound("group", "oc_123")), "小Sugar群聊-oc123")
+        self.assertEqual(TransportRuntime._title_for(_inbound("group", "oc_123")), "飞书群聊-小Sugar→oc123")
 
     def test_bot_identity_uses_bot_name_and_normalizes_placeholder_peer(self):
         adapter = _DualIdentityAdapter()
         self.assertEqual(
             TransportRuntime._title_for(_inbound("p2p", "oc_9ffa", "用户063000"), adapter=adapter),
-            "小Sugar私聊-吴淑舸",
+            "飞书私聊-小Sugar→吴淑舸",
         )
         self.assertEqual(
             TransportRuntime._title_for(_inbound("group", "oc_ae80", "吴淑舸, 王影"), adapter=adapter),
-            "小Sugar群聊-吴淑舸, 王影",
+            "飞书群聊-小Sugar→吴淑舸, 王影",
         )
 
     def test_user_identity_uses_account_name_for_private_and_group(self):
@@ -69,7 +72,7 @@ class NamingRuleTests(unittest.TestCase):
                 assistant_name="小Sugar",
                 adapter=adapter,
             ),
-            "吴淑舸私聊-王影",
+            "飞书私聊-吴淑舸→王影",
         )
         self.assertEqual(
             TransportRuntime._title_for(
@@ -77,14 +80,14 @@ class NamingRuleTests(unittest.TestCase):
                 assistant_name="小Sugar",
                 adapter=adapter,
             ),
-            "吴淑舸群聊-研发项目组",
+            "飞书群聊-吴淑舸→研发项目组",
         )
 
     def test_numeric_chat_id_detected_as_user_identity(self):
         adapter = _DualIdentityAdapter()
         self.assertEqual(
             TransportRuntime._title_for(_inbound("p2p", "7708810438795856910", "王影"), adapter=adapter),
-            "吴淑舸私聊-王影",
+            "飞书私聊-吴淑舸→王影",
         )
 
     def test_chatter_i18n_name_prefers_zh_cn(self):

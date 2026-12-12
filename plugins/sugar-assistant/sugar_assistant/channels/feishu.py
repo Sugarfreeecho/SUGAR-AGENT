@@ -30,10 +30,16 @@ class FeishuSettings:
         def csv(name: str) -> frozenset[str]:
             return frozenset(x.strip() for x in os.getenv(name, "").split(",") if x.strip())
 
+        stored = {}
+        try:
+            from .. import secrets as secret_store
+            stored = secret_store.feishu_credentials()
+        except Exception:
+            stored = {}
         return cls(
             enabled=flag("FEISHU_ENABLED", False),
-            app_id=os.getenv("FEISHU_APP_ID", "").strip(),
-            app_secret=os.getenv("FEISHU_APP_SECRET", "").strip(),
+            app_id=(stored.get("app_id") or os.getenv("FEISHU_APP_ID", "")).strip(),
+            app_secret=(stored.get("app_secret") or os.getenv("FEISHU_APP_SECRET", "")).strip(),
             group_require_mention=flag("FEISHU_GROUP_REQUIRE_MENTION", True),
             session_scope=(os.getenv("FEISHU_SESSION_SCOPE", "chat").strip() or "chat"),
             allowed_open_ids=csv("FEISHU_ALLOWED_OPEN_IDS"),

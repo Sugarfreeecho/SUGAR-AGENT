@@ -733,9 +733,7 @@ def main() -> int:
             file_name = str(content.get("file_name") or "").strip()
             akind = {"image": "image", "audio": "voice", "video": "video"}.get(kind, "file")
             if file_key:
-                # 附件统一交由 Core 在准入通过后执行策略：直接触发消息 <30MB 自动下载，≥30MB 或非触发消息按需调工具
-                if kind == "audio":
-                    text = "[语音消息（暂不支持自动转文字，请改发文字或说明要点）]"
+                # 附件统一交由 Core 在准入通过后执行策略：直接触发消息 <30MB 自动下载（语音下载后自动转文字），≥30MB 或非触发消息按需调工具
                 default_ext = {"image": ".jpg", "voice": ".opus", "video": ".mp4"}.get(akind, ".bin")
                 attachments.append({"kind": akind, "path": "", "fileKey": file_key,
                                     "name": file_name or f"{inbound.message_id}{default_ext}",
@@ -832,7 +830,7 @@ def main() -> int:
         """飞书 post 的 md 标签不支持 # 标题与本机文件路径链接，统一转成原生可渲染写法。"""
         out: list[str] = []
         in_code = False
-        local_link_re = re.compile(r"\[([^\]]+)\]\((?!https?://)(?:[^()\n]|\([^()\n]*\))+\)")
+        local_link_re = re.compile(r"!?\[([^\]]+)\]\((?!https?://)(?:[^()\n]|\([^()\n]*\))+\)")
         for line in (md_text or "").split("\n"):
             if line.strip().startswith("```"):
                 in_code = not in_code
@@ -898,7 +896,7 @@ def main() -> int:
                 for k, v in list(_card_states.items()):
                     if float(v.get("ts") or 0) < cutoff:
                         _card_states.pop(k, None)
-        return "bot"
+        return ("bot", sent_mid)
 
     def send_media(to: str, path: str, kind: str = "file", file_key: str = "") -> str:
         from lark_oapi.api.im.v1 import (CreateFileRequest, CreateFileRequestBody,
@@ -1080,7 +1078,7 @@ def main() -> int:
                 continue
             if cmd_type == "send":
                 chat = str(command.get("to") or "")
-                message_id = last_message.get(chat, "")
+                message_id = str(command.get("replyTo") or "") or last_message.get(chat, "")
                 try:
                     t0 = time.perf_counter()
                     via = "bot"
@@ -1110,10 +1108,11 @@ def main() -> int:
                 continue
             if cmd_type == "card":
                 chat = str(command.get("to") or "")
-                message_id = last_message.get(chat, "")
+                message_id = str(command.get("replyTo") or "") or last_message.get(chat, "")
                 try:
-                    via = send_card(chat, command.get("card") or {}, message_id)
-                    emit({"type": "sent", "id": req_id, "ok": True, "status": "sent", "via": via})
+                    via, sent_mid = send_card(chat, command.get("card") or {}, message_id)
+                    emit({"type": "sent", "id": req_id, "ok": True, "status": "sent", "via": via,
+                          "messageId": sent_mid})
                 except Exception as exc:
                     _emit_send_error(req_id, exc)
 

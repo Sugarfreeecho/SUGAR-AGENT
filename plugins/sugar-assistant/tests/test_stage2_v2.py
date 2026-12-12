@@ -166,6 +166,255 @@ class Stage2V2Tests(unittest.TestCase):
             # pending_attachments.json 应已登记引用文件与图片，downloads_index.json 已登记 img_q1
             self.assertTrue(os.path.isfile(rt._lookup_downloaded_by_key("img_q1")))
 
+    def test_attachment_merge_window_and_wait_for_text_mode(self) -> None:
+        import asyncio
+        from sugar_assistant.models import ChannelId, ConversationRef, Inbound, Principal
+        from sugar_assistant.service import SugarAssistantService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, host, channel = _make_runtime(tmp)
+            ch_id = channel.id
+
+            async def run_scenario() -> None:
+                # 1) 默认模式：纯附件停靠 120ms，窗口内跟来文字立即合并成同一轮
+                svc = SugarAssistantService(
+                    rt,
+                    relay_timeout=0.1,
+                    merge_window_ms=0,
+                    attachment_merge_window_ms=120,
+                    auto_reply_attachments=True,
+                )
+                att1 = Attachment(kind="file", name="订单.xlsx", file_key="fk_1", message_id="m_att1", size=512, downloaded=False)
+                r_park = await svc.handle(Inbound(
+                    channel=ChannelId(ch_id, "default"),
+                    conversation=ConversationRef("oc_dm1", "p2p"),
+                    sender=Principal(ch_id, "u-owner", display="吴淑舸"),
+                    message_id="m_att1",
+                    text="",
+                    attachments=[att1],
+                    raw={"chatName": "吴淑舸"},
+                ))
+                self.assertEqual(r_park.status, "parked")
+                self.assertEqual(len(host.submitted), 0)
+
+                # /help 命令不吞掉停靠附件
+                r_help = await svc.handle(Inbound(
+                    channel=ChannelId(ch_id, "default"),
+                    conversation=ConversationRef("oc_dm1", "p2p"),
+                    sender=Principal(ch_id, "u-owner", display="吴淑舸"),
+                    message_id="m_help1",
+                    text="/help",
+                    raw={"chatName": "吴淑舸"},
+                ))
+                self.assertEqual(r_help.status, "command")
+                self.assertEqual(len(host.submitted), 0)
+
+                # 30ms 后用户发来文字指令 → 认领停靠附件合成一轮
+                await asyncio.sleep(0.03)
+                r_txt = await svc.handle(Inbound(
+                    channel=ChannelId(ch_id, "default"),
+                    conversation=ConversationRef("oc_dm1", "p2p"),
+                    sender=Principal(ch_id, "u-owner", display="吴淑舸"),
+                    message_id="m_txt1",
+                    text="帮我分析这份订单",
+                    raw={"chatName": "吴淑舸"},
+                ))
+                self.assertTrue(r_txt.ok)
+                self.assertEqual(len(host.submitted), 1)
+                self.assertIn("订单.xlsx", host.submitted[0]["text"])
+                self.assertIn("帮我分析这份订单", host.submitted[0]["text"])
+
+                # 2) 超时自动回复：只发附件不说话，120ms 后自动触发一轮
+                att2 = Attachment(kind="image", name="图1.png", file_key="fk_2", message_id="m_att2", size=256, downloaded=False)
+                await svc.handle(Inbound(
+                    channel=ChannelId(ch_id, "default"),
+                    conversation=ConversationRef("oc_dm2", "p2p"),
+                    sender=Principal(ch_id, "u-owner", display="吴淑舸"),
+                    message_id="m_att2",
+                    text="",
+                    attachments=[att2],
+                    raw={"chatName": "吴淑舸"},
+                ))
+                await asyncio.sleep(0.05)
+                self.assertEqual(len(host.submitted), 1)  # 窗口内尚未触发
+                for _ in range(40):
+                    if len(host.submitted) >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(len(host.submitted), 2)
+                self.assertIn("图1.png", host.submitted[1]["text"])
+
+                # 3) 关闭 auto_reply_attachments：只发附件无限期等待，直到发文字才合并触发
+                svc.auto_reply_attachments = False
+                att3 = Attachment(kind="file", name="纪要.md", file_key="fk_3", message_id="m_att3", size=128, downloaded=False)
+                await svc.handle(Inbound(
+                    channel=ChannelId(ch_id, "default"),
+                    conversation=ConversationRef("oc_dm3", "p2p"),
+                    sender=Principal(ch_id, "u-owner", display="吴淑舸"),
+                    message_id="m_att3",
+                    text="",
+                    attachments=[att3],
+                    raw={"chatName": "吴淑舸"},
+                ))
+                await asyncio.sleep(0.16)
+                self.assertEqual(len(host.submitted), 2)  # 超时也不空跑
+
+                await svc.handle(Inbound(
+                    channel=ChannelId(ch_id, "default"),
+                    conversation=ConversationRef("oc_dm3", "p2p"),
+                    sender=Principal(ch_id, "u-owner", display="吴淑舸"),
+                    message_id="m_txt3",
+                    text="总结一下重点",
+                    raw={"chatName": "吴淑舸"},
+                ))
+                self.assertEqual(len(host.submitted), 3)
+                self.assertIn("纪要.md", host.submitted[2]["text"])
+                self.assertIn("总结一下重点", host.submitted[2]["text"])
+
+                # 4) 群聊先发纯文件（无 @）再发「@小Sugar 帮看下」→ 合并保留 botMentioned=True 正常触发
+                svc.auto_reply_attachments = True
+                att_g = Attachment(kind="file", name="群表.xlsx", file_key="fk_g", message_id="m_g1", size=512, downloaded=False)
+                await svc.handle(Inbound(
+                    channel=ChannelId(ch_id, "default"),
+                    conversation=ConversationRef("oc_grp_merge", "group"),
+                    sender=Principal(ch_id, "u-owner", display="吴淑舸"),
+                    message_id="m_g1",
+                    text="",
+                    attachments=[att_g],
+                    raw={"chatName": "项目群", "botMentioned": False},
+                ))
+                r_g = await svc.handle(Inbound(
+                    channel=ChannelId(ch_id, "default"),
+                    conversation=ConversationRef("oc_grp_merge", "group"),
+                    sender=Principal(ch_id, "u-owner", display="吴淑舸"),
+                    message_id="m_g2",
+                    text="@小Sugar 帮看下这个表",
+                    raw={"chatName": "项目群", "botMentioned": True},
+                ))
+                self.assertTrue(r_g.ok)
+                self.assertEqual(len(host.submitted), 4)
+                self.assertIn("群表.xlsx", host.submitted[3]["text"])
+                self.assertIn("帮看下这个表", host.submitted[3]["text"])
+                await svc.close()
+
+            asyncio.run(run_scenario())
+
+    def test_feishu_voice_asr_transcodes_opus_and_bypasses_attachment_wait(self) -> None:
+        import asyncio
+        import wave
+        from unittest import mock
+        from sugar_assistant.apps.feishu import openapi as feishu_openapi
+        from sugar_assistant.models import ChannelId, ConversationRef, Inbound, Principal
+        from sugar_assistant.service import SugarAssistantService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) 生成真实 WAV 音频并用 audio_to_pcm16k 转码校验（走 PyAV 或 ffmpeg）
+            wav_path = os.path.join(tmp, "sample.wav")
+            with wave.open(wav_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x01\x00" * 8000)  # 0.5 秒
+            pcm = feishu_openapi.audio_to_pcm16k(wav_path)
+            self.assertGreaterEqual(len(pcm), 15000)
+
+            # 2) recognize_speech：优先走飞书官方接口，遇到 99991400/99991672 时自动降级宿主「语音输入与朗读」插件
+            wav_canonical = feishu_openapi.pcm16k_to_wav(pcm)
+            self.assertEqual(wav_canonical[:4], b"RIFF")
+            self.assertEqual(wav_canonical[8:16], b"WAVEfmt ")
+
+            with mock.patch.object(
+                feishu_openapi,
+                "_api_json",
+                return_value={"code": 0, "data": {"recognition_text": "帮我查一下今天的日程"}},
+            ) as mocked_api, mock.patch.object(
+                feishu_openapi,
+                "_transcribe_via_voice_plugin",
+            ) as mocked_vp:
+                ok_res = feishu_openapi.recognize_speech(wav_path)
+                self.assertTrue(ok_res["ok"])
+                self.assertEqual(ok_res["text"], "帮我查一下今天的日程")
+                self.assertEqual(ok_res["via"], "feishu_asr")
+                mocked_vp.assert_not_called()
+                call_body = mocked_api.call_args.kwargs["body"]
+                self.assertEqual(call_body["config"]["format"], "pcm")
+                self.assertEqual(call_body["config"]["engine_type"], "16k_auto")
+
+            with mock.patch.object(
+                feishu_openapi,
+                "_api_json",
+                return_value={"code": 99991400, "msg": "request trigger frequency limit"},
+            ), mock.patch.object(
+                feishu_openapi,
+                "_transcribe_via_voice_plugin",
+                return_value={"ok": True, "text": "本地语音插件兜底识别成功", "chunks": 1, "via": "voice_input_plugin"},
+            ):
+                fb_res = feishu_openapi.recognize_speech(wav_path)
+                self.assertTrue(fb_res["ok"])
+                self.assertEqual(fb_res["text"], "本地语音插件兜底识别成功")
+                self.assertEqual(fb_res["via"], "voice_input_plugin")
+                self.assertEqual(fb_res["fallback_from"], "99991400")
+
+            with mock.patch.object(
+                feishu_openapi,
+                "_api_json",
+                return_value={"code": 99991672, "msg": "Access denied"},
+            ), mock.patch.object(
+                feishu_openapi,
+                "_transcribe_via_voice_plugin",
+                return_value={"ok": False, "error": "插件已停用"},
+            ):
+                perm_res = feishu_openapi.recognize_speech(wav_path)
+                self.assertFalse(perm_res["ok"])
+                self.assertIn("speech_to_text:speech", perm_res["error"])
+
+            # 3) 端到端：语音消息跳过 10 秒附件等待窗，自动下载并转写注入 [语音转写]
+            ws = os.path.join(tmp, "ws")
+            os.makedirs(ws, exist_ok=True)
+            rt, host, channel = _make_runtime(tmp)
+            host.session_state = lambda sid: {"work_dir": ws}  # type: ignore[assignment]
+
+            def fake_dl(message_id: str, file_key: str, *, kind: str = "file",
+                        file_name: str = "", target_dir: str = "", chat_id: str = "",
+                        max_bytes: int = 0) -> str:
+                os.makedirs(target_dir or ws, exist_ok=True)
+                out = os.path.join(target_dir or ws, file_name or f"{message_id}.opus")
+                with open(out, "wb") as fh:
+                    fh.write(b"OggS-fake-opus")
+                return out
+
+            channel.download_attachment = fake_dl  # type: ignore[attr-defined]
+            channel.transcribe_voice = lambda path: {"ok": True, "text": "明早九点提醒我开会", "duration_sec": 2.4}  # type: ignore[attr-defined]
+
+            async def run_voice() -> None:
+                svc = SugarAssistantService(
+                    rt,
+                    relay_timeout=0.1,
+                    merge_window_ms=0,
+                    attachment_merge_window_ms=10_000,  # 即使开了 10 秒附件窗，语音也应立即执行
+                    auto_reply_attachments=False,       # 即使关了附件自动回复，语音指令也应立即执行
+                )
+                voice_att = Attachment(
+                    kind="voice", name="v1.opus", file_key="file_voice_1",
+                    message_id="om_voice_1", size=4096, downloaded=False,
+                )
+                res = await svc.handle(Inbound(
+                    channel=ChannelId(channel.id, "default"),
+                    conversation=ConversationRef("oc_voice_dm", "p2p"),
+                    sender=Principal(channel.id, "u-owner", display="吴淑舸"),
+                    message_id="om_voice_1",
+                    text="",
+                    attachments=[voice_att],
+                    raw={"chatName": "吴淑舸"},
+                ))
+                self.assertTrue(res.ok)
+                self.assertEqual(res.status, "accepted")
+                self.assertEqual(len(host.submitted), 1)
+                self.assertIn("[语音转写（2.4s）] 明早九点提醒我开会", host.submitted[0]["text"])
+                await svc.close()
+
+            asyncio.run(run_voice())
+
     def test_runtime_outbound_attachment_failure_falls_back_to_text(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = os.path.join(tmp, "session_ws")

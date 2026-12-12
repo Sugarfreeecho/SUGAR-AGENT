@@ -130,6 +130,57 @@ class FeishuAppTests(unittest.TestCase):
         self.assertEqual(len(web_api.calls), 0)
         self.assertEqual(len(dom.calls), 0)
 
+    def test_user_mode_missing_numeric_mapping_never_falls_back_to_dom(self) -> None:
+        official = _FakeOfficial(SendResult(SendOutcome.ACKED, via="bot"))
+        web_api = _FakeWebApi({"status": "failed", "detail": "webapi: 没有数字 chatId 映射"})
+        dom = _FakeDom(SendResult(SendOutcome.READBACK, "dom ok", via="web_dom"))
+        app = FeishuApp(
+            official=official,
+            web_api_module=web_api,
+            web_dom=dom,
+            web_config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
+            identity_getter=lambda: "user",
+            prefer_bot_getter=lambda: False,
+        )
+        res = app.send(_delivery(chat_id="oc_8f83371500cd7f249a5917bdbf6f49b8", chat_name="王影"))
+        self.assertEqual(res.outcome, SendOutcome.FAILED)
+        self.assertEqual(res.via, "web_api")
+        self.assertIn("没有数字 chatId 映射", res.detail)
+        self.assertEqual(len(dom.calls), 0)
+
+    def test_user_mode_rate_limit_or_missing_cookie_blocks_dom_fallback(self) -> None:
+        for detail in ("webapi: 没有登录 Cookie", "webapi: 触发限流，请稍后再试"):
+            web_api = _FakeWebApi({"status": "failed", "detail": detail})
+            dom = _FakeDom(SendResult(SendOutcome.READBACK, "dom ok", via="web_dom"))
+            app = FeishuApp(
+                official=_FakeOfficial(SendResult(SendOutcome.ACKED, via="bot")),
+                web_api_module=web_api,
+                web_dom=dom,
+                web_config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
+                identity_getter=lambda: "user",
+                prefer_bot_getter=lambda: False,
+            )
+            res = app.send(_delivery(chat_id="7708810438795856910", chat_name="王影"))
+            self.assertEqual(res.outcome, SendOutcome.FAILED)
+            self.assertEqual(res.via, "web_api")
+            self.assertEqual(len(dom.calls), 0)
+
+    def test_user_mode_transient_webapi_error_on_numeric_chat_can_fallback_to_dom(self) -> None:
+        web_api = _FakeWebApi({"status": "failed", "detail": "webapi: HTTP 502 gateway timeout"})
+        dom = _FakeDom(SendResult(SendOutcome.READBACK, "dom ok", via="web_dom"))
+        app = FeishuApp(
+            official=_FakeOfficial(SendResult(SendOutcome.ACKED, via="bot")),
+            web_api_module=web_api,
+            web_dom=dom,
+            web_config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
+            identity_getter=lambda: "user",
+            prefer_bot_getter=lambda: False,
+        )
+        res = app.send(_delivery(chat_id="7708810438795856910", chat_name="王影"))
+        self.assertEqual(res.outcome, SendOutcome.READBACK)
+        self.assertEqual(res.via, "web_dom")
+        self.assertEqual(len(dom.calls), 1)
+
     def test_resolve_mentions_single_duplicate_and_unmatched(self) -> None:
         members = [
             {"id": "ou_1", "name": "张三"},
@@ -164,6 +215,7 @@ class FeishuAppTests(unittest.TestCase):
 class FeishuWebDomTests(unittest.IsolatedAsyncioTestCase):
     async def test_web_dom_verifies_placeholder_and_readback(self) -> None:
         web_dom._RECENT.clear()
+        web_dom.clear_unknown_cooldown()
         calls = []
 
         async def fake_bus_call(caller, service, method, params):
@@ -181,6 +233,7 @@ class FeishuWebDomTests(unittest.IsolatedAsyncioTestCase):
             config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
             bus_getter=lambda: bus,
             verify_text_fn=lambda cid, txt, ts: "om_verified_1",
+            ambiguous_chat_fn=lambda cid, name: [],
         )
         res = await dom.send_text_async("oc_ext", "王影", "测试文本")
         self.assertEqual(res.outcome, SendOutcome.READBACK)
@@ -192,6 +245,7 @@ class FeishuWebDomTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_web_dom_missing_readback_returns_unknown_and_never_retries(self) -> None:
         web_dom._RECENT.clear()
+        web_dom.clear_unknown_cooldown()
 
         async def fake_bus_call(caller, service, method, params):
             if method == "tabs":
@@ -205,12 +259,19 @@ class FeishuWebDomTests(unittest.IsolatedAsyncioTestCase):
             config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
             bus_getter=lambda: bus,
             verify_text_fn=lambda cid, txt, ts: "",
+            ambiguous_chat_fn=lambda cid, name: [],
         )
         res = await dom.send_text_async("oc_ext", "王影", "未回查文本")
         self.assertEqual(res.outcome, SendOutcome.UNKNOWN)
+        # 紧接着改写文案重发同一会话，必须被冷却锁拦截，绝不再次操作浏览器
+        res2 = await dom.send_text_async("oc_ext", "王影", "改写后的文本")
+        self.assertEqual(res2.outcome, SendOutcome.FAILED)
+        self.assertIn("冷却", res2.detail)
+        web_dom.clear_unknown_cooldown()
 
     async def test_web_dom_aborts_on_placeholder_mismatch(self) -> None:
         web_dom._RECENT.clear()
+        web_dom.clear_unknown_cooldown()
         methods = []
 
         async def fake_bus_call(caller, service, method, params):
@@ -230,11 +291,239 @@ class FeishuWebDomTests(unittest.IsolatedAsyncioTestCase):
             config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
             bus_getter=lambda: bus,
             verify_text_fn=lambda cid, txt, ts: "should-not-happen",
+            ambiguous_chat_fn=lambda cid, name: [],
         )
         res = await dom.send_text_async("oc_ext", "王影", "防误发")
         self.assertEqual(res.outcome, SendOutcome.FAILED)
         self.assertIn("防误发", res.detail)
         self.assertNotIn("type", methods)
+
+    async def test_web_dom_blocks_ambiguous_same_name_chats_with_real_sessions_file(self) -> None:
+        import json
+
+        web_dom._RECENT.clear()
+        web_dom.clear_unknown_cooldown()
+        bus_calls = []
+
+        async def fake_bus_call(caller, service, method, params):
+            bus_calls.append(method)
+            if method == "tabs":
+                return {"ok": True, "text": "0: https://t.feishu.cn/next/messenger/"}
+            if method == "find":
+                return {"ok": True, "text": f"textbox [ref=e1] {params.get('text')}"}
+            if method == "snapshot":
+                return {"ok": True, "text": "发送给 王影"}
+            return {"ok": True, "text": "ok"}
+
+        bus = types.SimpleNamespace(available=lambda name: name == "browser", call=fake_bus_call)
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("SUGAR_DATA_DIR")
+            os.environ["SUGAR_DATA_DIR"] = tmp
+            try:
+                with open(os.path.join(tmp, "sessions.json"), "w", encoding="utf-8") as fh:
+                    json.dump({
+                        "sessions": {
+                            "feishu:default:7708810438795856910": {"chat_name": "王影", "kind": "p2p"},
+                            "feishu:default:oc_13c158f142e7203e580b96e44b02a038": {"chat_name": "王影", "kind": "p2p"},
+                            "feishu:default:oc_8f83371500cd7f249a5917bdbf6f49b8": {"chat_name": "王影", "kind": "p2p"},
+                        }
+                    }, fh, ensure_ascii=False)
+                with open(os.path.join(tmp, "webapi-chats.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"oc_13c158f142e7203e580b96e44b02a038": "7708810438795856910"}, fh)
+
+                dom = FeishuWebDomChannel(
+                    config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
+                    bus_getter=lambda: bus,
+                    verify_text_fn=lambda cid, txt, ts: "mid_ok",
+                )
+                # 未映射的机器人私聊 oc_8f8337 与个人私聊同名 → 拒绝盲发且不触碰浏览器
+                r_bot = await dom.send_text_async("oc_8f83371500cd7f249a5917bdbf6f49b8", "王影", "你好")
+                self.assertEqual(r_bot.outcome, SendOutcome.FAILED)
+                self.assertIn("同名", r_bot.detail)
+                self.assertEqual(bus_calls, [])
+
+                # 唯一的个人号数字私聊 7708810438795856910 → 允许发送
+                r_user = await dom.send_text_async("7708810438795856910", "王影", "你好")
+                self.assertEqual(r_user.outcome, SendOutcome.READBACK)
+                self.assertGreater(len(bus_calls), 0)
+
+                # 若出现第二个不同的数字私聊也叫「王影」→ 同样拒绝盲发
+                with open(os.path.join(tmp, "sessions.json"), "w", encoding="utf-8") as fh:
+                    json.dump({
+                        "sessions": {
+                            "feishu:default:7708810438795856910": {"chat_name": "王影", "kind": "p2p"},
+                            "feishu:default:7709999999999999999": {"chat_name": "王影", "kind": "p2p"},
+                        }
+                    }, fh, ensure_ascii=False)
+                bus_calls.clear()
+                r_dup = await dom.send_text_async("7708810438795856910", "王影", "第二条")
+                self.assertEqual(r_dup.outcome, SendOutcome.FAILED)
+                self.assertIn("同名", r_dup.detail)
+                self.assertEqual(bus_calls, [])
+            finally:
+                os.environ.pop("SUGAR_DATA_DIR", None)
+                if old is not None:
+                    os.environ["SUGAR_DATA_DIR"] = old
+
+    async def test_web_dom_multiline_uses_slowly_and_shift_enter_and_verifies_order(self) -> None:
+        web_dom._RECENT.clear()
+        web_dom.clear_unknown_cooldown()
+        actions = []
+
+        async def fake_bus_call(caller, service, method, params):
+            actions.append((method, dict(params)))
+            if method == "tabs":
+                return {"ok": True, "text": "0: https://t.feishu.cn/next/messenger/"}
+            if method == "find":
+                return {"ok": True, "text": f"textbox [ref=e1] {params.get('text')}"}
+            if method == "snapshot":
+                return {"ok": True, "text": "发送给 王影\n第一行标题\n第二行字段\n第三行结尾"}
+            return {"ok": True, "text": "ok"}
+
+        bus = types.SimpleNamespace(available=lambda name: name == "browser", call=fake_bus_call)
+        dom = FeishuWebDomChannel(
+            config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
+            bus_getter=lambda: bus,
+            verify_text_fn=lambda cid, txt, ts: "mid_multi",
+            ambiguous_chat_fn=lambda cid, name: [],
+        )
+        res = await dom.send_text_async("7708810438795856910", "王影", "第一行标题\n第二行字段\n第三行结尾")
+        self.assertEqual(res.outcome, SendOutcome.READBACK)
+        typed = [p for m, p in actions if m == "type"]
+        self.assertEqual([p["text"] for p in typed], ["第一行标题", "第二行字段", "第三行结尾"])
+        self.assertTrue(all(p.get("slowly") is True for p in typed))
+        shift_enters = [p for m, p in actions if m == "press_key" and p.get("key") == "Shift+Enter"]
+        self.assertEqual(len(shift_enters), 2)
+
+    async def test_web_dom_multiline_aborts_and_clears_when_scrambled(self) -> None:
+        web_dom._RECENT.clear()
+        web_dom.clear_unknown_cooldown()
+        actions = []
+
+        async def fake_bus_call(caller, service, method, params):
+            actions.append((method, dict(params)))
+            if method == "tabs":
+                return {"ok": True, "text": "0: https://t.feishu.cn/next/messenger/"}
+            if method == "find":
+                return {"ok": True, "text": f"textbox [ref=e1] {params.get('text')}"}
+            if method == "snapshot":
+                # 模拟乱序：尾行跑到了首行前面
+                return {"ok": True, "text": "发送给 王影\n第三行结尾\n第一行标题"}
+            return {"ok": True, "text": "ok"}
+
+        bus = types.SimpleNamespace(available=lambda name: name == "browser", call=fake_bus_call)
+        dom = FeishuWebDomChannel(
+            config_loader=lambda: {"enabled": True, "tenant": "t.feishu.cn", "allow": []},
+            bus_getter=lambda: bus,
+            verify_text_fn=lambda cid, txt, ts: "should-not-send",
+            ambiguous_chat_fn=lambda cid, name: [],
+        )
+        res = await dom.send_text_async("7708810438795856910", "王影", "第一行标题\n第二行字段\n第三行结尾")
+        self.assertEqual(res.outcome, SendOutcome.FAILED)
+        self.assertIn("乱序", res.detail)
+        # 必须清空草稿，且绝不点发送按钮
+        keys = [p.get("key") for m, p in actions if m == "press_key"]
+        self.assertIn("Control+a", keys)
+        self.assertIn("Backspace", keys)
+        send_clicks = [p for m, p in actions if m == "click" and p.get("target") == web_dom.SEND_BUTTON_SELECTOR]
+        self.assertEqual(send_clicks, [])
+
+    def test_web_dom_verify_sent_uses_web_api_readback(self) -> None:
+        from sugar_assistant.apps.feishu.channels import web_api as feishu_web_api
+
+        old_fetch = feishu_web_api.fetch_recent_messages
+        feishu_web_api.fetch_recent_messages = lambda cid, limit=6, config=None: [
+            {"id": "7719999999999999999", "ts": 1796800005, "is_self": True, "text": "【供应商基本信息表】\n一、基本信息"}
+        ]
+        try:
+            mid = web_dom.verify_sent("7708810438795856910", "【供应商基本信息表】\n一、基本信息", 1796800000.0)
+            self.assertEqual(mid, "7719999999999999999")
+        finally:
+            feishu_web_api.fetch_recent_messages = old_fetch
+
+    def test_runtime_send_notify_unknown_locks_chat_and_blocks_rewritten_retry(self) -> None:
+        from sugar_assistant.admission import Admission
+        from sugar_assistant.delivery import DeliveryQueue
+        from sugar_assistant.opstore import OpStore
+        from sugar_assistant.prompts import PromptRegistry
+        from sugar_assistant.quota import QuotaModel
+        from sugar_assistant.runtime import TransportRuntime
+        from sugar_assistant.sessionmap import SessionMap
+        from sugar_assistant.storage import JsonStore
+
+        now = [1000.0]
+        send_calls: list[tuple[str, str]] = []
+
+        class _UnknownAdapter:
+            def send(self, delivery: Delivery) -> SendResult:
+                send_calls.append((delivery.conversation.chat_id, delivery.text))
+                return SendResult(SendOutcome.UNKNOWN, "web_dom 已点击发送但回查不到", via="web_dom")
+
+            def verify(self, delivery: Delivery) -> SendResult:
+                return SendResult(SendOutcome.UNREACHABLE, "未命中")
+
+        class _FakeHost:
+            def create_session(self, **kwargs):
+                return "sid-1"
+
+            def submit(self, *args, **kwargs):
+                return None
+
+            def rename_session(self, *args, **kwargs):
+                return None
+
+            def list_sessions(self):
+                return []
+
+            def interrupt(self, *args, **kwargs):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_store = JsonStore(os.path.join(tmp, "sessions.json"))
+            sess_store.write({
+                "sessions": {
+                    "feishu:default:oc_8f8337": {"session_id": "sid-bot", "title": "小Sugar私聊-王影", "principal": "feishu:on_1", "chat_name": "王影", "kind": "p2p", "created_at": 1.0, "last_used": 1.0},
+                    "feishu:default:7708810": {"session_id": "sid-user", "title": "吴淑舸私聊-王影", "principal": "feishu:7658", "chat_name": "王影", "kind": "p2p", "created_at": 1.0, "last_used": 1.0},
+                }
+            })
+            host = _FakeHost()
+            sessions = SessionMap(sess_store, host)
+            adapter = _UnknownAdapter()
+            queue = DeliveryQueue(
+                sender_for=lambda ch: adapter,
+                max_attempts=1,
+            )
+            rt = TransportRuntime(
+                host=host,
+                admission=Admission(enabled_channels={"feishu"}, allowed_principals=set()),
+                sessions=sessions,
+                ops=OpStore(JsonStore(os.path.join(tmp, "ops.json"))),
+                prompts=PromptRegistry(),
+                quota=QuotaModel(),
+                delivery=queue,
+                adapters={"feishu": adapter},
+                clock=lambda: now[0],
+            )
+            d1 = rt.send_notify(channel_name="feishu", chat_id="oc_8f8337", text="原版表格全文（带括号说明）")
+            self.assertEqual(d1.status, "unknown")
+            self.assertEqual(len(send_calls), 1)
+
+            # 改写文案再发同一 chat_id → 直接被冷却锁拦下，不触碰底层适配器
+            now[0] += 15.0
+            d2 = rt.send_notify(channel_name="feishu", chat_id="oc_8f8337", text="删掉括号后的表格全文")
+            self.assertEqual(d2.status, "blocked_unknown_cooldown")
+            self.assertEqual(len(send_calls), 1)
+
+            # 同名会话（chat_name 也是「王影」）在冷却期内同样被拦下，防止同名连发
+            d3 = rt.send_notify(channel_name="feishu", chat_id="7708810", text="发给同名会话")
+            self.assertEqual(d3.status, "blocked_unknown_cooldown")
+            self.assertEqual(len(send_calls), 1)
+
+            # 超过 180 秒冷却期后恢复可发
+            now[0] += 200.0
+            d4 = rt.send_notify(channel_name="feishu", chat_id="oc_8f8337", text="冷却后重试")
+            self.assertEqual(d4.status, "unknown")
+            self.assertEqual(len(send_calls), 2)
 
     def test_panel_warnings_reflect_browser_use_backend(self) -> None:
         old_web = panel.web_status

@@ -1,20 +1,30 @@
 #!/usr/bin/env node
 /**
- * QQ sidecar：只做协议桥，连接层用腾讯官方 `@tencent-connect/qqbot-nodejs`。
+ * QQ sidecar（v2 完整版）：基于腾讯官方 `@tencent-connect/qqbot-nodejs`。
  *
- * 与 dsh-qq-plugin 的差别：那边把 SDK 包在 DSH 插件里（依赖 ctx.sessionController 等），
- * 不能脱离宿主跑；这里只保留「连、收、发」三件事，其余交给 Python Core。
- * 扫码登录也复用官方 connector（`login.mjs`），不在本文件里重写。
+ * 能力对齐飞书通道与 dsh-qq-plugin：
+ *   - 支持私聊（c2c）与群聊 @ 机器人（group）双向收发
+ *   - 入站图片/文件/语音/视频自动下载落盘（4 次重试 + 40MB 上限 + 4xx 不重试 + 保留原文件名）
+ *   - 语音优先下载服务端转好的 `voice_wav_url` 并提取服务端转写 `asr_refer_text`
+ *   - 引用消息解析（优先 `msgElements` 原文，兜底本地 500 条 refIdx 缓存）
+ *   - 出站被动回复优先（5 分钟窗口 + 每 msgId 最多 4 次）→ 自动降级主动推送
+ *   - 超长文本按 2000 字自动分块
+ *   - 出站原生图片（sendImage）/ 视频（sendVideo）/ 语音（sendVoice）/ 文件（sendFile，含大文件分片）
+ *   - 私聊输入中指示器（sendTyping）
  *
  * 用法：
  *   QQBOT_APP_ID=... QQBOT_APP_SECRET=... node qq.mjs
  *
- * 协议：与 wechat.mjs 完全一致（JSON Lines），所以 Python 侧共用 SidecarChannel。
+ * 协议：JSON Lines v2（与 SidecarChannel 双向对接）。
  */
-const appId = process.env.QQBOT_APP_ID
-const appSecret = process.env.QQBOT_APP_SECRET
+import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+
+const appId = (process.env.QQBOT_APP_ID || "").trim()
+const appSecret = (process.env.QQBOT_APP_SECRET || "").trim()
 if (!appId || !appSecret) {
-  console.error("缺少 QQBOT_APP_ID / QQBOT_APP_SECRET（先跑 login.mjs 扫码，或手工填）")
+  console.error("缺少 QQBOT_APP_ID / QQBOT_APP_SECRET（可在控制台「QQ 扫码绑定」或填写应用凭据）")
   process.exit(2)
 }
 
@@ -23,46 +33,345 @@ try {
   ;({ QQBot } = await import("@tencent-connect/qqbot-nodejs"))
 } catch (error) {
   console.error(
-    "缺少 QQ SDK，请在 plugins/sugar-assistant/sidecar 目录执行 `npm install`（package.json 已声明依赖）：",
+    "缺少 QQ SDK，请在 plugins/sugar-assistant/sidecar 目录执行 `npm install`：",
     String(error?.message || error),
   )
   process.exit(3)
 }
 
+const dataDir = process.env.SUGAR_DATA_DIR || fileURLToPath(new URL("../state", import.meta.url))
+const inboundDir = path.join(dataDir, "inbound", "qq")
 const emit = (payload) => process.stdout.write(JSON.stringify(payload) + "\n")
 
-/**
- * SDK 会把 handler 里抛的异常吞进 logger，不给 logger 就完全静默。
- * dsh-qq 的注释里记过一次真实事故：handler 第一行 ReferenceError，
- * 现象只是「连上了但没反应」。所以这里必须接日志。
- */
+const TEXT_CHUNK_LIMIT = 2000
+const MAX_DOWNLOAD_BYTES = 40 * 1024 * 1024
+const DOWNLOAD_MAX_ATTEMPTS = 4
+const DOWNLOAD_RETRY_DELAY_MS = 600
+const PASSIVE_REPLY_LIMIT = 4
+const PASSIVE_REPLY_TTL_MS = 5 * 60 * 1000
+const REF_CACHE_MAX = 500
+
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"])
+const VIDEO_EXTS = new Set([".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"])
+const VOICE_EXTS = new Set([".wav", ".mp3", ".silk", ".amr", ".ogg", ".opus", ".m4a"])
+
 const logger = {
   info: (message) => console.error(`[qq] info ${message}`),
   warn: (message) => console.error(`[qq] warn ${message}`),
   error: (message) => console.error(`[qq] error ${message}`),
 }
 
-const bot = new QQBot({ appId, appSecret, accountId: appId, logger })
+const bot = new QQBot({
+  appId,
+  appSecret,
+  accountId: appId,
+  markdownSupport: process.env.QQBOT_MARKDOWN === "1",
+  logger,
+})
 
-/** conversationId → 最近一条入站 msgId（被动回复要用它） */
-const lastMessage = new Map()
+/** chatId → { scope: "c2c"|"group", targetId, msgId, receivedAt, used } */
+const lastInbound = new Map()
+
+/** refIdx / msgId → { text, sender } */
+const refCache = new Map()
+function rememberRef(key, text, sender = "") {
+  const k = String(key || "").trim()
+  const body = String(text || "").trim()
+  if (!k || !body) return
+  if (refCache.has(k)) refCache.delete(k)
+  refCache.set(k, { text: body.slice(0, 600), sender })
+  while (refCache.size > REF_CACHE_MAX) {
+    const first = refCache.keys().next().value
+    refCache.delete(first)
+  }
+}
+
+function safeFileName(name, fallback) {
+  const base = path.basename(String(name || "").trim()).replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
+  return base || fallback
+}
+
+function pickUniquePath(dir, rawName) {
+  fs.mkdirSync(dir, { recursive: true })
+  const clean = safeFileName(rawName, `file-${Date.now()}.bin`)
+  const ext = path.extname(clean)
+  const stem = ext ? clean.slice(0, -ext.length) : clean
+  let candidate = path.join(dir, clean)
+  let seq = 2
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${stem} (${seq})${ext}`)
+    seq += 1
+  }
+  return candidate
+}
+
+function attachmentKind(att) {
+  const ct = String(att?.content_type || "").toLowerCase()
+  if (ct.startsWith("image/")) return "image"
+  if (ct.startsWith("video/")) return "video"
+  if (ct.startsWith("audio/") || ct === "voice") return "voice"
+  const ext = path.extname(String(att?.filename || "")).toLowerCase()
+  if (IMAGE_EXTS.has(ext)) return "image"
+  if (VIDEO_EXTS.has(ext)) return "video"
+  if (VOICE_EXTS.has(ext)) return "voice"
+  return "file"
+}
+
+function extensionFor(att, kind) {
+  const name = String(att?.filename || "")
+  const ext = path.extname(name).toLowerCase()
+  if (ext) return ext
+  if (kind === "voice" && att?.voice_wav_url) return ".wav"
+  const ct = String(att?.content_type || "").toLowerCase()
+  const map = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "video/mp4": ".mp4",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mpeg": ".mp3",
+  }
+  if (map[ct]) return map[ct]
+  return { image: ".png", video: ".mp4", voice: ".wav", file: ".bin" }[kind] || ".bin"
+}
+
+async function downloadInboundAttachment(att, index) {
+  const kind = attachmentKind(att)
+  const url =
+    (typeof att?.voice_wav_url === "string" && att.voice_wav_url) ||
+    (typeof att?.url === "string" && att.url) ||
+    ""
+  const transcript = typeof att?.asr_refer_text === "string" ? att.asr_refer_text.trim() : ""
+  const fallbackName = att?.filename || `${kind}-${Date.now()}-${index + 1}${extensionFor(att, kind)}`
+  if (!url) {
+    return { kind, name: fallbackName, downloaded: false, transcript, size: Number(att?.size || 0) }
+  }
+
+  let lastReason = ""
+  for (let attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const resp = await fetch(url, { signal: AbortSignal.timeout(30_000) })
+      if (!resp.ok) {
+        const transient = resp.status >= 500 || resp.status === 429
+        lastReason = `HTTP ${resp.status}`
+        if (!transient) break
+      } else {
+        const declared = Number(resp.headers.get("content-length") || "0")
+        if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+          return { kind, name: fallbackName, downloaded: false, transcript, size: declared, url }
+        }
+        const buf = Buffer.from(await resp.arrayBuffer())
+        if (buf.byteLength > MAX_DOWNLOAD_BYTES) {
+          return { kind, name: fallbackName, downloaded: false, transcript, size: buf.byteLength, url }
+        }
+        // 语音拿到的是服务端转好的 WAV 时，确保后缀为 .wav 方便本地识别兜底
+        let targetName = fallbackName
+        if (kind === "voice" && att?.voice_wav_url && !targetName.toLowerCase().endsWith(".wav")) {
+          const base = targetName.replace(/\.[^.]+$/, "")
+          targetName = `${base || `voice-${Date.now()}`}.wav`
+        }
+        const savePath = pickUniquePath(inboundDir, targetName)
+        fs.writeFileSync(savePath, buf)
+        return {
+          kind,
+          path: savePath,
+          size: buf.byteLength,
+          name: path.basename(savePath),
+          downloaded: true,
+          mime: String(att?.content_type || (kind === "voice" ? "audio/wav" : "")),
+          url,
+          transcript,
+        }
+      }
+    } catch (error) {
+      lastReason = String(error?.message || error)
+    }
+    if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, DOWNLOAD_RETRY_DELAY_MS))
+    }
+  }
+  console.error(`[qq] 附件下载失败 (${kind}, ${fallbackName}): ${lastReason}`)
+  return { kind, name: fallbackName, downloaded: false, transcript, size: Number(att?.size || 0), url }
+}
+
+function extractQuote(message) {
+  const refIdx = String(message.refMsgIdx || "").trim()
+  const elements = Array.isArray(message.msgElements) ? message.msgElements : []
+  if (elements.length > 0 && refIdx) {
+    const first = elements[0]
+    const inlineText = String(first?.content || "").trim()
+    if (inlineText) {
+      return { replyTo: refIdx, quotedText: inlineText }
+    }
+  }
+  if (refIdx && refCache.has(refIdx)) {
+    return { replyTo: refIdx, quotedText: refCache.get(refIdx).text }
+  }
+  return { replyTo: refIdx, quotedText: "" }
+}
+
+function chunkText(text, limit = TEXT_CHUNK_LIMIT) {
+  const s = String(text || "")
+  if (!s) return []
+  if (s.length <= limit) return [s]
+  const out = []
+  let pos = 0
+  while (pos < s.length) {
+    if (s.length - pos <= limit) {
+      out.push(s.slice(pos))
+      break
+    }
+    let cut = s.lastIndexOf("\n", pos + limit)
+    if (cut <= pos + Math.floor(limit * 0.4)) cut = pos + limit
+    out.push(s.slice(pos, cut))
+    pos = cut
+    while (pos < s.length && s[pos] === "\n") pos += 1
+  }
+  return out
+}
+
+function mediaKindFor(item) {
+  const explicit = String(item?.kind || "").toLowerCase()
+  const ext = path.extname(String(item?.path || item?.name || "")).toLowerCase()
+  if (explicit === "image" || IMAGE_EXTS.has(ext)) return "image"
+  if (explicit === "video" || VIDEO_EXTS.has(ext)) return "video"
+  if (explicit === "voice") return "voice"
+  return "file"
+}
+
+function resolveSendTarget(command) {
+  const to = String(command.to || "").trim()
+  const rec = lastInbound.get(to)
+  const scope =
+    command.conversationKind === "group"
+      ? "group"
+      : command.conversationKind === "p2p"
+        ? "c2c"
+        : rec?.scope || "c2c"
+
+  const explicitToken = String(command.contextToken || "").trim()
+  const candidateMsgId = explicitToken || rec?.msgId || ""
+  let usePassive = false
+  if (candidateMsgId) {
+    if (rec && rec.msgId === candidateMsgId) {
+      const fresh = Date.now() - rec.receivedAt < PASSIVE_REPLY_TTL_MS
+      if (fresh && rec.used < PASSIVE_REPLY_LIMIT) {
+        usePassive = true
+        rec.used += 1
+      }
+    } else if (explicitToken) {
+      usePassive = true
+    }
+  }
+  return {
+    scope,
+    targetId: to,
+    passive: usePassive,
+    target: usePassive ? { scope, targetId: to, msgId: candidateMsgId } : { scope, targetId: to },
+    proactiveTarget: { scope, targetId: to },
+  }
+}
+
+async function sendWithFallback(resolved, fn) {
+  try {
+    return await fn(resolved.target)
+  } catch (error) {
+    if (!resolved.passive) throw error
+    console.error(`[qq] 被动回复失败，尝试主动推送兜底: ${String(error?.message || error)}`)
+    return await fn(resolved.proactiveTarget)
+  }
+}
+
+async function handleSend(command) {
+  const text = String(command.text || "").trim()
+  const mediaItems = Array.isArray(command.media) ? command.media : []
+  let lastId = ""
+
+  if (text) {
+    for (const chunk of chunkText(text)) {
+      const resolved = resolveSendTarget(command)
+      const resp = await sendWithFallback(resolved, (target) => bot.sendText(target, chunk))
+      if (resp?.id) lastId = String(resp.id)
+      const refIdx = resp?.ext_info?.ref_idx
+      if (refIdx) rememberRef(refIdx, chunk, "bot")
+      if (lastId) rememberRef(lastId, chunk, "bot")
+    }
+  }
+
+  for (const item of mediaItems) {
+    const localPath = String(item?.path || "").trim()
+    if (!localPath || !fs.existsSync(localPath)) {
+      throw new Error(`找不到要发送的本地文件：${localPath || "(空路径)"}`)
+    }
+    const kind = mediaKindFor(item)
+    const fileName = String(item?.name || path.basename(localPath))
+    const resolved = resolveSendTarget(command)
+    const res = await sendWithFallback(resolved, (target) => {
+      if (kind === "image") return bot.sendImage(target, { localPath })
+      if (kind === "video") return bot.sendVideo(target, { localPath })
+      if (kind === "voice") return bot.sendVoice(target, { localPath })
+      return bot.sendFile(target, { localPath }, { fileName })
+    })
+    const msgId = res?.message?.id || res?.upload?.id
+    if (msgId) lastId = String(msgId)
+    const refIdx = res?.message?.ext_info?.ref_idx
+    if (refIdx) rememberRef(refIdx, `[${kind}] ${fileName}`, "bot")
+  }
+
+  return lastId
+}
 
 bot.on("ready", () => emit({ type: "ready", account: appId }))
 bot.on("error", (error) => emit({ type: "error", error: String(error?.message || error) }))
 
-bot.on("message", (_ctx, message) => {
-  // 只做私聊：群事件直接忽略（与 dsh-qq 的行为一致）
-  if (!message || message.kind !== "c2c") return
-  const peerId = message.senderId
+bot.on("message", async (_ctx, message) => {
+  if (!message) return
+  if (message.kind !== "c2c" && message.kind !== "group") return
+  const peerId = String(message.senderId || "").trim()
   if (!peerId) return
-  if (message.messageId) lastMessage.set(peerId, message.messageId)
+  const isGroup = message.kind === "group"
+  const groupId = isGroup ? String(message.groupOpenid || message.replyTarget?.targetId || "").trim() : ""
+  const chatId = isGroup ? groupId : peerId
+  if (!chatId) return
+
+  if (message.messageId) {
+    lastInbound.set(chatId, {
+      scope: isGroup ? "group" : "c2c",
+      targetId: chatId,
+      msgId: String(message.messageId),
+      receivedAt: Date.now(),
+      used: 0,
+    })
+  }
+
+  const rawAttachments = Array.isArray(message.attachments) ? message.attachments : []
+  const attachments = []
+  for (let i = 0; i < rawAttachments.length; i += 1) {
+    attachments.push(await downloadInboundAttachment(rawAttachments[i], i))
+  }
+
+  const text = typeof message.content === "string" ? message.content.trim() : ""
+  const { replyTo, quotedText } = extractQuote(message)
+  if (message.msgIdx && text) rememberRef(message.msgIdx, text, message.senderName || peerId)
+  if (message.messageId && text) rememberRef(message.messageId, text, message.senderName || peerId)
+
   emit({
     type: "inbound",
+    account: appId,
     peerId,
-    chatId: peerId,
-    messageId: message.messageId,
-    contextToken: message.messageId,
-    text: typeof message.content === "string" ? message.content : "",
+    peerName: String(message.senderName || ""),
+    chatId,
+    groupId,
+    messageId: String(message.messageId || ""),
+    contextToken: String(message.messageId || ""),
+    text,
+    attachments,
+    replyTo,
+    quotedText,
+    // QQ 官方群机器人只推送 @ 机器人的消息
+    botMentioned: true,
     receivedAt: Date.now(),
   })
 })
@@ -86,22 +395,36 @@ process.stdin.on("data", async (chunk) => {
     }
     if (command.type === "stop") {
       try {
-        await bot.stop?.()
+        bot.stop?.()
       } catch {
-        /* 尽力而为 */
+        /* best effort */
       }
       process.exit(0)
     }
+    if (command.type === "typing") {
+      const to = String(command.to || "").trim()
+      const rec = lastInbound.get(to)
+      if (to && command.typing && (!rec || rec.scope === "c2c") && typeof bot.sendTyping === "function") {
+        bot.sendTyping({ scope: "c2c", targetId: to, msgId: rec?.msgId }, 15).catch(() => {})
+      }
+      continue
+    }
     if (command.type === "send") {
       try {
-        const msgId = command.contextToken || lastMessage.get(command.to)
-        const target = msgId
-          ? { scope: "c2c", targetId: command.to, msgId }
-          : { scope: "c2c", targetId: command.to }
-        await bot.sendText(target, command.text)
-        emit({ type: "sent", id: command.id, ok: true })
+        const serverMessageId = await handleSend(command)
+        emit({ type: "sent", id: command.id, ok: true, status: "sent", serverMessageId, via: "qq" })
       } catch (error) {
-        emit({ type: "sent", id: command.id, ok: false, error: String(error?.message || error) })
+        const msg = String(error?.message || error)
+        const bizCode = error?.bizCode ?? error?.httpStatus ?? ""
+        const retryable = /timeout|ETIMEDOUT|ECONNRESET|429|5\d\d/i.test(msg)
+        emit({
+          type: "sent",
+          id: command.id,
+          ok: false,
+          status: retryable ? "retryable" : "failed",
+          code: bizCode !== "" ? String(bizCode) : "",
+          error: msg,
+        })
       }
     }
   }

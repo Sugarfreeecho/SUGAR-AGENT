@@ -176,7 +176,12 @@ class SugarAgentHost:
         return True
 
     def submit(self, session_id: str, text: str, *, op_id: str, actor: dict | None = None) -> str:
-        params: dict[str, Any] = {"session_id": session_id, "message": text, "mode": "queue"}
+        params: dict[str, Any] = {
+            "session_id": session_id,
+            "message": text,
+            "mode": "queue",
+            "_run_source": "im",
+        }
         override_prompt = self._persona_overrides.get(session_id)
         if override_prompt:
             params["runtime_override"] = {
@@ -203,7 +208,11 @@ class SugarAgentHost:
 
     def rename_session(self, session_id: str, title: str) -> None:
         try:
-            self._await(self._execute("session.update", {"session_id": session_id, "name": title}))
+            self._await(self._execute(
+                "session.update",
+                {"session_id": session_id, "name": title},
+                idempotency_key=f"rename:{session_id}:{uuid.uuid4().hex[:8]}",
+            ))
         except Exception:
             pass
 
@@ -213,10 +222,20 @@ class SugarAgentHost:
         return [item for item in items if isinstance(item, dict)]
 
     def interrupt(self, session_id: str) -> None:
-        self._await(self._execute("session.interrupt", {"session_id": session_id}))
+        self._await(self._execute(
+            "session.interrupt",
+            {"session_id": session_id},
+            idempotency_key=f"interrupt:{session_id}:{uuid.uuid4().hex[:8]}",
+        ))
 
     def call(self, method: str, params: dict, *, idempotency_key: str = "") -> dict:
-        return self._await(self._execute(method, params, idempotency_key=idempotency_key))
+        key = str(idempotency_key or "").strip()
+        if not key and method in {
+            "session.create", "session.update", "session.send",
+            "session.config.update", "session.interrupt", "approval.resolve",
+        }:
+            key = f"sugar:{method}:{uuid.uuid4().hex[:8]}"
+        return self._await(self._execute(method, params, idempotency_key=key))
 
     def session_state(self, session_id: str) -> dict:
         try:
@@ -232,6 +251,34 @@ class SugarAgentHost:
             return list(get_human_interaction_service().list(session_id, status="pending") or [])
         except Exception:
             return []
+
+    def list_pending_approvals(self, session_id: str) -> list[dict]:
+        try:
+            from human_interaction import get_human_interaction_service  # type: ignore
+
+            return list(get_human_interaction_service().list(session_id, kind="approval", status="pending") or [])
+        except Exception:
+            return []
+
+    def cancel_prompt(self, prompt, *, reason: str = "cancelled") -> bool:
+        if getattr(prompt, "kind", "") == "approval":
+            try:
+                self.resolve_prompt(prompt, {"decision": "deny"})
+                return True
+            except Exception:
+                return False
+        try:
+            from human_interaction import get_human_interaction_service  # type: ignore
+
+            get_human_interaction_service().cancel(
+                prompt.session_id,
+                prompt.id,
+                kind="question",
+                reason=reason,
+            )
+            return True
+        except Exception:
+            return False
 
     def resolve_prompt(self, prompt, payload) -> None:
         if prompt.kind == "approval":

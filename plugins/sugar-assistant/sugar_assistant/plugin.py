@@ -27,7 +27,10 @@ def create_runtime(
     base = os.path.abspath(base)
     os.makedirs(base, exist_ok=True)
 
-    adapters = adapters or {}
+    # 保持同一个 dict 对象：空通道启动后热启动的适配器（如 QQ 扫码 _activate_channel_now）
+    # 会写进 runtime.adapters，DeliveryQueue 闭包与 _normalize_account 必须看到同一份引用。
+    if adapters is None:
+        adapters = {}
     # 按通道隔离配额，不再全局混用单一 QuotaModel
     quota_by_channel = {name: quota_for(cfg.quota) for name, cfg in config.channels.items()}
     quota = QuotaManager(quota_by_channel)
@@ -76,6 +79,7 @@ def create_runtime(
         approval_principals=config.approval_principals(),
         channel_configs=config.channels,
         assistant_name=config.assistant_name,
+        principal_labels=dict(config.principals),
     )
     runtime.defaults = config.defaults
     runtime.push_intermediate = bool(config.push_intermediate)
@@ -106,38 +110,12 @@ def build_adapters(config: Config) -> dict[str, Any]:
             adapters["feishu"] = build_channel()
     wechat_cfg = config.channels.get("wechat")
     if wechat_cfg is not None and wechat_cfg.enabled:
-        from .channels.sidecar import SidecarChannel, SidecarSpec
-        from .models import Capabilities
+        from .apps.wechat import build_app as build_wechat
 
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sidecar", "wechat.mjs")
-        adapters["wechat"] = SidecarChannel(
-            SidecarSpec(
-                name="wechat",
-                script=os.path.abspath(script),
-                capabilities=Capabilities(
-                    text=True, markdown=False, threads=False, mentions=False,
-                    buttons=False, cards=False,
-                    media_in=frozenset({"image", "file", "voice"}), media_out=frozenset({"image", "file"}),
-                    proactive=True, group=True, quota="window10",
-                ),
-            )
-        )
+        adapters["wechat"] = build_wechat(wechat_cfg)
     qq_cfg = config.channels.get("qq")
     if qq_cfg is not None and qq_cfg.enabled:
-        from .channels.sidecar import SidecarChannel, SidecarSpec
-        from .models import Capabilities
+        from .apps.qq import build_app as build_qq
 
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sidecar", "qq.mjs")
-        adapters["qq"] = SidecarChannel(
-            SidecarSpec(
-                name="qq",
-                script=os.path.abspath(script),
-                capabilities=Capabilities(
-                    text=True, markdown=False, threads=False, mentions=False,
-                    buttons=False, cards=False,
-                    media_in=frozenset({"image", "file", "voice"}), media_out=frozenset({"image", "file"}),
-                    proactive=True, group=False, quota="rate",
-                ),
-            )
-        )
+        adapters["qq"] = build_qq(qq_cfg)
     return adapters

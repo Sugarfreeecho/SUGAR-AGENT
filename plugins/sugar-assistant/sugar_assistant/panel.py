@@ -7,12 +7,20 @@ from typing import Any
 from .apps.feishu.channels import web_api as feishu_web_api
 from .apps.feishu.channels.web_dom import FeishuWebDomChannel
 from .apps.feishu.config import load_web_config
+from .apps.qq.app import qq_credentials_state
+from .apps.wechat.app import wechat_account_state
 from .config import Config
 
 
 def status_payload(service: Any, console: Any, *, started_at: float = 0.0,
                    fallback_adapters: dict | None = None) -> dict:
-    adapters = getattr(getattr(service, "runtime", None), "adapters", None) or fallback_adapters or {}
+    runtime_adapters = getattr(getattr(service, "runtime", None), "adapters", None)
+    if isinstance(runtime_adapters, dict):
+        adapters = runtime_adapters
+    elif isinstance(fallback_adapters, dict):
+        adapters = fallback_adapters
+    else:
+        adapters = {}
     config = Config.load()
     channels = []
     for name, cfg in sorted(config.channels.items()):
@@ -44,6 +52,8 @@ def status_payload(service: Any, console: Any, *, started_at: float = 0.0,
         "channels": channels,
         "web": web_status(),
         "web_api": web_api_status(),
+        "wechat": wechat_account_state(),
+        "qq": qq_credentials_state(),
         "warnings": config_warnings(adapters),
         "conversations": len(sessions),
         "persona": console.persona(),
@@ -68,7 +78,7 @@ def web_status() -> dict:
 
 
 def config_warnings(adapters: dict[str, Any] | None = None) -> list[str]:
-    """汇总各应用配置告警；无运行态适配器时兜底读取飞书静态状态。"""
+    """汇总各应用配置告警；无运行态适配器时同时提示未启用通道并兜底读取飞书静态状态。"""
     warns: list[str] = []
     if adapters:
         for adapter in adapters.values():
@@ -79,6 +89,9 @@ def config_warnings(adapters: dict[str, Any] | None = None) -> list[str]:
                 except Exception:
                     pass
         return warns
+
+    if adapters is not None:
+        warns.append("当前没有已启用的 IM 通道，助手处于待机状态（无法收发消息）；请在下方绑定并启用至少一个通道")
 
     from . import identity
 

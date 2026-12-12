@@ -52,9 +52,11 @@ class Attachment:
     downloaded: bool = False
     mime: str = ""
     url: str = ""
+    transcript: str = ""
+    duration_ms: int = 0
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        wire: dict[str, Any] = {
             "kind": self.kind,
             "path": self.path,
             "size": self.size,
@@ -65,6 +67,11 @@ class Attachment:
             "mime": self.mime,
             "url": self.url,
         }
+        if self.transcript:
+            wire["transcript"] = self.transcript
+        if self.duration_ms:
+            wire["durationMs"] = self.duration_ms
+        return wire
 
 
 @dataclass
@@ -147,3 +154,4 @@ class Delivery:
     last_error: str = ""
     error_code: str = ""
     via: str = ""
+    message_id: str = ""

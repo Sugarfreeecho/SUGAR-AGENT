@@ -1,5 +1,7 @@
-# 微信登录态（含 token）：绝不入库
+# 微信登录态与本地运行数据：绝不入库/不打包
 state/
+data/
+*.tmp
 # Node 依赖与构建产物
 sidecar/node_modules/
 sidecar/package-lock.json

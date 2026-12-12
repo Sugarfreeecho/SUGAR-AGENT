@@ -67,10 +67,28 @@ def _normalize_candidate(raw: str) -> str:
     return s.strip()
 
 
+def _is_history_media_image(path: str) -> bool:
+    """宿主将终稿图片快照保存到 `<workspace>/.config/history-media/<hash>.<img_ext>`，仅放行该目录下的图片。"""
+    low = path.replace("\\", "/").lower()
+    ext = os.path.splitext(low)[1]
+    if ext not in IMAGE_EXTS:
+        return False
+    parts = [p for p in low.split("/") if p and p != "."]
+    if ".." in parts:
+        return False
+    return len(parts) >= 3 and parts[-3] == ".config" and parts[-2] == "history-media"
+
+
 def _is_sensitive(path: str) -> bool:
+    if _is_history_media_image(path):
+        return False
     low = path.replace("\\", "/").lower()
     base = os.path.basename(low)
     return any(marker in base or f"/{marker}" in low for marker in SENSITIVE_MARKERS)
+
+
+# 兼容外部模块（如 host.py /notify）显式导入
+is_sensitive_path = _is_sensitive
 
 
 def _inside_any_root(real_path: str, real_roots: list[str]) -> bool:
@@ -137,11 +155,18 @@ def extract_outbound_attachments(
         ext = os.path.splitext(cand)[1].lower()
         if ext not in DELIVERABLE_EXTS:
             continue
-        if _is_sensitive(cand):
+        resolved_cand = cand
+        if not os.path.isabs(cand):
+            for root in real_roots:
+                joined = os.path.join(root, cand)
+                if os.path.isfile(joined):
+                    resolved_cand = joined
+                    break
+        if _is_sensitive(resolved_cand):
             continue
-        if not os.path.isfile(cand):
+        if not os.path.isfile(resolved_cand):
             continue
-        real_path = os.path.realpath(cand)
+        real_path = os.path.realpath(resolved_cand)
         if not _inside_any_root(real_path, real_roots):
             continue
         norm_key = os.path.normcase(real_path)

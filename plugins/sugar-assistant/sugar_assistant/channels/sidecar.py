@@ -44,6 +44,7 @@ from ..models import (
     SendOutcome,
     SendResult,
 )
+from ..nodebin import node_bin
 from .base import AdapterError, ChannelAppBase, InboundSink
 
 LOG = logging.getLogger("sugar_assistant.sidecar")
@@ -59,10 +60,10 @@ class SidecarSpec:
     env: dict[str, str] = field(default_factory=dict)
     capabilities: Capabilities = field(default_factory=Capabilities)
     send_timeout: float = 20.0
-    node: str = "node"
+    node: str = ""
 
     def argv(self) -> list[str]:
-        return list(self.command) or [self.node, self.script]
+        return list(self.command) or [self.node or node_bin(), self.script]
 
 
 class SidecarChannel(ChannelAppBase):
@@ -85,6 +86,8 @@ class SidecarChannel(ChannelAppBase):
         self.sent = 0
         self.failed = 0
         self.display_name = ""
+        self.account = ""
+        self.stale_token = False
         self._stop = threading.Event()
 
     def assistant_display_name(self) -> str:
@@ -108,7 +111,8 @@ class SidecarChannel(ChannelAppBase):
                 text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
             )
         except FileNotFoundError as exc:
-            raise AdapterError(self.id, f"启动 sidecar 失败（找不到 {self.spec.node}）：{exc}") from exc
+            exe = (self.spec.argv() or [self.spec.node or "node"])[0]
+            raise AdapterError(self.id, f"启动 sidecar 失败（找不到 {exe}）：{exc}") from exc
         self._reader = threading.Thread(target=self._read_loop, name=f"sugar-{self.id}-reader", daemon=True)
         self._reader.start()
         threading.Thread(target=self._drain_stderr, name=f"sugar-{self.id}-stderr", daemon=True).start()
@@ -183,8 +187,11 @@ class SidecarChannel(ChannelAppBase):
             return
         if kind == "ready":
             self.ready = True
+            self.stale_token = False
             if message.get("displayName"):
                 self.display_name = str(message.get("displayName"))
+            if message.get("account"):
+                self.account = str(message.get("account"))
             LOG.info("%s sidecar 就绪", self.id)
             return
         if kind == "recv":
@@ -201,6 +208,9 @@ class SidecarChannel(ChannelAppBase):
             return
         if kind == "error":
             self.last_error = str(message.get("error") or message.get("message") or "sidecar error")
+            if message.get("staleToken") or str(message.get("code") or "") == "-14":
+                self.stale_token = True
+                self.ready = False
             LOG.warning("%s sidecar 报错：%s", self.id, self.last_error)
             return
         if kind != "inbound":
@@ -244,6 +254,8 @@ class SidecarChannel(ChannelAppBase):
                 downloaded=bool(item.get("downloaded", bool(item.get("path")))),
                 mime=str(item.get("mime") or ""),
                 url=str(item.get("url") or ""),
+                transcript=str(item.get("transcript") or ""),
+                duration_ms=int(item.get("durationMs") or item.get("duration_ms") or 0),
             ))
         # v2：纯媒体消息（无 text 但有 attachments）允许正常入站
         if not peer or (not text and not attachments):
@@ -305,6 +317,23 @@ class SidecarChannel(ChannelAppBase):
         resp = self.request({"type": "react", "chatId": chat_id, "messageId": message_id, "phase": phase}, timeout=5.0)
         return bool(resp.get("ok"))
 
+    def set_typing(self, chat_id: str, typing: bool, *, peer_id: str = "") -> bool:
+        if not self.capabilities.typing or not (chat_id or peer_id):
+            return False
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            self._write({
+                "type": "typing",
+                "to": chat_id,
+                "peerId": peer_id or chat_id,
+                "typing": bool(typing),
+            })
+            return True
+        except Exception:
+            return False
+
     def download_attachment(self, message_id: str, file_key: str, *, kind: str = "file",
                             file_name: str = "", target_dir: str = "") -> str:
         resp = self.request({
@@ -330,11 +359,14 @@ class SidecarChannel(ChannelAppBase):
         payload: dict[str, Any] = {
             "type": "send",
             "to": delivery.conversation.chat_id,
+            "conversationKind": delivery.conversation.kind,
             "text": delivery.text,
             "kind": delivery.kind,
         }
         if delivery.attachments:
             payload["media"] = [att.to_wire() for att in delivery.attachments]
+        if delivery.reply_to:
+            payload["replyTo"] = delivery.reply_to
         if meta.get("rich_post"):
             payload["richPost"] = True
         if isinstance(meta.get("post_content"), dict):
@@ -353,7 +385,8 @@ class SidecarChannel(ChannelAppBase):
         if meta.get("sticker_key"):
             payload["stickerKey"] = meta["sticker_key"]
 
-        result = self.request(payload, timeout=self.spec.send_timeout)
+        send_timeout = max(self.spec.send_timeout, 90.0) if delivery.attachments else self.spec.send_timeout
+        result = self.request(payload, timeout=send_timeout)
         total_ms = round((time.perf_counter() - started) * 1000)
         api_ms = result.get("apiMs")
         timing = f"api={api_ms}ms pipe={total_ms - int(api_ms)}ms" if isinstance(api_ms, int) else f"total={total_ms}ms"
@@ -385,9 +418,11 @@ class SidecarChannel(ChannelAppBase):
         proc = self._proc
         return {
             "channel": self.id,
+            "account": self.account,
             "started": self.started,
             "ready": self.ready,
             "alive": bool(proc and proc.poll() is None),
+            "stale_token": self.stale_token,
             "sent": self.sent,
             "failed": self.failed,
             "last_error": self.last_error,

@@ -16,6 +16,7 @@ from .models import Inbound
 from .storage import JsonStore
 
 OpStatus = Literal["received", "admitted", "queued", "running", "waiting", "done", "failed", "cancelled", "expired"]
+NON_TERMINAL_STATUSES = frozenset({"received", "admitted", "queued", "running", "waiting"})
 
 _ORDER = {
     "received": 0,
@@ -117,13 +118,27 @@ class OpStore:
             return None
         return max(matches, key=lambda item: item.updated_at)
 
+    def non_terminal(self, *, older_than: float = 0.0, session_id: str = "") -> list[Op]:
+        """返回所有尚未走到终态的 op（按 updated_at 升序），供启动/重载全量对账或清理。"""
+        cutoff = time.time() - older_than if older_than > 0 else None
+        ops = self._store.read().get("ops") or {}
+        found: list[Op] = []
+        for raw in ops.values():
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("status") not in NON_TERMINAL_STATUSES:
+                continue
+            if session_id and raw.get("session_id") != session_id:
+                continue
+            if cutoff is not None and float(raw.get("updated_at") or 0) >= cutoff:
+                continue
+            found.append(Op(**raw))
+        found.sort(key=lambda item: (item.updated_at, item.created_at))
+        return found
+
     def stale(self, seconds: float = 600.0) -> list[Op]:
         """超过 seconds 还没走到终态的操作：进程被杀就会留下这种记录。"""
-        cutoff = time.time() - seconds
-        ops = self._store.read().get("ops") or {}
-        return [Op(**raw) for raw in ops.values()
-                if isinstance(raw, dict) and raw.get("status") in {"queued", "running", "waiting"}
-                and float(raw.get("updated_at") or 0) < cutoff]
+        return self.non_terminal(older_than=max(0.0, float(seconds)))
 
     def force(self, op_id: str, status: OpStatus) -> Op | None:
         """对账用：允许越过顺序约束直接定终态。"""
@@ -137,11 +152,12 @@ class OpStore:
 
         return self._store.update(mutate)
 
+    def active_all_by_session(self, session_id: str) -> list[Op]:
+        return self.non_terminal(session_id=session_id)
+
     def active_by_session(self, session_id: str) -> Op | None:
-        op = self.by_session(session_id)
-        if op and op.status in {"received", "admitted", "queued", "running", "waiting"}:
-            return op
-        return None
+        active = self.active_all_by_session(session_id)
+        return active[-1] if active else None
 
     def counts(self) -> dict[str, int]:
         result: dict[str, int] = {}

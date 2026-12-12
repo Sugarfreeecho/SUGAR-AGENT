@@ -73,6 +73,18 @@ class CheckpointStore:
 
         self._store.update(mutate)
 
+    def active_for(self, session_id: str) -> dict[str, Any] | None:
+        """返回该会话当前仍在运行或等待续跑的未完结断点（不含已停止/已过期的）。"""
+        data = self._store.read()
+        entry = (data.get("checkpoints") or {}).get(session_id)
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("status") not in {"running", "interrupted"}:
+            return None
+        if time.time() - float(entry.get("updated_at") or 0) > CHECKPOINT_TTL_SEC:
+            return None
+        return dict(entry)
+
     def pending_for(self, session_id: str) -> dict[str, Any] | None:
         data = self._store.read()
         entry = (data.get("checkpoints") or {}).get(session_id)
@@ -89,7 +101,11 @@ class CheckpointStore:
         cp = self.pending_for(session_id)
         if cp is None:
             return user_text, None
-        reason_label = {"timeout": "静默超时", "crash": "进程重启"}.get(str(cp.get("reason") or ""), "意外中断")
+        reason_label = {
+            "timeout": "静默超时",
+            "crash": "进程重启",
+            "budget": "达到单轮预算",
+        }.get(str(cp.get("reason") or ""), "意外中断")
         prev_task = str(cp.get("text") or "").strip()
         prompt = (
             f"[续跑轮次：接续上次因{reason_label}中断的未完成任务，无需重复开场白，直接汇报续跑结果]\n"
@@ -129,3 +145,15 @@ class CheckpointStore:
             return [it for it in items if now - float(it.get("ts") or 0) <= FAILED_DELIVERY_TTL_SEC]
 
         return self._store.update(mutate) or []
+
+    def sessions_with_failed_deliveries(self) -> list[str]:
+        now = time.time()
+        bag = (self._store.read().get("failed_deliveries") or {})
+        out: list[str] = []
+        for sid, items in bag.items():
+            if isinstance(items, list) and any(
+                isinstance(it, dict) and now - float(it.get("ts") or 0) <= FAILED_DELIVERY_TTL_SEC
+                for it in items
+            ):
+                out.append(str(sid))
+        return out

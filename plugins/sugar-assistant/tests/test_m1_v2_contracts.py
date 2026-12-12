@@ -62,7 +62,8 @@ class FakeHost:
         pass
 
     def list_sessions(self) -> list[dict]:
-        return [{"session_id": item["session_id"], "title": item["title"]} for item in self.created]
+        return [{"session_id": item["session_id"], "title": item["title"], "work_dir": item.get("work_dir", "")}
+                for item in self.created]
 
     def interrupt(self, session_id: str) -> None:
         self.interrupted.append(session_id)
@@ -179,7 +180,7 @@ class M1V2ContractTests(unittest.TestCase):
             r_help = runtime.handle_inbound(inbound("/help", peer="u-normal", message_id="c1"))
             self.assertIn("/new", r_help.reply)
             r_new = runtime.handle_inbound(inbound("/new 标题", peer="u-normal", message_id="c2"))
-            self.assertIn("已开新对话：小诸葛私聊-", r_new.reply)
+            self.assertIn("已开新对话：fake私聊-小诸葛→", r_new.reply)
             r_stop = runtime.handle_inbound(inbound("/stop", peer="u-normal", message_id="c2b"))
             self.assertTrue(r_stop.ok)
             r_rename = runtime.handle_inbound(inbound("/rename 新名字", peer="u-normal", message_id="c2c"))
@@ -187,18 +188,137 @@ class M1V2ContractTests(unittest.TestCase):
             self.assertIn("会话控制 2 档", r_rename.reply)
             # 白名单用户（会话控制 3 档）可用 /new、/rename，且遵循 1.1 命名规则（不出现裸「新对话」）
             r_wl_new0 = runtime.handle_inbound(inbound("/new", peer="u-wl", message_id="c3a"))
-            self.assertIn("已开新对话：小诸葛私聊-", r_wl_new0.reply)
+            self.assertIn("已开新对话：fake私聊-小诸葛→", r_wl_new0.reply)
             r_wl_new = runtime.handle_inbound(inbound("/new 标题", peer="u-wl", message_id="c3"))
-            self.assertIn("已开新对话：小诸葛私聊-", r_wl_new.reply)
+            self.assertIn("已开新对话：fake私聊-小诸葛→", r_wl_new.reply)
             self.assertIn("· 标题", r_wl_new.reply)
             r_wl_rename = runtime.handle_inbound(inbound("/rename 改名通过", peer="u-wl", message_id="c3c"))
             self.assertIn("改名通过", r_wl_rename.reply)
+            # /list 与 /use 已下放到 2 档（受目录轴约束）；4 档命令（/dir /identity /delete）仍拦截白名单
             r_wl_list = runtime.handle_inbound(inbound("/list", peer="u-wl", message_id="c4"))
-            self.assertIn("会话控制 4 档", r_wl_list.reply)
-            self.assertIn("账户主", r_wl_list.reply)
-            # 机主可用 /list
+            self.assertIn("插件工作区范围内可访问的对话", r_wl_list.reply)
+            r_wl_dir = runtime.handle_inbound(inbound("/dir", peer="u-wl", message_id="c4b"))
+            self.assertIn("会话控制 4 档", r_wl_dir.reply)
+            self.assertIn("账户主", r_wl_dir.reply)
+            # 机主可用 /list（4 档目录轴，无目录过滤）
             r_owner_list = runtime.handle_inbound(inbound("/list", peer="u-owner", message_id="c5"))
             self.assertIn("最近的对话", r_owner_list.reply)
+
+    def test_list_and_use_tier2_constrained_by_directory_axis(self) -> None:
+        """/list 与 /use 下放 2 档并受目录轴约束：
+        - 目录 4 档（owner）：全部宿主会话；
+        - 目录 3 档（whitelist）：小Sugar插件工作区范围内的会话（含各子目录/其他对话目录，不含区外）；
+        - 目录 2 档（private/group）：仅同在当前会话工作区的会话（严格同目录，不含子目录/其他对话目录/区外）。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, host, _ = _make_runtime(tmp, per_chat_ws=True)
+            ws_root = os.path.join(tmp, "ws")
+            outside_dir = os.path.join(tmp, "outside_secret")
+            os.makedirs(outside_dir, exist_ok=True)
+            chat_a_dir = os.path.join(ws_root, "fake_c-a")
+            chat_b_dir = os.path.join(ws_root, "fake_c-b")
+            chat_a_sub = os.path.join(chat_a_dir, "sub")
+            os.makedirs(chat_a_sub, exist_ok=True)
+            os.makedirs(chat_b_dir, exist_ok=True)
+
+            # 构造 5 个位于不同目录的宿主会话
+            host.created = [
+                {"session_id": "s-a1", "title": "A同工作区1", "work_dir": chat_a_dir},
+                {"session_id": "s-a2", "title": "A同工作区2", "work_dir": chat_a_dir},
+                {"session_id": "s-a-sub", "title": "A子目录对话", "work_dir": chat_a_sub},
+                {"session_id": "s-b1", "title": "B对话", "work_dir": chat_b_dir},
+                {"session_id": "s-out", "title": "机主区外机密", "work_dir": outside_dir},
+            ]
+
+            # 1) private 用户（目录 2 档）在 c-a 里：只能看到同在 chat_a_dir 的 2 个会话（不含子目录、不含 B、不含区外）
+            r_priv_list = runtime.handle_inbound(inbound("/list", peer="u-normal", chat="c-a", message_id="l1"))
+            self.assertIn("当前会话工作区内的对话（目录 2 档）", r_priv_list.reply)
+            self.assertIn("A同工作区1", r_priv_list.reply)
+            self.assertIn("A同工作区2", r_priv_list.reply)
+            self.assertNotIn("A子目录对话", r_priv_list.reply)
+            self.assertNotIn("B对话", r_priv_list.reply)
+            self.assertNotIn("机主区外机密", r_priv_list.reply)
+            # 试图用 /use 3 越界切到过滤外的会话 → 被拒
+            r_priv_use_oob = runtime.handle_inbound(inbound("/use 3", peer="u-normal", chat="c-a", message_id="u1"))
+            self.assertIn("只有 2 个可切换", r_priv_use_oob.reply)
+            # 正常切到同工作区第 2 个
+            r_priv_use_ok = runtime.handle_inbound(inbound("/use 2", peer="u-normal", chat="c-a", message_id="u2"))
+            self.assertEqual(r_priv_use_ok.reply, "已切到：A同工作区2")
+            self.assertEqual(runtime.sessions.session_for_conversation("fake:default:c-a"), "s-a2")
+
+            # 2) whitelist 用户（目录 3 档）：能看到整个小Sugar插件工作区（ws_root 下全部 4 个），看不到 outside_secret
+            r_wl_list = runtime.handle_inbound(inbound("/list", peer="u-wl", chat="c-a", message_id="l2"))
+            self.assertIn("插件工作区范围内可访问的对话（目录 3 档）", r_wl_list.reply)
+            self.assertIn("A同工作区1", r_wl_list.reply)
+            self.assertIn("A子目录对话", r_wl_list.reply)
+            self.assertIn("B对话", r_wl_list.reply)
+            self.assertNotIn("机主区外机密", r_wl_list.reply)
+            r_wl_use_oob = runtime.handle_inbound(inbound("/use 5", peer="u-wl", chat="c-a", message_id="u3"))
+            self.assertIn("只有 4 个可切换", r_wl_use_oob.reply)
+            r_wl_use_b = runtime.handle_inbound(inbound("/use 4", peer="u-wl", chat="c-a", message_id="u4"))
+            self.assertEqual(r_wl_use_b.reply, "已切到：B对话")
+
+            # 3) owner 机主（目录 4 档）：全部 5 个会话可见且可切换
+            r_owner_list = runtime.handle_inbound(inbound("/list", peer="u-owner", chat="c-a", message_id="l3"))
+            self.assertIn("机主区外机密", r_owner_list.reply)
+            r_owner_use = runtime.handle_inbound(inbound("/use 5", peer="u-owner", chat="c-a", message_id="u5"))
+            self.assertEqual(r_owner_use.reply, "已切到：机主区外机密")
+
+    def test_help_filtered_by_tier_and_channel(self) -> None:
+        """/help 按会话控制档位与通道动态过滤，不向低档位暴露高档命令，不在非飞书通道暴露 /identity。"""
+        from sugar_assistant.commands import render_help
+
+        # 1 档（陌生人）：仅见 /whoami /help
+        h1 = render_help(tier=1, channel="feishu")
+        self.assertIn("/whoami", h1)
+        self.assertIn("/help", h1)
+        for hidden in ("/new", "/list", "/use", "/model", "/rename", "/dir", "/identity", "/delete"):
+            self.assertNotIn(hidden, h1)
+
+        # 2 档（private/group）：见 1~2 档，不见 3~4 档
+        h2 = render_help(tier=2, channel="feishu")
+        for shown in ("/new", "/list", "/use", "/stop", "/history", "/whoami", "/help"):
+            self.assertIn(shown, h2)
+        for hidden in ("/model", "/rename", "/dir", "/identity", "/delete"):
+            self.assertNotIn(hidden, h2)
+
+        # 3 档（whitelist）：见 1~3 档，不见 4 档
+        h3 = render_help(tier=3, channel="feishu")
+        self.assertIn("/model", h3)
+        self.assertIn("/rename", h3)
+        for hidden in ("/dir", "/identity", "/delete"):
+            self.assertNotIn(hidden, h3)
+
+        # 4 档（owner）：飞书见 /identity；微信/QQ 不见 /identity 但见 /dir 与 /delete
+        h4_fs = render_help(tier=4, channel="feishu")
+        self.assertIn("/identity", h4_fs)
+        self.assertIn("/dir", h4_fs)
+        self.assertIn("/delete", h4_fs)
+        for ch in ("wechat", "qq"):
+            h4_other = render_help(tier=4, channel=ch)
+            self.assertNotIn("/identity", h4_other)
+            self.assertIn("/dir", h4_other)
+            self.assertIn("/delete", h4_other)
+
+        # 端到端通过 runtime.handle_inbound 验证不同身份与通道行为
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, _, _ = _make_runtime(tmp)
+            r_priv = runtime.handle_inbound(inbound("/help", peer="u-normal", message_id="hp1"))
+            self.assertIn("/list", r_priv.reply)
+            self.assertNotIn("/model", r_priv.reply)
+            self.assertNotIn("/dir", r_priv.reply)
+
+            r_wl = runtime.handle_inbound(inbound("/help", peer="u-wl", message_id="hp2"))
+            self.assertIn("/model", r_wl.reply)
+            self.assertNotIn("/dir", r_wl.reply)
+
+            r_owner = runtime.handle_inbound(inbound("/help", peer="u-owner", message_id="hp3"))
+            self.assertIn("/dir", r_owner.reply)
+            self.assertNotIn("/identity", r_owner.reply)  # fake 通道不是 feishu
+
+            # 在非 feishu 通道直接发 /identity 被明确拦截
+            r_id_denied = runtime.handle_inbound(inbound("/identity", peer="u-owner", message_id="hp4"))
+            self.assertIn("当前通道不支持命令 /identity", r_id_denied.reply)
 
     def test_group_trigger_and_mention_all_default_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,12 +398,13 @@ class M1V2ContractTests(unittest.TestCase):
             prog = [d for d in channel.outbox if d.kind == "progress"]
             self.assertEqual(len(prog), 2)
 
-            # 3) 群聊审批严禁发卡片到群里：卡片发去 owner_chat_id，群里只发短提示
+            # 3) 群聊审批严禁发卡片或冗余短提示到群里：只把卡片发去 owner_chat_id
+            before_group_msgs = len([d for d in channel.outbox if d.conversation.chat_id == "g-big"])
             relay.handle_event(sid, {"type": "tool_approval_required", "approval_id": "ap-1",
                                      "tool": "shell", "message": "rm -rf /tmp/x"})
-            group_cards = [d for d in channel.outbox if d.conversation.chat_id == "g-big" and d.meta.get("card")]
+            after_group_msgs = [d for d in channel.outbox if d.conversation.chat_id == "g-big"][before_group_msgs:]
             dm_cards = [d for d in channel.outbox if d.conversation.chat_id == "c-owner-dm" and d.meta.get("card")]
-            self.assertEqual(len(group_cards), 0)
+            self.assertEqual(len(after_group_msgs), 0)
             self.assertEqual(len(dm_cards), 1)
 
             # 4) 桌面端来源不推往 IM（10.5.4）
@@ -316,7 +437,7 @@ class M1V2ContractTests(unittest.TestCase):
                           raw={"chatName": "老吴"})
             runtime.handle_inbound(msg)
             sid = host.submitted[0]["session_id"]
-            self.assertEqual(host.created[0]["title"], "小诸葛私聊-老吴")
+            self.assertEqual(host.created[0]["title"], "fake私聊-小诸葛→老吴")
             self.assertTrue(host.created[0]["work_dir"].endswith("fake_oc_12345"))
             # 16.4 试图发往未绑定目标被阻止
             blocked = runtime.on_host_event(sid, "机密文件", to_chat="oc_stranger_999")

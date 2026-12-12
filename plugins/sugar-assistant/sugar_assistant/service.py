@@ -63,6 +63,8 @@ def _deserialize_inbound(row: dict[str, Any]) -> Inbound:
             downloaded=bool(item.get("downloaded")),
             mime=str(item.get("mime") or ""),
             url=str(item.get("url") or ""),
+            transcript=str(item.get("transcript") or ""),
+            duration_ms=int(item.get("durationMs") or item.get("duration_ms") or 0),
         )
         for item in (row.get("attachments") or [])
         if isinstance(item, dict)
@@ -88,20 +90,35 @@ def _deserialize_inbound(row: dict[str, Any]) -> Inbound:
     )
 
 
+MAX_PARKED_ATTACHMENTS = 20
+
+
 class SugarAssistantService:
     def __init__(
         self,
         runtime: TransportRuntime,
         *,
-        relay_timeout: float = 900.0,
+        relay_timeout: float = 0.0,
+        turn_budget_sec: float | None = None,
+        turn_max_tool_calls: int | None = None,
         merge_window_ms: int = 0,
+        attachment_merge_window_ms: int = 0,
+        auto_reply_attachments: bool = True,
         queue_path: str = "",
     ) -> None:
         self.runtime = runtime
-        self.relay = EventRelay(runtime, watchdog_seconds=relay_timeout)
+        self.relay = EventRelay(
+            runtime,
+            watchdog_seconds=relay_timeout,
+            turn_budget_sec=turn_budget_sec,
+            turn_max_tool_calls=turn_max_tool_calls,
+        )
         self._tasks: set[asyncio.Task] = set()
         self.merge_window = max(0, int(merge_window_ms)) / 1000.0
+        self.attachment_merge_window = max(0, int(attachment_merge_window_ms)) / 1000.0
+        self.auto_reply_attachments = bool(auto_reply_attachments)
         self._buffers: dict[str, dict] = {}
+        self._parked: dict[str, dict] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._relay_tasks: dict[str, asyncio.Task] = {}
         self._bg_listener: Any = None
@@ -114,12 +131,119 @@ class SugarAssistantService:
                 self._queue_store = JsonStore(os.path.join(os.path.dirname(ops_path), "queue.json"))
 
     # ------------------------------------------------------------------ 入站
+    @staticmethod
+    def _batch_key(inbound: Inbound) -> str:
+        return f"{inbound.channel.channel}:{inbound.conversation.chat_id}:{inbound.sender.user_id}"
+
+    @staticmethod
+    def _is_pure_attachment(inbound: Inbound) -> bool:
+        """纯附件消息（图片/文件等，无正文且不含语音指令），适合进入附件合并等待窗或停靠等文字指令。"""
+        if not inbound.attachments or (inbound.text or "").strip():
+            return False
+        # 语音消息本身就是口述指令，不进 10 秒附件等待窗，应立即下载并转文字执行
+        if any(att.kind == "voice" for att in inbound.attachments):
+            return False
+        return True
+
     async def handle(self, inbound: Inbound) -> HandleResult:
-        # 13.4 命令与卡片按钮回调不参与 0.4s 合并窗口，立即执行（防连点两题被拼成一条或额外等 0.4s）
+        # 13.4 命令与卡片按钮回调不参与合并窗口，立即执行（防连点两题被拼成一条或额外等）
+        key = self._batch_key(inbound)
         is_card_action = bool(isinstance(inbound.raw, dict) and inbound.raw.get("cardAction"))
-        if self.merge_window and not is_card_action and not parse_command(inbound.text):
-            return await self._handle_batched(inbound)
+        cmd = parse_command(inbound.text)
+        if is_card_action or cmd:
+            if cmd and cmd.kind == "new":
+                self._claim_parked(key)
+            return await self._dispatch_one(inbound)
+
+        # 13.1.1 纯附件消息：优先并入已打开的 0.4s 文字缓冲；否则按配置进入停靠等待窗（默认 10s）或无限期等文字指令
+        if self._is_pure_attachment(inbound):
+            if key in self._buffers:
+                self._buffers[key]["items"].append(inbound)
+                return HandleResult(ok=True, status="buffered")
+            if (not self.auto_reply_attachments) or self.attachment_merge_window > 0:
+                return self._park_attachment(key, inbound)
+
+        # 普通文字（或图文混合）：若同一发送者此前停靠了纯附件，立即认领并拼到本条之前合成一轮
+        parked_items = self._claim_parked(key)
+        if self.merge_window:
+            return await self._handle_batched(inbound, prepend=parked_items)
+        if parked_items:
+            merged = self._merge_items([*parked_items, inbound])
+            self.runtime._log(
+                "attachment_merge_claimed",
+                conversation=key,
+                parked=len(parked_items),
+                message_ids=[it.message_id for it in [*parked_items, inbound]],
+            )
+            return await self._dispatch_one(merged)
         return await self._dispatch_one(inbound)
+
+    def _park_attachment(self, key: str, inbound: Inbound) -> HandleResult:
+        """停靠纯附件批次：连发多附件会重置计时器；关闭 auto_reply_attachments 时不设定时器，等文字指令一并认领。"""
+        existing = self._parked.get(key)
+        items: list[Inbound] = []
+        if existing is not None:
+            old_task = existing.get("task")
+            if old_task is not None and not old_task.done():
+                old_task.cancel()
+            items = list(existing.get("items") or [])
+        items.append(inbound)
+        if len(items) > MAX_PARKED_ATTACHMENTS:
+            items = items[-MAX_PARKED_ATTACHMENTS:]
+
+        task: asyncio.Task | None = None
+        wait_sec = self.attachment_merge_window
+        if self.auto_reply_attachments and wait_sec > 0:
+            task = asyncio.create_task(self._flush_parked(key, wait_sec))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+        self._parked[key] = {"items": items, "task": task, "parked_at": time.time()}
+        self.runtime._log(
+            "attachment_parked",
+            conversation=key,
+            count=len(items),
+            wait_ms=round(wait_sec * 1000) if task is not None else 0,
+            auto_reply=self.auto_reply_attachments,
+        )
+        return HandleResult(ok=True, status="parked")
+
+    def _claim_parked(self, key: str) -> list[Inbound]:
+        """认领并清空该发送者的停靠附件批次（同时取消等待定时器）。"""
+        entry = self._parked.pop(key, None)
+        if not entry:
+            return []
+        old_task = entry.get("task")
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+        return list(entry.get("items") or [])
+
+    async def _flush_parked(self, key: str, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            entry = self._parked.get(key)
+            if not entry or entry.get("task") is not asyncio.current_task():
+                return
+            self._parked.pop(key, None)
+            items = list(entry.get("items") or [])
+            if not items:
+                return
+            try:
+                inbound = self._merge_items(items)
+                self.runtime._log(
+                    "attachment_park_flushed",
+                    conversation=key,
+                    count=len(items),
+                    message_ids=[it.message_id for it in items],
+                )
+                await self._dispatch_one(inbound)
+            except Exception:
+                LOG.exception("停靠附件到期处理失败（key=%s）", key)
+                self.runtime._log("flush_error", conversation=key)
 
     async def _dispatch_one(self, inbound: Inbound) -> HandleResult:
         result = await asyncio.to_thread(self.runtime.handle_inbound, inbound)
@@ -137,14 +261,15 @@ class SugarAssistantService:
             self._spawn_relay(result.session_id)
         return result
 
-    async def _handle_batched(self, inbound: Inbound) -> HandleResult:
+    async def _handle_batched(self, inbound: Inbound, *, prepend: list[Inbound] | None = None) -> HandleResult:
         """13.1-13.5 按 `(通道, 会话, 发送者)` 在窗口内合并，不同人不混拼。"""
-        key = f"{inbound.channel.channel}:{inbound.conversation.chat_id}:{inbound.sender.user_id}"
+        key = self._batch_key(inbound)
+        batch_items = [*(prepend or []), inbound]
         buffer = self._buffers.get(key)
         if buffer is not None:
-            buffer["items"].append(inbound)
+            buffer["items"].extend(batch_items)
             return HandleResult(ok=True, status="buffered")
-        buffer = {"items": [inbound]}
+        buffer = {"items": batch_items}
         self._buffers[key] = buffer
         task = asyncio.create_task(self._flush_buffer(key))
         self._tasks.add(task)
@@ -165,9 +290,12 @@ class SugarAssistantService:
         all_attachments: list[Attachment] = []
         all_mentions: list[dict] = []
         all_ids: list[str] = []
+        all_quoted_atts: list[dict] = []
         for idx, item in enumerate(items, start=1):
             all_ids.append(item.message_id)
             all_mentions.extend(item.mentions or [])
+            if isinstance(item.raw, dict) and isinstance(item.raw.get("quotedAttachments"), list):
+                all_quoted_atts.extend(item.raw["quotedAttachments"])
             seg_lines: list[str] = []
             if item.text:
                 seg_lines.append(f"【{idx}】{item.text}")
@@ -175,14 +303,38 @@ class SugarAssistantService:
                 seg_lines.append(f"【{idx}】")
             for att in item.attachments or []:
                 all_attachments.append(att)
-                # 13.3 附件跟在所属消息后面，保持图文对应
-                if att.downloaded and att.path:
-                    seg_lines.append(f"（附件：{att.name or att.kind} -> {att.path}）")
-                else:
-                    seg_lines.append(f"（附件：{att.name or att.kind}）")
+                # 13.3 附件跟在所属消息后面，保持图文对应；只写文件名/类型，绝不把
+                # 尚未归拢的 data/inbound/<channel>/ 本机绝对路径拼进用户正文
+                seg_lines.append(f"（附件：{att.name or att.kind}）")
             if seg_lines:
                 parts.append("\n".join(seg_lines))
         merged = dict(first.__dict__)
+        merged_raw = dict(first.raw) if isinstance(first.raw, dict) else {}
+        # 群聊先发纯文件（无 @）再补「@助手 帮我看下」时，必须保留后续消息的 botMentioned / self / 名称 / 引用信息
+        if any(bool((it.raw or {}).get("botMentioned")) for it in items if isinstance(it.raw, dict)):
+            merged_raw["botMentioned"] = True
+        if any(bool((it.raw or {}).get("self")) for it in items if isinstance(it.raw, dict)):
+            merged_raw["self"] = True
+        for rk in ("chatName", "peerName"):
+            if not merged_raw.get(rk):
+                for it in items:
+                    if isinstance(it.raw, dict) and it.raw.get(rk):
+                        merged_raw[rk] = it.raw[rk]
+                        break
+        if all_quoted_atts:
+            merged_raw["quotedAttachments"] = all_quoted_atts
+        merged["raw"] = merged_raw
+        if not merged.get("reply_to"):
+            for it in items:
+                if it.reply_to:
+                    merged["reply_to"] = it.reply_to
+                    break
+        if not merged.get("quoted_text"):
+            for it in items:
+                if it.quoted_text:
+                    merged["quoted_text"] = it.quoted_text
+                    break
+        merged["is_mention_all"] = any(it.is_mention_all for it in items)
         merged["text"] = "\n\n".join(parts)
         merged["attachments"] = all_attachments
         merged["mentions"] = all_mentions
@@ -279,22 +431,49 @@ class SugarAssistantService:
             self._relay(session_id), name=f"sugar-relay-{session_id}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        task.add_done_callback(lambda _t: self._relay_tasks.pop(session_id, None))
+        task.add_done_callback(
+            lambda _t: self._relay_tasks.pop(session_id, None) if self._relay_tasks.get(session_id) is _t else None
+        )
 
     async def _relay(self, session_id: str) -> None:
+        delivered_before = self.relay.delivered
         try:
             reason = await self.relay.consume(session_id)
+            sent_this_turn = self.relay.delivered - delivered_before
             if reason == "timeout":
                 LOG.debug("会话 %s 的订阅看门狗超时结束", session_id)
             if reason in {"timeout", "finished"}:
-                pending_op = self.runtime.ops.by_session(session_id)
-                if pending_op is not None and pending_op.status == "running":
+                pending_op = self.runtime.ops.active_by_session(session_id)
+                if pending_op is not None:
                     self.runtime._log("relay_ended", session_id=session_id, reason=reason, op_id=pending_op.id)
-            if self.relay.delivered == 0:
+                    end_status = "expired" if (reason == "timeout" or sent_this_turn <= 0) else "done"
+                    self.runtime._log(
+                        "delivery",
+                        session_id=session_id,
+                        status="expired" if end_status == "expired" else "skipped",
+                        message_kind="final",
+                        detail=f"事件流结束（reason={reason}）",
+                    )
+                    self.runtime._finalize_session_ops(
+                        session_id,
+                        end_status,
+                        op=pending_op,
+                        clear_checkpoint=(end_status == "done"),
+                    )
+            if sent_this_turn == 0:
                 LOG.info("会话 %s 这一轮没有消息转发到通道（reason=%s）", session_id[:8], reason)
         except Exception as exc:
             LOG.warning("会话 %s 的事件订阅失败：%s", session_id, exc)
-            self.runtime._log("relay_error", session_id=session_id, detail=str(exc)[:200])
+            detail = str(exc)[:200]
+            self.runtime._log("relay_error", session_id=session_id, detail=detail)
+            self.runtime._log(
+                "delivery",
+                session_id=session_id,
+                status="failed",
+                message_kind="final",
+                detail=detail,
+            )
+            self.runtime._finalize_session_ops(session_id, "failed")
         finally:
             try:
                 await self._drain_busy_queue(session_id)
@@ -378,6 +557,11 @@ class SugarAssistantService:
             except Exception:
                 pass
             self._bg_listener = None
+        for entry in list(self._parked.values()):
+            task = entry.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+        self._parked.clear()
         for task in list(self._tasks):
             task.cancel()
         if self._tasks:

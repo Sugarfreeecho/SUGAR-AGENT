@@ -23,11 +23,23 @@ class ChannelAdapter(Protocol):
     def health(self) -> dict: ...
 
 
+CHANNEL_DISPLAY_NAMES: dict[str, str] = {
+    "feishu": "飞书",
+    "wechat": "微信",
+    "qq": "QQ",
+}
+
+
 class ChannelAppBase:
     """应用级基类：为可选钩子提供安全默认实现，新 IM 接入时按需覆盖。"""
 
     id: str = ""
     capabilities: Capabilities = Capabilities()
+
+    def channel_display_name(self) -> str:
+        """通道在会话命名中的显示名（如 飞书 / 微信 / QQ）；未覆写时按通道 ID 映射或回退原 ID。"""
+        raw = str(self.id or "").strip()
+        return CHANNEL_DISPLAY_NAMES.get(raw.lower(), raw)
 
     def normalize_account(self, account: str) -> str:
         """归一化会话映射中的 account 键（如飞书将 bot/user 归并到 default）。"""
@@ -63,11 +75,19 @@ class ChannelAppBase:
         """标签回执（7.1）：phase 为 'received' 或 'done'；不支持时返回 False。"""
         return False
 
+    def set_typing(self, chat_id: str, typing: bool, *, peer_id: str = "") -> bool:
+        """输入中状态（可选钩子）：不支持时返回 False。"""
+        return False
+
     def download_attachment(self, message_id: str, file_key: str, *, kind: str = "file",
                             file_name: str = "", target_dir: str = "", chat_id: str = "",
                             max_bytes: int = 0) -> str:
         """按需下载附件到指定目录（15.1/15.4）；返回本地路径，不支持则抛错。"""
         raise NotImplementedError(f"[{self.id}] 不支持按需下载附件")
+
+    def transcribe_voice(self, audio_path: str) -> dict[str, Any]:
+        """语音转文字（可选钩子）：返回 {'ok': True, 'text': '...'} 或 {'ok': False, 'error': '...'}。"""
+        return {"ok": False, "error": f"[{self.id}] 暂不支持自动语音转文字"}
 
     def resolve_mentions(self, chat_id: str, text: str, mentions: list[dict[str, Any]] | None = None) -> str:
         """被 @ 人画像补全（5.4/5.5）：仅查当前群成员；不支持则原样返回。"""
@@ -80,6 +100,10 @@ class ChannelAppBase:
     def config_warnings(self) -> list[str]:
         """应用级配置与通道健康告警。"""
         return []
+
+    def app_system_prompt(self, *, account: str = "", kind: str = "p2p") -> str:
+        """应用级 + 通道级 System Prompt 片段（严格区分应用能力与通道身份/约束）。"""
+        return ""
 
 
 class AdapterError(RuntimeError):

@@ -74,7 +74,14 @@ class DeliveryQueue:
                 report.skipped += 1
                 continue
             channel_name = delivery.channel.channel if hasattr(delivery.channel, "channel") else str(delivery.channel)
-            sender = self._sender_for(channel_name)
+            try:
+                sender = self._sender_for(channel_name)
+            except Exception as exc:
+                delivery.attempts += 1
+                delivery.last_error = str(exc) or f"没有注册通道适配器：{channel_name}"
+                delivery.status = "failed"
+                report.failed += 1
+                continue
             self._attempt(sender, delivery, report)
         return report
 
@@ -88,6 +95,7 @@ class DeliveryQueue:
         if verified.outcome in {SendOutcome.ACKED, SendOutcome.READBACK}:
             delivery.status = "readback"
             delivery.via = verified.via or delivery.via
+            delivery.message_id = verified.message_id or delivery.message_id
             if delivery.idempotency_key:
                 self._acked.add(delivery.idempotency_key)
             return True
@@ -104,6 +112,7 @@ class DeliveryQueue:
 
             delivery.error_code = result.code or delivery.error_code
             delivery.via = result.via or delivery.via
+            delivery.message_id = result.message_id or delivery.message_id
 
             if result.outcome in {SendOutcome.ACKED, SendOutcome.READBACK}:
                 delivery.status = result.outcome.value

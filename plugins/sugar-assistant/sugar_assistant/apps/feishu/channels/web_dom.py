@@ -27,14 +27,110 @@ MESSENGER_SUFFIX = "next/messenger/"
 COMPOSER_SELECTOR = ".zone-container"
 SEND_BUTTON_SELECTOR = ".submit__button > .ud__button"
 IDEMPOTENT_WINDOW_SEC = 60.0
+UNKNOWN_COOLDOWN_SEC = 180.0
 
 _REF = re.compile(r"\[ref=([A-Za-z0-9]+)\]")
 _TAB_LINE = re.compile(r"^\s*-?\s*(\d+):\s*.*next/messenger", re.MULTILINE)
 
 _LOCK = threading.Lock()
 _RECENT: dict[tuple[str, str], tuple[float, SendResult]] = {}
+_UNKNOWN_COOLDOWN: dict[str, tuple[float, str]] = {}
 _SELF_ID: dict[str, str] = {"value": ""}
 _HOST_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def clear_unknown_cooldown(chat_id: str = "", chat_name: str = "") -> None:
+    """清除指定会话（或全部）的 UNKNOWN 发送冷却锁。"""
+    if not chat_id and not chat_name:
+        _UNKNOWN_COOLDOWN.clear()
+        return
+    if chat_id:
+        _UNKNOWN_COOLDOWN.pop(f"id:{chat_id}", None)
+    if chat_name:
+        _UNKNOWN_COOLDOWN.pop(f"name:{chat_name}", None)
+
+
+def _record_unknown_cooldown(chat_id: str, chat_name: str, detail: str) -> None:
+    now = time.time()
+    if chat_id:
+        _UNKNOWN_COOLDOWN[f"id:{chat_id}"] = (now, detail)
+    if chat_name:
+        _UNKNOWN_COOLDOWN[f"name:{chat_name}"] = (now, detail)
+
+
+def _check_unknown_cooldown(chat_id: str, chat_name: str) -> str:
+    now = time.time()
+    keys = []
+    if chat_id:
+        keys.append(f"id:{chat_id}")
+    if chat_name:
+        keys.append(f"name:{chat_name}")
+    for key in keys:
+        hit = _UNKNOWN_COOLDOWN.get(key)
+        if not hit:
+            continue
+        ts, detail = hit
+        remain = int(UNKNOWN_COOLDOWN_SEC - (now - ts))
+        if remain > 0:
+            return f"该会话刚发生未确认发送（{detail}），已锁定冷却 {remain} 秒，严禁自动重试，请向用户核实后再处理"
+        _UNKNOWN_COOLDOWN.pop(key, None)
+    return ""
+
+
+def _default_ambiguous_chats(chat_id: str, chat_name: str) -> list[str]:
+    """检测同名飞书会话冲突：防止按 chat_name 点进错误窗口（如机器人 oc_xxx 误发进个人私聊）。"""
+    cid = str(chat_id or "").strip()
+    cname = str(chat_name or "").strip()
+    if not cid or not cname:
+        return []
+    try:
+        from ....paths import data_dir as _data_dir
+        from . import web_api as _web_api
+
+        sess_path = os.path.join(_data_dir(create=False), "sessions.json")
+        if not os.path.isfile(sess_path):
+            return []
+        with open(sess_path, encoding="utf-8") as fh:
+            raw = json.load(fh) or {}
+        sessions = raw.get("sessions") if isinstance(raw, dict) else {}
+        if not isinstance(sessions, dict):
+            return []
+        id_map = _web_api.load_map() if hasattr(_web_api, "load_map") else {}
+        if not isinstance(id_map, dict):
+            id_map = {}
+    except Exception:
+        return []
+
+    def _canonical(raw_cid: str) -> tuple[str, bool]:
+        s = str(raw_cid or "").strip()
+        if s.isdigit():
+            return s, True
+        mapped = id_map.get(s)
+        num = str(mapped.get("id") if isinstance(mapped, dict) else mapped or "").strip()
+        if num.isdigit():
+            return num, True
+        return s, False
+
+    target_canon, target_has_numeric = _canonical(cid)
+    conflicts: list[str] = []
+    for skey, row in sessions.items():
+        if not isinstance(row, dict) or not str(skey).startswith("feishu:"):
+            continue
+        if str(row.get("chat_name") or "").strip() != cname:
+            continue
+        other_cid = str(skey).rsplit(":", 1)[-1].split("#", 1)[0].strip()
+        if not other_cid or other_cid == cid:
+            continue
+        other_canon, other_has_numeric = _canonical(other_cid)
+        if other_canon == target_canon:
+            continue
+        # 情况 1：当前目标无数字映射（典型：机器人专属 oc_xxx），只要存在任何其他同名飞书会话就绝不按名盲发
+        if not target_has_numeric:
+            conflicts.append(other_canon)
+        # 情况 2：当前目标有数字 ID，但存在另一个不同数字 ID 的同名个人会话，网页按名字点同样会串台
+        elif other_has_numeric:
+            conflicts.append(other_canon)
+    return sorted(set(conflicts))
 
 
 def _cli(args: list[str], timeout: int = 30) -> str:
@@ -63,19 +159,36 @@ def self_open_id() -> str:
 
 
 def verify_sent(chat_id: str, text: str, since_ts: float) -> str:
-    """只读回查最近消息，优先 Bot OpenAPI（~150ms），再回退 lark-cli；未命中返回空串。"""
+    """只读回查最近消息：Bot OpenAPI → Web API → lark-cli；未命中返回空串。"""
+    needle = (text or "").strip().splitlines()[0][:30] if (text or "").strip() else ""
     try:
         from .. import openapi as feishu_openapi
 
-        res = feishu_openapi.list_messages(chat_id, page_size=6, sort_type="ByCreateTimeDesc")
-        if res.get("ok"):
-            needle = text.strip()[:30]
-            for item in res.get("items") or []:
-                ct = int(item.get("create_time") or 0) / 1000.0
-                if ct and ct + 10 < since_ts:
+        if str(chat_id).startswith("oc_"):
+            res = feishu_openapi.list_messages(chat_id, page_size=6, sort_type="ByCreateTimeDesc")
+            if res.get("ok"):
+                for item in res.get("items") or []:
+                    ct = int(item.get("create_time") or 0) / 1000.0
+                    if ct and ct + 10 < since_ts:
+                        continue
+                    if needle and needle in feishu_openapi.extract_message_text(item):
+                        return str(item.get("message_id") or "")
+    except Exception:
+        pass
+    try:
+        from . import web_api as feishu_web_api
+
+        if needle:
+            for entry in reversed(feishu_web_api.fetch_recent_messages(chat_id, limit=6) or []):
+                if not entry.get("is_self"):
                     continue
-                if needle and needle in feishu_openapi.extract_message_text(item):
-                    return str(item.get("message_id") or "")
+                ts = float(entry.get("ts") or 0)
+                if ts > 1e12:
+                    ts /= 1000.0
+                if ts and ts + 15 < since_ts:
+                    continue
+                if needle in str(entry.get("text") or ""):
+                    return str(entry.get("id") or "")
     except Exception:
         pass
     me = self_open_id()
@@ -112,15 +225,32 @@ def verify_media(chat_id: str, since_ts: float,
     try:
         from .. import openapi as feishu_openapi
 
-        res = feishu_openapi.list_messages(chat_id, page_size=6, sort_type="ByCreateTimeDesc")
-        if res.get("ok"):
-            for item in res.get("items") or []:
-                if str(item.get("msg_type") or "") not in kinds:
-                    continue
-                ct = int(item.get("create_time") or 0) / 1000.0
-                if ct and ct + 10 < since_ts:
-                    continue
-                return str(item.get("message_id") or "")
+        if str(chat_id).startswith("oc_"):
+            res = feishu_openapi.list_messages(chat_id, page_size=6, sort_type="ByCreateTimeDesc")
+            if res.get("ok"):
+                for item in res.get("items") or []:
+                    if str(item.get("msg_type") or "") not in kinds:
+                        continue
+                    ct = int(item.get("create_time") or 0) / 1000.0
+                    if ct and ct + 10 < since_ts:
+                        continue
+                    return str(item.get("message_id") or "")
+    except Exception:
+        pass
+    try:
+        from . import web_api as feishu_web_api
+
+        for entry in reversed(feishu_web_api.fetch_recent_messages(chat_id, limit=6) or []):
+            if not entry.get("is_self"):
+                continue
+            if str(entry.get("msg_type") or "") not in kinds:
+                continue
+            ts = float(entry.get("ts") or 0)
+            if ts > 1e12:
+                ts /= 1000.0
+            if ts and ts + 15 < since_ts:
+                continue
+            return str(entry.get("id") or "")
     except Exception:
         pass
     me = self_open_id()
@@ -215,12 +345,27 @@ class FeishuWebDomChannel:
         bus_getter: Callable[[], Any] = _get_bus,
         verify_text_fn: Callable[[str, str, float], str] = verify_sent,
         verify_media_fn: Callable[[str, float], str] = verify_media,
+        ambiguous_chat_fn: Callable[[str, str], list[str]] | None = None,
     ) -> None:
         self._load_config = config_loader
         self._loop = loop
         self._bus_getter = bus_getter
         self._verify_text = verify_text_fn
         self._verify_media = verify_media_fn
+        self._ambiguous_chats = ambiguous_chat_fn or _default_ambiguous_chats
+
+    def _guard_target(self, chat_id: str, chat_name: str) -> SendResult | None:
+        cooldown_msg = _check_unknown_cooldown(chat_id, chat_name)
+        if cooldown_msg:
+            return SendResult(SendOutcome.FAILED, cooldown_msg, via="web_dom")
+        conflicts = self._ambiguous_chats(chat_id, chat_name)
+        if conflicts:
+            return SendResult(
+                SendOutcome.FAILED,
+                f"会话名「{chat_name}」存在多个同名飞书会话（冲突目标：{', '.join(conflicts[:3])}），已拒绝通过浏览器 DOM 按名字盲发以防误发",
+                via="web_dom",
+            )
+        return None
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         global _HOST_LOOP
@@ -351,6 +496,54 @@ class FeishuWebDomChannel:
         except Exception:
             await self._bus_call("press_key", {"key": "Enter"})
 
+    async def _clear_composer(self) -> None:
+        """校验失败时尽力清空输入框，避免残余乱序草稿留存。"""
+        try:
+            await self._bus_call("click", {"element": "消息输入框", "target": COMPOSER_SELECTOR})
+            await self._bus_call("press_key", {"key": "Control+a"})
+            await self._bus_call("press_key", {"key": "Backspace"})
+        except Exception:
+            pass
+
+    async def _type_text_safe(self, text: str) -> None:
+        """单行直输；多行逐行慢慢输入 + Shift+Enter 换行，防止飞书富文本编辑器光标乱序。"""
+        normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" not in normalized:
+            await self._bus_call("type", {"element": "消息输入框", "target": COMPOSER_SELECTOR, "text": normalized})
+            return
+        await self._bus_call("click", {"element": "消息输入框", "target": COMPOSER_SELECTOR})
+        lines = normalized.split("\n")
+        for idx, line in enumerate(lines):
+            if line:
+                await self._bus_call(
+                    "type",
+                    {"element": "消息输入框", "target": COMPOSER_SELECTOR, "text": line, "slowly": True},
+                )
+            if idx < len(lines) - 1:
+                await self._bus_call("press_key", {"key": "Shift+Enter"})
+
+    async def _verify_composer_text(self, text: str) -> tuple[bool, str]:
+        """发送前校验输入框正文：单行查前缀；多行校验首行 + 尾行且确认首行在尾行之前。"""
+        normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+        nonempty = [ln.strip() for ln in normalized.split("\n") if ln.strip()]
+        if not nonempty:
+            return True, ""
+        head = nonempty[0][:20]
+        head_hit = (await self._bus_call("find", {"text": head})).get("text", "")
+        if head not in head_hit:
+            return False, "输入框内容与待发文本不一致"
+        if len(nonempty) == 1:
+            return True, ""
+        tail = nonempty[-1][:20]
+        if tail and tail != head:
+            tail_hit = (await self._bus_call("find", {"text": tail})).get("text", "")
+            if tail not in tail_hit:
+                return False, "输入框多行内容尾行缺失，已中止发送"
+            snap = (await self._bus_call("snapshot", {})).get("text", "")
+            if head in snap and tail in snap and snap.find(head) > snap.rfind(tail):
+                return False, "输入框多行内容疑似乱序，已中止发送"
+        return True, ""
+
     async def send_text_async(self, chat_id: str, chat_name: str, text: str) -> SendResult:
         cfg = self._load_config()
         if not cfg.get("enabled"):
@@ -363,6 +556,9 @@ class FeishuWebDomChannel:
         allow = cfg.get("allow") or []
         if allow and chat_name not in allow and chat_id not in allow:
             return SendResult(SendOutcome.FAILED, f"{chat_name} 不在浏览器兜底白名单", via="web_dom")
+        guarded = self._guard_target(chat_id, chat_name)
+        if guarded is not None:
+            return guarded
 
         key = (chat_id, text.strip())
         cached = _RECENT.get(key)
@@ -372,12 +568,11 @@ class FeishuWebDomChannel:
         started = time.time()
         try:
             await self.open_chat_async(tenant, chat_name)
-            await self._bus_call("type", {"element": "消息输入框", "target": COMPOSER_SELECTOR, "text": text})
-            probe = text.strip()[:20]
-            if probe:
-                snap = (await self._bus_call("find", {"text": probe})).get("text", "")
-                if probe not in snap:
-                    return SendResult(SendOutcome.FAILED, "输入框内容与待发文本不一致", via="web_dom")
+            await self._type_text_safe(text)
+            ok_text, err_text = await self._verify_composer_text(text)
+            if not ok_text:
+                await self._clear_composer()
+                return SendResult(SendOutcome.FAILED, err_text, via="web_dom")
             await self._click_send()
             await asyncio.sleep(1.2)
         except Exception as exc:
@@ -389,8 +584,10 @@ class FeishuWebDomChannel:
         if mid:
             res = SendResult(SendOutcome.READBACK, "web_dom 回查送达", via="web_dom", message_id=mid)
         else:
-            # 绝不重发
-            res = SendResult(SendOutcome.UNKNOWN, "web_dom 已点击发送但回查不到，按未知处理不重发", via="web_dom")
+            # 绝不重发，并给会话上冷却锁，防止调用方改写文案重试
+            detail = "web_dom 已点击发送但回查不到，按未知处理不重发"
+            _record_unknown_cooldown(chat_id, chat_name, detail)
+            res = SendResult(SendOutcome.UNKNOWN, detail, via="web_dom")
         _RECENT[key] = (time.time(), res)
         return res
 
@@ -406,6 +603,9 @@ class FeishuWebDomChannel:
         allow = cfg.get("allow") or []
         if allow and chat_name not in allow and chat_id not in allow:
             return SendResult(SendOutcome.FAILED, f"{chat_name} 不在浏览器兜底白名单", via="web_dom")
+        guarded = self._guard_target(chat_id, chat_name)
+        if guarded is not None:
+            return guarded
 
         key = (chat_id, f"media:{os.path.basename(path)}")
         cached = _RECENT.get(key)
@@ -444,7 +644,9 @@ class FeishuWebDomChannel:
         if mid:
             res = SendResult(SendOutcome.READBACK, "web_dom 附件回查送达", via="web_dom", message_id=mid)
         else:
-            res = SendResult(SendOutcome.UNKNOWN, "web_dom 附件已上传但回查不到，按未知处理不重发", via="web_dom")
+            detail = "web_dom 附件已上传但回查不到，按未知处理不重发"
+            _record_unknown_cooldown(chat_id, chat_name, detail)
+            res = SendResult(SendOutcome.UNKNOWN, detail, via="web_dom")
         _RECENT[key] = (time.time(), res)
         return res
 
@@ -456,6 +658,9 @@ class FeishuWebDomChannel:
         tenant = str(cfg.get("tenant") or "").strip()
         if not tenant or not chat_name:
             return SendResult(SendOutcome.FAILED, "缺少租户或会话名", via="web_dom")
+        guarded = self._guard_target(chat_id, chat_name)
+        if guarded is not None:
+            return guarded
         started = time.time()
         try:
             await self.open_chat_async(tenant, chat_name)
@@ -464,7 +669,7 @@ class FeishuWebDomChannel:
             await self._bus_call("press_key", {"key": "Enter"})
             await asyncio.sleep(0.5)
             if text:
-                await self._bus_call("type", {"element": "消息输入框", "target": COMPOSER_SELECTOR, "text": f" {text}"})
+                await self._type_text_safe(f" {text}")
                 await asyncio.sleep(0.4)
             await self._click_send()
             await asyncio.sleep(1.5)
@@ -473,7 +678,9 @@ class FeishuWebDomChannel:
         mid = await asyncio.to_thread(self._verify_text, chat_id, text or mention, started)
         if mid:
             return SendResult(SendOutcome.READBACK, "web_dom @回查送达", via="web_dom", message_id=mid)
-        return SendResult(SendOutcome.UNKNOWN, "web_dom @已发送但回查未命中", via="web_dom")
+        detail = "web_dom @已发送但回查未命中"
+        _record_unknown_cooldown(chat_id, chat_name, detail)
+        return SendResult(SendOutcome.UNKNOWN, detail, via="web_dom")
 
     # ------------------------------------------------------------------ 同步入口（供 FeishuApp 路由器调用）
     def send_text(self, chat_id: str, chat_name: str, text: str) -> SendResult:

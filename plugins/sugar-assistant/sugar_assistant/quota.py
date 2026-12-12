@@ -113,6 +113,11 @@ class QuotaManager(QuotaModel):
     def for_channel(self, channel: str) -> QuotaModel:
         return self._by_channel.get(channel, self._default)
 
+    def register(self, channel: str, model: QuotaModel) -> None:
+        """热启动新通道时动态注册/更新该通道的配额模型。"""
+        if channel:
+            self._by_channel[channel] = model
+
     def charge(self, conversation_key: str, token: str | None = None, *, channel: str = "") -> Charge:
         resolved = channel or (conversation_key.split(":", 1)[0] if ":" in conversation_key else "")
         return self.for_channel(resolved).charge(conversation_key, token=token)

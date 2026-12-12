@@ -24,8 +24,9 @@ for _name in [name for name in sys.modules if name == "sugar_assistant" or name.
     del sys.modules[_name]
 
 from sugar_assistant import paths  # noqa: E402
-from sugar_assistant.config import Config  # noqa: E402
+from sugar_assistant.config import ChannelConfig, Config  # noqa: E402
 from sugar_assistant.console import ConsoleStore  # noqa: E402
+from sugar_assistant.nodebin import node_bin  # noqa: E402
 from sugar_assistant.plugin import build_adapters, create_runtime  # noqa: E402
 from sugar_assistant.service import SugarAssistantService, start_channels  # noqa: E402
 
@@ -42,7 +43,10 @@ except Exception:  # pragma: no cover
 
 LOG = logging.getLogger("sugar_assistant")
 STATE_DIR = paths.data_dir()
-_LOGIN: dict = {"phase": "idle", "qrUrl": "", "error": "", "started_at": 0.0}
+_LOGIN: dict = {"phase": "idle", "step": "", "qrUrl": "", "qrDataUrl": "", "message": "", "error": "", "started_at": 0.0}
+_LOGIN_PROC: dict = {"proc": None}
+_QQ_LOGIN: dict = {"phase": "idle", "step": "", "qrUrl": "", "qrDataUrl": "", "accountId": "", "userOpenid": "", "message": "", "error": "", "started_at": 0.0}
+_QQ_LOGIN_PROC: dict = {"proc": None}
 
 
 def _shared():
@@ -100,18 +104,32 @@ def _boot() -> tuple[SugarAssistantService | None, dict, ConsoleStore]:
     runtime = create_runtime(config, host, adapters=adapters, console=console, state_dir=_state_dir())
     runtime.owner_chat_id = os.getenv("SUGAR_OWNER_CHAT_ID", "").strip()
     runtime.ack_enabled = os.getenv("SUGAR_ACK", "0").strip() not in {"", "0", "false", "no"}
-    # v2 13.1 默认 400ms 合并窗 + 14.5 900s 无输出看门狗
+    # v2 13.1 默认 400ms 常规合并窗 + 13.1.1 默认 10s 纯附件等待窗；看门狗默认 0（不设无输出超时上限）
+    # IM 单轮预算默认 120s / 20 次工具调用（可通过环境变量或 config.json 调整，0=不限）
+    att_merge_env = os.getenv("SUGAR_ATTACHMENT_MERGE_MS", "").strip()
+    att_merge_ms = int(att_merge_env) if att_merge_env.isdigit() else int(config.attachment_merge_window_ms)
+    budget_sec_env = os.getenv("SUGAR_TURN_BUDGET_SEC", "").strip()
+    try:
+        turn_budget_sec = float(budget_sec_env) if budget_sec_env != "" else float(config.turn_budget_sec)
+    except ValueError:
+        turn_budget_sec = float(config.turn_budget_sec)
+    max_tools_env = os.getenv("SUGAR_TURN_MAX_TOOLS", "").strip()
+    turn_max_tools = int(max_tools_env) if max_tools_env.isdigit() else int(config.turn_max_tool_calls)
     service = SugarAssistantService(
         runtime,
-        relay_timeout=float(os.getenv("SUGAR_WATCHDOG_SEC", "900") or 900),
+        relay_timeout=float(os.getenv("SUGAR_WATCHDOG_SEC", "0") or 0),
+        turn_budget_sec=turn_budget_sec,
+        turn_max_tool_calls=turn_max_tools,
         merge_window_ms=int(os.getenv("SUGAR_MERGE_MS", "400") or 400),
+        attachment_merge_window_ms=att_merge_ms,
+        auto_reply_attachments=bool(config.auto_reply_attachments),
     )
 
     def _reconcile() -> None:
         try:
-            report = runtime.reconcile_stale_ops()
+            report = runtime.reconcile_stale_ops(include_all_inactive=True)
             if report:
-                logging.getLogger("sugar_assistant").info("启动对账：%s", report)
+                logging.getLogger("sugar_assistant").info("启动全量对账：%s", report)
         except Exception:
             logging.getLogger("sugar_assistant").exception("启动对账失败（不影响消息处理）")
 
@@ -138,6 +156,21 @@ async def start(context, _plugin):
     _shared().service = service
     _shared().adapters = adapters
     console.log("start", pid=os.getpid(), started=int(time.time()))
+    try:
+        import json as _json
+
+        port_str = (
+            os.getenv("MYAGENT_SERVER_PORT", "").strip()
+            or os.getenv("SUGAR_PORT", "").strip()
+            or "8192"
+        )
+        port_val = int(port_str) if port_str.isdigit() else 8192
+        api_base = os.getenv("SUGAR_API_BASE", "").strip().rstrip("/") or f"http://127.0.0.1:{port_val}"
+        runtime_api_path = os.path.join(_state_dir(), "runtime-api.json")
+        with open(runtime_api_path, "w", encoding="utf-8") as _fh:
+            _json.dump({"base_url": api_base, "port": port_val, "pid": os.getpid(), "updated_at": time.time()}, _fh)
+    except Exception:
+        pass
     if service is None:
         console.log("boot_skipped", reason="没有宿主会话服务或配置关闭")
         LOG.warning("小Sugar助手：Core 未启动（无宿主服务或 enabled=false）")
@@ -158,7 +191,17 @@ async def start(context, _plugin):
     except Exception as exc:
         LOG.warning("小Sugar助手：后台补推监听挂载失败（%s）", exc)
     console.log("boot", channels=sorted(adapters), failures=[name for name, _ in failures])
-    LOG.info("小Sugar助手：Core 已装配（通道 %s）", sorted(adapters) or "无")
+    if not adapters:
+        console.log("boot_warning", reason="启动时没有已启用的通道，将无法收发 IM 消息", channels=[])
+        LOG.warning("小Sugar助手：Core 已装配，但当前没有已启用的 IM 通道（channels=[]）；请在控制台绑定并启用通道")
+    else:
+        LOG.info("小Sugar助手：Core 已装配（通道 %s）", sorted(adapters))
+        try:
+            flushed = await asyncio.to_thread(service.runtime.flush_failed_deliveries)
+            if flushed:
+                console.log("failed_deliveries_flushed", count=flushed)
+        except Exception as exc:
+            LOG.warning("小Sugar助手：启动补推历史失败消息出错（%s）", exc)
 
 
 def _reload_plugin_modules() -> None:
@@ -254,6 +297,37 @@ def install(app, context, plugin) -> None:
         payload = await request.json()
         return console().save_persona(payload)
 
+    @router.get("/persona/preview")
+    async def persona_preview(mode: str = "private", channel: str = "feishu", account: str = "bot"):
+        """返回与运行时完全一致的三层 System Prompt 预览（人格层 + IM 通用层 + 应用/通道层）。"""
+        eff_mode = mode if mode in {"private", "group", "comment"} else "private"
+        eff_kind = "group" if eff_mode == "group" else "p2p"
+        service = _svc()
+        adapter = None
+        if service is not None:
+            adapter = service.runtime.adapters.get(channel)
+        if adapter is None:
+            try:
+                if channel == "feishu":
+                    from sugar_assistant.apps.feishu import build_app as _b
+                    adapter = _b()
+                elif channel == "wechat":
+                    from sugar_assistant.apps.wechat import build_app as _b
+                    adapter = _b()
+                elif channel == "qq":
+                    from sugar_assistant.apps.qq import build_app as _b
+                    adapter = _b()
+            except Exception:
+                adapter = None
+        if service is not None:
+            text = service.runtime._persona_text(eff_mode, adapter=adapter, account=account, kind=eff_kind)  # noqa: SLF001
+        else:
+            from sugar_assistant.runtime import TransportRuntime
+            dummy = TransportRuntime.__new__(TransportRuntime)
+            dummy.console = console()
+            text = dummy._persona_text(eff_mode, adapter=adapter, account=account, kind=eff_kind)  # noqa: SLF001
+        return {"ok": True, "mode": eff_mode, "channel": channel, "account": account, "text": text}
+
     @router.get("/persons")
     async def persons_get():
         return {"items": console().persons()}
@@ -282,6 +356,10 @@ def install(app, context, plugin) -> None:
             "push_intermediate": config.push_intermediate,
             "max_private_progress": config.max_private_progress,
             "max_group_progress": config.max_group_progress,
+            "attachment_merge_window_ms": config.attachment_merge_window_ms,
+            "auto_reply_attachments": config.auto_reply_attachments,
+            "turn_budget_sec": config.turn_budget_sec,
+            "turn_max_tool_calls": config.turn_max_tool_calls,
             "defaults": config.defaults,
             "host_workspace": panel.host_workspace(),
             "models": panel.list_models(),
@@ -293,17 +371,94 @@ def install(app, context, plugin) -> None:
             "channels": {
                 name: {
                     "enabled": cfg.enabled,
+                    "bot_enabled": getattr(cfg, "bot_enabled", True),
                     "quota": cfg.quota,
                     "allow": cfg.allow,
                     "allow_groups": cfg.allow_groups,
                     "group_trigger": cfg.group_trigger,
                     "allow_mention_all": cfg.allow_mention_all,
                 }
-                for name, cfg in config.channels.items()
+                for name, cfg in {
+                    "feishu": config.channels.get("feishu") or ChannelConfig(name="feishu", enabled=False, quota="rate"),
+                    "wechat": config.channels.get("wechat") or ChannelConfig(name="wechat", enabled=False, quota="window10"),
+                    "qq": config.channels.get("qq") or ChannelConfig(name="qq", enabled=False, quota="rate"),
+                    **config.channels,
+                }.items()
             },
             "web": await asyncio.to_thread(panel.web_status),
             "web_api": await asyncio.to_thread(panel.web_api_status),
+            "wechat": await asyncio.to_thread(lambda: __import__("sugar_assistant.apps.wechat.app", fromlist=["wechat_account_state"]).wechat_account_state()),
+            "qq": await asyncio.to_thread(lambda: __import__("sugar_assistant.apps.qq.app", fromlist=["qq_credentials_state"]).qq_credentials_state()),
         }
+
+    @router.get("/credentials")
+    async def credentials_get():
+        """飞书应用凭据状态：Secret 只返回“是否已配置”，不回显明文。"""
+        from sugar_assistant import secrets as secret_store
+
+        try:
+            data = secret_store.feishu_credentials()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "app_id": data.get("app_id", ""),
+                "has_secret": bool(data.get("app_secret")),
+                "path": secret_store._path()}
+
+    @router.put("/credentials")
+    async def credentials_put(request: Request):
+        """保存飞书 App ID / Secret：Secret 走 DPAPI，落 data/credentials.json。"""
+        from sugar_assistant import secrets as secret_store
+
+        payload = await request.json()
+        app_id = str(payload.get("app_id") or "").strip()
+        app_secret = str(payload.get("app_secret") or "").strip()
+        if not app_id or not app_secret:
+            return JSONResponse({"ok": False, "error": "App ID 与 App Secret 都必填"}, status_code=400)
+        try:
+            path = secret_store.save_feishu(app_id, app_secret)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        LOG.info("小Sugar助手：飞书应用凭据已更新（%s）", path)
+        return {"ok": True, "app_id": app_id, "has_secret": True, "path": path,
+                "note": "已保存；重载插件后新凭据生效"}
+
+    @router.get("/credentials/qq")
+    async def qq_credentials_get():
+        """QQ 机器人凭据状态：AppSecret 只返回是否已配置，不回显明文。"""
+        from sugar_assistant import secrets as secret_store
+
+        try:
+            data = secret_store.qq_credentials()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "app_id": data.get("app_id", ""),
+            "has_secret": bool(data.get("app_secret")),
+            "user_openid": data.get("user_openid", ""),
+            "path": secret_store._path(),
+        }
+
+    @router.put("/credentials/qq")
+    async def qq_credentials_put(request: Request):
+        """保存 QQ AppID / AppSecret：Secret 走 DPAPI，落 data/credentials.json。"""
+        from sugar_assistant import secrets as secret_store
+
+        payload = await request.json()
+        app_id = str(payload.get("app_id") or "").strip()
+        app_secret = str(payload.get("app_secret") or "").strip()
+        user_openid = str(payload.get("user_openid") or "").strip()
+        if not app_id or not app_secret:
+            return JSONResponse({"ok": False, "error": "QQ AppID 与 AppSecret 都必填"}, status_code=400)
+        try:
+            path = secret_store.save_qq(app_id, app_secret, user_openid=user_openid)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        LOG.info("小Sugar助手：QQ 机器人凭据已更新（%s）", path)
+        ok_start, detail = await _activate_channel_now("qq", owner_openid=user_openid)
+        note = f"已加密保存并自动上线（{detail}）" if ok_start else f"已加密保存；自动连接未就绪：{detail}"
+        return {"ok": True, "app_id": app_id, "has_secret": True, "user_openid": user_openid,
+                "path": path, "note": note}
 
     @router.put("/web")
     async def web_put(request: Request):
@@ -316,33 +471,124 @@ def install(app, context, plugin) -> None:
 
     @router.post("/notify")
     async def notify_status(request: Request):
-        """15.2 轻量行为回执接口（仅允许向已绑定目标发短状态文案，受 16.4 白名单约束）。"""
-        from sugar_assistant.models import ChannelId, ConversationRef, Delivery
+        """15.2 轻量行为回执与文件发送接口（受 16.4 已绑定目标白名单与敏感路径约束）。"""
+        from sugar_assistant.attachments_outbound import is_sensitive_path
+        from sugar_assistant.models import Attachment, ChannelId, ConversationRef, Delivery
 
         service = _svc()
         if service is None:
             return JSONResponse({"ok": False, "error": "Core 未运行"}, status_code=503)
         payload = await request.json()
-        channel_name = str(payload.get("channel") or "feishu")
+        channel_name = str(payload.get("channel") or "feishu").strip()
         chat_id = str(payload.get("chat_id") or "").strip()
-        text = str(payload.get("text") or "").strip()[:300]
-        if not chat_id or not text:
-            return JSONResponse({"ok": False, "error": "chat_id 与 text 必填"}, status_code=400)
+        text = str(payload.get("text") or "").strip()[:2000]
+        raw_paths = payload.get("attachments") if isinstance(payload.get("attachments"), list) else []
+        if payload.get("path"):
+            raw_paths = [*raw_paths, str(payload.get("path"))]
+        if not chat_id:
+            # 留空时自动解析该通道最近活跃的已绑定对话（对齐 dsh-wechat/dsh-qq 的 notify_* 语义）
+            sessions_map = service.runtime.sessions._store.read().get("sessions") or {}  # noqa: SLF001
+            best_ts = -1.0
+            for skey, srow in sessions_map.items():
+                if not isinstance(srow, dict):
+                    continue
+                if skey.startswith(f"{channel_name}:"):
+                    ts = float(srow.get("last_used") or 0)
+                    if ts >= best_ts:
+                        best_ts = ts
+                        chat_id = skey.rsplit(":", 1)[-1]
+        if not chat_id or (not text and not raw_paths):
+            return JSONResponse({"ok": False, "error": "chat_id 以及 text 或 path 必填"}, status_code=400)
         if not service.runtime.sessions.is_bound_target(channel_name, chat_id) and chat_id != service.runtime.owner_chat_id:
-            return JSONResponse({"ok": False, "error": "目标未绑定，已拒绝发送"}, status_code=403)
-        adapter = service.runtime.adapters.get(channel_name)
-        if adapter is None:
+            sessions_map = service.runtime.sessions._store.read().get("sessions") or {}  # noqa: SLF001
+            bound_ids = sorted({
+                skey.rsplit(":", 1)[-1].split("#", 1)[0]
+                for skey in sessions_map
+                if str(skey).startswith(f"{channel_name}:")
+            })
+            if service.runtime.owner_chat_id and channel_name == "feishu":
+                bound_ids = sorted(set(bound_ids) | {service.runtime.owner_chat_id})
+            hint = f"；当前 {channel_name} 已绑定可用 chat_id：{', '.join(bound_ids[:10])}" if bound_ids else "（当前该通道尚无已绑定会话）"
+            return JSONResponse(
+                {"ok": False, "error": f"目标 {chat_id} 未绑定，已拒绝发送{hint}", "available_chat_ids": bound_ids[:20]},
+                status_code=403,
+            )
+        if channel_name not in service.runtime.adapters:
             return JSONResponse({"ok": False, "error": f"通道 {channel_name} 未装配"}, status_code=400)
-        delivery = Delivery(
-            id=f"notify-{int(time.time() * 1000)}",
-            channel=ChannelId(channel_name, "default"),
-            conversation=ConversationRef(chat_id=chat_id, kind="p2p"),
-            kind="status",
+
+        attachments: list[Attachment] = []
+        img_exts = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+        vid_exts = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
+        for raw_p in raw_paths:
+            p = os.path.abspath(str(raw_p or "").strip())
+            if not p or not os.path.isfile(p):
+                return JSONResponse({"ok": False, "error": f"文件不存在：{raw_p}"}, status_code=400)
+            if is_sensitive_path(p):
+                return JSONResponse({"ok": False, "error": f"拒绝发送敏感路径：{os.path.basename(p)}"}, status_code=403)
+            ext = os.path.splitext(p)[1].lower()
+            akind = "image" if ext in img_exts else ("video" if ext in vid_exts else "file")
+            attachments.append(Attachment(
+                kind=akind,  # type: ignore[arg-type]
+                path=p,
+                size=os.path.getsize(p),
+                name=os.path.basename(p),
+                downloaded=True,
+            ))
+
+        binding = service.runtime.sessions.find_by_chat(chat_id, channel=channel_name)
+        conv_kind = getattr(binding, "kind", None) or "p2p"
+        delivery = await asyncio.to_thread(
+            service.runtime.send_notify,
+            channel_name=channel_name,
+            chat_id=chat_id,
             text=text,
-            idempotency_key=f"notify:{chat_id}:{abs(hash(text)) % 10**6}:{int(time.time())}",
+            attachments=attachments,
+            conv_kind=conv_kind,
+            session_id=getattr(binding, "session_id", "") or "",
         )
-        res = await asyncio.to_thread(adapter.send, delivery)
-        return {"ok": True, "outcome": getattr(res.outcome, "value", "sent"), "via": getattr(res, "via", "")}
+        outcome_val = str(delivery.status or "failed")
+        via_val = str(delivery.via or "")
+        msg_id = str(delivery.message_id or "")
+        ok_sent = outcome_val in {"acked", "readback", "sent"}
+        if not ok_sent:
+            do_not_retry = outcome_val in {"unknown", "blocked_unknown_cooldown"}
+            err_msg = str(delivery.last_error or f"发送失败（{outcome_val}）")
+            if outcome_val == "unknown" and "严禁" not in err_msg:
+                err_msg = f"{err_msg}；消息可能已发出或落到同名窗口，严禁自动重试或改写文案重发，请立即停手向用户确认"
+            body = {
+                "ok": False,
+                "outcome": outcome_val,
+                "via": via_val,
+                "delivery_path": "delivery_queue",
+                "error": err_msg,
+            }
+            if do_not_retry:
+                body["do_not_retry"] = True
+            return JSONResponse(body, status_code=502)
+        if attachments:
+            try:
+                import json as _json
+
+                idx_path = os.path.join(_state_dir(), "sent_attachments.json")
+                now = time.time()
+                items: list[dict] = []
+                if os.path.exists(idx_path):
+                    with open(idx_path, encoding="utf-8") as _fh:
+                        items = [x for x in (_json.load(_fh) or []) if isinstance(x, dict) and now - float(x.get("ts") or 0) < 120]
+                for att in attachments:
+                    items.append({"chat_id": chat_id, "path": os.path.realpath(att.path), "name": att.name, "ts": now})
+                with open(idx_path, "w", encoding="utf-8") as _fh:
+                    _json.dump(items[-50:], _fh, ensure_ascii=False)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "outcome": outcome_val,
+            "via": via_val,
+            "delivery_path": "delivery_queue",
+            "message_id": msg_id,
+            "chat_id": chat_id,
+        }
 
     @router.post("/attachments/download")
     async def attachment_download(request: Request):
@@ -414,6 +660,43 @@ def install(app, context, plugin) -> None:
                 service = _svc()
                 if service is not None:
                     setattr(service.runtime, limit_key, n)
+        if "attachment_merge_window_ms" in payload:
+            try:
+                ms_val = max(0, min(3_600_000, int(payload["attachment_merge_window_ms"])))
+            except (TypeError, ValueError):
+                ms_val = 10_000
+            raw["attachment_merge_window_ms"] = ms_val
+            touched.append("attachment_merge_window_ms")
+            service = _svc()
+            if service is not None:
+                service.attachment_merge_window = ms_val / 1000.0
+        if "auto_reply_attachments" in payload:
+            auto_val = bool(payload["auto_reply_attachments"])
+            raw["auto_reply_attachments"] = auto_val
+            touched.append("auto_reply_attachments")
+            service = _svc()
+            if service is not None:
+                service.auto_reply_attachments = auto_val
+        if "turn_budget_sec" in payload:
+            try:
+                budget_sec = max(0.0, float(payload["turn_budget_sec"]))
+            except (TypeError, ValueError):
+                budget_sec = 120.0
+            raw["turn_budget_sec"] = budget_sec
+            touched.append("turn_budget_sec")
+            service = _svc()
+            if service is not None:
+                service.relay.turn_budget_sec = budget_sec
+        if "turn_max_tool_calls" in payload:
+            try:
+                max_tools = max(0, int(payload["turn_max_tool_calls"]))
+            except (TypeError, ValueError):
+                max_tools = 20
+            raw["turn_max_tool_calls"] = max_tools
+            touched.append("turn_max_tool_calls")
+            service = _svc()
+            if service is not None:
+                service.relay.turn_max_tool_calls = max_tools
         if isinstance(payload.get("defaults"), dict):
             defaults = raw.setdefault("defaults", {})
             for key in ("workspace", "model"):
@@ -433,9 +716,12 @@ def install(app, context, plugin) -> None:
             raw["session_scope"] = payload["session_scope"]
             touched.append("session_scope")
         channels = raw.setdefault("channels", {})
+        bot_toggle = None
         for name, change in (payload.get("channels") or {}).items():
             entry = channels.setdefault(name, {})
-            for key in ("enabled", "quota", "group_trigger", "allow_mention_all"):
+            if name == "feishu" and "bot_enabled" in change:
+                bot_toggle = bool(change["bot_enabled"])
+            for key in ("enabled", "bot_enabled", "quota", "group_trigger", "allow_mention_all"):
                 if key in change:
                     entry[key] = change[key]
                     touched.append(f"{name}.{key}")
@@ -446,6 +732,16 @@ def install(app, context, plugin) -> None:
                         value = [item.strip() for item in value.replace("，", ",").split(",") if item.strip()]
                     entry[key] = [str(item) for item in (value or [])]
                     touched.append(f"{name}.{key}")
+        if bot_toggle is not None:
+            service = _svc()
+            adapter = service.runtime.adapters.get("feishu") if service is not None else None
+            setter = getattr(adapter, "set_bot_enabled", None)
+            if callable(setter):
+                try:
+                    await setter(bot_toggle)
+                    touched.append("feishu.bot_applied")
+                except Exception as exc:
+                    LOG.warning("小Sugar助手：通道 1 热切换失败（%s）", exc)
         with open(_config_path(), "w", encoding="utf-8") as fh:
             json.dump(raw, fh, ensure_ascii=False, indent=2)
         identity_payload = payload.get("identity") or {}
@@ -472,52 +768,338 @@ def install(app, context, plugin) -> None:
                 except Exception as exc:
                     LOG.warning("小Sugar助手：热切换飞书模式失败（%s）", exc)
         console().log("config_saved", fields=touched, hot_switched=hot_switched)
-        restart_needed = not (hot_switched and set(touched) <= {"identity", "push_intermediate", "max_private_progress", "max_group_progress", "defaults.workspace", "defaults.model"})
-        return {"ok": True, "restart_required": restart_needed, "hot_switched": hot_switched, "changed": touched}
+        hot_only_fields = {
+            "identity", "push_intermediate", "max_private_progress", "max_group_progress",
+            "attachment_merge_window_ms", "auto_reply_attachments",
+            "turn_budget_sec", "turn_max_tool_calls",
+            "defaults.workspace", "defaults.model", "feishu.bot_enabled", "feishu.bot_applied",
+        }
+        all_hot = bool(touched) and set(touched) <= hot_only_fields and ("identity" not in touched or hot_switched)
+        restart_needed = not all_hot
+        return {"ok": True, "restart_required": restart_needed, "hot_switched": hot_switched or all_hot, "changed": touched}
+
+    async def _activate_channel_now(channel_name: str, *, owner_openid: str = "") -> tuple[bool, str]:
+        """写入 config.json 启用通道并立即热启动对应适配器（QQ 扫码后必须立刻连网关，手机端才会退出“连接中”）。"""
+        raw = _read_config_file()
+        channels = raw.setdefault("channels", {})
+        entry = channels.setdefault(channel_name, {})
+        entry["enabled"] = True
+        if not entry.get("quota"):
+            entry["quota"] = "window10" if channel_name == "wechat" else "rate"
+        if owner_openid:
+            allow_list = list(entry.get("allow") or [])
+            if owner_openid not in allow_list and f"{channel_name}:{owner_openid}" not in allow_list:
+                allow_list.append(owner_openid)
+                entry["allow"] = allow_list
+            principals = raw.setdefault("principals", {})
+            pkey = f"{channel_name}:{owner_openid}"
+            if pkey not in principals:
+                principals[pkey] = "机主"
+        with open(_config_path(), "w", encoding="utf-8") as fh:
+            json.dump(raw, fh, ensure_ascii=False, indent=2)
+
+        service = _svc()
+        if service is None:
+            return False, "Core 未运行"
+        cfg = Config.load()
+        ch_cfg = cfg.channels.get(channel_name)
+        service.runtime.admission.enabled_channels = cfg.enabled_channels()
+        service.runtime.admission.allowed_principals = cfg.allowed_principals()
+        service.runtime.owner_principals = cfg.owner_principals()
+        service.runtime.approval_principals = cfg.approval_principals()
+        service.runtime.channel_configs = cfg.channels
+        if ch_cfg is not None and hasattr(service.runtime.quota, "register"):
+            from sugar_assistant.quota import quota_for
+
+            service.runtime.quota.register(channel_name, quota_for(ch_cfg.quota))
+
+        old = service.runtime.adapters.get(channel_name)
+        if old is not None:
+            try:
+                await old.stop()
+            except Exception:
+                pass
+        if channel_name == "qq":
+            from sugar_assistant.apps.qq import build_app as build_qq
+
+            adapter = build_qq(ch_cfg)
+        elif channel_name == "wechat":
+            from sugar_assistant.apps.wechat import build_app as build_wechat
+
+            adapter = build_wechat(ch_cfg)
+        else:
+            return False, f"不支持热启动通道 {channel_name}"
+
+        service.runtime.adapters[channel_name] = adapter
+        adapters_ref = globals().get("_adapters")
+        if isinstance(adapters_ref, dict):
+            adapters_ref[channel_name] = adapter
+        shared_adapters = getattr(_shared(), "adapters", None)
+        if isinstance(shared_adapters, dict):
+            shared_adapters[channel_name] = adapter
+
+        await adapter.start(service.handle)
+        for _ in range(30):
+            h = adapter.health()
+            if h.get("ready"):
+                console().log("channel_auto_started", channel=channel_name, ready=True)
+                try:
+                    flushed = await asyncio.to_thread(service.runtime.flush_failed_deliveries, channel=channel_name)
+                    if flushed:
+                        console().log("failed_deliveries_flushed", channel=channel_name, count=flushed)
+                except Exception:
+                    pass
+                return True, "已自动启用并连上网关"
+            if h.get("last_error") and not h.get("alive"):
+                return False, str(h.get("last_error"))
+            await asyncio.sleep(0.2)
+        h = adapter.health()
+        if h.get("alive"):
+            console().log("channel_auto_started", channel=channel_name, ready=False)
+            return True, "已自动启用，长连接建立中"
+        return False, str(h.get("last_error") or "启动未就绪")
 
     # ------------------------------------------------------------ 微信扫码登录
     @router.post("/login/wechat/start")
     async def wechat_login_start():
-        if _LOGIN.get("phase") == "running":
+        if _LOGIN.get("phase") in {"running", "scanned", "need_code"} and _LOGIN_PROC.get("proc") is not None:
             return _LOGIN
         script = os.path.join(str(_PLUGIN_ROOT), "sidecar", "wechat-login.mjs")
-        _LOGIN.update({"phase": "starting", "qrUrl": "", "error": "", "started_at": time.time()})
+        _LOGIN.update({
+            "phase": "running", "step": "requesting", "qrUrl": "", "qrDataUrl": "",
+            "message": "正在获取微信登录二维码…", "error": "", "started_at": time.time(),
+        })
         try:
             proc = await asyncio.create_subprocess_exec(
-                "node", script,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                node_bin(), script,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
                 cwd=str(_PLUGIN_ROOT),
                 env={**os.environ, "SUGAR_DATA_DIR": STATE_DIR},
             )
+            _LOGIN_PROC["proc"] = proc
         except Exception as exc:
-            _LOGIN.update({"phase": "failed", "error": str(exc)})
+            _LOGIN.update({"phase": "failed", "step": "failed", "message": "", "error": str(exc)})
             return _LOGIN
 
         async def pump() -> None:
             assert proc.stdout is not None
-            while True:
-                line = await proc.stdout.readline()
-                if not line:
-                    break
-                text = line.decode("utf-8", "ignore").strip()
-                if text.startswith("http"):
-                    _LOGIN.update({"phase": "running", "qrUrl": text})
-                elif text.startswith("登录成功"):
-                    _LOGIN.update({"phase": "succeeded", "qrUrl": ""})
-                elif "登录失败" in text or "没有拿到凭据" in text:
-                    _LOGIN.update({"phase": "failed", "error": text})
-            code = await proc.wait()
-            if _LOGIN["phase"] in {"running", "starting"}:
-                _LOGIN.update({"phase": "succeeded" if code == 0 else "failed",
-                               "error": "" if code == 0 else f"exit {code}"})
+            try:
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    text = line.decode("utf-8", "ignore").strip()
+                    if text.startswith("SUGAR_LOGIN_EVENT "):
+                        try:
+                            ev = json.loads(text[len("SUGAR_LOGIN_EVENT "):])
+                            if isinstance(ev, dict):
+                                # 拿到 succeeded 先保持 running/connecting，等热启动上线后再切 succeeded
+                                if ev.get("phase") == "succeeded":
+                                    _LOGIN.update({
+                                        **ev,
+                                        "phase": "running",
+                                        "step": "connecting",
+                                        "qrUrl": "",
+                                        "qrDataUrl": "",
+                                        "message": "微信扫码成功，正在自动上线…",
+                                    })
+                                else:
+                                    _LOGIN.update(ev)
+                        except Exception:
+                            pass
+                    elif text.startswith("http"):
+                        _LOGIN.update({"phase": "running", "step": "waiting", "qrUrl": text})
+                    elif text.startswith("登录成功"):
+                        _LOGIN.update({"phase": "running", "step": "connecting", "qrUrl": "", "qrDataUrl": ""})
+                    elif "登录失败" in text or "没有拿到凭据" in text:
+                        _LOGIN.update({"phase": "failed", "step": "failed", "message": "", "error": text})
+                code = await proc.wait()
+                if code == 0 and _LOGIN.get("phase") != "failed":
+                    ok_start, detail = await _activate_channel_now("wechat")
+                    _LOGIN.update({
+                        "phase": "succeeded",
+                        "step": "done",
+                        "qrUrl": "",
+                        "qrDataUrl": "",
+                        "message": f"微信登录成功，{detail}！" if ok_start else f"微信凭据已保存，但自动上线失败：{detail}",
+                    })
+                elif _LOGIN["phase"] in {"running", "starting", "scanned", "need_code"}:
+                    _LOGIN.update({
+                        "phase": "failed",
+                        "step": "failed",
+                        "message": "",
+                        "error": f"exit {code}",
+                    })
+            finally:
+                if _LOGIN_PROC.get("proc") is proc:
+                    _LOGIN_PROC["proc"] = None
 
         asyncio.create_task(pump())
         return _LOGIN
 
+    @router.post("/login/wechat/verify")
+    async def wechat_login_verify(request: Request):
+        payload = await request.json()
+        code = str(payload.get("code") or "").strip()
+        proc = _LOGIN_PROC.get("proc")
+        if not code:
+            return JSONResponse({"ok": False, "error": "验证码不能为空"}, status_code=400)
+        if proc is None or proc.stdin is None:
+            return JSONResponse({"ok": False, "error": "当前没有进行中的微信登录"}, status_code=400)
+        try:
+            proc.stdin.write((json.dumps({"type": "verify", "code": code}) + "\n").encode("utf-8"))
+            await proc.stdin.drain()
+            return {"ok": True}
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    @router.post("/login/wechat/cancel")
+    async def wechat_login_cancel():
+        proc = _LOGIN_PROC.pop("proc", None)
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(b'{"type":"cancel"}\n')
+                    await proc.stdin.drain()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        _LOGIN.update({"phase": "idle", "step": "", "qrUrl": "", "qrDataUrl": "", "message": "", "error": ""})
+        return {"ok": True, **_LOGIN}
+
     @router.get("/login/wechat/status")
     async def wechat_login_status():
-        has_state = os.path.exists(os.path.join(STATE_DIR, "wechat-account.json"))
-        return {**_LOGIN, "has_state": has_state}
+        from sugar_assistant.apps.wechat.app import wechat_account_state
+
+        acc = wechat_account_state(STATE_DIR)
+        return {**_LOGIN, "has_state": bool(acc.get("logged_in")), "account_id": acc.get("account_id", "")}
+
+    # ------------------------------------------------------------ QQ 扫码绑定
+    @router.post("/login/qq/start")
+    async def qq_login_start():
+        if _QQ_LOGIN.get("phase") == "running" and _QQ_LOGIN_PROC.get("proc") is not None:
+            return _QQ_LOGIN
+        script = os.path.join(str(_PLUGIN_ROOT), "sidecar", "qq-login.mjs")
+        _QQ_LOGIN.update({
+            "phase": "running", "step": "requesting", "qrUrl": "", "qrDataUrl": "",
+            "accountId": "", "userOpenid": "", "message": "正在向 QQ 开放平台申请绑定二维码…",
+            "error": "", "started_at": time.time(),
+        })
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                node_bin(), script, "--emit-secret",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=str(_PLUGIN_ROOT),
+                env={**os.environ, "SUGAR_DATA_DIR": STATE_DIR},
+            )
+            _QQ_LOGIN_PROC["proc"] = proc
+        except Exception as exc:
+            _QQ_LOGIN.update({"phase": "failed", "step": "failed", "message": "", "error": str(exc)})
+            return _QQ_LOGIN
+
+        async def pump_qq() -> None:
+            from sugar_assistant import secrets as secret_store
+
+            bound_openid = ""
+            assert proc.stdout is not None
+            try:
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    text = line.decode("utf-8", "ignore").strip()
+                    if text.startswith("SUGAR_LOGIN_CREDENTIALS "):
+                        try:
+                            creds = json.loads(text[len("SUGAR_LOGIN_CREDENTIALS "):])
+                            aid = str(creds.get("appId") or "").strip()
+                            sec = str(creds.get("appSecret") or "").strip()
+                            openid = str(creds.get("userOpenid") or "").strip()
+                            bound_openid = openid
+                            if aid and sec:
+                                secret_store.save_qq(aid, sec, user_openid=openid)
+                                LOG.info("小Sugar助手：QQ 扫码绑定凭据已加密保存（app_id=%s）", aid)
+                        except Exception as exc:
+                            _QQ_LOGIN.update({"phase": "failed", "step": "failed", "message": "", "error": f"保存凭据失败：{exc}"})
+                    elif text.startswith("SUGAR_LOGIN_EVENT "):
+                        try:
+                            ev = json.loads(text[len("SUGAR_LOGIN_EVENT "):])
+                            if isinstance(ev, dict):
+                                if ev.get("phase") == "succeeded":
+                                    _QQ_LOGIN.update({
+                                        **ev,
+                                        "phase": "running",
+                                        "step": "connecting",
+                                        "qrUrl": "",
+                                        "qrDataUrl": "",
+                                        "message": "已拿到凭据，正在连接 QQ 网关（手机端很快会显示连接成功）…",
+                                    })
+                                else:
+                                    _QQ_LOGIN.update(ev)
+                        except Exception:
+                            pass
+                code = await proc.wait()
+                if code == 0 and _QQ_LOGIN.get("phase") != "failed":
+                    ok_start, detail = await _activate_channel_now("qq", owner_openid=bound_openid)
+                    _QQ_LOGIN.update({
+                        "phase": "succeeded",
+                        "step": "done",
+                        "qrUrl": "",
+                        "qrDataUrl": "",
+                        "message": (
+                            f"QQ 机器人已绑定并上线（AppID: {_QQ_LOGIN.get('accountId') or ''}），{detail}！"
+                            if ok_start
+                            else f"QQ 凭据已保存，但连接网关失败：{detail}"
+                        ),
+                    })
+                elif _QQ_LOGIN["phase"] == "running":
+                    _QQ_LOGIN.update({
+                        "phase": "failed",
+                        "step": "failed",
+                        "message": "",
+                        "error": f"exit {code}",
+                    })
+            finally:
+                if _QQ_LOGIN_PROC.get("proc") is proc:
+                    _QQ_LOGIN_PROC["proc"] = None
+
+        asyncio.create_task(pump_qq())
+        return _QQ_LOGIN
+
+    @router.post("/login/qq/cancel")
+    async def qq_login_cancel():
+        proc = _QQ_LOGIN_PROC.pop("proc", None)
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(b'{"type":"cancel"}\n')
+                    await proc.stdin.drain()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        _QQ_LOGIN.update({"phase": "idle", "step": "", "qrUrl": "", "qrDataUrl": "", "message": "", "error": ""})
+        return {"ok": True, **_QQ_LOGIN}
+
+    @router.get("/login/qq/status")
+    async def qq_login_status():
+        from sugar_assistant.apps.qq.app import qq_credentials_state
+
+        cstate = qq_credentials_state()
+        return {
+            **_QQ_LOGIN,
+            "has_credentials": bool(cstate.get("has_credentials")),
+            "app_id": cstate.get("app_id", ""),
+            "user_openid": cstate.get("user_openid", ""),
+        }
 
     @router.post("/selftest")
     async def selftest(request: Request):
@@ -529,21 +1111,22 @@ def install(app, context, plugin) -> None:
         if service is None:
             return JSONResponse({"ok": False, "error": "Core 未运行"}, status_code=503)
         payload = await request.json()
+        channel_name = str(payload.get("channel") or "feishu").strip()
         text = str(payload.get("text") or "自检：在吗")
         chat_id = str(payload.get("chat_id") or "")
         principal_id = str(payload.get("principal") or "")
         if not chat_id or not principal_id:
             raw = service.runtime.sessions._store.read().get("sessions") or {}  # noqa: SLF001
             for key, value in raw.items():
-                if key.startswith("feishu:"):
+                if key.startswith(f"{channel_name}:"):
                     chat_id = chat_id or key.rsplit(":", 1)[-1]
                     principal_id = principal_id or str(value.get("principal") or "")
         if not chat_id:
-            return JSONResponse({"ok": False, "error": "没有可用的飞书对话，请先发一条消息"}, status_code=400)
+            return JSONResponse({"ok": False, "error": f"没有可用的 {channel_name} 对话，请先发一条消息"}, status_code=400)
         inbound = Inbound(
-            channel=ChannelId("feishu", "default"),
+            channel=ChannelId(channel_name, "default"),
             conversation=ConversationRef(chat_id=chat_id, kind="p2p"),
-            sender=Principal("feishu", principal_id.replace("feishu:", "") or "selftest"),
+            sender=Principal(channel_name, principal_id.replace(f"{channel_name}:", "") or "selftest"),
             message_id=f"selftest-{uuid.uuid4().hex[:10]}",
             text=text,
         )

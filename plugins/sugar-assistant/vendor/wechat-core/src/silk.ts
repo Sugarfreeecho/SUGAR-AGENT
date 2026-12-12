@@ -50,6 +50,8 @@ function resolveSilk(): SilkModule {
     dir = parent
   }
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  roots.push(join(dirname(start), '..', '..', '..', 'sidecar'))
+  roots.push(process.cwd())
   roots.push(join(home, 'profiles', 'desktop', 'node_modules'))
   roots.push(join(home, 'node_modules'))
 

@@ -63,6 +63,26 @@ _AT_TOKEN_RE = re.compile(r"@([^\s@,，。！？!?:：()（）]{1,24})")
 MEMBER_CACHE_TTL_SEC = 300.0  # 5.4 群成员表缓存 5 分钟
 _REACTION_MAP = {"received": "OK", "done": "DONE"}
 
+# 通道 3 明确属于前置条件缺失/限流的失败原因：绝不盲目降级到浏览器 DOM（防同名串台/误发）
+_WEB_API_NO_DOM_FALLBACK_TOKENS = (
+    "没有数字 chatId 映射",
+    "缺少映射",
+    "缺少数字 chatId",
+    "没有登录 Cookie",
+    "缺少登录 Cookie",
+    "未配置租户域名",
+    "限流",
+    "频率",
+    "rate_limit",
+)
+
+
+def _web_api_blocks_dom_fallback(detail: str) -> bool:
+    text = str(detail or "").strip()
+    if not text:
+        return False
+    return any(tok in text for tok in _WEB_API_NO_DOM_FALLBACK_TOKENS)
+
 
 class FeishuApp(ChannelAppBase):
     """飞书应用级适配器（通道 1 Bot + 通道 3 User Web API 统一收口）。"""
@@ -84,6 +104,7 @@ class FeishuApp(ChannelAppBase):
         prefer_bot_getter: Callable[[], bool] | None = None,
     ) -> None:
         self._official = official or _build_official_sidecar()
+        self._bot_enabled = True
         self._web_dom = web_dom or FeishuWebDomChannel(config_loader=web_config_loader)
         self._web_api = web_api_module
         self._load_web_config = web_config_loader
@@ -182,7 +203,7 @@ class FeishuApp(ChannelAppBase):
         mode = self._mode()
         prefer_bot = self._prefer_bot()
 
-        want_bot = (mode == "bot") or (mode == "user" and prefer_bot)
+        want_bot = self._bot_enabled and ((mode == "bot") or (mode == "user" and prefer_bot))
         want_user_ws = (mode == "user")
 
         # 1) 先停不需要的通道
@@ -213,6 +234,24 @@ class FeishuApp(ChannelAppBase):
                     self._bot_started = False
         return {"mode": mode, "prefer_bot_channel": prefer_bot, "bot_started": self._bot_started, "user_ws_started": self._user_ws_started}
 
+    async def set_bot_enabled(self, enabled: bool) -> dict:
+        """控制台开关：立即启停通道 1（Bot），不需要重载插件。"""
+        self._bot_enabled = bool(enabled)
+        if not enabled:
+            if self._bot_started:
+                self._bot_started = False
+                try:
+                    await self._official.stop()
+                except Exception:
+                    pass
+            return {"bot_enabled": False, "bot_started": False}
+        if not self._bot_started and self._sink is not None:
+            settings = FeishuSettings.from_env()
+            if settings.app_id and settings.app_secret:
+                await self._official.start(self._sink)
+                self._bot_started = True
+        return {"bot_enabled": True, "bot_started": self._bot_started}
+
     async def stop(self) -> None:
         self.started = False
         if self._user_ws_started:
@@ -229,6 +268,9 @@ class FeishuApp(ChannelAppBase):
                 pass
 
     # ------------------------------------------------------------------ 应用钩子
+    def channel_display_name(self) -> str:
+        return "飞书"
+
     def normalize_account(self, account: str) -> str:
         if account in {"bot", "user"}:
             return "default"
@@ -309,6 +351,29 @@ class FeishuApp(ChannelAppBase):
         cleaned = _ZERO_WIDTH_RE.sub("", str(text or ""))
         return cleaned.replace("\r\n", "\n")
 
+    def app_system_prompt(self, *, account: str = "", kind: str = "p2p") -> str:
+        """飞书应用级 + 通道级 System Prompt（区分官方 Bot 通道与个人号 Web API 通道）。"""
+        app_line = (
+            "[应用：飞书] 当前对话在飞书内进行。支持原生 Markdown 排版（加粗、列表、链接、代码块）"
+            "与图片/文件双向收发；遇到 ≥30MB 未自动下载的文件时按需调用 feishu_file_download，"
+            "主动向对方发送本机图片或文件时可调用 sugar_send_file。"
+        )
+        eff_account = (account or "").strip().lower()
+        is_user = eff_account == "user" or (
+            eff_account in {"", "default"} and self._mode() == "user" and not (self._prefer_bot() and self._bot_alive())
+        )
+        if is_user:
+            ch_line = (
+                "[通道：飞书个人号 Web API] 你正以机主本人账号直接发言，对方看到的就是机主本人回复。"
+                "措辞要自然像本人亲自回消息，不要暴露机器人、插件或内部工具痕迹，"
+                "严禁替机主擅自对外做重大承诺或拍板；该通道不支持交互卡片。"
+            )
+        else:
+            ch_line = (
+                "[通道：飞书官方机器人] 你正以机器人身份发言，支持原生审批/提问交互卡片与表情标签回执。"
+            )
+        return f"{app_line}\n{ch_line}"
+
     def react(self, chat_id: str, message_id: str, phase: str) -> bool:
         if self._should_use_ch3_directly(chat_id):
             if hasattr(self._web_api, "add_reaction"):
@@ -387,6 +452,10 @@ class FeishuApp(ChannelAppBase):
             return _call_web_api()
         return ""
 
+    def transcribe_voice(self, audio_path: str) -> dict[str, Any]:
+        """调用飞书官方 speech_to_text/v1/speech/file_recognize 将语音转为文字（Bot 与 User 通道共用）。"""
+        return feishu_openapi.recognize_speech(audio_path)
+
     def _get_group_members(self, chat_id: str) -> list[dict]:
         now = time.time()
         cached = self._member_cache.get(chat_id)
@@ -438,15 +507,28 @@ class FeishuApp(ChannelAppBase):
 
         # 路径 A：User 模式直走通道 3（不碰通道 1）
         if self._should_use_ch3_directly(chat_id):
-            web_api_res = self._try_web_api(delivery, chat_id, chat_name)
+            web_api_res, web_api_detail = self._try_web_api_with_detail(delivery, chat_id, chat_name)
             if web_api_res is not None:
                 return web_api_res
-            # 通道 3 失败且显式启用 Web DOM 时做最后兜底
+            # 缺少数字 chatId 映射 / Cookie / 限流等前置失败禁止降级到浏览器 DOM，防按名字盲发错人
+            no_mapping_oc = (
+                str(chat_id).startswith("oc_")
+                and hasattr(self._web_api, "numeric_chat_id")
+                and not self._web_api.numeric_chat_id(chat_id, chat_name)
+            )
+            if _web_api_blocks_dom_fallback(web_api_detail) or no_mapping_oc:
+                err = web_api_detail or f"webapi: 会话 {chat_id} 没有数字 chatId 映射（可能为机器人专属会话），已拒绝降级到浏览器 DOM"
+                return SendResult(SendOutcome.FAILED, err, via="web_api")
+            # 通道 3 非前置类失败且显式启用 Web DOM 时做最后兜底
             if not (delivery.meta or {}).get("card"):
                 dom_res = self._try_web_dom(delivery, chat_id, chat_name)
                 if dom_res is not None:
                     return dom_res
-            return SendResult(SendOutcome.FAILED, "webapi: 通道 3 发送失败（请检查 Cookie 与会话映射）", via="web_api")
+            return SendResult(
+                SendOutcome.FAILED,
+                web_api_detail or "webapi: 通道 3 发送失败（请检查 Cookie 与会话映射）",
+                via="web_api",
+            )
 
         # 路径 B：Bot 模式 / User 模式下通道 1 优选加速
         primary = self._official.send(delivery)
@@ -470,12 +552,13 @@ class FeishuApp(ChannelAppBase):
             return primary
 
         # 第 2 跳：通道 3 飞书 Web API（纯 HTTP）
-        web_api_res = self._try_web_api(delivery, chat_id, chat_name)
+        web_api_res, web_api_detail = self._try_web_api_with_detail(delivery, chat_id, chat_name)
         if web_api_res is not None:
             return web_api_res
 
-        # 第 3 跳：通道 4 飞书 Web DOM（经 plugin_bus 调内置 browser-use，仅针对跨租户硬拒码）
-        if is_cross_tenant_error(detail, code) and not (delivery.meta or {}).get("card"):
+        # 第 3 跳：通道 4 飞书 Web DOM（经 plugin_bus 调内置 browser-use，仅针对跨租户硬拒码；缺映射/限流不盲降级）
+        block_b_dom = any(tok in web_api_detail for tok in ("没有数字 chatId 映射", "缺少映射", "缺少数字 chatId", "限流", "频率", "rate_limit"))
+        if is_cross_tenant_error(detail, code) and not (delivery.meta or {}).get("card") and not block_b_dom:
             dom_res = self._try_web_dom(delivery, chat_id, chat_name)
             if dom_res is not None:
                 return dom_res
@@ -483,32 +566,46 @@ class FeishuApp(ChannelAppBase):
         return primary
 
     def _try_web_api(self, delivery: Delivery, chat_id: str, chat_name: str) -> SendResult | None:
+        res, _ = self._try_web_api_with_detail(delivery, chat_id, chat_name)
+        return res
+
+    def _try_web_api_with_detail(self, delivery: Delivery, chat_id: str, chat_name: str) -> tuple[SendResult | None, str]:
         cfg = self._load_web_config()
         tenant = str(cfg.get("tenant") or "").strip()
         if not tenant and not str(chat_id).isdigit():
-            return None
+            return None, "webapi: 未配置租户域名"
         req_cfg = {"tenant": tenant} if tenant else {}
         meta = delivery.meta or {}
+        last_err = ""
+
+        def _extract_err(raw: Any) -> str:
+            if isinstance(raw, dict):
+                return str(raw.get("detail") or raw.get("error") or "").strip()
+            return ""
 
         # 1) 交互卡片降级为编号纯文本卡片（Ask / 审批在 User 模式照常可用）
         if meta.get("card"):
             if not hasattr(self._web_api, "send_card_text"):
-                return None
+                return None, ""
             res = self._web_api.send_card_text(chat_id, meta["card"], chat_name, req_cfg)
-            return self._normalize_web_api_result(res, chat_id, "")
+            norm = self._normalize_web_api_result(res, chat_id, "")
+            return norm, "" if norm is not None else _extract_err(res)
 
         # 2) 表情贴纸
         if meta.get("sticker_key") and hasattr(self._web_api, "send_sticker"):
             res = self._web_api.send_sticker(chat_id, str(meta["sticker_key"]), chat_name, req_cfg)
-            return self._normalize_web_api_result(res, chat_id, "")
+            norm = self._normalize_web_api_result(res, chat_id, "")
+            return norm, "" if norm is not None else _extract_err(res)
 
         # 3) 文本（若同时带文本和附件，先发文本再发附件）
         last_ok: SendResult | None = None
         if delivery.text:
             res = self._web_api.send_text(chat_id, delivery.text, chat_name, req_cfg)
             last_ok = self._normalize_web_api_result(res, chat_id, delivery.text)
-            if last_ok is None and not delivery.attachments:
-                return None
+            if last_ok is None:
+                last_err = _extract_err(res)
+                if not delivery.attachments:
+                    return None, last_err
 
         # 4) 附件：支持本地图片自动上传 + 本地文件分块上传 + 贴纸
         for att in delivery.attachments or []:
@@ -517,11 +614,15 @@ class FeishuApp(ChannelAppBase):
                 att_res = self._normalize_web_api_result(res, chat_id, "")
                 if att_res is not None:
                     last_ok = att_res
+                else:
+                    last_err = _extract_err(res) or last_err
             elif att.kind == "sticker" and hasattr(self._web_api, "send_sticker") and att.file_key:
                 res = self._web_api.send_sticker(chat_id, att.file_key, chat_name, req_cfg)
                 att_res = self._normalize_web_api_result(res, chat_id, "")
                 if att_res is not None:
                     last_ok = att_res
+                else:
+                    last_err = _extract_err(res) or last_err
             elif att.kind == "file" and hasattr(self._web_api, "send_file"):
                 fname = att.name or (os.path.basename(att.path) if att.path else "file")
                 if att.file_key:
@@ -533,7 +634,9 @@ class FeishuApp(ChannelAppBase):
                 att_res = self._normalize_web_api_result(res, chat_id, "")
                 if att_res is not None:
                     last_ok = att_res
-        return last_ok
+                else:
+                    last_err = _extract_err(res) or last_err
+        return last_ok, "" if last_ok is not None else last_err
 
     def _normalize_web_api_result(self, res: dict[str, Any], chat_id: str, text: str) -> SendResult | None:
         if not isinstance(res, dict) or res.get("status") != "sent":
@@ -656,4 +759,31 @@ def _build_official_sidecar(settings: FeishuSettings | None = None) -> SidecarCh
 
 
 def build_app(channel_config: Any = None, settings: FeishuSettings | None = None) -> FeishuApp:
-    return FeishuApp(official=_build_official_sidecar(settings), channel_config=channel_config)
+    bot_enabled = bool(getattr(channel_config, "bot_enabled", True))
+    official = _build_official_sidecar(settings) if bot_enabled else _DisabledOfficial()
+    return FeishuApp(official=official, channel_config=channel_config)
+
+
+class _DisabledOfficial:
+    """通道 1（Bot）被用户关掉时的空实现：不建子进程、不发不收。"""
+
+    spec = SidecarSpec(name="feishu", command=[])
+    display_name = ""
+
+    async def start(self, sink) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def health(self) -> dict:
+        return {"channel": "feishu", "alive": False, "ready": False, "disabled": True,
+                "last_error": "通道 1 已在控制台停用"}
+
+    def send(self, delivery):
+        from ...models import SendOutcome, SendResult
+
+        return SendResult(SendOutcome.UNREACHABLE, "通道 1（Bot）已停用")
+
+    def react(self, *args, **kwargs) -> bool:
+        return False

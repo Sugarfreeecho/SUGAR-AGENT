@@ -135,6 +135,119 @@ def sugar_wechat_login() -> dict:
     return {"ok": True, **cli.wechat_login_start()}
 
 
+@mcp.tool()
+def sugar_qq_login() -> dict:
+    """启动 QQ 机器人扫码绑定（走腾讯官方 qqbot-connector）。需要 3 档（不可逆）。"""
+    denied = _guard("qq.login")
+    if denied:
+        return denied
+    return {"ok": True, **cli.qq_login_start()}
+
+
+def _api_base() -> str:
+    """自动解析宿主 SugarAgent HTTP 地址：优先 SUGAR_API_BASE → MYAGENT_SERVER_PORT/SUGAR_PORT → runtime-api.json → 8192。"""
+    explicit = os.getenv("SUGAR_API_BASE", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    for env_key in ("MYAGENT_SERVER_PORT", "SUGAR_PORT"):
+        val = os.getenv(env_key, "").strip()
+        if val.isdigit():
+            return f"http://127.0.0.1:{val}"
+    try:
+        import json as _json
+        from sugar_assistant import paths as _paths
+
+        rt_file = Path(_paths.data_dir(create=False)) / "runtime-api.json"
+        if rt_file.is_file():
+            info = _json.loads(rt_file.read_text(encoding="utf-8"))
+            base = str((info or {}).get("base_url") or "").strip().rstrip("/")
+            if base:
+                return base
+            port = (info or {}).get("port")
+            if isinstance(port, int) and port > 0:
+                return f"http://127.0.0.1:{port}"
+    except Exception:
+        pass
+    return "http://127.0.0.1:8192"
+
+
+def _post_notify(payload: dict) -> dict:
+    import json
+    import urllib.error
+    import urllib.request
+
+    base = _api_base()
+    req = urllib.request.Request(
+        f"{base}/api/sugar-assistant/notify",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return {"ok": False, "error": f"HTTP {exc.code}: {raw[:200]}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def sugar_send_file(path: str, channel: str = "feishu", chat_id: str = "", caption: str = "") -> dict:
+    """主动向已绑定的飞书 / 微信 / QQ 对话发送本机图片、视频或文件（受目标白名单与敏感路径约束）。需要 2 档。
+
+    path: 本机文件绝对路径（必填）
+    channel: feishu | wechat | qq（默认 feishu）
+    chat_id: 目标对话 ID；留空时自动发往该通道最近活跃的已绑定对话
+    caption: 可选说明文字，随文件一并发送
+
+    铁律：若返回 `outcome == "unknown"` 或 `do_not_retry: true`，严禁重试（包括改写说明文字重试），必须立即停手向用户确认。
+    """
+    denied = _guard("channel.enable")
+    if denied:
+        return denied
+    if not path or not os.path.isabs(path):
+        return {"ok": False, "error": "path 必须是本机绝对路径"}
+    return _post_notify({
+        "channel": channel or "feishu",
+        "chat_id": chat_id or "",
+        "text": caption or "",
+        "path": path,
+    })
+
+
+@mcp.tool()
+def sugar_notify(text: str, channel: str = "feishu", chat_id: str = "", path: str = "") -> dict:
+    """从任意会话主动向已绑定的飞书 / 微信 / QQ 对话推送一条消息（可附带本机文件）。需要 2 档。
+
+    text: 要推送的简短正文（必填）
+    channel: feishu | wechat | qq（默认 feishu）
+    chat_id: 目标对话 ID；留空时自动发往该通道最近活跃的已绑定对话
+    path: 可选本机文件绝对路径
+
+    铁律：若返回 `outcome == "unknown"` 或 `do_not_retry: true`，说明消息可能已实际发出，严禁重试（哪怕翻历史未看见或删改文案），必须立即停手向用户确认。
+    """
+    denied = _guard("channel.enable")
+    if denied:
+        return denied
+    if not str(text or "").strip():
+        return {"ok": False, "error": "text 必填"}
+    payload: dict = {
+        "channel": channel or "feishu",
+        "chat_id": chat_id or "",
+        "text": text,
+    }
+    if path:
+        if not os.path.isabs(path):
+            return {"ok": False, "error": "path 必须是本机绝对路径"}
+        payload["path"] = path
+    return _post_notify(payload)
+
+
 _BATCH_DOWNLOAD_BYTES = 0
 _BATCH_DOWNLOAD_LIMIT = 500 * 1024 * 1024  # 15.6 单次累计下载上限 500MB
 
@@ -146,8 +259,7 @@ def _send_download_receipt(chat_id: str, text: str) -> None:
     import json
     import urllib.request
 
-    port = os.getenv("SUGAR_PORT", "8192")
-    url = f"http://127.0.0.1:{port}/api/sugar-assistant/notify"
+    url = f"{_api_base()}/api/sugar-assistant/notify"
     try:
         req = urllib.request.Request(
             url,
@@ -360,7 +472,7 @@ def feishu_file_download(
 
     # 3) 调运行中宿主的 /api/sugar-assistant/attachments/download（共享宿主完整环境变量与双通道）
     try:
-        base = os.getenv("SUGAR_API_BASE", "http://127.0.0.1:8192").rstrip("/")
+        base = _api_base()
         payload = json.dumps({
             "channel": "feishu",
             "message_id": message_id,
@@ -408,63 +520,6 @@ def feishu_file_download(
     if notify and chat_id:
         _send_download_receipt(chat_id, f"文件下载失败：{safe_name}（{err[:80]}）")
     return {"ok": False, "error": err}
-
-
-@mcp.tool()
-def feishu_send_attachment(chat_id: str, file_path: str, kind: str = "auto") -> dict:
-    """将本地图片或文件作为原生附件发送到已绑定的飞书会话（11.1 #2/#4，受 16.4 目标白名单约束）。需要 2 档。
-
-    chat_id: 目标飞书 chat_id（必须在已建立绑定的会话清单内，严禁向陌生会话泄文件）
-    file_path: 本地文件绝对路径
-    kind: auto | image | file
-    """
-    import json
-    from sugar_assistant.apps.feishu import openapi as feishu_openapi
-
-    denied = _guard("persona.set")
-    if denied:
-        return denied
-    if not chat_id or not file_path:
-        return {"ok": False, "error": "chat_id 与 file_path 必填"}
-    # 16.4 出站目标白名单：仅允许向已绑定飞书会话或机主私聊发文件
-    try:
-        from sugar_assistant.paths import data_dir as _data_dir
-        data_root = Path(_data_dir())
-    except Exception:
-        data_root = Path(os.getenv("SUGAR_DATA_DIR") or (ROOT / "data"))
-    allowed = False
-    owner_chat = os.getenv("SUGAR_OWNER_CHAT_ID", "").strip()
-    if owner_chat and chat_id == owner_chat:
-        allowed = True
-    else:
-        try:
-            sess_raw = json.loads((data_root / "sessions.json").read_text(encoding="utf-8")).get("sessions") or {}
-            allowed = any(
-                str(k).startswith("feishu:") and (str(k).endswith(f":{chat_id}") or f":{chat_id}#" in str(k))
-                for k in sess_raw
-            )
-        except Exception:
-            allowed = False
-    if not allowed:
-        return {"ok": False, "error": f"目标 {chat_id} 不在已绑定飞书会话白名单内，已拒绝发送以防文件泄露（16.4）"}
-    res = feishu_openapi.upload_and_send_attachment(chat_id, file_path, kind=kind)
-    if res.get("ok"):
-        try:
-            import time as _time
-            from sugar_assistant import paths as _paths
-
-            idx_path = os.path.join(_paths.data_dir(), "sent_attachments.json")
-            now = _time.time()
-            items = []
-            if os.path.exists(idx_path):
-                with open(idx_path, encoding="utf-8") as fh:
-                    items = [x for x in (json.load(fh) or []) if isinstance(x, dict) and now - float(x.get("ts") or 0) < 120]
-            items.append({"chat_id": chat_id, "path": os.path.realpath(file_path), "name": os.path.basename(file_path), "ts": now})
-            with open(idx_path, "w", encoding="utf-8") as fh:
-                json.dump(items[-50:], fh, ensure_ascii=False)
-        except Exception:
-            pass
-    return res
 
 
 @mcp.tool()

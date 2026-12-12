@@ -6,10 +6,13 @@
   "scripts": {
     "wechat:login": "node wechat-login.mjs",
     "wechat": "node wechat.mjs",
+    "qq:login": "node qq-login.mjs",
     "qq": "node qq.mjs"
   },
   "dependencies": {
+    "@tencent-connect/qqbot-connector": "^1.2.0",
     "@tencent-connect/qqbot-nodejs": "^1.0.4",
-    "qrcode": "^1.5.4"
+    "qrcode": "^1.5.4",
+    "silk-wasm": "^3.7.1"
   }
 }

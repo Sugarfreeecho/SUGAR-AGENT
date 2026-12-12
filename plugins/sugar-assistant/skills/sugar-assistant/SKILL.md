@@ -68,16 +68,18 @@ python cli.py status --json         # 能打印 JSON 就算装好
 
 | 工具 | 档 | 返回 |
 | --- | --- | --- |
-| `sugar_status` | 1 | 桥接状态、通道、会话数、登录态 |
+| `sugar_status` | 1 | 桥接状态、通道、会话数、登录态、最近投递/拦截摘要（`recent_deliveries`） |
 | `sugar_channels` | 1 | 通道清单 |
 | `sugar_conversations` | 1 | 对话映射 |
-| `sugar_history(session_id?, limit)` | 1 | 最近事件 |
+| `sugar_history(session_id?, limit)` | 1 | 最近事件（含 `delivery`、`push_blocked`、`outbound_blocked`） |
 | `sugar_person_lookup(name?)` | 1 | 人物卡片 |
 | `sugar_persona_show` | 1 | 人设 |
 | `sugar_persona_set` | 2 | 改人设 |
 | `sugar_person_add` / `sugar_person_remove` | 2 | 人物增删 |
 | `sugar_channel_set(name, enabled)` | 2 | 开关通道 |
-| `sugar_wechat_login` | 3 | 起扫码登录 |
+| `sugar_send_file(path, channel?, chat_id?, caption?)` | 2 | 统一向已绑定飞书（Bot+个人号）/微信/QQ 对话发图片/视频/文件（`chat_id` 可留空发最近会话） |
+| `sugar_notify(text, channel?, chat_id?, path?)` | 2 | 主动向已绑定飞书/微信/QQ 对话推消息（可附文件） |
+| `sugar_wechat_login` / `sugar_qq_login` | 3 | 起扫码登录 |
 
 ## 六、排查
 
@@ -88,6 +90,9 @@ python cli.py status --json         # 能打印 JSON 就算装好
 | 微信报「还没有微信登录态」 | 跑 `wechat login`，确认 `<data>/wechat-account.json` 出现 |
 | 群里 @ 了也不回 | 飞书默认 `group_require_mention`（必须 @）且群成员 ≥5 走 group 档（只读工具） |
 | 审批卡片发了但点「1」没反应 | 该会话没有待答卡片；用 `sugar_history` 看有没有 `prompt` 事件 |
+| 判断回复到底有没有送到用户 | **不要只看会话的 `assistant_final_committed`**，必须查 `sugar_history(session_id)` 或 `sugar_status().recent_deliveries`：`status` 为 `acked`/`readback` 才算送达，看到 `push_blocked` 表示被拦截未发出 |
+| `sugar_notify` / `sugar_send_file` 返回 `unknown` 或 `do_not_retry=true` | **严禁重试**（哪怕查历史未看见、或删改文案都不准再发），插件会自动对该会话加 180 秒冷却锁；立即停手向用户核实实际送达情况 |
+| 更新插件代码后如何重载 | **严禁在 IM 会话里对 `sugar-assistant` 执行 disable/enable**（停用发起当前任务的插件会被宿主直接中止并回「已中止」）；改插件代码一律调用 `reload_plugin`，只有改了宿主 `app/` 代码才需要重启后端 |
 | `session.list` 报 `Session service has not started` | 在宿主进程外调用属正常；桥接只在宿主内有效 |
 
 ## 七、边界

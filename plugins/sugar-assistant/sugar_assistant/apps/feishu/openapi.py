@@ -210,7 +210,8 @@ def extract_message_text(item: dict[str, Any]) -> str:
             return f"[文件:{fname}，file_key={fkey}]"
         return f"[文件:{fname or fkey}]"
     if msg_type == "audio":
-        return "[语音消息（暂不支持语音转文字）]"
+        fkey = str(parsed.get("file_key") or "").strip()
+        return f"[语音消息，file_key={fkey}]" if fkey else "[语音消息]"
     if msg_type == "media":
         fname = str(parsed.get("file_name") or "").strip()
         fkey = str(parsed.get("file_key") or "").strip()
@@ -640,3 +641,270 @@ def upload_and_send_attachment(chat_id: str, file_path: str, *, kind: str = "aut
         return {"ok": False, "error": f"发送失败 code={sent.get('code')}: {sent.get('msg')}"}
     msg_id = str((sent.get("data") or {}).get("message_id") or "")
     return {"ok": True, "kind": msg_type, "key": key, "message_id": msg_id, "bytes": size, "via": "bot_openapi"}
+
+
+# ------------------------------------------------------------------ 语音识别（ASR）
+ASR_SAMPLE_RATE = 16000
+ASR_BYTES_PER_SEC = ASR_SAMPLE_RATE * 2  # 16kHz * 16-bit mono = 32,000 B/s
+ASR_CHUNK_SEC = 55                       # 飞书单次识别上限 60s，留 5s 余量自动分段
+VOICE_PLUGIN_CHUNK_SEC = 115             # voice-input 插件单次上限 120s，留 5s 余量
+ASR_MAX_CHUNKS = 4                       # 最多分段识别 4 段
+
+
+def pcm16k_to_wav(pcm: bytes) -> bytes:
+    """将 16kHz 16-bit 单声道原始 PCM 封装为标准 44 字节头 WAV（兼容 voice-input 插件 validate_wave）。"""
+    import struct
+
+    size = len(pcm)
+    if size % 2:
+        pcm = pcm + b"\x00"
+        size += 1
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        ASR_SAMPLE_RATE,
+        ASR_BYTES_PER_SEC,
+        2,
+        16,
+        b"data",
+        size,
+    )
+    return header + pcm
+
+
+def _transcribe_via_voice_plugin(pcm: bytes, *, timeout: float = 60.0) -> dict[str, Any]:
+    """调用宿主「语音输入与朗读」插件 POST /api/speech/transcribe（复用用户已配好的本地 SenseVoice 或 API 引擎）。"""
+    base = os.getenv("SUGAR_API_BASE", "http://127.0.0.1:8192").rstrip("/")
+    chunk_bytes = VOICE_PLUGIN_CHUNK_SEC * ASR_BYTES_PER_SEC
+    slices = [pcm[i : i + chunk_bytes] for i in range(0, len(pcm), chunk_bytes)][:ASR_MAX_CHUNKS]
+    texts: list[str] = []
+    for idx, part in enumerate(slices):
+        wav_bytes = pcm16k_to_wav(part)
+        req_id = f"feishu_{uuid.uuid4().hex[:14]}_{idx}"
+        req = urllib.request.Request(
+            f"{base}/api/speech/transcribe",
+            data=wav_bytes,
+            headers={
+                "Content-Type": "audio/wav",
+                "x-speech-request-id": req_id,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_obj = json.loads(raw)
+                msg = str(err_obj.get("error") or err_obj.get("detail") or raw[:160])
+                code = str(err_obj.get("code") or exc.code)
+            except ValueError:
+                msg = raw[:160] or str(exc)
+                code = str(exc.code)
+            return {"ok": False, "code": code, "error": f"语音输入插件不可用（{code}）：{msg}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"连接语音输入插件失败：{exc}"}
+        if not isinstance(data, dict) or not data.get("ok"):
+            return {"ok": False, "error": str((data or {}).get("error") or "语音输入插件返回异常")}
+        rec = str(data.get("text") or "").strip()
+        if rec:
+            texts.append(rec)
+    joined = " ".join(texts).strip()
+    return {
+        "ok": True,
+        "text": joined,
+        "chunks": len(slices),
+        "via": "voice_input_plugin",
+    }
+
+
+def _transcribe_via_feishu_api(pcm: bytes, *, engine_type: str = "16k_auto", timeout: float = 30.0) -> dict[str, Any]:
+    """调用飞书官方 POST /open-apis/speech_to_text/v1/speech/file_recognize。"""
+    import base64
+
+    chunk_bytes = ASR_CHUNK_SEC * ASR_BYTES_PER_SEC
+    slices = [pcm[i : i + chunk_bytes] for i in range(0, len(pcm), chunk_bytes)][:ASR_MAX_CHUNKS]
+    texts: list[str] = []
+    for idx, part in enumerate(slices):
+        file_id = f"{uuid.uuid4().hex[:14]}{idx:02d}"
+        resp = _api_json(
+            "POST",
+            "/speech_to_text/v1/speech/file_recognize",
+            body={
+                "speech": {"speech": base64.b64encode(part).decode("ascii")},
+                "config": {
+                    "file_id": file_id,
+                    "format": "pcm",
+                    "engine_type": engine_type,
+                },
+            },
+            timeout=timeout,
+        )
+        code = resp.get("code")
+        if code != 0:
+            msg = str(resp.get("msg") or "语音识别失败")
+            if code == 99991672:
+                return {
+                    "ok": False,
+                    "code": code,
+                    "error": "飞书应用未开通「speech_to_text:speech」语音识别权限",
+                    "raw_msg": msg,
+                }
+            if code == 99991400:
+                return {
+                    "ok": False,
+                    "code": code,
+                    "error": "飞书语音识别触发频率限制（免费版租户不支持该接口）",
+                    "raw_msg": msg,
+                }
+            return {"ok": False, "code": code, "error": f"飞书语音识别失败（code={code}）：{msg[:180]}"}
+        rec = str(((resp.get("data") or {}).get("recognition_text")) or "").strip()
+        if rec:
+            texts.append(rec)
+    return {
+        "ok": True,
+        "text": " ".join(texts).strip(),
+        "chunks": len(slices),
+        "via": "feishu_asr",
+    }
+
+
+def _find_ffmpeg() -> str:
+    import shutil
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        from ...paths import PROJECT_ROOT
+        tools_dir = os.path.join(PROJECT_ROOT, "tools")
+        if os.path.isdir(tools_dir):
+            exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+            for root, _dirs, files in os.walk(tools_dir):
+                if exe_name in files:
+                    return os.path.join(root, exe_name)
+    except Exception:
+        pass
+    return ""
+
+
+def audio_to_pcm16k(audio_path: str) -> bytes:
+    """将飞书语音文件（.opus/.ogg/.wav/.mp3/.m4a 等）解码为 16kHz 16-bit 单声道原始 PCM。"""
+    if not audio_path or not os.path.isfile(audio_path):
+        raise FileNotFoundError(f"语音文件不存在：{audio_path}")
+    if os.path.splitext(audio_path)[1].lower() == ".pcm":
+        with open(audio_path, "rb") as fh:
+            return fh.read()
+
+    # 1) 优先用 PyAV（进程内解码，跨 Windows/macOS，零子进程开销）
+    av_err = ""
+    try:
+        import av  # type: ignore
+
+        chunks: list[bytes] = []
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=ASR_SAMPLE_RATE)
+        with av.open(audio_path) as container:
+            stream = next((s for s in container.streams if s.type == "audio"), None)
+            if stream is None:
+                raise RuntimeError("文件中未包含音频轨道")
+            for frame in container.decode(stream):
+                for out_frame in resampler.resample(frame) or ():
+                    chunks.append(bytes(out_frame.planes[0]))
+            for out_frame in resampler.resample(None) or ():
+                chunks.append(bytes(out_frame.planes[0]))
+        pcm = b"".join(chunks)
+        if pcm:
+            return pcm
+    except Exception as exc:
+        av_err = str(exc)
+
+    # 2) 兜底调用本机 ffmpeg
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        import subprocess
+
+        proc = subprocess.run(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-i", audio_path,
+                "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", str(ASR_SAMPLE_RATE),
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+        ff_err = proc.stderr.decode("utf-8", "replace").strip()[:200]
+        raise RuntimeError(f"ffmpeg 解码失败：{ff_err or f'exit {proc.returncode}'}")
+
+    raise RuntimeError(f"无法解码语音文件（PyAV 失败：{av_err or '未安装'}，且未找到 ffmpeg）")
+
+
+def recognize_speech(
+    audio_path: str,
+    *,
+    engine_type: str = "16k_auto",
+    timeout: float = 30.0,
+    fallback_voice_plugin: bool = True,
+) -> dict[str, Any]:
+    """语音转文字统一入口（官方优先 + 本地插件兜底）：
+    1. 优先调用飞书官方 POST /open-apis/speech_to_text/v1/speech/file_recognize；
+    2. 失败（如免费版 99991400 限流、99991672 未开通权限或网络异常）时，自动降级调用宿主「语音输入与朗读」插件
+       POST /api/speech/transcribe（复用用户已配好的本地 SenseVoice 或 API 引擎）。
+    """
+    try:
+        pcm = audio_to_pcm16k(audio_path)
+    except Exception as exc:
+        return {"ok": False, "error": f"音频解码失败：{exc}"}
+    if not pcm:
+        return {"ok": False, "error": "语音内容为空"}
+
+    duration_sec = round(len(pcm) / ASR_BYTES_PER_SEC, 1)
+    errors: list[str] = []
+
+    fs = _transcribe_via_feishu_api(pcm, engine_type=engine_type, timeout=timeout)
+    if fs.get("ok"):
+        txt = str(fs.get("text") or "").strip()
+        if not txt:
+            return {"ok": False, "error": "未识别出有效语音文字", "duration_sec": duration_sec, "via": "feishu_asr"}
+        return {
+            "ok": True,
+            "text": txt,
+            "duration_sec": duration_sec,
+            "chunks": int(fs.get("chunks") or 1),
+            "via": "feishu_asr",
+        }
+    if fs.get("error"):
+        errors.append(str(fs["error"]))
+
+    if fallback_voice_plugin:
+        vp = _transcribe_via_voice_plugin(pcm, timeout=max(timeout, 60.0))
+        if vp.get("ok"):
+            txt = str(vp.get("text") or "").strip()
+            if not txt:
+                return {"ok": False, "error": "未识别出有效语音文字", "duration_sec": duration_sec, "via": "voice_input_plugin"}
+            return {
+                "ok": True,
+                "text": txt,
+                "duration_sec": duration_sec,
+                "chunks": int(vp.get("chunks") or 1),
+                "via": "voice_input_plugin",
+                "fallback_from": str(fs.get("code") or "feishu_asr"),
+            }
+        if vp.get("error"):
+            errors.append(str(vp["error"]))
+
+    return {
+        "ok": False,
+        "code": fs.get("code"),
+        "error": "；".join(errors) or "语音识别失败",
+        "duration_sec": duration_sec,
+    }

@@ -677,7 +677,7 @@ class FeishuParseTests(unittest.TestCase):
         both.channels["qq"] = ChannelConfig(name="qq", enabled=True)
         built_both = build_adapters(both)
         self.assertIn("qq", built_both)
-        self.assertFalse(built_both["qq"].capabilities.group)  # 与 dsh-qq 一致：只做私聊
+        self.assertTrue(built_both["qq"].capabilities.group)  # v2 QQ 支持私聊与群 @ 机器人
 
 
 class CliAndMcpTests(unittest.TestCase):
@@ -827,19 +827,26 @@ class PromptReplyTests(unittest.TestCase):
             self.assertEqual(len(host.submitted), 1)  # 没有开新一轮
             self.assertEqual(host.resolved[0][1]["answers"][0]["selected_option_ids"], ["q1o2"])
 
-    def test_unrelated_text_still_reaches_agent(self) -> None:
+    def test_unrelated_text_resolves_ask_as_other_answer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             runtime, host, _channel, _sid = self._runtime_with_question(tmp)
             result = runtime.handle_inbound(inbound("先别管这个，帮我查下天气", peer="u-owner", message_id="m-3"))
-            self.assertEqual(result.status, "accepted")
-            self.assertEqual(len(host.submitted), 2)
+            self.assertEqual(result.status, "prompt")
+            self.assertEqual(len(host.submitted), 1)  # 不穿透开新一轮，直接作为其他回答解除等待
+            ans = host.resolved[0][1]["answers"][0]
+            self.assertEqual(ans["selected_option_ids"], [])
+            self.assertEqual(ans["other_text"], "先别管这个，帮我查下天气")
+            self.assertFalse(ans["skipped"])
 
-    def test_out_of_range_reply_is_rejected(self) -> None:
+    def test_non_option_number_resolves_ask_as_other_answer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             runtime, host, _channel, _sid = self._runtime_with_question(tmp)
             result = runtime.handle_inbound(inbound("9", peer="u-owner", message_id="m-4"))
-            self.assertEqual(result.status, "prompt_invalid")
+            self.assertEqual(result.status, "prompt")
             self.assertEqual(len(host.submitted), 1)
+            ans = host.resolved[0][1]["answers"][0]
+            self.assertEqual(ans["other_text"], "9")
+            self.assertFalse(ans["skipped"])
 
 
 class ChannelStartupTests(unittest.TestCase):

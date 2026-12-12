@@ -180,13 +180,13 @@ def _rid() -> str:
 
 
 _MD_INLINE_RE = re.compile(
-    r"\[([^\]]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)"  # 1,2: [label](target，兼容含空格与括号的路径)
-    r"|\*\*\*(.+?)\*\*\*"                            # 3: ***bold italic***
-    r"|\*\*(.+?)\*\*"                                # 4: **bold**
-    r"|__(.+?)__"                                    # 5: __bold__
-    r"|~~(.+?)~~"                                    # 6: ~~strike~~
-    r"|`([^`\n]+)`"                                  # 7: `inline code`
-    r"|(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)"     # 8: *italic*
+    r"(!?)\[([^\]]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)"  # 1,2,3: ![alt](target) 或 [label](target)
+    r"|\*\*\*(.+?)\*\*\*"                            # 4: ***bold italic***
+    r"|\*\*(.+?)\*\*"                                # 5: **bold**
+    r"|__(.+?)__"                                    # 6: __bold__
+    r"|~~(.+?)~~"                                    # 7: ~~strike~~
+    r"|`([^`\n]+)`"                                  # 8: `inline code`
+    r"|(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)"     # 9: *italic*
 )
 
 
@@ -208,27 +208,33 @@ def _parse_md_inline(line: str) -> list[tuple[int, bytes, dict[str, str] | None,
         if m.start() > pos:
             plain = line[pos:m.start()]
             tokens.append((1, _str(1, plain), None, plain))
-        if m.group(1) is not None:
-            label, url = m.group(1), m.group(2)
-            if url.lower().startswith(("http://", "https://")):
-                tokens.append((6, _str(1, url) + _str(2, label), None, label))
+        if m.group(2) is not None:
+            bang, label, url = m.group(1) or "", m.group(2), m.group(3)
+            clean_url = url.strip().strip("<>")
+            if bang == "!" and not clean_url.lower().startswith(("http://", "https://")):
+                # 本机图片已由附件抽取单独原生发送；正文不再残留「!图1」，若前文紧挨同名标签也不重复叠字
+                prev_plain = tokens[-1][3] if tokens else ""
+                if not prev_plain.endswith(label):
+                    tokens.append((1, _str(1, label), None, label))
+            elif clean_url.lower().startswith(("http://", "https://")):
+                tokens.append((6, _str(1, clean_url) + _str(2, label), None, label))
             else:
                 # 本机路径等非 HTTP 链接在飞书无法点击，仅保留可读文件名
                 tokens.append((1, _str(1, label), None, label))
-        elif m.group(3) is not None:
-            txt = m.group(3)
+        elif m.group(4) is not None:
+            txt = m.group(4)
             tokens.append((1, _str(1, txt), {"fontWeight": "bold", "fontStyle": "italic"}, txt))
-        elif m.group(4) is not None or m.group(5) is not None:
-            txt = m.group(4) if m.group(4) is not None else m.group(5)
+        elif m.group(5) is not None or m.group(6) is not None:
+            txt = m.group(5) if m.group(5) is not None else m.group(6)
             tokens.append((1, _str(1, txt), {"fontWeight": "bold"}, txt))
-        elif m.group(6) is not None:
-            txt = m.group(6)
-            tokens.append((1, _str(1, txt), {"textDecoration": "lineThrough"}, txt))
         elif m.group(7) is not None:
             txt = m.group(7)
-            tokens.append((1, _str(1, txt), None, txt))
+            tokens.append((1, _str(1, txt), {"textDecoration": "lineThrough"}, txt))
         elif m.group(8) is not None:
             txt = m.group(8)
+            tokens.append((1, _str(1, txt), None, txt))
+        elif m.group(9) is not None:
+            txt = m.group(9)
             tokens.append((1, _str(1, txt), {"fontStyle": "italic"}, txt))
         pos = m.end()
     if pos < len(line):
@@ -279,7 +285,7 @@ def markdown_to_richtext(text: str, cid: str = "") -> tuple[bytes, str]:
         hm = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
         if hm:
             heading = re.sub(r"^\*\*(.+)\*\*$", r"\1", hm.group(1).strip())
-            heading = re.sub(r"\[([^\]]+)\]\((?:[^()\n]|\([^()\n]*\))+\)", r"\1", heading)
+            heading = re.sub(r"!?\[([^\]]+)\]\((?:[^()\n]|\([^()\n]*\))+\)", r"\1", heading)
             heading = heading.replace("`", "")
             tokens.append((1, _str(1, heading), {"fontWeight": "bold"}, heading))
             continue

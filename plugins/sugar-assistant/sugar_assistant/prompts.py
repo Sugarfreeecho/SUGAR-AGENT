@@ -64,6 +64,7 @@ class Prompt:
     in_group: bool = False
     initiator: str = ""
     tool_key: str = ""
+    target_chat: str = ""
 
     def is_expired(self, now: float | None = None) -> bool:
         if self.ttl_seconds <= 0:
@@ -79,7 +80,7 @@ class Prompt:
             for index, option in enumerate(self.approval_options, start=1):
                 lines.append(f"{index}. {option.label}")
             lines.append("")
-            lines.append("直接回数字即可：1 = 同意，2 = 拒绝（也可回「同意」或「拒绝」）。")
+            lines.append("直接回数字即可：1 = 同意，2 = 拒绝，3 = 本会话始终允许（也可回「同意」或「拒绝」）。")
             return "\n".join(lines)
         total = len(self.questions)
         lines: list[str] = []
@@ -174,6 +175,12 @@ class PromptRegistry:
     def pending(self, session_id: str, *, now: float | None = None) -> list[Prompt]:
         self.expire_due(now)
         return [p for p in self._prompts.values() if p.status == "pending" and p.session_id == session_id]
+
+    def pending_for_chat(self, chat_id: str, *, now: float | None = None) -> list[Prompt]:
+        self.expire_due(now)
+        if not chat_id:
+            return []
+        return [p for p in self._prompts.values() if p.status == "pending" and p.target_chat == chat_id]
 
     def by_code(self, code: str) -> Prompt | None:
         self.expire_due()
@@ -272,21 +279,13 @@ def _parse_question(prompt: Prompt, body: str) -> ParseResult:
         return ParseResult(ok=False, error="回复为空，未提交")
 
     if any(text == word for word in _SKIP_WORDS):
-        answers = [{"question_id": q.question_id, "selected_option_ids": [], "skipped": True} for q in prompt.questions]
-        return ParseResult(ok=True, prompt_id=prompt.id, payload={"answers": answers})
+        return ParseResult(ok=True, prompt_id=prompt.id, payload=build_skipped_answer(prompt))
 
-    other_match = re.match(r"^其他\s*[:：]\s*(.+)$", text, re.S)
+    other_match = re.match(r"^(?:其他|其它)\s*[:：]\s*(.+)$", text, re.S)
     other_text = other_match.group(1).strip() if other_match else None
 
     if other_text is not None:
-        answers: list[dict[str, Any]] = []
-        for index, question in enumerate(prompt.questions):
-            if index == 0:
-                answers.append({"question_id": question.question_id, "selected_option_ids": [],
-                                "other_text": other_text, "skipped": False})
-            else:
-                return ParseResult(ok=False, error=f"第 {index + 1} 题还没答")
-        return ParseResult(ok=True, prompt_id=prompt.id, payload={"answers": answers})
+        return ParseResult(ok=True, prompt_id=prompt.id, payload=build_other_answer(prompt, other_text))
 
     # 单题支持多选（逗号/顿号/空格分隔多个选项号）
     if len(prompt.questions) == 1 and prompt.questions[0].multi_select:
@@ -328,6 +327,59 @@ def _parse_question(prompt: Prompt, body: str) -> ParseResult:
     return ParseResult(ok=True, prompt_id=prompt.id, payload={"answers": answers})
 
 
+def build_skipped_answer(prompt: Prompt) -> dict[str, Any]:
+    """构造「全部跳过 / 视为不回答」的宿主问答载荷。"""
+    return {
+        "answers": [
+            {"question_id": q.question_id, "selected_option_ids": [], "skipped": True}
+            for q in prompt.questions
+        ]
+    }
+
+
+def build_other_answer(
+    prompt: Prompt,
+    text: str,
+    *,
+    partial_choices: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    """把自由文本（支持多题及已点部分卡片选项）构造成宿主合法的 other_text 问答载荷。"""
+    cleaned = str(text or "").strip()[:2000]
+    choices = partial_choices or {}
+    answers: list[dict[str, Any]] = []
+    placed_other = False
+    for index, question in enumerate(prompt.questions, start=1):
+        picked_idx = choices.get(index)
+        if picked_idx is not None and 1 <= picked_idx <= len(question.options):
+            answers.append({
+                "question_id": question.question_id,
+                "selected_option_ids": [question.options[picked_idx - 1].option_id],
+                "skipped": False,
+            })
+        elif not placed_other and cleaned:
+            answers.append({
+                "question_id": question.question_id,
+                "selected_option_ids": [],
+                "other_text": cleaned,
+                "skipped": False,
+            })
+            placed_other = True
+        else:
+            answers.append({
+                "question_id": question.question_id,
+                "selected_option_ids": [],
+                "skipped": True,
+            })
+    if not placed_other and cleaned and answers:
+        answers[0] = {
+            "question_id": prompt.questions[0].question_id,
+            "selected_option_ids": [],
+            "other_text": cleaned,
+            "skipped": False,
+        }
+    return {"answers": answers}
+
+
 def build_prompt(
     *,
     kind: PromptKind,
@@ -338,6 +390,7 @@ def build_prompt(
     in_group: bool = False,
     initiator: str = "",
     tool_key: str = "",
+    target_chat: str = "",
     ttl_seconds: float | None = None,
 ) -> Prompt:
     if ttl_seconds is None:
@@ -361,4 +414,5 @@ def build_prompt(
         in_group=in_group,
         initiator=initiator,
         tool_key=tool_key,
+        target_chat=target_chat,
     )
