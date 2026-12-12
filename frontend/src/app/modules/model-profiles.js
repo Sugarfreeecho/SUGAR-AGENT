@@ -187,6 +187,14 @@ function modelProfileHoverDetail(profile) {
         (english ? 'Max output: ' : '最大输出：') + String(p.max_output_tokens || (english ? 'Not set' : '未设置')),
         (english ? 'Thinking effort: ' : '思考强度：') + profileEffortValue(p)
     );
+    var maxConc = Number(p.max_concurrent_sessions) || 0;
+    if (maxConc > 0) {
+        var activeConc = Number(p.active_concurrent_sessions) || 0;
+        lines.push(
+            (english ? 'Concurrency limit: ' : '并发上限：') +
+            (activeConc > 0 ? String(activeConc) + ' / ' + String(maxConc) : String(maxConc))
+        );
+    }
     var capability = modelProfileCapabilityDescription(p);
     if (capability) lines.push((english ? 'Capability: ' : '能力：') + capability);
     lines.push((english ? 'Status: ' : '状态：') + (

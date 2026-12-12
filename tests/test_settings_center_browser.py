@@ -1389,6 +1389,7 @@ def test_advanced_model_options_save_and_probe_error_is_visible(settings_page):
     page.locator('[data-act="model-edit"]').click()
     page.locator("#st-dlg-body details summary").click()
     page.locator('[data-field="responses_store_disabled"]').check()
+    page.locator('[data-field="max_concurrent_sessions"]').fill("3")
     page.locator('[data-field="system_prompt_mode"]').select_option("merge")
     page.locator('[data-field="multimodal_mode"]').select_option("enabled")
     page.locator('[data-input-modality="image"]').check()
@@ -1401,6 +1402,7 @@ def test_advanced_model_options_save_and_probe_error_is_visible(settings_page):
     payload = json.loads(next(request["body"] for request in requests
                               if request["path"] == "/api/model_profiles" and request["method"] == "POST"))
     assert payload["responses_store_disabled"] is True
+    assert payload["max_concurrent_sessions"] == 3
     assert payload["system_prompt_mode"] == "merge" and payload["multimodal_mode"] == "enabled"
     assert payload["input_modalities"] == ["text", "image"]
     assert payload["capability_description"] == "Manual capabilities"

@@ -14,7 +14,7 @@ window.__MYAGENT_SETTINGS__ = __SETTINGS_BOOTSTRAP__;
   var root = document.documentElement;
   var theme = 'light';
   try { theme = localStorage.getItem('myagent-theme'); } catch (e) { /* use default */ }
-  root.classList.add(theme === 'deep-dark' ? 'theme-dark' :
+  root.classList.add(theme === 'paper' ? 'theme-light theme-paper' : theme === 'deep-dark' ? 'theme-dark' :
     (theme === 'dark' || theme === 'purple' ? 'theme-purple' : 'theme-light'));
   if (window.__MYAGENT_SETTINGS__.embedded || window.self !== window.top) {
     root.classList.add('st-embedded');

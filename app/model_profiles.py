@@ -66,11 +66,34 @@ OUTPUT_LIMIT_FIELDS = (
     "output_token_limit",
     "max_completion_tokens",
 )
+# Some gateways (OpenCode Zen / Go) nest declared limits under a ``limit``
+# object instead of exposing flat OpenAI-style fields:
+#   {"id": "minimax-m4", "limit": {"context": 1000000, "output": 262144}}
+# Without reading these blocks every such model silently degrades to the
+# bundled table snapshot or the 128K default.
+NESTED_LIMIT_BLOCKS = ("limit", "limits")
+NESTED_CONTEXT_FIELDS = (
+    "context",
+    "context_window",
+    "context_length",
+    "max_context_length",
+    "max_model_len",
+    "input",
+)
+NESTED_OUTPUT_FIELDS = (
+    "output",
+    "max_output_tokens",
+    "output_token_limit",
+    "max_completion_tokens",
+)
 _TOKEN_COUNT_PATTERN = r"([0-9][0-9,._ ]*(?:\.[0-9]+)?\s*[kKmM]?)"
 CONTEXT_LIMIT_ERROR_PATTERNS = (
     re.compile(r"maximum context length is\s*" + _TOKEN_COUNT_PATTERN + r"\s*tokens?", re.I),
     re.compile(r"max(?:imum)?(?: model)? context(?: length| window)?(?: is|:)?\s*" + _TOKEN_COUNT_PATTERN + r"\s*tokens?", re.I),
     re.compile(r"context(?: length| window)? limit(?: is|:)?\s*" + _TOKEN_COUNT_PATTERN + r"\s*tokens?", re.I),
+    re.compile(r"context (?:window|length) exceeds? (?:the )?limit of\s*" + _TOKEN_COUNT_PATTERN + r"\s*tokens?", re.I),
+    re.compile(r"maximum (?:input|prompt) (?:length|tokens?) (?:is|of)\s*" + _TOKEN_COUNT_PATTERN + r"\s*tokens?", re.I),
+    re.compile(r"input (?:length|tokens?)[^0-9]{0,40}exceeds?[^0-9]{0,20}" + _TOKEN_COUNT_PATTERN + r"\s*tokens?", re.I),
 )
 
 
@@ -429,18 +452,82 @@ def is_huawei_api_domain(base_url: str) -> bool:
         return any("huawei" in label for label in hostname.split(".") if label)
 
 
+def is_opencode_api_domain(base_url: str) -> bool:
+    """True for OpenCode Zen / Zen Go, which require ``x-opencode-session``."""
+    normalized = _normalize_base_url(base_url)
+    if not normalized:
+        return False
+    parsed = urlsplit(normalized if "://" in normalized else "//" + normalized)
+    hostname = str(parsed.hostname or "").strip().lower()
+    return hostname == "opencode.ai" or hostname.endswith(".opencode.ai")
+
+
+def _with_opencode_session_header(base_url: str, headers: Optional[dict]) -> dict[str, str]:
+    """Ensure OpenCode requests carry a stable per-probe session id.
+
+    Zen answers ``MissingSessionID`` (HTTP 400) when the header is absent, which
+    used to make every context probe fail before it reached the model.
+    """
+    merged = {str(key): str(value) for key, value in (headers or {}).items() if str(key).strip()}
+    if not is_opencode_api_domain(base_url):
+        return merged
+    if any(key.lower() == "x-opencode-session" for key in merged):
+        return merged
+    digest = hashlib.sha256(_normalize_base_url(base_url).encode("utf-8")).hexdigest()[:12]
+    merged["x-opencode-session"] = "ses-myagent-" + digest
+    return merged
+
+
+def _nested_api_limits(raw: Any) -> tuple[int, int]:
+    """Read ``limit.context`` / ``limit.output`` style blocks.
+
+    Returns ``(context_window, max_output_tokens)``; ``0`` means the payload
+    did not declare that limit.
+    """
+    if not isinstance(raw, dict):
+        return 0, 0
+    for block_name in NESTED_LIMIT_BLOCKS:
+        block = raw.get(block_name)
+        if not isinstance(block, dict):
+            continue
+        context_window = next(
+            (_safe_int(block.get(key)) for key in NESTED_CONTEXT_FIELDS if _safe_int(block.get(key)) > 0),
+            0,
+        )
+        max_output_tokens = next(
+            (_safe_int(block.get(key)) for key in NESTED_OUTPUT_FIELDS if _safe_int(block.get(key)) > 0),
+            0,
+        )
+        if context_window > 0 or max_output_tokens > 0:
+            return context_window, max_output_tokens
+    return 0, 0
+
+
+def api_reported_limits(raw: Any) -> tuple[int, int]:
+    """Return limits declared by the provider payload (flat fields first)."""
+    if not isinstance(raw, dict):
+        return 0, 0
+    context_window = next(
+        (_safe_int(raw.get(key)) for key in CONTEXT_LIMIT_FIELDS if _safe_int(raw.get(key)) > 0),
+        0,
+    )
+    max_output_tokens = next(
+        (_safe_int(raw.get(key)) for key in OUTPUT_LIMIT_FIELDS if _safe_int(raw.get(key)) > 0),
+        0,
+    )
+    nested_context, nested_output = _nested_api_limits(raw)
+    return context_window or nested_context, max_output_tokens or nested_output
+
+
 def infer_model_limits(
     model_id: str,
     raw: Optional[dict] = None,
     base_url: str = "",
 ) -> dict[str, Any]:
     raw = raw or {}
-    candidates = [raw.get(key) for key in CONTEXT_LIMIT_FIELDS]
-    raw_ctx = next((_safe_int(v) for v in candidates if _safe_int(v) > 0), 0)
+    raw_ctx, raw_out = api_reported_limits(raw)
     ctx = raw_ctx
     ctx_source = "api" if raw_ctx > 0 else ""
-    output_candidates = [raw.get(key) for key in OUTPUT_LIMIT_FIELDS]
-    raw_out = next((_safe_int(v) for v in output_candidates if _safe_int(v) > 0), 0)
     out = raw_out
     out_source = "api" if raw_out > 0 else ""
     if ctx <= 0 and is_huawei_api_domain(base_url):
@@ -479,6 +566,59 @@ _MODALITY_LABELS_EN = {
     "video": "video",
     "file": "file",
 }
+
+
+def _modality_from_api_token(token: Any) -> str:
+    """Map a MIME type or plain modality name onto the app's modality set."""
+    text = str(token or "").strip().lower()
+    if not text:
+        return ""
+    if text in KNOWN_INPUT_MODALITIES:
+        return text
+    head = text.split("/", 1)[0]
+    if head in ("text", "image", "audio", "video"):
+        return head
+    if head in ("application", "file"):
+        return "file"
+    return ""
+
+
+def _api_modalities(raw: Any) -> tuple[list[str], list[str]]:
+    """Read ``modalities.input`` / ``modalities.output`` from a gateway payload."""
+    if not isinstance(raw, dict):
+        return [], []
+    block = raw.get("modalities")
+    if not isinstance(block, dict):
+        return [], []
+
+    def _ordered(values: Any) -> list[str]:
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, (list, tuple, set, frozenset)):
+            return []
+        selected = {_modality_from_api_token(item) for item in values}
+        return [name for name in KNOWN_INPUT_MODALITIES if name in selected]
+
+    return _ordered(block.get("input")), _ordered(block.get("output"))
+
+
+def _api_capability_flags(raw: Any) -> tuple[bool, bool]:
+    """Return ``(supports_tools, supports_reasoning)`` from gateway capabilities."""
+    if not isinstance(raw, dict):
+        return False, False
+    capabilities = raw.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return False, False
+
+    def _supported(name: str) -> bool:
+        block = capabilities.get(name)
+        if isinstance(block, dict):
+            return block.get("supported") is True
+        return block is True
+
+    return _supported("tools"), _supported("reasoning")
+
+
 def _table_supports_multimodal_input(record: Optional[dict[str, Any]]) -> bool:
     if not record:
         return False
@@ -553,13 +693,46 @@ def infer_model_task_capabilities(
     model_id: str,
     profile_name: str = "",
     context_window: int = 0,
+    api_record: Optional[dict] = None,
 ) -> dict[str, Any]:
-    """Build capabilities from the bundled models table without name guessing."""
+    """Build capabilities from the bundled models table without name guessing.
+
+    ``api_record`` (a ``/models`` entry) only fills modalities the table does
+    not know about; quality tags and prices stay table-derived so a gateway
+    cannot inflate its own scores.
+    """
     table_record = (
         _model_table_record_for_model(model_id)
         or _model_table_record_for_model(profile_name)
     )
+    api_inputs, api_outputs = _api_modalities(api_record)
     if table_record is None:
+        if api_inputs or api_outputs:
+            effective_context_window = _safe_int(context_window, 0)
+            api_tags: list[str] = []
+            if any(item in MEDIA_INPUT_MODALITIES for item in api_inputs):
+                api_tags.append("multimodal_candidate")
+            if effective_context_window >= LONG_CONTEXT_MIN_TOKENS:
+                api_tags.append("long_context")
+            api_metadata = {
+                "input_modalities": tuple(api_inputs),
+                "output_modalities": tuple(api_outputs),
+            }
+            return {
+                "capability_tags": api_tags,
+                "capability_description": _table_capability_description(
+                    api_metadata, api_tags, effective_context_window
+                ),
+                "capability_description_en": _table_capability_description(
+                    api_metadata, api_tags, effective_context_window, "en"
+                ),
+                "capability_source": "api",
+                "matched_model_id": "",
+                "model_scores": {"intel": None, "coding": None, "agentic": None},
+                "model_prices": {"input_per_m": None, "output_per_m": None},
+                "input_modalities": api_inputs,
+                "output_modalities": api_outputs,
+            }
         return {
             "capability_tags": [],
             "capability_description": "",
@@ -567,6 +740,11 @@ def infer_model_task_capabilities(
             "capability_source": "unavailable",
         }
     effective_context_window = _safe_int(context_window, 0)
+    effective_inputs = api_inputs or list(table_record.get("input_modalities") or ())
+    effective_outputs = api_outputs or list(table_record.get("output_modalities") or ())
+    effective_record = dict(table_record)
+    effective_record["input_modalities"] = tuple(effective_inputs)
+    effective_record["output_modalities"] = tuple(effective_outputs)
     tags: list[str] = []
     input_price = table_record.get("input_price_per_m")
     output_price = table_record.get("output_price_per_m")
@@ -577,7 +755,7 @@ def infer_model_task_capabilities(
         and output_price <= LOW_COST_MAX_OUTPUT_USD_PER_M
     ):
         tags.append("low_cost_concurrency")
-    if _table_supports_multimodal_input(table_record):
+    if _table_supports_multimodal_input(effective_record):
         tags.append("multimodal_candidate")
     if float(table_record.get("intel_score") or 0) >= HIGH_INTELLIGENCE_MIN_SCORE:
         tags.append("hard_reasoning")
@@ -592,10 +770,10 @@ def infer_model_task_capabilities(
     return {
         "capability_tags": tags,
         "capability_description": _table_capability_description(
-            table_record, tags, effective_context_window
+            effective_record, tags, effective_context_window
         ),
         "capability_description_en": _table_capability_description(
-            table_record, tags, effective_context_window, "en"
+            effective_record, tags, effective_context_window, "en"
         ),
         "capability_source": "automatic:models-table",
         "matched_model_id": str(table_record.get("model_id") or ""),
@@ -608,8 +786,8 @@ def infer_model_task_capabilities(
             "input_per_m": input_price,
             "output_per_m": output_price,
         },
-        "input_modalities": list(table_record.get("input_modalities") or ()),
-        "output_modalities": list(table_record.get("output_modalities") or ()),
+        "input_modalities": effective_inputs,
+        "output_modalities": effective_outputs,
     }
 
 
@@ -836,6 +1014,67 @@ def probe_context_window_from_error_detail(
     return 0, (status_line + ": " + detail) if detail else status_line
 
 
+def model_catalog_limits(
+    client: httpx.Client,
+    base_url: str,
+    headers: dict[str, str],
+    model_id: str,
+    timeout: float = CONTEXT_PROBE_TIMEOUT,
+) -> tuple[int, int]:
+    """Read declared limits from the provider's ``/models`` catalog.
+
+    Several gateways (OpenCode Zen/Go among them) publish the authoritative
+    window there and never echo it in an error body, so this is the cheapest
+    and most reliable probe. Failures return ``(0, 0)`` and let the caller fall
+    back to the oversized-request probe.
+    """
+    url = models_url_for_base(base_url)
+    target = str(model_id or "").strip().lower()
+    if not url or not target:
+        return 0, 0
+    try:
+        resp = client.get(url, headers=headers, timeout=timeout)
+    except httpx.HTTPError:
+        return 0, 0
+    if resp.status_code != 200:
+        return 0, 0
+    try:
+        data = resp.json()
+    except ValueError:
+        return 0, 0
+    items = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return 0, 0
+    exact: Optional[dict] = None
+    canonical: Optional[dict] = None
+    suffix: Optional[dict] = None
+    target_suffix = target.rsplit("/", 1)[-1]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or "").strip().lower()
+        item_canonical = str(item.get("canonical_id") or "").strip().lower()
+        if item_id == target:
+            exact = item
+            break
+        if item_canonical and item_canonical == target:
+            canonical = canonical or item
+        if item_id and item_id.rsplit("/", 1)[-1] == target_suffix:
+            suffix = suffix or item
+    context_window, max_output_tokens = _nested_api_limits(exact or canonical or suffix or {})
+    if context_window <= 0 and max_output_tokens <= 0:
+        record = exact or canonical or suffix or {}
+        context_window = next(
+            (_safe_int(record.get(key)) for key in CONTEXT_LIMIT_FIELDS if _safe_int(record.get(key)) > 0),
+            0,
+        )
+        max_output_tokens = next(
+            (_safe_int(record.get(key)) for key in OUTPUT_LIMIT_FIELDS if _safe_int(record.get(key)) > 0),
+            0,
+        )
+    return context_window, max_output_tokens
+
+
 def probe_model_context(
     base_url: str,
     api_key: str,
@@ -843,6 +1082,7 @@ def probe_model_context(
     fallback: Optional[dict] = None,
     timeout: float = 20.0,
     llm_type: Optional[str] = None,
+    headers: Optional[dict] = None,
 ) -> Dict[str, Any]:
     base = _normalize_base_url(base_url)
     if not base:
@@ -856,27 +1096,45 @@ def probe_model_context(
     ).strip().lower()
     provider = resolve_profile_provider({"llm_type": requested_provider})
     limits = infer_model_limits(mid, fallback, base_url=base)
-    headers = {}
+    request_headers = dict(headers or {})
+    if not request_headers:
+        request_headers = profile_request_headers(fallback) or {}
+    request_headers = _with_opencode_session_header(base, request_headers)
     if str(api_key or "").strip():
         if provider is LLMProvider.ANTHROPIC:
-            headers["x-api-key"] = str(api_key).strip()
-            headers["anthropic-version"] = "2023-06-01"
+            request_headers["x-api-key"] = str(api_key).strip()
+            request_headers["anthropic-version"] = "2023-06-01"
         else:
-            headers["Authorization"] = "Bearer " + str(api_key).strip()
+            request_headers["Authorization"] = "Bearer " + str(api_key).strip()
     probed_context = 0
     probe_error = ""
-    if headers:
+    probe_method = ""
+    if request_headers:
         with httpx.Client(timeout=timeout) as client:
-            probed_context, probe_error = probe_context_window_from_error_detail(
-                client,
-                base,
-                headers,
-                mid,
-                llm_type=provider.value,
-            )
+            if is_opencode_api_domain(base):
+                # Zen/Go publish the real window in /models; the oversized
+                # request only ever answers with a constant error code.
+                catalog_context, catalog_output = model_catalog_limits(
+                    client, base, request_headers, mid
+                )
+                if catalog_context > 0:
+                    probed_context = catalog_context
+                    probe_method = "catalog"
+                    if catalog_output > 0:
+                        limits["max_output_tokens"] = catalog_output
+                        limits["output_source"] = "api"
+            if probed_context <= 0:
+                probed_context, probe_error = probe_context_window_from_error_detail(
+                    client,
+                    base,
+                    request_headers,
+                    mid,
+                    llm_type=provider.value,
+                )
+                probe_method = "probe" if probed_context > 0 else ""
     if probed_context > 0:
         limits["context_window"] = probed_context
-        limits["context_source"] = "probe"
+        limits["context_source"] = probe_method or "probe"
         if int(limits["max_output_tokens"]) >= probed_context:
             limits["max_output_tokens"] = min(DEFAULT_UNKNOWN_OUTPUT_TOKENS, max(1, probed_context - 1))
             limits["output_source"] = "default"
@@ -888,8 +1146,9 @@ def probe_model_context(
         "limit_source": limits["context_source"],
         "context_window_source": limits["context_source"],
         "output_limit_source": limits["output_source"],
-        "probe_attempted": bool(headers),
+        "probe_attempted": bool(request_headers),
         "probe_succeeded": probed_context > 0,
+        "probe_method": probe_method,
         "probe_error": "" if probed_context > 0 else str(probe_error or ""),
     }
 
@@ -1663,6 +1922,30 @@ def delete_provider(project_root: Path, provider_id: str, *, delete_models: bool
     return {"ok": True, "deleted": True, "deleted_models": len(attached_ids)}
 
 
+def normalize_max_concurrent_sessions(value: Any, *, strict: bool = False) -> int:
+    """Parse per-profile concurrent session limit; 0 means unlimited."""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        if strict:
+            raise ValueError("max_concurrent_sessions must be a non-negative integer")
+        return 0
+    if isinstance(value, int):
+        if value < 0:
+            if strict:
+                raise ValueError("max_concurrent_sessions must be a non-negative integer")
+            return 0
+        return value
+    text = str(value).strip()
+    if not text:
+        return 0
+    if re.fullmatch(r"\d+", text):
+        return int(text)
+    if strict:
+        raise ValueError("max_concurrent_sessions must be a non-negative integer")
+    return 0
+
+
 def public_profile(profile: dict) -> dict:
     out = dict(profile)
     out.pop("provider_headers", None)
@@ -1679,6 +1962,9 @@ def public_profile(profile: dict) -> dict:
         profile.get("system_prompt_mode")
     )
     out["effective_system_prompt_mode"] = profile_system_prompt_mode(profile)
+    out["max_concurrent_sessions"] = normalize_max_concurrent_sessions(
+        profile.get("max_concurrent_sessions")
+    )
     storage_disabled = responses_store_disabled(profile)
     out["responses_store_disabled"] = storage_disabled
     # Kept for one compatibility cycle; callers must not use it to force a
@@ -2077,6 +2363,14 @@ def upsert_profile(project_root: Path, payload: dict) -> dict:
             "updated_at": now,
         }
     )
+    if "max_concurrent_sessions" in payload:
+        max_concurrent = normalize_max_concurrent_sessions(
+            payload.get("max_concurrent_sessions"), strict=True
+        )
+        if max_concurrent > 0:
+            profile["max_concurrent_sessions"] = max_concurrent
+        else:
+            profile.pop("max_concurrent_sessions", None)
     if "image_request_policy" in payload:
         profile["image_request_policy"] = normalize_image_request_policy(payload["image_request_policy"])
     if "input_modalities" in payload:
@@ -2255,6 +2549,9 @@ def profile_cache_key(profile: dict) -> str:
             "input_modalities": normalize_input_modalities(profile.get("input_modalities")),
             "failed_modalities": normalize_failed_modalities(profile.get("failed_modalities")),
             "image_request_policy": profile.get("image_request_policy") or {},
+            "max_concurrent_sessions": normalize_max_concurrent_sessions(
+                profile.get("max_concurrent_sessions")
+            ),
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -2403,15 +2700,18 @@ def discover_models(
             mid = str(item.get("id") or item.get("name") or "").strip()
             if not mid:
                 continue
-            raw_has_context = any(k in item for k in CONTEXT_LIMIT_FIELDS)
-            raw_has_limits = raw_has_context or any(k in item for k in OUTPUT_LIMIT_FIELDS)
+            raw_context, raw_output = api_reported_limits(item)
+            raw_has_context = raw_context > 0
+            raw_has_limits = raw_has_context or raw_output > 0
             limits = infer_model_limits(mid, item, base_url=base_url)
             capabilities = infer_model_task_capabilities(
                 mid,
                 context_window=recommended_model_windows(
                     limits["context_window"]
                 )["context_window"],
+                api_record=item,
             )
+            supports_tools, supports_reasoning = _api_capability_flags(item)
             out.append(
                 {
                     "id": mid,
@@ -2425,8 +2725,13 @@ def discover_models(
                     "context_window_source": limits["context_source"],
                     "output_limit_source": limits["output_source"],
                     **capabilities,
-                    "multimodal_input": "multimodal_candidate" in set(
-                        capabilities.get("capability_tags") or ()
+                    "input_modalities": list(capabilities.get("input_modalities") or ()),
+                    "output_modalities": list(capabilities.get("output_modalities") or ()),
+                    "supports_tools": supports_tools,
+                    "supports_reasoning": supports_reasoning,
+                    "multimodal_input": any(
+                        modality in MEDIA_INPUT_MODALITIES
+                        for modality in (capabilities.get("input_modalities") or ())
                     ),
                 }
             )

@@ -18,13 +18,15 @@
 
   const themeValue = () => {
     const raw = readLS(LS.theme, 'light');
-    return raw === 'deep-dark' ? 'dark' : (raw === 'purple' || raw === 'dark') ? 'purple' : 'light';
+    return raw === 'paper' ? 'paper' : raw === 'deep-dark' ? 'dark' : (raw === 'purple' || raw === 'dark') ? 'purple' : 'light';
   };
   const applyUiPrefs = () => {
     const root = document.documentElement;
     const theme = themeValue();
-    root.classList.remove('theme-light', 'theme-dark', 'theme-purple');
-    root.classList.add(theme === 'dark' ? 'theme-dark' : theme === 'purple' ? 'theme-purple' : 'theme-light');
+    root.classList.remove('theme-light', 'theme-dark', 'theme-purple', 'theme-paper');
+    /* 「护眼」叠在浅色档上：theme-light 提供组件规则，theme-paper 只换颜色。 */
+    if (theme === 'paper') root.classList.add('theme-light', 'theme-paper');
+    else root.classList.add(theme === 'dark' ? 'theme-dark' : theme === 'purple' ? 'theme-purple' : 'theme-light');
     A.applyStFontSize(A.storedFontPx());
   };
 
@@ -75,6 +77,7 @@
         { v: 'light', t: t('浅色', 'Light') },
         { v: 'purple', t: t('紫色', 'Purple') },
         { v: 'dark', t: t('深色', 'Dark') },
+        { v: 'paper', t: t('护眼', 'Paper') },
       ];
       const permLabel = Object.fromEntries(A.permissionOptions().map((option) => [option.v, option.t]));
       const multiProvider = new Set((d.profiles || []).map((p) => p.provider_name || '').filter(Boolean)).size > 1;
@@ -109,7 +112,7 @@
         return;
       }
       if (key === 'theme') {
-        A.setPref('theme', value === 'dark' ? 'deep-dark' : value === 'purple' ? 'purple' : 'light');
+        A.setPref('theme', value === 'paper' ? 'paper' : value === 'dark' ? 'deep-dark' : value === 'purple' ? 'purple' : 'light');
         applyUiPrefs();
         toast(t('主题已切换', 'Theme switched'));
         reload();
@@ -508,6 +511,12 @@
             W.btn(t('探测窗口', 'Probe limit'), 'model-probe')) +
           modelField(t('上下文长度（压缩阈值）', 'Context length (compaction threshold)'), t('达到此长度时压缩上下文；留空保留现有值或使用默认值', 'Compact at this length; keep existing value or default when empty'), '<input class="st-input" data-field="context_window" value="' + esc(p.context_window || (autoLimits ? autoLimits.context_window : '')) + '" placeholder="180000">') +
           modelField(t('输出上限', 'Max output'), '', '<input class="st-input" data-field="max_output_tokens" value="' + esc(p.max_output_tokens || (autoLimits ? autoLimits.max_output_tokens : '')) + '" placeholder="20000">') +
+          modelField(t('并发上限', 'Concurrency limit'),
+            t('同时使用此模型的最大并发会话数；留空或 0 表示不限制，达到上限后新会话本轮自动切换后续模型',
+              'Max concurrent sessions using this model; empty or 0 means unlimited, overflowing turns switch to the next model'),
+            '<input class="st-input" type="number" min="0" step="1" data-field="max_concurrent_sessions" value="' +
+              esc(Number(p.max_concurrent_sessions) > 0 ? p.max_concurrent_sessions : '') +
+              '" placeholder="' + esc(t('不限', 'Unlimited')) + '">') +
           modelField(t('温度', 'Temperature'), '', '<input class="st-input" data-field="temperature" value="' + esc(p.temperature == null ? '' : p.temperature) + '" placeholder="0.7">') +
           modelField(t('推理强度', 'Reasoning effort'), t('默认开启思考；强度取决于模型支持', 'Thinking is enabled by default; supported effort varies by model'),
             '<select class="st-input" data-field="reasoning_effort">' + REASONING_EFFORTS.map((value) => '<option value="' + value + '"' +
@@ -566,6 +575,16 @@
         const cw = dialogValue('context_window'); if (cw) payload.context_window = Number(cw);
         const mo = dialogValue('max_output_tokens'); if (mo) payload.max_output_tokens = Number(mo);
         const windowLimit = dialogValue('model_context_window'); if (windowLimit) payload.model_context_window = Number(windowLimit);
+        const rawConcurrency = dialogValue('max_concurrent_sessions');
+        if (rawConcurrency !== '') {
+          if (!/^\d+$/.test(rawConcurrency)) {
+            toast(t('并发上限必须为非负整数', 'Concurrency limit must be a non-negative integer'), true);
+            return true;
+          }
+          payload.max_concurrent_sessions = Number(rawConcurrency);
+        } else {
+          payload.max_concurrent_sessions = 0;
+        }
         const temp = dialogValue('temperature'); payload.temperature = temp === '' ? '' : Number(temp);
         payload.thinking_mode = 'enabled';
         payload.reasoning_effort = dialogValue('reasoning_effort');
@@ -1052,14 +1071,26 @@
           globalIndex += 1;
           const ctxText = formatTokenShort(p.context_window);
           const outText = formatTokenShort(p.max_output_tokens);
+          const maxConc = Number(p.max_concurrent_sessions) || 0;
+          const activeConc = Number(p.active_concurrent_sessions) || 0;
+          const concText = maxConc > 0
+            ? (activeConc > 0 ? t('并发 ', 'conc ') + activeConc + '/' + maxConc : t('并发 ', 'max ') + maxConc)
+            : '';
           const fullProto = llmTypeForUi(p.llm_type);
           const metaParts = [
             '<span class="st-proto-tag is-sm" title="' + esc(fullProto) + '">' + esc(shortLlmTypeLabel(fullProto)) + '</span>',
             '<span class="st-mono">' + esc(p.model) + '</span>',
             ctxText ? esc(ctxText) + ' ctx' : '',
             outText ? esc(outText) + ' out' : '',
+            concText ? esc(concText) : '',
           ].filter(Boolean);
-          const metaTitle = [fullProto, p.model, p.context_window ? 'ctx ' + p.context_window : '', p.max_output_tokens ? 'out ' + p.max_output_tokens : ''].filter(Boolean).join(' · ');
+          const metaTitle = [
+            fullProto,
+            p.model,
+            p.context_window ? 'ctx ' + p.context_window : '',
+            p.max_output_tokens ? 'out ' + p.max_output_tokens : '',
+            maxConc > 0 ? t('并发上限 ', 'concurrency limit ') + (activeConc > 0 ? activeConc + '/' + maxConc : maxConc) : '',
+          ].filter(Boolean).join(' · ');
           const isOff = p.enabled === false;
           return '<div class="st-lrow st-profile-row" data-profile-id="' + esc(p.id) + '"' + (isOff ? ' data-disabled="1"' : '') + '>' +
             '<button type="button" class="st-drag-handle" aria-label="' + esc(t('拖动排序', 'Drag to reorder')) +

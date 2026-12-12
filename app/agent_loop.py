@@ -67,6 +67,8 @@ from agent_harness import (
     executor_one_shot_complete,
     strip_reasoning_for_api_request,
     resolve_executor_config_for_session,
+    apply_model_concurrency_for_session_run,
+    release_session_model_concurrency_lease,
     executor_config_generation,
     resolve_executor_candidates_for_session,
     executor_runtime_snapshot_for_session,
@@ -726,6 +728,10 @@ async def _dispatch_state_hook(
     data = dict(payload or {})
     data.setdefault("session_id", str(state.get("session_id") or ""))
     data.setdefault("run_id", str(state.get("_runtime_v2_run_id") or ""))
+    run_source = _normalize_run_source(state.get("_run_source"))
+    if run_source:
+        data.setdefault("source", run_source)
+        data.setdefault("run_source", run_source)
     data.setdefault("app_root", str(PROJECT_ROOT))
     data.setdefault("shared_root", str(WORK_DIR))
     with local_step("hook_session_metadata"):
@@ -1431,6 +1437,7 @@ def enqueue_session_steer(
     *,
     source_run_id: str = "",
     mode: str = "",
+    source: str = "",
     user_content: Optional[Any] = None,
     attachments: Optional[List[Dict[str, Any]]] = None,
     ui_attachments: Optional[List[Dict[str, Any]]] = None,
@@ -1463,6 +1470,9 @@ def enqueue_session_steer(
         item["attachments"] = attachments
     if ui_attachments is not None:
         item["ui_attachments"] = ui_attachments
+    normalized_source = _normalize_run_source(source)
+    if normalized_source:
+        item["source"] = normalized_source
     with _STEER_LOCK:
         with _steer_transaction(sid):
             q = [_normalize_steer_item(x) for x in _load_steer_queue_locked(sid)]
@@ -1526,7 +1536,7 @@ def remove_session_steer(session_id: str, steer_id: str = "", client_id: str = "
             for item in q:
                 same_id = target_id and str(item.get("id") or "") == target_id
                 same_client = target_client and str(item.get("client_id") or "") == target_client
-                if removed is None and (same_id or same_client) and item.get("state") in {"queued", "interrupting"}:
+                if removed is None and (same_id or same_client) and item.get("state") in {"queued", "interrupting", "deferred"}:
                     item["state"] = "cancelled"
                     item["version"] = int(item.get("version") or 0) + 1
                     item["updated_at"] = time.time()
@@ -2853,10 +2863,17 @@ def _runtime_v2_commit_user_turn(
                 if steer_item:
                     ui_event_metadata.setdefault("client_id", str(steer_item.get("client_id") or ""))
                     ui_event_metadata.setdefault("steer_mode", str(steer_item.get("mode") or "interrupt"))
-            for key in ("steer_id", "client_id", "steer_mode"):
+                    steer_src = _normalize_run_source(steer_item.get("source"))
+                    if steer_src:
+                        ui_event_metadata.setdefault("steer_source", steer_src)
+            for key in ("steer_id", "client_id", "steer_mode", "steer_source"):
                 value = str(ui_event_metadata.get(key) or "").strip()
                 if value:
                     data[key] = value
+        else:
+            run_source = _normalize_run_source(state.get("_run_source"))
+            if run_source:
+                ui_event_metadata.setdefault("source", run_source)
         run_id = str(state.get("_runtime_v2_run_id") or "").strip()
         data.update(ui_event_metadata)
         committed_event = _runtime_v2_react_history_ops().commit_user_turn(
@@ -2892,6 +2909,35 @@ def _runtime_v2_commit_user_turn(
     except Exception as exc:
         logger.warning("Runtime V2 atomic user turn commit failed for %s: %s", sid, exc)
         raise
+
+
+def _normalize_run_source(value: Optional[str]) -> str:
+    return str(value or "").strip().lower()
+
+
+def _latest_chat_run_source(session_id: str) -> str:
+    """Return the explicit ``source`` of the latest non-steer user turn or chat run."""
+    sid = str(session_id or "").strip()
+    if not sid or not _runtime_v2_is_primary():
+        return ""
+    try:
+        event_log = _runtime_v2_react_history_ops().event_log
+        events = event_log.read_all(sid)
+    except Exception:
+        return ""
+    for event in reversed(events):
+        etype = str(getattr(event, "type", "") or "")
+        payload = dict(getattr(event, "payload", {}) or {})
+        if etype == "user_turn_committed":
+            if str(payload.get("ui_type") or "user") == "user_steer":
+                continue
+            source = _normalize_run_source(payload.get("source"))
+            if source:
+                return source
+        elif etype == "run_started":
+            if str(payload.get("mode") or "").strip().lower() == "chat":
+                return _normalize_run_source(payload.get("source"))
+    return ""
 
 
 def _latest_official_user_turn_id(session_id: str) -> str:
@@ -2977,13 +3023,17 @@ def _runtime_v2_commit_assistant_final(
     try:
         run_id = str(state.get("_runtime_v2_run_id") or "").strip()
         turn_id = str(state.get("_runtime_v2_turn_id") or run_id)
+        run_source = _normalize_run_source(state.get("_run_source"))
+        final_model_payload: Dict[str, Any] = {"metadata": {"is_final": True}}
+        if run_source:
+            final_model_payload["source"] = run_source
         committed_event = _runtime_v2_react_history_ops().commit_assistant_final(
             sid,
             str(content or ""),
             ui_content=ui_content,
             operation_id=f"final:{turn_id}" if turn_id else "",
             run_id=run_id or None,
-            model_payload={"metadata": {"is_final": True}},
+            model_payload=final_model_payload,
         )
         from session_lifecycle import mark_run_finalizing
 
@@ -3387,6 +3437,9 @@ async def _finalize_agent_run_lifecycle(
             if key not in {"type", "ephemeral", "run_id", "background_jobs_running", "subagent_running"}
         }
         terminal_payload.setdefault("mode", mode)
+        run_source = _normalize_run_source(state.get("_run_source"))
+        if run_source:
+            terminal_payload.setdefault("source", run_source)
         terminal_error: Optional[BaseException] = None
         try:
             with local_step("terminal_commit"):
@@ -3461,6 +3514,9 @@ def _build_stream_event_emitter(
         ev = dict(ev)
         ev.setdefault("run_id", run_id)
         ev.setdefault("stream_seq", current_state.get("_active_stream_seq"))
+        run_source = _normalize_run_source(current_state.get("_run_source"))
+        if run_source:
+            ev.setdefault("source", run_source)
         event_type = str(ev.get("type") or "")
         if not runtime_lifecycle.allows_stream_event(event_type):
             logger.info(
@@ -4338,18 +4394,19 @@ async def _await_steerable(
         # Serialized write tools may have irreversible side effects. Once they
         # have started, preserve their real result and apply the steer at the
         # next checkpoint instead of pretending cancellation rolled them back.
+        sid = str(state.get("session_id") or "").strip() if isinstance(state, dict) else ""
         deferred_seen = False
         try:
             while True:
                 done, _ = await asyncio.wait({task}, timeout=poll_sec)
                 if task in done:
                     return task.result()
-                if _steer_requested(state) and not deferred_seen:
+                if _has_session_steers(sid, modes={"interrupt"}):
                     deferred_seen = True
-                    _set_session_steers_deferred(str(state.get("session_id") or ""), True)
+                    _set_session_steers_deferred(sid, True)
         finally:
             if deferred_seen:
-                _set_session_steers_deferred(str(state.get("session_id") or ""), False)
+                _set_session_steers_deferred(sid, False)
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=poll_sec)
@@ -5239,6 +5296,10 @@ async def _consume_steer_messages(
             state["_submitted_user_input"] = text
             state["_tool_review_assistant_context"] = []
             state["_tool_review_user_followups"] = []
+            queued_source = _normalize_run_source(item.get("source"))
+            if queued_source:
+                state["_run_source"] = queued_source
+                metadata["source"] = queued_source
             metadata.update(queued_followup=True, turn_id=steer_id, preserve_unread_result=True)
             prompt_hook = await _dispatch_state_hook(
                 "UserPromptSubmit", state,
@@ -5375,19 +5436,29 @@ async def _await_thread_with_sse_keepalive(
     *,
     thread_hint_queue: Optional[queue.Queue] = None,
     keepalive_event: Optional[Dict[str, Any]] = None,
+    defer_steer: bool = False,
 ):
     """
     在线程中运行无参 factory()；等待期间周期性推送 ephemeral keepalive，
     避免上下文压缩等长时间同步调用期间 SSE 无字节，被反向代理/浏览器判定掉线。
     若提供 thread_hint_queue，则在等待循环中即时 drain 并推送 status（压缩阶段进度）。
+    当 defer_steer=True 时，不因用户 steer 强行中断该线程（仍响应显式中断/写围栏失效），
+    而是将挂起的 interrupt steer 标记为 deferred，待本次操作完成后再由外层消费。
     """
     loop = asyncio.get_running_loop()
+    sid = str(state.get("session_id") or "").strip() if isinstance(state, dict) else ""
+    deferred_seen = False
     task = asyncio.create_task(asyncio.to_thread(factory))
     last_keep = loop.time()
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=0.05)
-            await _raise_if_steer_requested(state, emit, "thread_wait")
+            if defer_steer:
+                if _has_session_steers(sid, modes={"interrupt"}):
+                    deferred_seen = True
+                    _set_session_steers_deferred(sid, True)
+            else:
+                await _raise_if_steer_requested(state, emit, "thread_wait")
             if (
                 not _state_run_has_write_fence(state)
                 or _state_interrupt_requested(state)
@@ -5423,6 +5494,8 @@ async def _await_thread_with_sse_keepalive(
                 await _push_stream_event(state, ev, emit=emit)
                 last_keep = now
     finally:
+        if deferred_seen:
+            _set_session_steers_deferred(sid, False)
         if not task.done():
             task.add_done_callback(_discard_task_result)
             task.cancel()
@@ -5926,9 +5999,12 @@ def _attach_tool_batch_emitter(emit, state, session_id, run_id, lifecycle, queue
         if not lifecycle.allows_stream_event("tool_call"):
             return
         rows = [dict(event) for event in events]
+        run_source = _normalize_run_source(state.get("_run_source"))
         for row in rows:
             row.setdefault("run_id", run_id)
             row.setdefault("stream_seq", state.get("_active_stream_seq"))
+            if run_source:
+                row.setdefault("source", run_source)
             if timing is not None:
                 timing.annotate(row)
         cancelled = threading.Event()
@@ -5994,6 +6070,7 @@ _CONTEXT_LIMIT_ERROR_MARKERS = (
     "context limit exceeded",
     "context length exceeded",
     "context window exceeded",
+    "context window exceeds limit",
     "maximum context length",
     "maximum context window",
     "max context length",
@@ -6872,6 +6949,25 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
             iter_client, iter_model, iter_max_output_tokens, iter_context_window = (
                 resolve_executor_config_for_session(state["session_id"])
             )
+            (
+                iter_client,
+                iter_model,
+                iter_max_output_tokens,
+                iter_context_window,
+                _concurrency_lease,
+                _concurrency_notice,
+            ) = apply_model_concurrency_for_session_run(
+                state["session_id"],
+                iter_client,
+                iter_model,
+                iter_max_output_tokens,
+                iter_context_window,
+                lease=state.get("_model_concurrency_lease"),
+            )
+            if _concurrency_lease is not None:
+                state["_model_concurrency_lease"] = _concurrency_lease
+            if _concurrency_notice is not None and emit:
+                await _push_stream_event(state, _concurrency_notice, emit=emit)
             _pre_api_timing_mark(pre_api_timings, "model_config_client", _t_model_config_segment)
             _t_model_config_segment = time.perf_counter()
             try:
@@ -6953,6 +7049,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 )
                 _pre_api_timing_mark(pre_api_timings, "context_tokens_emit", _t_context_tokens_emit)
             _t_context_policy_decision = time.perf_counter()
+            compaction_ran = False
             # 上一步已成功压缩时本步不再压：key 追加后 system 变长，若再压会反复套娃并刷爆状态行
             _skip_compress = state.pop("_compress_skip_next", False)
             # 仅按 token 策略自动压缩；是否主动压由模型调用 context_manage(compact) 决定
@@ -6960,6 +7057,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 kcur = state.get("key_context", "") or ""
                 sid = state["session_id"]
                 if forced_context_limit_compress or effective_input_est > active_context_window:
+                    compaction_ran = True
                     _t_pre_api = time.perf_counter()
                     if emit:
                         await _push_stream_event(
@@ -7023,7 +7121,10 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 state,
                                 emit,
                                 interval_sec=6.0,
+                                defer_steer=True,
                             )
+                        except (_SteerRestartRequested, asyncio.CancelledError):
+                            raise
                         except Exception as compact_exc:
                             logger.info(
                                 "native Responses compact unavailable; using local fallback: %s",
@@ -7054,6 +7155,8 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         used_llm_summary = False
                         new_recap = None
                         official_compacted = True
+                        if forced_context_limit_compress:
+                            context_limit_recovery_pending = False
                         if emit:
                             await _push_stream_event(
                                 state,
@@ -7088,6 +7191,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             emit,
                             interval_sec=6.0,
                             thread_hint_queue=_hint_q,
+                            defer_steer=True,
                         )
                     post_compact_hook = await _dispatch_state_hook(
                         "PostCompact",
@@ -7288,6 +7392,26 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 if forced_context_limit_compress:
                     iter_count = max(0, iter_count - 1)
                     state["_current_react_iter"] = int(iter_count)
+                if _steer_requested(state):
+                    consumed_after_compact = await _consume_steer_messages(
+                        state, emit=emit, modes={"interrupt"}
+                    )
+                    _reset_steer_control(state)
+                    if consumed_after_compact:
+                        llm_history = list(state["llm_history"])
+                        work_messages = list(state["work_messages"])
+                        final_result_retries = 0
+                        state["final_result_retries"] = 0
+                        state["empty_final_retries"] = 0
+                        repeat_count = 0
+                        state["repeat_count"] = 0
+                        last_response_content = None
+                        state["last_response_content"] = None
+                        last_tool_calls_signature = None
+                        state["last_tool_calls_signature"] = None
+                        reminder_inserted = False
+                        state["reminder_inserted"] = False
+                        max_react_iter = max(max_react_iter, iter_count + 1)
                 continue
             if effective_input_est > active_context_window:
                 compress_attempts += 1
@@ -7322,9 +7446,51 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             "已按 CONTEXT_COMPRESS_FAILURE_MAX_TOKENS（与压缩失败兜底同款）裁剪对话尾部并继续本步"
                         )
                         compress_attempts = 0
+                        if _steer_requested(state):
+                            consumed_after_compact = await _consume_steer_messages(
+                                state, emit=emit, modes={"interrupt"}
+                            )
+                            _reset_steer_control(state)
+                            if consumed_after_compact:
+                                llm_history = list(state["llm_history"])
+                                work_messages = list(state["work_messages"])
+                                final_result_retries = 0
+                                state["final_result_retries"] = 0
+                                state["empty_final_retries"] = 0
+                                repeat_count = 0
+                                state["repeat_count"] = 0
+                                last_response_content = None
+                                state["last_response_content"] = None
+                                last_tool_calls_signature = None
+                                state["last_tool_calls_signature"] = None
+                                reminder_inserted = False
+                                state["reminder_inserted"] = False
+                                max_react_iter = max(max_react_iter, iter_count + 1)
                         continue
             else:
                 compress_attempts = 0
+
+            if compaction_ran and _steer_requested(state):
+                consumed_after_compact = await _consume_steer_messages(
+                    state, emit=emit, modes={"interrupt"}
+                )
+                _reset_steer_control(state)
+                if consumed_after_compact:
+                    llm_history = list(state["llm_history"])
+                    work_messages = list(state["work_messages"])
+                    final_result_retries = 0
+                    state["final_result_retries"] = 0
+                    state["empty_final_retries"] = 0
+                    repeat_count = 0
+                    state["repeat_count"] = 0
+                    last_response_content = None
+                    state["last_response_content"] = None
+                    last_tool_calls_signature = None
+                    state["last_tool_calls_signature"] = None
+                    reminder_inserted = False
+                    state["reminder_inserted"] = False
+                    max_react_iter = max(max_react_iter, iter_count + 1)
+                    continue
 
             executable_tool_names = tool_registry.names(executable_only=True)
             _pre_api_timing_mark(pre_api_timings, "context_policy_decision", _t_context_policy_decision)
@@ -8030,6 +8196,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                     interval_sec=6.0,
                                     thread_hint_queue=hints,
                                     keepalive_event=keepalive,
+                                    defer_steer=True,
                                 )
                             ),
                             "session_meta": session_meta,
@@ -10475,6 +10642,37 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 if not res.get("_sse_emitted"):
                     await _emit_tool_call_sse(emit, res, iter_count, state)
                     res["_sse_emitted"] = True
+                if isinstance(control_result, dict) and control_result.get("type") == "compact" and not res.get("_compact_status_emitted"):
+                    _fb_ck = _compress_history_fallback_kind(llm_history)
+                    if _fb_ck == "truncated":
+                        _compact_note = (
+                            "[系统通知：上下文已截尾（Conversation truncated）；更早内容请查本会话目录。]"
+                        )
+                        _status = (
+                            "【context_manage·compact】上下文已截尾（Conversation truncated），"
+                            "保留约半窗 token 尾部。"
+                        )
+                    elif bool(control_result.get("used_llm_summary")):
+                        _compact_note = "[系统通知：对话已摘要，关键信息已写入 key_context]"
+                        _status = "【context_manage·compact】已完成上下文裁剪与摘要"
+                    else:
+                        _compact_note = "[系统通知：对话已摘要，关键信息已写入 key_context]"
+                        _status = "【context_manage·compact】已完成上下文裁剪"
+                    work_messages.append(SystemMessage(content=_compact_note))
+                    state["work_messages"] = work_messages
+                    await _push_stream_event(
+                        state,
+                        {"type": "status", "content": _status},
+                        emit=emit,
+                    )
+                    res["_compact_status_emitted"] = True
+                elif isinstance(control_result, dict) and control_result.get("type") == "compact_noop" and not res.get("_compact_status_emitted"):
+                    await _push_stream_event(
+                        state,
+                        {"type": "status", "content": "【context_manage·compact】当前上下文无需进一步裁剪或摘要"},
+                        emit=emit,
+                    )
+                    res["_compact_status_emitted"] = True
                 return res
 
             async def checkpoint_ready_tool_results(results: List[Any]) -> None:
@@ -10988,7 +11186,6 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 else:
                     exec_results = await run_tool_batch(tool_calls_list)
 
-                await _raise_if_steer_requested(state, emit, "tool")
                 await _flush_file_tool_reviews(state, emit)
                 state.pop('_change_review_batch_active', None)
 
@@ -11009,7 +11206,6 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 # 处理每个工具的返回结果
                 _round_tool_post_total_ms = 0
                 for res in exec_results:
-                    await _raise_if_steer_requested(state, emit, "tool")
                     if res is None:
                         continue
 
@@ -11021,39 +11217,43 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         # 更新压缩后的历史
                         llm_history = list(state["llm_history"])
                         state["llm_history"] = llm_history
-                        _fb_ck = _compress_history_fallback_kind(llm_history)
-                        if _fb_ck == "truncated":
-                            _compact_note = (
-                                "[系统通知：上下文已截尾（Conversation truncated）；更早内容请查本会话目录。]"
+                        if not res.get("_compact_status_emitted"):
+                            _fb_ck = _compress_history_fallback_kind(llm_history)
+                            if _fb_ck == "truncated":
+                                _compact_note = (
+                                    "[系统通知：上下文已截尾（Conversation truncated）；更早内容请查本会话目录。]"
+                                )
+                                _status = (
+                                    "【context_manage·compact】上下文已截尾（Conversation truncated），"
+                                    "保留约半窗 token 尾部。"
+                                )
+                            elif bool(control_result.get("used_llm_summary")):
+                                _compact_note = "[系统通知：对话已摘要，关键信息已写入 key_context]"
+                                _status = "【context_manage·compact】已完成上下文裁剪与摘要"
+                            else:
+                                _compact_note = "[系统通知：对话已摘要，关键信息已写入 key_context]"
+                                _status = "【context_manage·compact】已完成上下文裁剪"
+                            work_messages.append(SystemMessage(content=_compact_note))
+                            state["work_messages"] = work_messages
+                            await _push_stream_event(
+                                state,
+                                {"type": "status", "content": _status},
+                                emit=emit,
                             )
-                            _status = (
-                                "【context_manage·compact】上下文已截尾（Conversation truncated），"
-                                "保留约半窗 token 尾部。"
-                            )
-                        elif bool(control_result.get("used_llm_summary")):
-                            _compact_note = "[系统通知：对话已摘要，关键信息已写入 key_context]"
-                            _status = "【context_manage·compact】已完成上下文裁剪与摘要"
-                        else:
-                            _compact_note = "[系统通知：对话已摘要，关键信息已写入 key_context]"
-                            _status = "【context_manage·compact】已完成上下文裁剪"
-                        work_messages.append(SystemMessage(content=_compact_note))
-                        state["work_messages"] = work_messages
-                        await _push_stream_event(
-                            state,
-                            {"type": "status", "content": _status},
-                            emit=emit,
-                        )
+                            res["_compact_status_emitted"] = True
                         continue
 
                     if (
                         isinstance(control_result, dict)
                         and control_result.get("type") == "compact_noop"
                     ):
-                        await _push_stream_event(
-                            state,
-                            {"type": "status", "content": "【context_manage·compact】当前上下文无需进一步裁剪或摘要"},
-                            emit=emit,
-                        )
+                        if not res.get("_compact_status_emitted"):
+                            await _push_stream_event(
+                                state,
+                                {"type": "status", "content": "【context_manage·compact】当前上下文无需进一步裁剪或摘要"},
+                                emit=emit,
+                            )
+                            res["_compact_status_emitted"] = True
                         continue
 
                     # 普通工具：添加到历史
@@ -11246,10 +11446,20 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     final_result_retries = 0
                     state["final_result_retries"] = 0
                     state["empty_final_retries"] = 0
+                    repeat_count = 0
+                    state["repeat_count"] = 0
+                    last_response_content = None
+                    state["last_response_content"] = None
+                    last_tool_calls_signature = None
+                    state["last_tool_calls_signature"] = None
+                    reminder_inserted = False
+                    state["reminder_inserted"] = False
                     # A steer consumed on the configured final iteration must
                     # still receive the promised next model request.
                     max_react_iter = max(max_react_iter, iter_count + 1)
                     continue
+                if _steer_requested(state):
+                    _reset_steer_control(state)
                 steer_check_ms = _timing_ms(_t_tool_post_all)
                 _pipeline_step_timing_log("tool_to_next_api_step_timing", state["session_id"], "steer_check", steer_check_ms, react_iter=int(iter_count), tools=len(tool_calls_list or []), outcome="next_react_iter")
                 _pipeline_timing_log(
@@ -11558,6 +11768,9 @@ async def react_node(state: State, emit: Optional[Callable[[Dict[str, Any]], Any
         try:
             return await _react_node_replanning(state, emit=emit)
         finally:
+            release_session_model_concurrency_lease(
+                state.pop("_model_concurrency_lease", None)
+            )
             try:
                 await asyncio.to_thread(owner.finish)
             except OSError:
@@ -12130,6 +12343,7 @@ async def astream_events(
     prompt_language: str = "zh-CN",
     user_content: Optional[Any] = None,
     preserve_unread_result: bool = False,
+    run_source: str = "",
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """
     顺序执行 react_node → validate_final（无独立校验 LLM）→ finish，通过队列实时向前端推送事件。
@@ -12346,6 +12560,7 @@ async def astream_events(
         "llm_calls": [],
         "key_context": key_context,
         "_runtime_v2_run_id": runtime_v2_run_id,
+        "_run_source": _normalize_run_source(run_source),
         "_change_review_turn_id": change_review_turn_id,
         "_submitted_user_input": submitted_user_input,
         "_tool_review_assistant_context": [],
@@ -12459,7 +12674,10 @@ async def astream_events(
         # 用户气泡由前端已画；此处只写入与流顺序一致的持久化，供刷新与 SSE 同源
         run_start_timings: Dict[str, int] = {}
         _t_run_start = time.perf_counter()
-        await runtime_lifecycle.commit("run_started", {"mode": "chat"})
+        run_started_payload: Dict[str, Any] = {"mode": "chat"}
+        if state.get("_run_source"):
+            run_started_payload["source"] = state["_run_source"]
+        await runtime_lifecycle.commit("run_started", run_started_payload)
         from agent_subagent_sync import start_manual_subagent_run
         await start_manual_subagent_run(session_manager, state)
         run_start_timings["mirror_run_started"] = _timing_ms(_t_run_start)
@@ -12613,6 +12831,7 @@ async def astream_events_continuation(
     run_id: Optional[str] = None,
     prompt_language: Optional[str] = None,
     continuation_source: str = "subagent",
+    run_source: str = "",
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """
     Continue an existing Agent run without appending a user bubble.
@@ -12708,6 +12927,7 @@ async def astream_events_continuation(
         "llm_calls": [],
         "key_context": key_context,
         "_runtime_v2_run_id": runtime_v2_run_id,
+        "_run_source": _normalize_run_source(run_source) or _latest_chat_run_source(session_id),
         "_change_review_turn_id": _latest_official_user_turn_id(session_id) or runtime_v2_run_id,
         "_tool_review_assistant_context": [],
         "_tool_review_user_followups": [],
@@ -12802,7 +13022,12 @@ async def astream_events_continuation(
         state["_run_start_perf"] = time.perf_counter()
         run_start_timings: Dict[str, int] = {}
         _t_run_start = time.perf_counter()
-        await runtime_lifecycle.commit("run_started", {"mode": "continuation"})
+        run_started_payload: Dict[str, Any] = {"mode": "continuation"}
+        if state.get("_run_source"):
+            run_started_payload["source"] = state["_run_source"]
+        if continuation_source:
+            run_started_payload["continuation_source"] = continuation_source
+        await runtime_lifecycle.commit("run_started", run_started_payload)
         from agent_subagent_sync import start_manual_subagent_run
         await start_manual_subagent_run(session_manager, state)
         run_start_timings["mirror_run_started"] = _timing_ms(_t_run_start)

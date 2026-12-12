@@ -90,6 +90,11 @@
             (needsCheck ? ' style="border-color:#d97706;color:#f59e0b"' : '') +
             ' title="' + t('拉起一个会话，检查这个插件是否真实可用', 'Open a session that verifies whether this plugin really works') + '">' +
             t('检查可用性', 'Check') + '</button>' +
+          (p.enabled !== false
+            ? '<button type="button" class="st-btn sm text" data-act="plugin-reload-one" data-id="' + esc(pluginId(p)) + '"' +
+              ' title="' + t('无损热重载该插件代码与服务，不中断运行中的会话', 'Hot reload this plugin without interrupting running sessions') + '">' +
+              t('热重载', 'Reload') + '</button>'
+            : '') +
           '<button type="button" class="st-btn sm text" data-act="plugin-settings" data-id="' + esc(pluginId(p)) + '">' + t('设置', 'Settings') + '</button>' +
           '<button type="button" class="st-btn sm text danger" data-act="plugin-del" data-id="' + esc(pluginId(p)) + '" data-name="' + esc(pluginName(p)) + '">' + t('移除', 'Remove') + '</button>'
         );
@@ -182,6 +187,26 @@
             window.location.assign('/?session=' + encodeURIComponent(res.session_id));
           })
           .catch((err) => { markPluginCheckPending(id, true); reportError(err); reload(); })
+          .finally(() => { el.disabled = false; });
+        return;
+      }
+      if (act === 'plugin-reload-one') {
+        const id = el.dataset.id;
+        if (!id || el.disabled) return;
+        el.disabled = true;
+        toast(t('正在无损热重载…', 'Hot reloading…'));
+        api('/api/plugins/' + encodeURIComponent(id) + '/reload', { method: 'POST', body: { reason: 'settings_reload' } })
+          .then((res) => {
+            const ms = res && typeof res.elapsed_ms === 'number' ? ' (' + Math.round(res.elapsed_ms) + 'ms)' : '';
+            const errs = (res && res.errors) || [];
+            if (errs.length) {
+              toast(t('已重载但有错误：', 'Reloaded with errors: ') + errs[0], true);
+            } else {
+              toast(t('无损热重载完成', 'Hot reload complete') + ms);
+            }
+            reload();
+          })
+          .catch(reportError)
           .finally(() => { el.disabled = false; });
         return;
       }

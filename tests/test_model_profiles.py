@@ -428,6 +428,34 @@ def test_unknown_model_falls_back_to_128k_model_window(tmp_path, monkeypatch):
     }
 
 
+def test_infer_model_limits_reads_nested_limit_block(tmp_path, monkeypatch):
+    """OpenCode Zen/Go nest limits as {"limit": {"context": ..., "output": ...}}."""
+    monkeypatch.setattr(model_profiles, "MODEL_LIMITS_TABLE_PATH", tmp_path / "missing.md")
+
+    limits = model_profiles.infer_model_limits(
+        "gateway-only-model",
+        {"limit": {"context": 1_000_000, "output": 262_144}},
+    )
+
+    assert limits == {
+        "context_window": 1_000_000,
+        "max_output_tokens": 262_144,
+        "context_source": "api",
+        "output_source": "api",
+    }
+
+
+def test_api_reported_limits_beat_table_snapshot():
+    """A table snapshot must never override what the gateway just reported."""
+    table = model_profiles.infer_model_limits("minimax-m3", {"limit": {"context": 999_000}})
+    flat = model_profiles.infer_model_limits("minimax-m3", {"context_window": 888_000})
+
+    assert table["context_window"] == 999_000
+    assert table["context_source"] == "api"
+    assert flat["context_window"] == 888_000
+    assert flat["context_source"] == "api"
+
+
 def test_upsert_without_limits_saves_unknown_model_recommendation(tmp_path, monkeypatch):
     monkeypatch.setattr(model_profiles, "MODEL_LIMITS_TABLE_PATH", tmp_path / "missing.md")
 
@@ -538,6 +566,72 @@ def test_probe_context_window_detail_reports_unmatched_400_body():
     assert "not found" in detail
 
 
+def test_probe_context_window_reads_tokenized_limit_wording():
+    value = model_profiles.extract_context_window_from_error(
+        {"error": {"message": "context window exceeds limit of 64000 tokens"}}
+    )
+
+    assert value == 64000
+
+
+def test_probe_context_window_ignores_bare_error_codes():
+    """MiniMax/OpenCode answers ``context window exceeds limit (2013)``.
+
+    ``2013`` is a stable upstream error code, not the window, so the parser
+    must not turn it into a 2013-token limit.
+    """
+    value = model_profiles.extract_context_window_from_error(
+        {
+            "error": {
+                "message": "Upstream request failed: [bad_request_error] invalid params, "
+                "context window exceeds limit (2013)"
+            }
+        }
+    )
+
+    assert value == 0
+
+
+def test_probe_model_context_reads_opencode_catalog_with_session_header(monkeypatch):
+    seen: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, dict(request.headers)))
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "minimax-m4",
+                        "limit": {"context": 1_000_000, "output": 262_144},
+                    }
+                ]
+            },
+        )
+
+    class MockClient(httpx.Client):
+        def __init__(self, *args, **kwargs):
+            super().__init__(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(model_profiles.httpx, "Client", MockClient)
+
+    model = model_profiles.probe_model_context(
+        "https://opencode.ai/zen/go/v1",
+        "test-key",
+        "minimax-m4",
+        {},
+    )
+
+    assert [path for path, _headers in seen] == ["/zen/go/v1/models"]
+    assert seen[0][1]["x-opencode-session"].startswith("ses-myagent-")
+    assert model["context_window"] == 1_000_000
+    assert model["max_output_tokens"] == 262_144
+    assert model["limit_source"] == "catalog"
+    assert model["probe_method"] == "catalog"
+    assert model["probe_succeeded"] is True
+    assert model["probe_error"] == ""
+
+
 def test_discover_models_only_fetches_model_list(monkeypatch):
     seen_paths = []
 
@@ -563,6 +657,50 @@ def test_discover_models_only_fetches_model_list(monkeypatch):
     assert models[0]["model_context_window"] == model_profiles.DEFAULT_UNKNOWN_MODEL_CONTEXT_WINDOW
     assert models[0]["max_output_tokens"] == model_profiles.DEFAULT_UNKNOWN_OUTPUT_TOKENS
     assert models[0]["limit_source"] == "default"
+
+
+def test_discover_models_maps_nested_limits_and_api_modalities(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "gateway-new-model",
+                        "limit": {"context": 1_000_000, "output": 262_144},
+                        "modalities": {
+                            "input": ["text", "image/png", "video/mp4"],
+                            "output": ["text"],
+                        },
+                        "capabilities": {
+                            "tools": {"supported": True},
+                            "reasoning": {"supported": True},
+                        },
+                    }
+                ]
+            },
+        )
+
+    class MockClient(httpx.Client):
+        def __init__(self, *args, **kwargs):
+            super().__init__(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(model_profiles.httpx, "Client", MockClient)
+
+    models = model_profiles.discover_models("https://opencode.ai/zen/go/v1", "test-key")
+    model = models[0]
+
+    assert model["context_window"] == 1_000_000
+    assert model["model_context_window"] == 1_000_000
+    assert model["max_output_tokens"] == 262_144
+    assert model["limit_source"] == "api"
+    assert model["input_modalities"] == ["text", "image", "video"]
+    assert model["output_modalities"] == ["text"]
+    assert model["multimodal_input"] is True
+    assert model["supports_tools"] is True
+    assert model["supports_reasoning"] is True
+    assert model["capability_source"] == "api"
+    assert "多模态输入：图片、视频" in model["capability_description"]
 
 
 def test_probe_model_context_uses_context_probe_for_one_selected_model(monkeypatch):

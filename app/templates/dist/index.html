@@ -9,7 +9,9 @@
     <script>try {
         /* 首帧防闪：主题 / 字号 / 会话列表模式在解析阶段即应用（与 app/modules/settings.js 的 restoreUiPreferences 同一语义） */
         var savedTheme = localStorage.getItem('myagent-theme');
-        document.documentElement.classList.add(savedTheme === 'deep-dark' ? 'theme-dark' : (savedTheme === 'dark' || savedTheme === 'purple' ? 'theme-purple' : 'theme-light'));
+        document.documentElement.classList.add(savedTheme === 'paper' ? 'theme-light theme-paper' :
+            savedTheme === 'deep-dark' ? 'theme-dark' :
+            (savedTheme === 'dark' || savedTheme === 'purple' ? 'theme-purple' : 'theme-light'));
         var fp = parseInt(localStorage.getItem('myagent-font-size-px'), 10);
         if (isNaN(fp)) {
             var lv = parseInt(localStorage.getItem('myagent-font-level'), 10);
@@ -30,9 +32,9 @@
             document.documentElement.style.setProperty('--sidebar-width-px', sw + 'px');
         }
     } catch (e) {}</script>
-  <script type="module" crossorigin src="/assets/main-BSEG3wyl.js"></script>
+  <script type="module" crossorigin src="/assets/main-DYF_9xVK.js"></script>
   <link rel="modulepreload" crossorigin href="/assets/terminal-runtime.js">
-  <link rel="stylesheet" crossorigin href="/assets/main-DifAybqU.css">
+  <link rel="stylesheet" crossorigin href="/assets/main-Xt0xDa7H.css">
 </head>
 <body>
 <div class="app">
@@ -116,7 +118,7 @@
                     <span class="sidebar-runtime-dot" aria-hidden="true"></span>
                     <span id="sidebar-runtime-status">Runtime 在线</span>
                 </span>
-                <span id="sidebar-runtime-version" class="sidebar-runtime-version">v5.20261205</span>
+                <span id="sidebar-runtime-version" class="sidebar-runtime-version">v5.20261212</span>
             </div>
         </aside>
 
