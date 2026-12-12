@@ -210,12 +210,13 @@ class SessionControlService:
                     ),
                     ui_user_content=str(params.get("ui_message") or message),
                     prompt_language=str(params.get("ui_language") or ""),
+                    run_source="remote",
                 ):
                     pass
             except Exception as exc:
                 await publish_session_event(
                     sid,
-                    {"type": "error", "content": str(exc), "run_id": run_id, "ephemeral": True},
+                    {"type": "error", "content": str(exc), "run_id": run_id, "ephemeral": True, "source": "remote"},
                 )
             finally:
                 self.deps.release_start(sid, token)
@@ -250,6 +251,7 @@ class SessionControlService:
             ui_content=str(params.get("ui_message") or message),
             source_run_id=str(params.get("source_run_id") or ""),
             mode=mode,
+            source="remote",
             user_content=user_content,
             ui_attachments=ui_attachments,
         )
@@ -286,7 +288,7 @@ class SessionControlService:
             pass
         await publish_session_event(
             sid,
-            {"type": "run_interrupted", "run_id": run_id, "reason": reason, "ephemeral": True},
+            {"type": "run_interrupted", "run_id": run_id, "reason": reason, "ephemeral": True, "source": "remote"},
         )
         return {"ok": True, "session_id": sid, "run_id": run_id}
 

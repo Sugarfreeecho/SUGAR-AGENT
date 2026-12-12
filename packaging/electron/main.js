@@ -36,6 +36,8 @@ const RUNTIME_DIR = path.join(process.resourcesPath, 'runtime')
 // Windows 载荷是嵌入式 CPython（python/python.exe）；macOS 载荷是
 // python-build-standalone 布局（python/bin/python3）。
 const PYTHON_EXE = path.join(RUNTIME_DIR, 'python', IS_WINDOWS ? 'python.exe' : path.join('bin', 'python3'))
+const BUNDLED_NODE_DIR = path.join(RUNTIME_DIR, 'node')
+const BUNDLED_NODE_EXE = path.join(BUNDLED_NODE_DIR, IS_WINDOWS ? 'node.exe' : 'node')
 const APP_ENTRY = path.join(RUNTIME_DIR, 'app', 'main.py')
 const SKILL_TEMPLATE = path.join(RUNTIME_DIR, 'workspace-template', 'skills')
 // macOS 菜单栏要求单色模板图（文件名以 Template 结尾由系统自动反色）。
@@ -161,6 +163,21 @@ function backendEnv() {
     if (value === undefined) continue
     if (SENSITIVE.test(key)) continue
     env[key] = value
+  }
+  // 将随包自带的 Node 目录前置到子进程 PATH（与 Python 侧保持一致），
+  // 避免未安装系统 Node 的干净机器上插件或工具调用 `node` 报 ENOENT。
+  if (fs.existsSync(BUNDLED_NODE_EXE)) {
+    const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH') || 'PATH'
+    const existing = String(env[pathKey] || '').split(path.delimiter).filter(Boolean)
+    const normalize = value => {
+      const resolved = path.resolve(value)
+      return IS_WINDOWS ? resolved.toLowerCase() : resolved
+    }
+    const target = normalize(BUNDLED_NODE_DIR)
+    const filtered = existing.filter(entry => {
+      try { return normalize(entry) !== target } catch { return true }
+    })
+    env[pathKey] = [BUNDLED_NODE_DIR, ...filtered].join(path.delimiter)
   }
   Object.assign(env, {
     OPEN_BROWSER: '0',

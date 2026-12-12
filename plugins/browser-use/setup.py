@@ -26,7 +26,7 @@ def snapshot():
     return {"extension_ready": ready, "extension_directory": str(EXTENSION), "version": version,
             "download_ready": bool(version and archive.is_file()), "node_available": bool(node_executable(ROOT)),
             "runtime_installed": runtime_installed(NODE), "runtime_bundled": is_packaged(ROOT),
-            "node_source": "bundled" if (ROOT / "node" / "node.exe").is_file() else "system" if node_executable(ROOT) else "missing",
+            "node_source": "bundled" if (ROOT / "node" / ("node.exe" if os.name == "nt" else "node")).is_file() else "system" if node_executable(ROOT) else "missing",
             "installation": dict(_install_state)}
 
 

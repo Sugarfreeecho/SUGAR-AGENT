@@ -59,7 +59,7 @@ if (process.isMainFrame) {
       if (root.classList.contains('theme-light')) theme = 'light'
       else if (root.classList.contains('theme-dark')) theme = 'dark'
       else if (root.classList.contains('theme-purple')) theme = 'purple'
-      else if (['light', 'dark', 'purple'].includes(root.dataset.theme)) theme = root.dataset.theme
+      else if (['light', 'dark', 'purple', 'paper'].includes(root.dataset.theme)) theme = root.dataset.theme === 'paper' ? 'light' : root.dataset.theme
       else {
         // 首启向导的深色样式只有 :root，没有显式 theme-dark 类。
         let stored = ''

@@ -512,8 +512,9 @@
   function applyThemeFromStorage() {
     const raw = localStorage.getItem(LS_THEME);
     const root = document.documentElement;
-    root.classList.remove('theme-light', 'theme-dark', 'theme-purple');
-    if (raw === 'deep-dark') root.classList.add('theme-dark');
+    root.classList.remove('theme-light', 'theme-dark', 'theme-purple', 'theme-paper');
+    if (raw === 'paper') root.classList.add('theme-light', 'theme-paper');
+    else if (raw === 'deep-dark') root.classList.add('theme-dark');
     else if (raw === 'purple') root.classList.add('theme-purple');
     else if (raw === 'dark') root.classList.add('theme-purple');
     else root.classList.add('theme-light');

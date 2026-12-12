@@ -408,3 +408,87 @@ def test_streamed_stats_do_not_restyle_unrelated_history(page):
     # Retained spans can avoid style resolution altogether. Keep the bound
     # against accidentally invalidating the unrelated historical rows.
     assert len(resolved) < 100, f"Stats updates resolved {len(resolved)} styles across unrelated history"
+
+
+def test_streaming_process_panel_avoids_non_composited_sheen_and_widespread_repaints(page):
+    styles = (ROOT / "frontend/src/styles/app.css").read_text(encoding="utf-8")
+    shell = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
+
+    # processInnerSheen must use GPU-composited transform instead of background-position.
+    sheen_block = styles.split("@keyframes processInnerSheen {", 1)[1].split("}", 1)[0]
+    assert "transform: translateX(" in sheen_block
+    assert "background-position" not in sheen_block
+
+    # 1x DPR check: composited sheen on subagent card, paint containment, no backdrop/filter traps.
+    page.set_content(f"<!doctype html><html class='theme-dark'><head><style>{styles}</style></head><body>{shell}</body></html>")
+    normal_check = page.evaluate("""() => {
+      const stream = document.getElementById('chat-stream');
+      const userWrap = document.createElement('div');
+      userWrap.className = 'msg-wrap msg-wrap--user';
+      userWrap.innerHTML = '<div class="message user">hi</div>';
+      stream.appendChild(userWrap);
+
+      const agg = document.createElement('div');
+      agg.className = 'process-aggregate is-running';
+      agg.innerHTML = '<div class="process-aggregate-top"><span class="process-aggregate-title">执行过程</span></div>'
+        + '<div class="process-aggregate-body">'
+        + '<div class="feed-item feed--llm"><div class="feed-row"><span class="feed-label">思考</span>'
+        + '<div class="feed-chunk is-streaming"><div class="feed-chunk-scroller">line</div></div></div></div>'
+        + '</div>';
+      stream.appendChild(agg);
+
+      const subAgg = document.createElement('div');
+      subAgg.className = 'process-aggregate subagent-grid-card is-running';
+      stream.appendChild(subAgg);
+
+      const subBefore = getComputedStyle(subAgg, '::before');
+      const chatCs = getComputedStyle(document.getElementById('chat-container'));
+      const aggCs = getComputedStyle(agg);
+      const bodyCs = getComputedStyle(agg.querySelector('.process-aggregate-body'));
+      const scrollerCs = getComputedStyle(agg.querySelector('.feed-chunk-scroller'));
+      const panelCs = getComputedStyle(document.querySelector('.panel'));
+      const titlebarCs = getComputedStyle(document.querySelector('.titlebar'));
+      const userCs = getComputedStyle(userWrap.querySelector('.message.user'));
+      return {
+        subBeforeAnim: subBefore.animationName,
+        subBeforeWillChange: subBefore.willChange,
+        contain: [chatCs.contain, aggCs.contain, bodyCs.contain],
+        scrollerFilter: scrollerCs.filter,
+        backdrops: [panelCs.backdropFilter, titlebarCs.backdropFilter, userCs.backdropFilter],
+      };
+    }""")
+    assert normal_check["subBeforeAnim"] == "processInnerSheen"
+    assert normal_check["subBeforeWillChange"] == "transform"
+    assert normal_check["contain"] == ["layout paint", "layout paint", "layout paint"]
+    assert normal_check["scrollerFilter"] == "none"
+    assert normal_check["backdrops"] == ["none", "none", "none"]
+
+    # prefers-reduced-motion: reduce must stop the sheen and running indicator animations.
+    page.emulate_media(reduced_motion="reduce")
+    reduced = page.evaluate("""() => {
+      const agg = document.querySelector('.process-aggregate:not(.subagent-grid-card)');
+      const subAgg = document.querySelector('.process-aggregate.subagent-grid-card');
+      return {
+        subBefore: getComputedStyle(subAgg, '::before').animationName,
+        topAfter: getComputedStyle(agg.querySelector('.process-aggregate-top'), '::after').animationName,
+        titleBefore: getComputedStyle(agg.querySelector('.process-aggregate-title'), '::before').animationName,
+      };
+    }""")
+    assert reduced == {"subBefore": "none", "topAfter": "none", "titleBefore": "none"}
+
+    # High-DPI (2dppx): sheen animation degrades cleanly to static opacity.
+    hi_ctx = page.context.browser.new_context(viewport={"width": 1280, "height": 800}, device_scale_factor=2)
+    try:
+        hi_page = hi_ctx.new_page()
+        hi_page.set_content(
+            f"<!doctype html><html class='theme-dark'><head><style>{styles}</style></head>"
+            "<body><div class='process-aggregate subagent-grid-card is-running'></div></body></html>"
+        )
+        hi_before = hi_page.evaluate("""() => {
+          const cs = getComputedStyle(document.querySelector('.process-aggregate'), '::before');
+          return { anim: cs.animationName, opacity: cs.opacity };
+        }""")
+        assert hi_before == {"anim": "none", "opacity": "0.5"}
+    finally:
+        hi_ctx.close()
+
