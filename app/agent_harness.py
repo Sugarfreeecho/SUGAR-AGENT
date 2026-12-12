@@ -29,6 +29,7 @@ import ctypes
 import socket
 import stat
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
@@ -75,6 +76,15 @@ from agent_tokenizer import count_message_tokens
 
 # 工程所在文件夹（General_Agent 包目录）；必须在 load_dotenv 之前定义
 _PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def _utc_now_iso() -> str:
+    """统一使用带 Z 后缀的 UTC ISO-8601 时间戳，避免 created_at/updated_at 本地与 UTC 混用。"""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _utc_from_timestamp(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def dotenv_file_path() -> Path:
@@ -2267,6 +2277,222 @@ _scope_client_registry = _ScopeClientRegistry()
 _session_run_scopes: Dict[str, set] = {}
 
 
+@dataclass
+class ModelConcurrencyLease:
+    """Per-run concurrency slot held by a running session on a model profile."""
+
+    token: str
+    session_id: str
+    holder_key: str
+    configured_profile_id: str
+    configured_model: str
+    selection_id: str
+    active_profile_id: str
+    active_model: str
+    overflowed: bool = False
+    all_at_capacity: bool = False
+    skipped_profiles: Tuple[Dict[str, Any], ...] = ()
+    released: bool = False
+
+
+class _ModelConcurrencyTracker:
+    """Thread-safe tracker of active concurrent sessions per model profile."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._holders: Dict[str, Dict[str, Set[str]]] = {}
+        self._token_index: Dict[str, Tuple[str, str]] = {}
+
+    def _holder_key(self, session_id: str, token: str) -> str:
+        sid = str(session_id or "").strip()
+        return sid if sid else f"anon:{token}"
+
+    def _register_locked(self, profile_id: str, holder_key: str, token: str) -> None:
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return
+        by_holder = self._holders.setdefault(pid, {})
+        by_holder.setdefault(holder_key, set()).add(token)
+        self._token_index[token] = (pid, holder_key)
+
+    def _unregister_locked(self, token: str) -> bool:
+        entry = self._token_index.pop(token, None)
+        if entry is None:
+            return False
+        pid, holder_key = entry
+        by_holder = self._holders.get(pid)
+        if by_holder is not None:
+            tokens = by_holder.get(holder_key)
+            if tokens is not None:
+                tokens.discard(token)
+                if not tokens:
+                    by_holder.pop(holder_key, None)
+            if not by_holder:
+                self._holders.pop(pid, None)
+        return True
+
+    def active_count(self, profile_id: str) -> int:
+        pid = str(profile_id or "").strip()
+        if not pid:
+            return 0
+        with self._lock:
+            return len(self._holders.get(pid, {}))
+
+    def active_counts(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                pid: len(by_holder)
+                for pid, by_holder in self._holders.items()
+                if by_holder
+            }
+
+    def can_accept(self, profile_id: str, limit: int, session_id: str = "") -> bool:
+        pid = str(profile_id or "").strip()
+        if not pid or limit <= 0:
+            return True
+        sid = str(session_id or "").strip()
+        with self._lock:
+            by_holder = self._holders.get(pid) or {}
+            if sid and sid in by_holder:
+                return True
+            return len(by_holder) < limit
+
+    def acquire_from_candidates(
+        self,
+        candidates: List[Dict[str, Any]],
+        session_id: str,
+        *,
+        configured_profile_id: str = "",
+        selection_id: str = "",
+    ) -> Tuple[int, ModelConcurrencyLease]:
+        if not candidates:
+            raise RuntimeError("no usable model profile configured")
+        sid = str(session_id or "").strip()
+        token = uuid.uuid4().hex
+        holder_key = self._holder_key(sid, token)
+        first = candidates[0]
+        configured_pid = str(configured_profile_id or first.get("profile_id") or "").strip()
+        configured_model = str(first.get("model") or "")
+        skipped: List[Dict[str, Any]] = []
+
+        with self._lock:
+            for idx, item in enumerate(candidates):
+                pid = str(item.get("profile_id") or "").strip()
+                limit = model_profiles.normalize_max_concurrent_sessions(
+                    item.get("max_concurrent_sessions")
+                )
+                by_holder = self._holders.get(pid) or {}
+                current_active = len(by_holder)
+                already_held = bool(sid and sid in by_holder)
+                if limit <= 0 or already_held or current_active < limit:
+                    self._register_locked(pid, holder_key, token)
+                    lease = ModelConcurrencyLease(
+                        token=token,
+                        session_id=sid,
+                        holder_key=holder_key,
+                        configured_profile_id=configured_pid,
+                        configured_model=configured_model,
+                        selection_id=str(selection_id or ""),
+                        active_profile_id=pid,
+                        active_model=str(item.get("model") or ""),
+                        overflowed=(idx > 0),
+                        all_at_capacity=False,
+                        skipped_profiles=tuple(skipped),
+                    )
+                    return idx, lease
+                skipped.append(
+                    {
+                        "profile_id": pid,
+                        "name": str(item.get("profile_name") or item.get("model") or pid),
+                        "model": str(item.get("model") or ""),
+                        "limit": limit,
+                        "active": current_active,
+                    }
+                )
+
+            # Every candidate is at capacity: avoid deadlocking or failing the turn
+            # by falling back to the primary candidate while still tracking usage.
+            first_pid = str(first.get("profile_id") or "").strip()
+            self._register_locked(first_pid, holder_key, token)
+            lease = ModelConcurrencyLease(
+                token=token,
+                session_id=sid,
+                holder_key=holder_key,
+                configured_profile_id=configured_pid,
+                configured_model=configured_model,
+                selection_id=str(selection_id or ""),
+                active_profile_id=first_pid,
+                active_model=configured_model,
+                overflowed=False,
+                all_at_capacity=True,
+                skipped_profiles=tuple(skipped),
+            )
+            return 0, lease
+
+    def transfer(
+        self,
+        lease: Optional[ModelConcurrencyLease],
+        new_profile_id: str,
+        new_model: str = "",
+    ) -> None:
+        if lease is None or lease.released:
+            return
+        pid = str(new_profile_id or "").strip()
+        if not pid:
+            return
+        with self._lock:
+            if lease.released or lease.token not in self._token_index:
+                return
+            current_pid, holder_key = self._token_index[lease.token]
+            if current_pid != pid:
+                self._unregister_locked(lease.token)
+                self._register_locked(pid, holder_key, lease.token)
+            lease.active_profile_id = pid
+            if new_model:
+                lease.active_model = str(new_model)
+
+    def release(self, lease: Optional[ModelConcurrencyLease]) -> bool:
+        if lease is None:
+            return False
+        with self._lock:
+            lease.released = True
+            return self._unregister_locked(lease.token)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._holders.clear()
+            self._token_index.clear()
+
+
+_model_concurrency_tracker = _ModelConcurrencyTracker()
+
+
+def active_model_concurrency_counts() -> Dict[str, int]:
+    """Return active concurrent session count per model profile id."""
+    return _model_concurrency_tracker.active_counts()
+
+
+def release_session_model_concurrency_lease(
+    lease: Optional[ModelConcurrencyLease],
+) -> bool:
+    """Release a session run's model concurrency slot (idempotent)."""
+    return _model_concurrency_tracker.release(lease)
+
+
+def transfer_session_model_concurrency_lease(
+    lease: Optional[ModelConcurrencyLease],
+    profile_id: str,
+    model: str = "",
+) -> None:
+    """Move an active concurrency lease to a fallback profile during the same run."""
+    _model_concurrency_tracker.transfer(lease, profile_id, model)
+
+
+def reset_model_concurrency_tracker() -> None:
+    """Clear tracked concurrent session slots (intended for tests)."""
+    _model_concurrency_tracker.reset()
+
+
 def adopt_fallback_profile_for_session(
     session_id: str,
     profile_id: str,
@@ -2300,7 +2526,7 @@ def adopt_fallback_profile_for_session(
             if previous_pid == pid:
                 return False
             meta["model_profile_id"] = pid
-            meta["updated_at"] = datetime.now().isoformat()
+            meta["updated_at"] = _utc_now_iso()
             history = meta.get("model_switch_history")
             if not isinstance(history, list):
                 history = []
@@ -2311,11 +2537,12 @@ def adopt_fallback_profile_for_session(
                     "from_profile_id": previous_pid,
                     "to_profile_id": pid,
                     "requested_by": "fallback",
-                    "switched_at": datetime.now(timezone.utc).isoformat(),
+                    "switched_at": _utc_now_iso(),
                 },
             ]
             session_manager._save_metadata_unlocked(sid, meta)
         _invalidate_executor_config_cache(sid)
+        logger.info("会话 %s 模型已兜底切换：%s -> %s (requested_by=fallback)", sid, previous_pid or "-", pid)
         return True
     except Exception:
         logger.debug("fallback 接管后同步会话模型绑定失败", exc_info=True)
@@ -2413,6 +2640,8 @@ class ExecutorLLMClient:
         self._bound_model_selection_id: Optional[str] = None
         self._failure_state_generation = 0
         self._fallback_adopted_callback: Optional[Callable[[str, str, str], None]] = None
+        self._skip_fallback_adoption: bool = False
+        self._concurrency_lease: Optional[ModelConcurrencyLease] = None
         self._failed_candidates_by_scope = (
             failed_candidates_by_scope
             if failed_candidates_by_scope is not None
@@ -2518,7 +2747,11 @@ class ExecutorLLMClient:
         用户要求“使用模型与右下角选择绑定”：fallback 接管成功后把会话
         绑定改写为实际服务的 profile，前端选择器随事件流同步刷新。
         熔断记录与粘滞的“最近成功模型”保持不变——那是兜底机制的基石。
+        并发上限触发的临时溢出切换（``_skip_fallback_adoption=True``）不改写
+        会话持久化绑定，以便后续消息在原模型未超上限时自动恢复使用。
         """
+        if self._skip_fallback_adoption:
+            return
         sid = str(self._bound_session_id or "").strip()
         if not sid:
             return
@@ -2733,7 +2966,16 @@ class ExecutorLLMClient:
             list(kwargs.get("messages") or [])
         )
         attempted_candidates = 0
-        for idx, item in enumerate(self.candidates):
+        deferred_for_concurrency: List[Tuple[int, Dict[str, Any]]] = []
+        deferred_seen: Set[int] = set()
+        candidate_order: List[Tuple[int, Dict[str, Any]]] = list(enumerate(self.candidates))
+        pos = 0
+        while pos < len(candidate_order) or deferred_for_concurrency:
+            if pos >= len(candidate_order):
+                candidate_order.extend(deferred_for_concurrency)
+                deferred_for_concurrency.clear()
+            idx, item = candidate_order[pos]
+            pos += 1
             mark_send_path("candidate_prepare_started")
             circuit_key = self._candidate_circuit_key(idx, item)
             if circuit_key in failed_candidates:
@@ -2743,6 +2985,38 @@ class ExecutorLLMClient:
                     item.get("provider") or "unknown",
                 )
                 continue
+            # When failing over to a subsequent candidate, skip candidates already
+            # at their concurrent session cap if another eligible candidate remains.
+            if attempted_candidates > 0 and idx not in deferred_seen:
+                cand_pid = str(item.get("profile_id") or "").strip()
+                cand_limit = model_profiles.normalize_max_concurrent_sessions(
+                    item.get("max_concurrent_sessions")
+                )
+                if (
+                    cand_limit > 0
+                    and not _model_concurrency_tracker.can_accept(
+                        cand_pid, cand_limit, self._bound_session_id
+                    )
+                ):
+                    has_remaining = any(
+                        self._candidate_circuit_key(r_idx, r_item) not in failed_candidates
+                        for r_idx, r_item in candidate_order[pos:]
+                    )
+                    if has_remaining:
+                        deferred_seen.add(idx)
+                        deferred_for_concurrency.append((idx, item))
+                        logger.info(
+                            "故障切换跳过已达并发上限的候选模型: model=%s limit=%s",
+                            _masked_model_label(str(item.get("model") or "")),
+                            cand_limit,
+                        )
+                        continue
+            if self._concurrency_lease is not None:
+                cand_pid = str(item.get("profile_id") or "").strip()
+                if cand_pid and cand_pid != self._concurrency_lease.active_profile_id:
+                    transfer_session_model_concurrency_lease(
+                        self._concurrency_lease, cand_pid, str(item.get("model") or "")
+                    )
             # 模型切换只按候选链规则执行，不再受 hedge/重试的请求预算约束。
             call_kwargs = dict(kwargs)
             call_kwargs["messages"] = _remap_serialized_reasoning_format(
@@ -4318,9 +4592,9 @@ class SessionManager:
                 created_at = meta.get("created_at")
                 if not created_at:
                     try:
-                        created_at = datetime.fromtimestamp(meta_path.stat().st_ctime).isoformat()
+                        created_at = _utc_from_timestamp(meta_path.stat().st_ctime)
                     except OSError:
-                        created_at = datetime.now().isoformat()
+                        created_at = _utc_now_iso()
                 updated_at = meta.get("updated_at") or created_at
                 # Reconcile filesystem-only activity once during the explicit
                 # startup/repair scan. Polling can then trust the in-memory index
@@ -4402,7 +4676,7 @@ class SessionManager:
             self._save_activity_cache(next_activity_cache)
         self.index = sorted(
             by_id.values(),
-            key=lambda e: str(e.get("updated_at") or e.get("created_at") or ""),
+            key=lambda e: self._iso_ts(e.get("updated_at") or e.get("created_at") or ""),
             reverse=True,
         )
         self._save_index()
@@ -4572,7 +4846,7 @@ class SessionManager:
                 if child_id not in lst:
                     lst.append(child_id)
                 meta["subagent_ids"] = lst
-                meta["updated_at"] = datetime.now().isoformat()
+                meta["updated_at"] = _utc_now_iso()
                 self._save_metadata_unlocked(parent_id, meta)
         except Exception as e:
             logger.debug("更新父会话 subagent_ids 失败: %s", e)
@@ -5034,10 +5308,11 @@ class SessionManager:
             meta = self._load_metadata(session_id)
             created_at = str((meta or {}).get("created_at") or "")
             if (meta or {}).get("branched_from") and created_at:
+                created_ts = self._iso_ts(created_at)
                 rows = [
                     x for x in rows
                     if not str(x.get("finished_at") or "")
-                    or str(x.get("finished_at") or "") >= created_at
+                    or self._iso_ts(x.get("finished_at")) >= created_ts
                 ]
         except Exception:
             pass
@@ -5817,7 +6092,7 @@ class SessionManager:
             if not isinstance(meta, dict):
                 meta = {}
             meta.update({k: v for k, v in (patch or {}).items() if v is not None})
-            meta["updated_at"] = datetime.now().isoformat()
+            meta["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(cid, meta)
 
     def switch_subagent_model_profile(
@@ -6492,7 +6767,7 @@ class SessionManager:
                     lst = []
                 lst.append(fname)
                 meta["llm_compress_prefix_backups"] = lst
-                meta["updated_at"] = datetime.now().isoformat()
+                meta["updated_at"] = _utc_now_iso()
                 self._save_metadata_unlocked(session_id, meta)
             return fname
         except Exception as e:
@@ -6550,7 +6825,7 @@ class SessionManager:
                 new_lst = [x for x in lst if isinstance(x, str) and x not in remove_names]
                 if new_lst != lst:
                     meta["llm_compress_prefix_backups"] = new_lst
-                    meta["updated_at"] = datetime.now().isoformat()
+                    meta["updated_at"] = _utc_now_iso()
                     self._save_metadata_unlocked(sid, meta)
                     changed = True
         except Exception as e:
@@ -6910,7 +7185,7 @@ class SessionManager:
             if dst_path.exists():
                 return {"ok": False, "error": "destination_exists"}
             branch_name = self._next_branch_session_name(sid)
-            now_iso = datetime.now().isoformat()
+            now_iso = _utc_now_iso()
             new_events = events[:before_index]
             if not new_events or not isinstance(new_events[-1], dict) or new_events[-1].get("type") != "final":
                 last_type = ""
@@ -7382,7 +7657,7 @@ class SessionManager:
             if metadata.get("prompt_language") == normalized:
                 return
             metadata["prompt_language"] = normalized
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(sid, metadata)
 
     def set_session_system_context(self, session_id: str, system_context: str, *, mode: Optional[str] = None) -> dict:
@@ -7408,7 +7683,7 @@ class SessionManager:
                 metadata["session_runtime_config"] = {
                     **metadata["session_runtime_config"], "system_prompt": {"mode": selected_mode, "text": value}}
                 metadata["runtime_config_revision"] = int(metadata.get("runtime_config_revision", 0)) + 1
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(sid, metadata)
         return metadata
 
@@ -7484,7 +7759,7 @@ class SessionManager:
         if child_path.exists():
             raise RuntimeError(f"subagent 路径已存在: {child_id}")
         child_path.mkdir(parents=True, exist_ok=False)
-        now_iso = datetime.now().isoformat()
+        now_iso = _utc_now_iso()
         metadata: Dict[str, Any] = {
             "name": f"[sub] {desc}",
             "created_at": now_iso,
@@ -7863,7 +8138,7 @@ class SessionManager:
         work_messages: List[dict] = []
         llm_history = []           # 新会话 llm_history 为空
         key_context = ""
-        now_iso = datetime.now().isoformat()
+        now_iso = _utc_now_iso()
         # 初始会话工作目录（创建后可切换）：不合格直接拒绝，
         # 避免用户以为切了目录、实际仍落在默认目录。
         metadata = {
@@ -8058,7 +8333,7 @@ class SessionManager:
             self._save_dialogue_history(session_id, dialogue_history)
         if metadata:
             self._save_metadata(session_id, metadata)
-            now_iso = datetime.now().isoformat()
+            now_iso = _utc_now_iso()
             for sess in self.index:
                 if sess["id"] == session_id:
                     sess["name"] = metadata.get("name", sess.get("name", "新会话"))
@@ -8095,7 +8370,7 @@ class SessionManager:
             self._save_dialogue_history(session_id, dialogue_history)
         if metadata:
             self._save_metadata(session_id, metadata)
-            now_iso = datetime.now().isoformat()
+            now_iso = _utc_now_iso()
             for sess in self.index:
                 if sess["id"] == session_id:
                     sess["updated_at"] = now_iso
@@ -8143,7 +8418,7 @@ class SessionManager:
                     if not isinstance(metadata, dict):
                         metadata = {}
                     metadata["deleted"] = True
-                    metadata["deleted_at"] = datetime.now().isoformat()
+                    metadata["deleted_at"] = _utc_now_iso()
                     self.repository.save_metadata_atomic(delete_id, metadata)
             except Exception:
                 logger.debug("persist session deletion tombstone failed: %s", delete_id, exc_info=True)
@@ -8317,7 +8592,7 @@ class SessionManager:
         changed = False
         for sess in list(self.index):
             sid = str(sess.get("id") or "").strip()
-            if not sid or sess.get("archived") or sess.get("pinned") or sess.get("favorite"):
+            if not sid or sess.get("archived") or sess.get("draft") or sess.get("pinned") or sess.get("favorite"):
                 continue
             row = self._session_entry_with_activity(dict(sess))
             activity_ts = self._iso_ts(row.get("last_activity_at") or row.get("updated_at") or row.get("created_at"))
@@ -8363,9 +8638,9 @@ class SessionManager:
         return rows
 
     def archived_session_count(self) -> int:
-        """Return the number of archived sessions without materializing session details."""
+        """Return the number of visible archived sessions without materializing session details."""
         self._auto_archive_stale_sessions()
-        return sum(1 for s in self.index if s.get("archived"))
+        return sum(1 for s in self.index if s.get("archived") and not s.get("draft"))
 
     def get_session_summary(self, session_id: str) -> Optional[dict]:
         """单条会话摘要（结构与 list_sessions 元素一致），不存在则 None。"""
@@ -8456,7 +8731,7 @@ class SessionManager:
             if not isinstance(metadata, dict):
                 metadata = {}
             metadata["archived"] = archived
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(session_id, metadata)
         for sess in self.index:
             if sess.get("id") == session_id:
@@ -8480,10 +8755,10 @@ class SessionManager:
                 metadata = {}
             metadata["pinned"] = pinned
             if pinned:
-                metadata["pinned_at"] = datetime.now().isoformat()
+                metadata["pinned_at"] = _utc_now_iso()
             else:
                 metadata.pop("pinned_at", None)
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(session_id, metadata)
         for sess in self.index:
             if sess.get("id") == session_id:
@@ -8574,7 +8849,7 @@ class SessionManager:
             if not isinstance(metadata, dict):
                 metadata = {}
             metadata[key] = pending
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(sid, metadata)
         for sess in self.index:
             if sess.get("id") == sid:
@@ -8649,7 +8924,7 @@ class SessionManager:
                 if metadata.get(key):
                     metadata[key] = ""
             metadata["authorized_dirs"] = authorized
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(sid, metadata)
             for entry in self.index:
                 if entry.get("id") == sid:
@@ -8666,7 +8941,7 @@ class SessionManager:
             if not isinstance(metadata, dict):
                 metadata = {}
             metadata["name"] = name
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(session_id, metadata)
         for sess in self.index:
             if sess["id"] == session_id:
@@ -8748,7 +9023,7 @@ class SessionManager:
             return
         result_status = "failed" if str(status or "").lower() == "failed" else "success"
         result_run_id = str(run_id or "").strip()
-        now = datetime.now().isoformat()
+        now = _utc_now_iso()
         with self._session_metadata_lock(sid):
             metadata = self._load_metadata_unlocked(sid)
             if not isinstance(metadata, dict):
@@ -8867,7 +9142,7 @@ class SessionManager:
                 metadata = {}
             metadata["interrupt_requested"] = True
             metadata["interrupt_reason"] = interrupt_reason
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             if rid:
                 metadata["interrupt_run_id"] = rid
             elif metadata.get("active_run_id"):
@@ -8899,7 +9174,7 @@ class SessionManager:
             metadata["interrupt_requested"] = False
             metadata.pop("interrupt_run_id", None)
             metadata.pop("interrupt_reason", None)
-            metadata["updated_at"] = datetime.now().isoformat()
+            metadata["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(sid, metadata)
             self._set_interrupt_cache_from_metadata(sid, metadata)
 
@@ -9174,6 +9449,10 @@ def _profile_candidate(profile: dict) -> Dict[str, Any]:
         logger.debug("无法向模型客户端附加多模态能力元数据", exc_info=True)
     return {
         "profile_id": profile_id,
+        "profile_name": str(profile.get("name") or cached[1] or profile_id),
+        "max_concurrent_sessions": model_profiles.normalize_max_concurrent_sessions(
+            profile.get("max_concurrent_sessions")
+        ),
         "client": cached[0],
         "transport": transport,
         "provider": provider.value,
@@ -9368,6 +9647,183 @@ def resolve_executor_config_for_session(session_id: str) -> Tuple[Any, str, int,
     # Config churn can continue indefinitely. Return the latest uncached
     # snapshot; the next boundary will resolve again.
     return result
+
+
+def _build_concurrency_overflow_notice(lease: ModelConcurrencyLease) -> Optional[Dict[str, Any]]:
+    if lease.overflowed and lease.skipped_profiles:
+        primary = lease.skipped_profiles[0]
+        from_label = _masked_model_label(str(primary.get("name") or primary.get("model") or primary.get("profile_id") or ""))
+        to_label = _masked_model_label(str(lease.active_model or lease.active_profile_id))
+        limit = int(primary.get("limit") or 0)
+        active = int(primary.get("active") or limit)
+        return {
+            "type": "status",
+            "content": (
+                f"【并发上限自动切换】{from_label} 当前并发会话数已达上限（{active}/{limit}），"
+                f"本轮临时切换至 {to_label}；后续消息若未超上限将继续使用原设置模型。"
+            ),
+            "model_switch": True,
+            "concurrency_overflow": True,
+            "from_profile_id": str(primary.get("profile_id") or ""),
+            "to_profile_id": lease.active_profile_id,
+            "from_model": str(primary.get("model") or ""),
+            "to_model": lease.active_model,
+            "active_sessions": active,
+            "max_concurrent_sessions": limit,
+        }
+    if lease.all_at_capacity and lease.skipped_profiles:
+        primary = lease.skipped_profiles[0]
+        model_label = _masked_model_label(str(primary.get("name") or primary.get("model") or lease.active_model))
+        limit = int(primary.get("limit") or 0)
+        active = int(primary.get("active") or limit)
+        return {
+            "type": "status",
+            "content": (
+                f"【并发上限提示】{model_label} 及同协议备用模型均已达并发上限（{active}/{limit}），"
+                f"本轮继续使用 {model_label}。"
+            ),
+            "concurrency_all_full": True,
+            "profile_id": lease.active_profile_id,
+            "model": lease.active_model,
+            "active_sessions": active,
+            "max_concurrent_sessions": limit,
+        }
+    return None
+
+
+def _build_client_for_candidates(
+    candidates: List[Dict[str, Any]],
+    *,
+    profile_id: str,
+    selection_id: str,
+    skip_fallback_adoption: bool = False,
+    lease: Optional[ModelConcurrencyLease] = None,
+) -> Tuple[Any, str, int, int]:
+    if not candidates:
+        raise RuntimeError("no usable model profile configured")
+    first = candidates[0]
+    client = (
+        FallbackOpenAIClient(
+            candidates,
+            failure_lock=_executor_failure_lock,
+            failed_candidates_by_scope=_executor_failed_candidates_by_scope,
+        )
+        if profile_id or len(candidates) > 1 or first.get("transport") is not None
+        else first.get("client")
+    )
+    if isinstance(client, ExecutorLLMClient):
+        client._bound_model_selection_id = str(selection_id or "")
+        client._skip_fallback_adoption = bool(skip_fallback_adoption)
+        client._concurrency_lease = lease
+    return (
+        client,
+        str(first.get("model") or ""),
+        int(first.get("max_output_tokens") or MAX_OUTPUT_TOKENS),
+        int(first.get("context_window") or CONTEXT_WINDOW),
+    )
+
+
+def apply_model_concurrency_for_session_run(
+    session_id: str,
+    client: Any,
+    model: str,
+    max_output_tokens: int,
+    context_window: int,
+    *,
+    lease: Optional[ModelConcurrencyLease] = None,
+) -> Tuple[Any, str, int, int, Optional[ModelConcurrencyLease], Optional[Dict[str, Any]]]:
+    """Apply per-profile concurrency limits to a resolved session executor config.
+
+    Uses the already-resolved ``ExecutorLLMClient.candidates`` without extra
+    metadata disk reads on the hot path. Non-facade/mock clients pass through
+    unchanged.
+    """
+    candidates = getattr(client, "candidates", None)
+    if not isinstance(client, ExecutorLLMClient) or not isinstance(candidates, list) or not candidates:
+        return client, model, max_output_tokens, context_window, lease, None
+
+    sid = (session_id or "").strip()
+    selection_id = str(getattr(client, "_bound_model_selection_id", "") or "")
+    configured_pid = str(candidates[0].get("profile_id") or "").strip()
+
+    # Reuse the existing turn lease unless the user switched the session model mid-turn.
+    if (
+        lease is not None
+        and not lease.released
+        and lease.selection_id == selection_id
+        and lease.configured_profile_id == configured_pid
+    ):
+        active_idx = next(
+            (i for i, item in enumerate(candidates) if str(item.get("profile_id") or "") == lease.active_profile_id),
+            None,
+        )
+        if active_idx is not None:
+            if not lease.overflowed and active_idx == 0:
+                client._concurrency_lease = lease
+                client._skip_fallback_adoption = False
+                return client, model, max_output_tokens, context_window, lease, None
+            reordered = list(candidates[active_idx:])
+            overflow_client, ov_model, ov_max_out, ov_ctx = _build_client_for_candidates(
+                reordered,
+                profile_id=lease.active_profile_id,
+                selection_id=selection_id,
+                skip_fallback_adoption=lease.overflowed,
+                lease=lease,
+            )
+            return overflow_client, ov_model, ov_max_out, ov_ctx, lease, None
+
+    # Release stale lease (e.g. after manual mid-run switch or profile removal).
+    if lease is not None and not lease.released:
+        release_session_model_concurrency_lease(lease)
+
+    selected_idx, new_lease = _model_concurrency_tracker.acquire_from_candidates(
+        candidates,
+        sid,
+        configured_profile_id=configured_pid,
+        selection_id=selection_id,
+    )
+    notice = _build_concurrency_overflow_notice(new_lease)
+    if notice is not None:
+        logger.info(
+            "会话 %s 触发模型并发上限调度: configured=%s active=%s overflowed=%s all_full=%s",
+            sid or "-",
+            new_lease.configured_profile_id,
+            new_lease.active_profile_id,
+            new_lease.overflowed,
+            new_lease.all_at_capacity,
+        )
+
+    if selected_idx == 0 and not new_lease.overflowed:
+        client._concurrency_lease = new_lease
+        client._skip_fallback_adoption = False
+        return client, model, max_output_tokens, context_window, new_lease, notice
+
+    selected_candidates = list(candidates[selected_idx:])
+    overflow_client, ov_model, ov_max_out, ov_ctx = _build_client_for_candidates(
+        selected_candidates,
+        profile_id=new_lease.active_profile_id,
+        selection_id=selection_id,
+        skip_fallback_adoption=True,
+        lease=new_lease,
+    )
+    return overflow_client, ov_model, ov_max_out, ov_ctx, new_lease, notice
+
+
+def resolve_executor_config_for_session_run(
+    session_id: str,
+    *,
+    lease: Optional[ModelConcurrencyLease] = None,
+) -> Tuple[Any, str, int, int, Optional[ModelConcurrencyLease], Optional[Dict[str, Any]]]:
+    """Resolve executor config for an active session turn with concurrency-limit routing."""
+    client, model, max_out, ctx_window = resolve_executor_config_for_session(session_id)
+    return apply_model_concurrency_for_session_run(
+        session_id,
+        client,
+        model,
+        max_out,
+        ctx_window,
+        lease=lease,
+    )
 
 # ==================== Todo 计划（todo_plan.md）与 key_context 兼容 ====================
 _TODO_SECTION_LINE_RE = re.compile(r"^## Todo 计划\s*$", re.MULTILINE)

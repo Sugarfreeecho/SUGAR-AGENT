@@ -294,3 +294,39 @@ def test_todo_toggle_keeps_activity_time_and_sidebar_order(tmp_path):
     restarted_rows = restarted.list_sessions(include_archived=True)
     assert [row["id"] for row in restarted_rows] == baseline
     assert restarted.get_session_summary(old_id)["updated_at"] == "2026-08-10T00:00:00Z"
+
+
+def test_session_timestamps_use_utc_z_and_sort_mixed_legacy_timestamps_by_epoch(tmp_path):
+    """新建会话 created_at/updated_at 统一带 Z（UTC），且索引重建对历史本地时间戳按真实 epoch 排序。"""
+    import agent_harness
+    from datetime import datetime, timezone
+
+    sessions_dir = tmp_path / "sessions"
+    index_file = tmp_path / "sessions.json"
+    sessions_dir.mkdir()
+    manager = agent_harness.SessionManager(sessions_dir, index_file)
+
+    sid, *_ = manager.get_or_create_session()
+    meta = json.loads((sessions_dir / sid / "metadata.json").read_text(encoding="utf-8"))
+    assert str(meta["created_at"]).endswith("Z")
+    assert str(meta["updated_at"]).endswith("Z")
+
+    # 构造一个带旧格式本地时间（无时区）的较早会话，与一个带 UTC Z 的较新会话混合排序
+    older_local_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    newer_utc_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    older_ts = 1_800_000_000.0
+    newer_ts = older_ts + 300.0  # 仅新 5 分钟（若按字符串比较在 UTC+8 会倒挂 8 小时）
+    older_local_iso = datetime.fromtimestamp(older_ts).isoformat()
+    newer_utc_iso = datetime.fromtimestamp(newer_ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    for row_id, ts_str in ((older_local_id, older_local_iso), (newer_utc_id, newer_utc_iso)):
+        d = sessions_dir / row_id
+        d.mkdir()
+        (d / "metadata.json").write_text(
+            json.dumps({"id": row_id, "name": row_id, "created_at": ts_str, "updated_at": ts_str}),
+            encoding="utf-8",
+        )
+
+    manager.refresh_sessions_index_from_disk()
+    ids = [row["id"] for row in manager.index if row["id"] in {older_local_id, newer_utc_id}]
+    assert ids == [newer_utc_id, older_local_id]

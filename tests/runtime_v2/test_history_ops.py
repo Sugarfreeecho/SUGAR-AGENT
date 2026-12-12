@@ -1007,6 +1007,122 @@ class RuntimeHistoryOpsTests(unittest.TestCase):
                 {"enabled": True},
             )
 
+    def test_create_branch_remaps_process_group_ids_and_nested_branches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = RuntimeHistoryOps(tmp)
+            mirror = RuntimeMirror(tmp)
+            # Push source runtime_seq ahead of branch local seqs with non-UI events.
+            for idx in range(8):
+                ops.append_model_message("source", "system", f"meta-{idx}")
+            source_user = mirror.mirror_ui_event("source", {"type": "user", "content": "q1"})
+            self.assertGreater(source_user.seq, 8)
+            mirror.mirror_ui_event("source", {"type": "status", "content": "New Agent Loop Start"})
+            mirror.append("source", "execution_recorded", {
+                "execution_id": "run-1:reasoning:1:0",
+                "process_group_id": f"turn:{source_user.seq}",
+                "kind": "reasoning",
+                "status": "completed",
+                "content": "thinking",
+            })
+            mirror.mirror_ui_event("source", {
+                "type": "llm_reasoning",
+                "content": "thinking",
+                "execution_id": "run-1:reasoning:1:0",
+                "process_group_id": f"turn:{source_user.seq}",
+                "execution_runtime_seq": source_user.seq + 2,
+                "react_iter": 1,
+            })
+            mirror.append("source", "ui_event", {
+                "type": "approval_requested",
+                "approval_id": "appr-1",
+                "tool_call_id": "call-1",
+                "process_group_id": f"turn:{source_user.seq}",
+                "turn_id": str(source_user.seq),
+            })
+            mirror.mirror_ui_event("source", {
+                "type": "tool_call",
+                "tool": "run_shell",
+                "tool_call_id": "call-1",
+                "result": "ok",
+                "execution_id": "run-1:tool:1:0",
+                "process_group_id": f"turn:{source_user.seq}",
+                "execution_runtime_seq": source_user.seq + 4,
+                "react_iter": 1,
+            })
+            mirror.mirror_ui_event("source", {
+                "type": "llm_response",
+                "content": "draft",
+                "execution_id": "run-1:response:1:0",
+                "process_group_id": f"turn:{source_user.seq}",
+                "execution_runtime_seq": source_user.seq + 5,
+                "react_iter": 1,
+            })
+            source_final = mirror.mirror_ui_event("source", {"type": "final", "content": "a1"})
+            mirror.mirror_ui_event("source", {
+                "type": "tool_call",
+                "tool": "bg_tool",
+                "tool_call_id": "call-bg",
+                "result": "done",
+                "execution_id": "run-1:tool:2:0",
+                "process_group_id": f"after-final:{source_final.seq}",
+                "execution_runtime_seq": source_final.seq + 1,
+                "react_iter": 2,
+            })
+            source_user2 = mirror.mirror_ui_event("source", {"type": "user", "content": "q2"})
+            source_final2 = mirror.mirror_ui_event("source", {"type": "final", "content": "a2"})
+
+            created = ops.create_branch("branch1", "source", source_final2.seq, name="b1")
+            self.assertTrue(created.payload.get("process_groups_remapped"))
+
+            projection = RuntimeUiProjection(tmp)
+            b1_events = projection.read_ui_events("branch1")
+            b1_page = projection.read_ui_page("branch1", turns=10)["events"]
+            self.assertEqual(
+                [ev.get("process_group_id") for ev in b1_events],
+                [ev.get("process_group_id") for ev in b1_page],
+            )
+            b1_user1 = next(ev for ev in b1_events if ev["type"] == "user" and ev["content"] == "q1")
+            b1_final1 = next(ev for ev in b1_events if ev["type"] == "final" and ev["content"] == "a1")
+            b1_final2 = next(ev for ev in b1_events if ev["type"] == "final" and ev["content"] == "a2")
+            self.assertNotEqual(b1_user1["runtime_seq"], source_user.seq)
+            self.assertEqual(b1_user1["branch_source_runtime_seq"], source_user.seq)
+
+            reasoning = next(ev for ev in b1_events if ev["type"] == "llm_reasoning")
+            approval = next(ev for ev in b1_events if ev["type"] == "approval_requested")
+            tool1 = next(ev for ev in b1_events if ev["type"] == "tool_call" and ev["tool"] == "run_shell")
+            response = next(ev for ev in b1_events if ev["type"] == "llm_response")
+            bg_tool = next(ev for ev in b1_events if ev["type"] == "tool_call" and ev["tool"] == "bg_tool")
+
+            expected_group = f"turn:{b1_user1['runtime_seq']}"
+            self.assertEqual(reasoning["process_group_id"], expected_group)
+            self.assertEqual(reasoning["execution_runtime_seq"], reasoning["runtime_seq"])
+            self.assertEqual(approval["process_group_id"], expected_group)
+            self.assertEqual(approval["turn_id"], str(b1_user1["runtime_seq"]))
+            self.assertEqual(tool1["process_group_id"], expected_group)
+            self.assertEqual(response["process_group_id"], expected_group)
+            self.assertEqual(bg_tool["process_group_id"], f"after-final:{b1_final1['runtime_seq']}")
+
+            # Append a new local turn in branch1 and create a nested branch2.
+            local_user = mirror.mirror_ui_event("branch1", {"type": "user", "content": "q3"})
+            mirror.mirror_ui_event("branch1", {
+                "type": "llm_reasoning",
+                "content": "local thinking",
+                "execution_id": "run-local:reasoning:1:0",
+                "process_group_id": f"turn:{local_user.seq}",
+                "execution_runtime_seq": local_user.seq + 1,
+                "react_iter": 1,
+            })
+            local_final = mirror.mirror_ui_event("branch1", {"type": "final", "content": "a3"})
+
+            ops.create_branch("branch2", "branch1", local_final.seq, name="b2")
+            b2_events = projection.read_ui_events("branch2")
+            b2_user1 = next(ev for ev in b2_events if ev["type"] == "user" and ev["content"] == "q1")
+            b2_user3 = next(ev for ev in b2_events if ev["type"] == "user" and ev["content"] == "q3")
+            b2_reasoning1 = next(ev for ev in b2_events if ev["type"] == "llm_reasoning" and ev["content"] == "thinking")
+            b2_reasoning3 = next(ev for ev in b2_events if ev["type"] == "llm_reasoning" and ev["content"] == "local thinking")
+            self.assertEqual(b2_reasoning1["process_group_id"], f"turn:{b2_user1['runtime_seq']}")
+            self.assertEqual(b2_reasoning3["process_group_id"], f"turn:{b2_user3['runtime_seq']}")
+
 
 if __name__ == "__main__":
     unittest.main()

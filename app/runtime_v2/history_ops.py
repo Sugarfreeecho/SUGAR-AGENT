@@ -116,7 +116,9 @@ class RuntimeHistoryOps:
         if not isinstance(source_extensions, dict):
             source_extensions = {}
         t_after_model = time.perf_counter()
-        seed_rows = self._branch_ui_seed_rows(session_id, source_session_id, ui_events)
+        seed_rows, seed_source_seqs = self._branch_ui_seed_rows_with_source_seqs(
+            session_id, source_session_id, ui_events
+        )
         t_after_map = time.perf_counter()
 
         with self._session_transaction(session_id):
@@ -142,10 +144,14 @@ class RuntimeHistoryOps:
                     "source_session_id": source_session_id,
                     "branch_from_seq": branch_from_seq,
                     "name": name,
+                    "process_groups_remapped": True,
                 },
             }]
             if not has_ui:
-                rows.extend(seed_rows)
+                seed_start_seq = self.event_log.next_seq(session_id) + len(rows)
+                rows.extend(
+                    self._remap_branch_seed_rows(seed_rows, seed_start_seq, seed_source_seqs)
+                )
             if not has_model and model_messages:
                 rows.append({
                     "type": "model_history_replaced",
@@ -345,6 +351,17 @@ class RuntimeHistoryOps:
         source_session_id: str,
         source_events: list[dict],
     ) -> list[dict]:
+        rows, _source_seqs = self._branch_ui_seed_rows_with_source_seqs(
+            session_id, source_session_id, source_events
+        )
+        return rows
+
+    def _branch_ui_seed_rows_with_source_seqs(
+        self,
+        session_id: str,
+        source_session_id: str,
+        source_events: list[dict],
+    ) -> tuple[list[dict], list[Optional[int]]]:
         from .mirror import RuntimeMirror
 
         mirror = RuntimeMirror(
@@ -352,10 +369,12 @@ class RuntimeHistoryOps:
             path_resolver=self._path_resolver,
         )
         rows: list[dict] = []
+        source_seqs: list[Optional[int]] = []
         for event in source_events:
             if not isinstance(event, dict):
                 continue
             seed = dict(event)
+            source_runtime_seq = self.projector._int_or_none(seed.get("runtime_seq"))
             origin_session_id = str(
                 seed.get("branch_source_session_id") or source_session_id
             ).strip()
@@ -373,16 +392,92 @@ class RuntimeHistoryOps:
                     "type": "ui_event",
                     "payload": self._copy_blob_refs(source_session_id, session_id, seed),
                 }
+            mapped_type = str(mapped.get("type") or "").strip()
+            if not mapped_type:
+                continue
             mapped_payload = dict(mapped.get("payload") or {})
             if origin_session_id and self.projector._int_or_none(origin_runtime_seq) is not None:
                 mapped_payload["branch_source_session_id"] = origin_session_id
                 mapped_payload["branch_source_runtime_seq"] = int(origin_runtime_seq)
             rows.append({
-                "type": mapped["type"],
+                "type": mapped_type,
                 "payload": mapped_payload,
                 "run_id": mapped.get("run_id"),
             })
-        return rows
+            source_seqs.append(source_runtime_seq)
+        return rows, source_seqs
+
+    def _remap_branch_seed_rows(
+        self,
+        seed_rows: list[dict],
+        start_seq: int,
+        source_seqs: list[Optional[int]],
+    ) -> list[dict]:
+        """Remap source-session process group references to the branch's local seqs.
+
+        Execution records and human interaction prompts carry ``process_group_id``
+        (``turn:<user_seq>`` / ``after-final:<final_seq>``) and numeric ``turn_id``
+        referencing the owning boundary event's ``runtime_seq``.  When seeded into
+        a branch, every event receives a new local ``runtime_seq``; keeping the
+        source seq splits each replayed turn into two process groups.
+        """
+        user_by_source: dict[int, int] = {}
+        final_by_source: dict[int, int] = {}
+        user_by_origin: dict[tuple[str, int], int] = {}
+        final_by_origin: dict[tuple[str, int], int] = {}
+        for idx, row in enumerate(seed_rows):
+            local_seq = start_seq + idx
+            row_type = str(row.get("type") or "")
+            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            src_seq = source_seqs[idx] if idx < len(source_seqs) else None
+            origin_sid = str(payload.get("branch_source_session_id") or "").strip()
+            origin_seq = self.projector._int_or_none(payload.get("branch_source_runtime_seq"))
+            if row_type in {"message_user", "user_turn_committed"} and payload.get("ui_type") != "user_steer":
+                if src_seq is not None:
+                    user_by_source[src_seq] = local_seq
+                if origin_sid and origin_seq is not None:
+                    user_by_origin[(origin_sid, origin_seq)] = local_seq
+            elif row_type in {"message_assistant_final", "assistant_final_committed"}:
+                if src_seq is not None:
+                    final_by_source[src_seq] = local_seq
+                if origin_sid and origin_seq is not None:
+                    final_by_origin[(origin_sid, origin_seq)] = local_seq
+
+        remapped: list[dict] = []
+        for idx, row in enumerate(seed_rows):
+            local_seq = start_seq + idx
+            payload = dict(row.get("payload") or {}) if isinstance(row.get("payload"), dict) else {}
+            origin_sid = str(payload.get("branch_source_session_id") or "").strip()
+            pgid = payload.get("process_group_id")
+            if isinstance(pgid, str):
+                if pgid.startswith("turn:"):
+                    ref_seq = self.projector._int_or_none(pgid[5:])
+                    if ref_seq is not None:
+                        target = user_by_source.get(ref_seq)
+                        if target is None and origin_sid:
+                            target = user_by_origin.get((origin_sid, ref_seq))
+                        if target is not None:
+                            payload["process_group_id"] = f"turn:{target}"
+                elif pgid.startswith("after-final:"):
+                    ref_seq = self.projector._int_or_none(pgid[12:])
+                    if ref_seq is not None:
+                        target = final_by_source.get(ref_seq)
+                        if target is None and origin_sid:
+                            target = final_by_origin.get((origin_sid, ref_seq))
+                        if target is not None:
+                            payload["process_group_id"] = f"after-final:{target}"
+            raw_turn_id = payload.get("turn_id")
+            if not isinstance(raw_turn_id, bool) and isinstance(raw_turn_id, (int, str)) and str(raw_turn_id).isdigit():
+                ref_turn = int(raw_turn_id)
+                target = user_by_source.get(ref_turn)
+                if target is None and origin_sid:
+                    target = user_by_origin.get((origin_sid, ref_turn))
+                if target is not None:
+                    payload["turn_id"] = str(target)
+            if payload.get("execution_runtime_seq") is not None:
+                payload["execution_runtime_seq"] = local_seq
+            remapped.append({**row, "payload": payload})
+        return remapped
 
     def _seed_branch_subagent_details_bulk(self, session_id: str, source_events: list[dict]) -> None:
         from .mirror import RuntimeMirror

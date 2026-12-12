@@ -687,6 +687,7 @@ class SessionControlService:
                 sid,
                 {**p, "client_id": operation["id"]},
                 user_content=operation["request"].get("_legacy_user_content"),
+                source=self._resolve_run_source(operation, operation["request"]),
             )
         if method == "session.steer.cancel":
             original = self.store.get_operation(p.get("client_id"))
@@ -795,7 +796,25 @@ class SessionControlService:
         ctx["sessions"] = visible
         return {"events": list(service.search(ctx, threading.Event()))}
 
-    async def _apply_steer(self, sid, params, *, user_content=None):
+    @staticmethod
+    def _resolve_run_source(op, p) -> str:
+        explicit = str((p or {}).get("_run_source") or "").strip().lower()
+        if explicit:
+            return explicit
+        if (p or {}).get("_automation_id"):
+            return "automation"
+        source_id = str(((p or {}).get("_source") or {}).get("id") or "").strip().lower()
+        principal_id = str(((p or {}).get("_principal") or {}).get("id") or "").strip().lower()
+        method = str((op or {}).get("method") or "")
+        if method in {"session.send", "session.steer"}:
+            if source_id in {"sugar-assistant", "feishu-transport"} or principal_id.startswith("sugar"):
+                return "im"
+            return source_id or "control"
+        # session.continue / session.recover: inherit the originating chat turn's
+        # source inside astream_events_continuation unless explicitly overridden.
+        return ""
+
+    async def _apply_steer(self, sid, params, *, user_content=None, source: str = ""):
         message = str(params.get("message") or "").strip()
         if not message:
             raise ControlError("invalid_params", "message is required")
@@ -818,6 +837,7 @@ class SessionControlService:
             ui_content=str(params.get("ui_message") or message),
             source_run_id=str(params.get("source_run_id") or ""),
             mode=mode,
+            source=source,
             user_content=user_content,
             ui_attachments=ui_attachments,
         )
@@ -1218,15 +1238,16 @@ class SessionControlService:
             return None
         async def consume():
             nonlocal final, failure, committed
+            run_source = self._resolve_run_source(op, p)
             if op["method"] == "session.send":
                 generator = self.deps.astream_events(p["message"], session_id=sid, run_id=op["run_id"],
                     user_operation_id=p.get("_legacy_followup_id", op["id"]), ui_user_content=p.get("ui_message", p["message"]),
                     user_content=p.get("_legacy_user_content"),
-                    should_stop=should_stop)
+                    should_stop=should_stop, run_source=run_source)
             else:
                 generator = self.callbacks["continue"](sid, run_id=op["run_id"], require_pending_subagents=p.get("_require_pending_subagents", False),
                     continuation_source=p.get("_continuation_source", "session-control"), recovery_reason=p.get("_recovery_reason", "control_recovery" if op["method"].endswith("recover") else ""),
-                    should_stop=should_stop)
+                    should_stop=should_stop, run_source=run_source)
             turn_complete = False
             async for event in generator:
                 kind = event.get("type")

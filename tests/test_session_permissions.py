@@ -316,11 +316,102 @@ def test_tool_status_reports_level_and_scope():
         payload = json.loads(outcome.content)
         assert payload["level"] == "private"
         assert payload["axes"] == {"control": 2, "tools": 3, "scope": 2, "directory": 2}
+        assert payload["available_tools"] == ["*"]
+        assert payload["unrestricted"] is True
+        assert payload["restricted_tools"] == sorted(sp.TRUSTED_ONLY_TOOLS)
+        assert "不受工具名" in payload["note"]
         assert "工具" not in payload["note"] or "本轮" in payload["note"]
         detail = json.loads(asyncio.run(_invoke_tool_status(Context(), {"tool": "write_file"})).content)
         assert detail["allowed"] is True and detail["tool"] == "write_file"
+        assert detail["available_tools"] == ["*"] and detail["unrestricted"] is True
     finally:
         sp.clear_turn_actor("s-status")
+
+
+@pytest.mark.parametrize("level, expected_tools, run_shell_allowed", [
+    ("owner", ["*"], True),
+    ("whitelist", ["*"], True),
+    ("private", ["*"], True),
+    ("group", sorted(sp.READ_TOOLS), False),
+    ("stranger", [], False),
+])
+def test_available_tools_matches_tool_decision_across_levels(level, expected_tools, run_shell_allowed):
+    assert sp.available_tools(level) == expected_tools
+    ok, _rule, available = sp.tool_decision("run_shell", level)
+    assert ok is run_shell_allowed
+    assert available == expected_tools
+
+
+def test_available_tools_respects_allowlist_denylist_and_trusted_filter():
+    assert sp.available_tools("private", allow=["read_file", "write_file"]) == ["read_file", "write_file"]
+    assert sp.available_tools("private", allow=["switch_work_dir", "read_file"]) == ["read_file"]
+    assert sp.available_tools("private", allow=["  "]) == ["*"]
+    assert sp.available_tools("owner", allow=["web_fetch"]) == ["*"]
+    assert sp.available_tools("group", deny=["read_file"]) == sorted(sp.READ_TOOLS - {"read_file"})
+
+
+def test_private_trusted_only_denial_renders_unrestricted_text_instead_of_readonly_or_star():
+    from security.runtime import _identity_tool_decision
+
+    allow = SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest")
+    sp.set_turn_actor("s-priv-deny", level="private", subject="u1", channel="welink")
+    try:
+        denied = _identity_tool_decision("s-priv-deny", "switch_work_dir", allow)
+        assert denied.outcome is DecisionOutcome.DENY
+        assert denied.rule_id == "identity.tool_denied.trusted_only"
+        assert "不受工具名限制" in denied.reason
+        assert "可用工具：*" not in denied.reason
+        assert "read_file" not in denied.reason
+        payload = denied.constraints["identity_denial"]
+        assert payload["available_tools"] == ["*"]
+        assert payload["unrestricted"] is True
+        assert payload["restricted_tools"] == sorted(sp.TRUSTED_ONLY_TOOLS)
+    finally:
+        sp.clear_turn_actor("s-priv-deny")
+
+
+def test_directory_denial_keeps_accurate_available_tools_for_private():
+    from security.models import CapabilityRequest
+    from security.runtime import _identity_tool_decision
+
+    outside = SecurityDecision(DecisionOutcome.ALLOW, "", "external.write", "digest")
+    sp.set_turn_actor("s-dir-deny", level="private", subject="u1", channel="welink")
+    try:
+        denied = _identity_tool_decision(
+            "s-dir-deny", "write_file", outside, CapabilityRequest("fs.write", "/tmp/out.txt", "write")
+        )
+        assert denied.outcome is DecisionOutcome.DENY
+        assert denied.rule_id == "identity.directory_denied"
+        payload = denied.constraints["identity_denial"]
+        assert payload["available_tools"] == ["*"]
+        assert payload["unrestricted"] is True
+    finally:
+        sp.clear_turn_actor("s-dir-deny")
+
+
+@pytest.mark.parametrize("level, expected_unrestricted, expect_restricted", [
+    ("owner", True, False),
+    ("whitelist", True, False),
+    ("private", True, True),
+    ("group", False, False),
+    ("stranger", False, False),
+])
+def test_tool_status_unrestricted_flag_by_level(level, expected_unrestricted, expect_restricted):
+    import asyncio
+    import json
+
+    from builtin_host_tools import _invoke_tool_status
+
+    class Context:
+        session_id = "s-status-levels"
+
+    sp.set_turn_actor("s-status-levels", level=level, subject="u1", channel="welink")
+    try:
+        payload = json.loads(asyncio.run(_invoke_tool_status(Context(), {})).content)
+        assert bool(payload.get("unrestricted")) is expected_unrestricted
+        assert ("restricted_tools" in payload) is expect_restricted
+    finally:
+        sp.clear_turn_actor("s-status-levels")
 
 
 def test_ordinary_denial_keeps_original_message():

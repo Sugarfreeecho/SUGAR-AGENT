@@ -913,6 +913,119 @@ class RuntimeUiProjectionTests(unittest.TestCase):
 
             self.assertEqual(events[0]["result"], "large result")
 
+    def test_legacy_branch_normalizes_stale_source_process_group_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = RuntimeMirror(tmp)
+            mirror.append("legacy_branch", "history_branch_created", {
+                "source_session_id": "source",
+                "branch_from_seq": 7315,
+                "name": "(1)legacy",
+            })
+            u1 = mirror.append("legacy_branch", "message_user", {
+                "content": "q1",
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 7271,
+            })
+            mirror.append("legacy_branch", "ui_event", {
+                "type": "status",
+                "content": "New Agent Loop Start",
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 7272,
+            })
+            r1 = mirror.append("legacy_branch", "ui_event", {
+                "type": "llm_reasoning",
+                "content": "thinking",
+                "execution_id": "run-1:reasoning:1:0",
+                "process_group_id": "turn:7271",
+                "execution_runtime_seq": 7303,
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 7304,
+            })
+            a1 = mirror.append("legacy_branch", "ui_event", {
+                "type": "approval_requested",
+                "approval_id": "appr-1",
+                "process_group_id": "turn:7271",
+                "turn_id": "7271",
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 7305,
+            })
+            f1 = mirror.append("legacy_branch", "message_assistant_final", {
+                "content": "a1",
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 7312,
+            })
+            bg1 = mirror.append("legacy_branch", "tool_finished", {
+                "type": "tool_call",
+                "tool": "bg",
+                "result": "ok",
+                "execution_id": "run-1:tool:2:0",
+                "process_group_id": "after-final:7312",
+                "execution_runtime_seq": 7314,
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 7315,
+            })
+            # New local turn appended after branching must keep its own local group id.
+            u2 = mirror.append("legacy_branch", "message_user", {"content": "q2"})
+            r2 = mirror.append("legacy_branch", "ui_event", {
+                "type": "llm_reasoning",
+                "content": "local thinking",
+                "execution_id": "run-2:reasoning:1:0",
+                "process_group_id": f"turn:{u2.seq}",
+                "execution_runtime_seq": u2.seq + 1,
+            })
+
+            projection = RuntimeUiProjection(tmp)
+            full_events = projection.read_ui_events("legacy_branch")
+            page_events = projection.read_ui_page("legacy_branch", turns=10)["events"]
+            direct_events = RuntimeUiProjection.events_to_ui(mirror.event_log.read_all("legacy_branch"))
+
+            for rows in (full_events, page_events, direct_events):
+                by_seq = {ev["runtime_seq"]: ev for ev in rows}
+                self.assertEqual(by_seq[r1.seq]["process_group_id"], f"turn:{u1.seq}")
+                self.assertEqual(by_seq[r1.seq]["execution_runtime_seq"], r1.seq)
+                self.assertEqual(by_seq[a1.seq]["process_group_id"], f"turn:{u1.seq}")
+                self.assertEqual(by_seq[a1.seq]["turn_id"], str(u1.seq))
+                self.assertEqual(by_seq[bg1.seq]["process_group_id"], f"after-final:{f1.seq}")
+                self.assertEqual(by_seq[r2.seq]["process_group_id"], f"turn:{u2.seq}")
+
+    def test_remapped_branch_is_not_double_remapped_on_seq_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = RuntimeMirror(tmp)
+            mirror.append("remapped_branch", "history_branch_created", {
+                "source_session_id": "source",
+                "branch_from_seq": 50,
+                "process_groups_remapped": True,
+            })
+            # Turn 1 had source seq 4 (which collides with Turn 2's local seq 4!).
+            mirror.append("remapped_branch", "message_user", {
+                "content": "q1",
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 4,
+            })
+            mirror.append("remapped_branch", "message_assistant_final", {
+                "content": "a1",
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 10,
+            })
+            u2 = mirror.append("remapped_branch", "message_user", {
+                "content": "q2",
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 40,
+            })
+            self.assertEqual(u2.seq, 4)
+            r2 = mirror.append("remapped_branch", "ui_event", {
+                "type": "llm_reasoning",
+                "content": "turn2 reasoning",
+                "execution_id": "run-2:reasoning:1:0",
+                "process_group_id": "turn:4",
+                "branch_source_session_id": "source",
+                "branch_source_runtime_seq": 45,
+            })
+
+            events = RuntimeUiProjection(tmp).read_ui_events("remapped_branch")
+            by_seq = {ev["runtime_seq"]: ev for ev in events}
+            self.assertEqual(by_seq[r2.seq]["process_group_id"], "turn:4")
+
 
 if __name__ == "__main__":
     unittest.main()

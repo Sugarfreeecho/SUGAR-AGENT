@@ -4124,9 +4124,11 @@ async def list_sessions(
     def _build_response() -> JSONResponse:
         sessions = session_manager.list_sessions(include_archived=include_archived or archived_only)
         background_work = background_work_snapshot(session_manager)
-        archived_count = session_manager.archived_session_count()
         if archived_only:
             sessions = [s for s in sessions if bool(s.get("archived"))]
+            archived_count = len(sessions)
+        else:
+            archived_count = session_manager.archived_session_count()
         if offset or limit is not None:
             end = None if limit is None else offset + limit
             sessions = sessions[offset:end]
@@ -4982,10 +4984,17 @@ def _model_profiles_response() -> dict:
         model_profiles.public_provider(p, model_count=p.get("model_count", 0))
         for p in model_profiles.list_providers(PROJECT_ROOT)
     ]
-    profiles = [
-        model_profiles.public_profile(p)
-        for p in model_profiles.sorted_profiles(PROJECT_ROOT)
-    ]
+    try:
+        from agent_harness import active_model_concurrency_counts
+
+        active_counts = active_model_concurrency_counts()
+    except Exception:
+        active_counts = {}
+    profiles = []
+    for p in model_profiles.sorted_profiles(PROJECT_ROOT):
+        item = model_profiles.public_profile(p)
+        item["active_concurrent_sessions"] = int(active_counts.get(str(item.get("id") or ""), 0))
+        profiles.append(item)
     top = next((p for p in profiles if model_profiles.is_usable_profile(p)), None)
     return {
         "ok": True,
@@ -5261,7 +5270,16 @@ async def probe_model_profile(req: Request):
     if creds["llm_type"]:
         fallback["llm_type"] = creds["llm_type"]
     try:
-        model = await run_in_threadpool(model_profiles.probe_model_context, base_url, api_key, model_id, fallback)
+        model = await run_in_threadpool(
+            model_profiles.probe_model_context,
+            base_url,
+            api_key,
+            model_id,
+            fallback,
+            20.0,
+            creds["llm_type"] or None,
+            creds["headers"],
+        )
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
     probe_error = str((model or {}).get("probe_error") or "").strip()
@@ -6371,6 +6389,7 @@ async def post_session_followup_queue(session_id: str, request: Request):
                 "ui_content": _build_ui_message_with_selected_skills(str(entry.get("ui_content") or text), skills),
                 "ui_attachments": ui_attachments,
                 "source_run_id": str(data.get("source_run_id") or ""),
+                "source": "desktop",
                 "mode": "interrupt" if entry.get("mode") == "interrupt" else "append",
             })
         result = await run_in_threadpool(sync_session_followup_queue, session_id.strip(), prepared)
@@ -6441,6 +6460,7 @@ async def post_session_steer(session_id: str, request: Request):
         ui_content=ui_message,
         source_run_id=source_run_id,
         mode=steer_mode,
+        source="desktop",
         user_content=user_content,
         attachments=attachments,
         ui_attachments=ui_attachments,
@@ -7557,12 +7577,13 @@ async def chat(
                         prompt_language=prompt_language,
                         user_content=structured_user_content,
                         preserve_unread_result=preserve_unread_result,
+                        run_source="desktop",
                     ):
                         put_from_worker(event)
                 except asyncio.CancelledError:
                     pass
                 except Exception as exc:
-                    put_from_worker({"type": "error", "content": str(exc), "ephemeral": True})
+                    put_from_worker({"type": "error", "content": str(exc), "ephemeral": True, "source": "desktop"})
                 finally:
                     if queued_followup and sid and steer_operation_id:
                         try:
@@ -10734,6 +10755,32 @@ async def set_plugin_enabled_api(plugin_id: str, request: Request):
             "Server-Timing": ", ".join(f"plugin-{key};dur={value:.1f}" for key, value in timings.items())})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@fastapi_app.post("/api/plugins/{plugin_id}/reload")
+async def reload_plugin_api(plugin_id: str, request: Request):
+    """无损热重载单个插件（走 release_leases=False / cancel_runs=False，不掐断运行中的会话）。"""
+    reason = ""
+    try:
+        raw_body = await request.body()
+        if raw_body:
+            parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                reason = str(parsed.get("reason") or "").strip()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
+    try:
+        from plugin_hot_reload import reload_plugin as _reload_plugin
+
+        payload = await _reload_plugin(plugin_id, reason=reason)
+        return JSONResponse(content=payload)
+    except Exception as exc:
+        from plugins import PluginStateError, PluginValidationError
+
+        status = 404 if isinstance(exc, PluginValidationError) and "Unknown plugin" in str(exc) else 400
+        if isinstance(exc, PluginStateError):
+            status = 500
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=status)
 
 
 @fastapi_app.get("/api/plugins/{plugin_id}/settings")

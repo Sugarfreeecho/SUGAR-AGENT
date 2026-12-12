@@ -11,6 +11,7 @@ EVENT_SCHEMA_VERSION = 1
 # model_prefix_compacted replays keep_head/keep_tail deltas.
 PROJECTOR_VERSION = 11
 UI_PROJECTION_INDEX_VERSION = 8
-UI_ROW_PROJECTION_VERSION = 3
+# 4: normalize stale source-session process_group_id/turn_id on legacy branches.
+UI_ROW_PROJECTION_VERSION = 4
 EXECUTION_RECOVERY_VERSION = 1
 SEQ_OFFSET_INDEX_VERSION = 2

@@ -185,22 +185,23 @@ def control_allowed(level: object, method: str) -> bool:
 
 
 def tool_allowset(level: object, *, allow: list | None = None, deny: list | None = None) -> frozenset[str] | None:
-    """返回允许的工具集合；None 表示不限制。"""
+    """返回允许的工具集合；None 表示不受工具名白名单限制。"""
     axis = axes_for(level).tools
-    deny_set = {str(name) for name in (deny or []) if str(name or "").strip()}
+    deny_set = {str(name).strip() for name in (deny or []) if str(name or "").strip()}
     if axis <= 1:
         return frozenset()
     if axis == 2:
         allowed = READ_TOOLS
     elif axis == 3:
-        if allow:
-            allowed = frozenset(str(name) for name in allow if str(name or "").strip())
-        elif deny_set:
-            return None  # 只有黑名单时由 deny 判断
+        allow_set = frozenset(str(name).strip() for name in (allow or []) if str(name or "").strip())
+        if allow_set:
+            allowed = allow_set
         else:
             return None
     else:
         return None
+    if not trusted_tools_allowed(level):
+        allowed = allowed - TRUSTED_ONLY_TOOLS
     return allowed - deny_set
 
 
@@ -215,51 +216,55 @@ def tool_decision(
     name = str(tool_name or "").strip()
     axis = axes_for(level).tools
     allowset = tool_allowset(level, allow=allow, deny=deny)
-    deny_set = {str(item) for item in (deny or []) if str(item or "").strip()}
+    deny_set = {str(item).strip() for item in (deny or []) if str(item or "").strip()}
+    available = ["*"] if allowset is None else sorted(allowset)
     if name in deny_set:
-        return False, "identity.tool_denied.denylist", available_tools(level, allow=allow, deny=deny)
+        return False, "identity.tool_denied.denylist", available
     if name in TRUSTED_ONLY_TOOLS and not trusted_tools_allowed(level):
-        return False, "identity.tool_denied.trusted_only", available_tools(level, allow=allow, deny=deny)
+        return False, "identity.tool_denied.trusted_only", available
     if allowset is None:
-        return True, "", available_tools(level, allow=allow, deny=deny)
+        return True, "", available
     if name in allowset:
-        return True, "", available_tools(level, allow=allow, deny=deny)
+        return True, "", available
     rule = "identity.tool_denied.none" if axis <= 1 else (
         "identity.tool_denied.readonly" if axis == 2 else "identity.tool_denied.allowlist")
-    return False, rule, available_tools(level, allow=allow, deny=deny)
+    return False, rule, available
 
 
 def available_tools(level: object, *, allow: list | None = None, deny: list | None = None) -> list[str]:
-    """拒绝回执里给出的可用工具清单：只列内置只读面 + 显式 allow。"""
-    axis = axes_for(level).tools
-    if axis <= 1:
-        return []
-    if axis == 2:
-        base = set(READ_TOOLS)
-    elif axis == 3:
-        base = set(allow or READ_TOOLS)
-    else:
-        base = set(allow or READ_TOOLS)
-    if not trusted_tools_allowed(level):
-        base -= TRUSTED_ONLY_TOOLS
-    base -= {str(item) for item in (deny or []) if str(item or "").strip()}
-    return sorted(base)
+    """返回当前身份的可用工具清单；不受工具名限制（档 3 无 allow 或档 4）时返回 ['*']。"""
+    allowset = tool_allowset(level, allow=allow, deny=deny)
+    if allowset is None:
+        return ["*"]
+    return sorted(allowset)
 
 
-def denial_payload(tool_name: str, level: object, rule: str) -> dict:
+def denial_payload(
+    tool_name: str,
+    level: object,
+    rule: str,
+    *,
+    allow: list | None = None,
+    deny: list | None = None,
+) -> dict:
     """给模型的拒绝回执：说明谁被拒、还能用什么。"""
     normalized = normalize_level(level)
+    available = available_tools(normalized, allow=allow, deny=deny)
     hint = ("该身份无权调用此工具；限制只作用于本轮，下一轮按新的发言者身份重新判定。"
             "需要确认当前可用范围时调用 `tool_status`；如需提权，请让机主把发起者加入白名单或改用本机入口。")
     if rule == "identity.tool_denied.trusted_only":
         hint = ("该工具仅机主与白名单身份可用（private 及以下不可用）；本轮已拒绝，"
                 "下一轮按新的发言者身份重新判定。需要时请让机主把发起者加入白名单或改用本机入口。")
-    return {
+    payload = {
         "error": "tool_denied_by_identity",
         "tool": str(tool_name or ""),
         "denied_by": normalized,
         "rule": rule,
         "axes": axes_for(normalized).as_dict(),
-        "available_tools": available_tools(normalized),
+        "available_tools": available,
+        "unrestricted": available == ["*"],
         "hint": hint,
     }
+    if available == ["*"] and not trusted_tools_allowed(normalized):
+        payload["restricted_tools"] = sorted(TRUSTED_ONLY_TOOLS)
+    return payload

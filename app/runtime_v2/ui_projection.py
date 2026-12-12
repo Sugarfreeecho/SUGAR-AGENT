@@ -134,6 +134,106 @@ class RuntimeUiProjection:
                 events[target_index] = source
         return events
 
+    @classmethod
+    def _normalize_branch_process_groups(
+        cls,
+        events: List[dict],
+        *,
+        branch_remapped: bool = False,
+        legacy_branch_seen: bool = False,
+    ) -> List[dict]:
+        """Repair stale source-session process_group_id values on legacy branches.
+
+        Older branches copied projected UI events without remapping ``turn:<seq>``
+        and ``after-final:<seq>`` from the source session's ``runtime_seq`` to the
+        branch's local ``runtime_seq``.  New branches remap at write time and mark
+        ``history_branch_created.process_groups_remapped = True``.
+        """
+        if branch_remapped or not events:
+            return events
+        origin_user_map: Dict[tuple[str, int], int] = {}
+        origin_final_map: Dict[tuple[str, int], int] = {}
+        local_user_seqs: set[int] = set()
+        local_final_seqs: set[int] = set()
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            event_type = str(event.get("type") or "")
+            local_seq = cls._int_or_none(event.get("runtime_seq"))
+            if local_seq is None:
+                continue
+            origin_sid = str(event.get("branch_source_session_id") or "").strip()
+            origin_seq = cls._int_or_none(event.get("branch_source_runtime_seq"))
+            if event_type == "user":
+                local_user_seqs.add(local_seq)
+                if origin_sid and origin_seq is not None:
+                    origin_user_map[(origin_sid, origin_seq)] = local_seq
+            elif event_type == "final":
+                local_final_seqs.add(local_seq)
+                if origin_sid and origin_seq is not None:
+                    origin_final_map[(origin_sid, origin_seq)] = local_seq
+        if not origin_user_map and not origin_final_map:
+            return events
+
+        for index, event in enumerate(events):
+            if not isinstance(event, dict):
+                continue
+            origin_sid = str(event.get("branch_source_session_id") or "").strip()
+            if not origin_sid:
+                continue
+            local_seq = cls._int_or_none(event.get("runtime_seq"))
+            new_pgid = None
+            pgid = event.get("process_group_id")
+            if isinstance(pgid, str):
+                if pgid.startswith("turn:"):
+                    ref_seq = cls._int_or_none(pgid[5:])
+                    if ref_seq is not None:
+                        mapped = origin_user_map.get((origin_sid, ref_seq))
+                        if mapped is not None and mapped != ref_seq and (
+                            legacy_branch_seen
+                            or ref_seq not in local_user_seqs
+                            or (local_seq is not None and ref_seq >= local_seq)
+                        ):
+                            new_pgid = f"turn:{mapped}"
+                elif pgid.startswith("after-final:"):
+                    ref_seq = cls._int_or_none(pgid[12:])
+                    if ref_seq is not None:
+                        mapped = origin_final_map.get((origin_sid, ref_seq))
+                        if mapped is not None and mapped != ref_seq and (
+                            legacy_branch_seen
+                            or ref_seq not in local_final_seqs
+                            or (local_seq is not None and ref_seq >= local_seq)
+                        ):
+                            new_pgid = f"after-final:{mapped}"
+            new_turn_id = None
+            raw_turn_id = event.get("turn_id")
+            if (
+                not isinstance(raw_turn_id, bool)
+                and isinstance(raw_turn_id, (int, str))
+                and str(raw_turn_id).isdigit()
+            ):
+                ref_turn = int(raw_turn_id)
+                mapped_turn = origin_user_map.get((origin_sid, ref_turn))
+                if mapped_turn is not None and mapped_turn != ref_turn and (
+                    legacy_branch_seen
+                    or ref_turn not in local_user_seqs
+                    or (local_seq is not None and ref_turn >= local_seq)
+                ):
+                    new_turn_id = str(mapped_turn)
+            new_exec_seq = None
+            if new_pgid is not None and event.get("execution_runtime_seq") is not None and local_seq is not None:
+                new_exec_seq = local_seq
+            if new_pgid is not None or new_turn_id is not None or new_exec_seq is not None:
+                updated = dict(event)
+                if new_pgid is not None:
+                    updated["process_group_id"] = new_pgid
+                if new_turn_id is not None:
+                    updated["turn_id"] = new_turn_id
+                if new_exec_seq is not None:
+                    updated["execution_runtime_seq"] = new_exec_seq
+                events[index] = updated
+        return events
+
     @staticmethod
     def _active_run_after_event(event: RuntimeEvent, active_run_id: str) -> str:
         if event.type == "run_started":
@@ -373,6 +473,8 @@ class RuntimeUiProjection:
         active_run_id = ""
         log_max_seq = 0
         truncate_ops = 0
+        branch_remapped = False
+        legacy_branch_seen = False
         for event in self.event_log.iter_events(
             session_id, end_offset=end_offset, read_metadata=read_metadata,
             _skip_attachment_types=frozenset({"execution_recorded"}),
@@ -381,6 +483,12 @@ class RuntimeUiProjection:
             active_run_id = self._active_run_after_event(event, active_run_id)
             if read_metadata is not None:
                 read_metadata.update(last_runtime_seq=int(event.seq), last_run_id=active_run_id)
+            if event.type == "history_branch_created":
+                if (event.payload or {}).get("process_groups_remapped"):
+                    branch_remapped = True
+                else:
+                    legacy_branch_seen = True
+                continue
             # These high-frequency facts feed ExecutionJournal, not chat rows.
             # Preserve their sequence boundary without scanning their nested
             # arguments/results for legacy images on a UI index rebuild.
@@ -426,7 +534,11 @@ class RuntimeUiProjection:
             ui = self._with_run_id(ui, event, active_run_id)
             if ui is not None:
                 out.append(ui)
-        normalized = self._normalize_react_process_order(out)
+        normalized = self._normalize_branch_process_groups(
+            self._normalize_react_process_order(out),
+            branch_remapped=branch_remapped,
+            legacy_branch_seen=legacy_branch_seen,
+        )
         if history_state is not None:
             history_state["visible_max_seq"] = max(
                 (self._int_or_none(item.get("runtime_seq")) or 0 for item in normalized),
@@ -1507,13 +1619,25 @@ class RuntimeUiProjection:
             ):
                 return None
             ui_events: List[dict] = []
+            tail_branch_remapped = False
+            tail_legacy_branch_seen = False
             for event in runtime_events:
                 if latest_truncate_seq and event.seq <= latest_truncate_seq:
+                    continue
+                if event.type == "history_branch_created":
+                    if (event.payload or {}).get("process_groups_remapped"):
+                        tail_branch_remapped = True
+                    else:
+                        tail_legacy_branch_seen = True
                     continue
                 ui = self._event_to_ui(session_id, event)
                 if ui is not None:
                     ui_events.append(self._with_run_id(ui, event, run_id_by_seq.get(int(event.seq), "")))
-            ui_events = self._normalize_react_process_order(ui_events)
+            ui_events = self._normalize_branch_process_groups(
+                self._normalize_react_process_order(ui_events),
+                branch_remapped=tail_branch_remapped,
+                legacy_branch_seen=tail_legacy_branch_seen,
+            )
             if not ui_events:
                 if reached_start:
                     return {
@@ -1585,8 +1709,16 @@ class RuntimeUiProjection:
     def events_to_ui(cls, events: Iterable[RuntimeEvent]) -> List[dict]:
         out: List[dict] = []
         active_run_id = ""
+        branch_remapped = False
+        legacy_branch_seen = False
         for event in events:
             active_run_id = cls._active_run_after_event(event, active_run_id)
+            if event.type == "history_branch_created":
+                if (event.payload or {}).get("process_groups_remapped"):
+                    branch_remapped = True
+                else:
+                    legacy_branch_seen = True
+                continue
             if event.type == "runtime_snapshot_compacted":
                 baseline_ui = (event.payload or {}).get("ui_events")
                 out = [dict(item) for item in baseline_ui or [] if isinstance(item, dict)]
@@ -1617,13 +1749,25 @@ class RuntimeUiProjection:
                 ui["runtime_seq"] = int(event.seq)
                 ui["runtime_event_type"] = event.type
                 out.append(cls._with_run_id(ui, event, active_run_id))
-        return cls._normalize_react_process_order(out)
+        return cls._normalize_branch_process_groups(
+            cls._normalize_react_process_order(out),
+            branch_remapped=branch_remapped,
+            legacy_branch_seen=legacy_branch_seen,
+        )
 
     def _events_to_ui(self, session_id: str, events: Iterable[RuntimeEvent]) -> List[dict]:
         out: List[dict] = []
         active_run_id = ""
+        branch_remapped = False
+        legacy_branch_seen = False
         for event in events:
             active_run_id = self._active_run_after_event(event, active_run_id)
+            if event.type == "history_branch_created":
+                if (event.payload or {}).get("process_groups_remapped"):
+                    branch_remapped = True
+                else:
+                    legacy_branch_seen = True
+                continue
             if event.type == "runtime_snapshot_compacted":
                 baseline_ui = (event.payload or {}).get("ui_events")
                 out = [dict(item) for item in baseline_ui or [] if isinstance(item, dict)]
@@ -1651,7 +1795,11 @@ class RuntimeUiProjection:
             ui = self._with_run_id(self._event_to_ui(session_id, event), event, active_run_id)
             if ui is not None:
                 out.append(ui)
-        return self._normalize_react_process_order(out)
+        return self._normalize_branch_process_groups(
+            self._normalize_react_process_order(out),
+            branch_remapped=branch_remapped,
+            legacy_branch_seen=legacy_branch_seen,
+        )
 
     def _event_to_ui(self, session_id: str, event: RuntimeEvent) -> Optional[dict]:
         ui = self.event_to_ui(event)
