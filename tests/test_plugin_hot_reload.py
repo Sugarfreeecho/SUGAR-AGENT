@@ -554,3 +554,58 @@ def test_clear_signature_cache_targeted_eviction(tmp_path):
     plugin_security.clear_signature_cache(p1)
     assert key1 not in plugin_security._SIGNATURE_CACHE
     assert key2 in plugin_security._SIGNATURE_CACHE
+
+
+def test_http_reload_route_precedes_plugin_api_wildcard():
+    import webui
+
+    paths = [getattr(route, "path", "") for route in webui.fastapi_app.routes]
+    reload_idx = paths.index("/api/plugins/{plugin_id}/reload")
+    wildcard_idx = paths.index("/api/plugins/{plugin_id}/{api_path:path}")
+    assert reload_idx < wildcard_idx
+
+
+def test_http_reload_plugin_api_delegates_lossless_reload(monkeypatch):
+    import plugin_hot_reload
+    import webui
+    from plugins import PluginValidationError
+
+    calls = []
+
+    async def fake_reload(plugin_id, *, reason=""):
+        calls.append((plugin_id, reason))
+        if plugin_id == "missing":
+            raise PluginValidationError("Unknown plugin: missing")
+        return {"ok": True, "plugin_id": plugin_id, "reason": reason, "elapsed_ms": 12.5}
+
+    monkeypatch.setattr(plugin_hot_reload, "reload_plugin", fake_reload)
+
+    class _Req:
+        def __init__(self, raw: bytes):
+            self._raw = raw
+
+        async def body(self):
+            return self._raw
+
+    # Empty body works
+    resp = asyncio.run(webui.reload_plugin_api("sugar-assistant", _Req(b"")))
+    assert resp.status_code == 200
+    assert json.loads(resp.body) == {
+        "ok": True, "plugin_id": "sugar-assistant", "reason": "", "elapsed_ms": 12.5,
+    }
+
+    # Explicit reason body works
+    resp = asyncio.run(webui.reload_plugin_api("sugar-assistant", _Req(b'{"reason": "console_reload"}')))
+    assert resp.status_code == 200
+    assert json.loads(resp.body)["reason"] == "console_reload"
+    assert calls == [("sugar-assistant", ""), ("sugar-assistant", "console_reload")]
+
+    # Invalid JSON -> 400
+    resp = asyncio.run(webui.reload_plugin_api("sugar-assistant", _Req(b"{bad json")))
+    assert resp.status_code == 400
+    assert json.loads(resp.body)["ok"] is False
+
+    # Unknown plugin -> 404
+    resp = asyncio.run(webui.reload_plugin_api("missing", _Req(b"{}")))
+    assert resp.status_code == 404
+    assert json.loads(resp.body)["ok"] is False

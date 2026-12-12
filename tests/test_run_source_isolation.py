@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APP_DIR = ROOT / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+
+def _patch_minimal_agent_loop(monkeypatch, tmp_path, *, fake_run_react):
+    import agent_loop
+
+    class _SessionManager:
+        sessions_dir = tmp_path
+
+        def clear_interrupt(self, *args, **kwargs):
+            pass
+
+        def append_ui_event(self, *args, **kwargs):
+            pass
+
+        def _load_metadata(self, session_id):
+            return {"name": "existing"}
+
+        def set_session_name(self, *args, **kwargs):
+            pass
+
+        def mark_session_unread_result(self, *args, **kwargs):
+            pass
+
+        def clear_session_unread_result(self, *args, **kwargs):
+            pass
+
+        def can_continue_after_subagents(self, *args, **kwargs):
+            return True
+
+    monkeypatch.setattr(agent_loop, "session_manager", _SessionManager())
+    monkeypatch.setattr(agent_loop, "_load_key_context_for_run", lambda session_id: "")
+    monkeypatch.setattr(agent_loop, "_load_model_history_dicts_v2_primary", lambda session_id, reconcile_legacy=True: [])
+    monkeypatch.setattr(agent_loop, "_load_work_history_dicts_for_run", lambda session_id: [])
+    monkeypatch.setattr(agent_loop.session_plan_store, "sync_session_from_key_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_loop, "setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_loop, "_runtime_v2_append_model_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_loop, "_persist_state", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_loop, "_persist_session_messages_with_model_replace", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_loop, "_run_react_node_off_loop", fake_run_react)
+    return agent_loop
+
+
+def test_desktop_run_with_mid_turn_steer_preserves_source_across_bus_log_and_stop_hook(monkeypatch, tmp_path):
+    import agent_extensions
+    import agent_loop
+    from hooks.models import HookDispatchResult
+    from runtime_v2.event_log import SessionEventLog
+    from session_event_bus import add_event_listener, remove_event_listener
+
+    sid = "s-desktop-steer-source"
+    bus_events: list[dict] = []
+    hook_calls: list[tuple[str, dict]] = []
+
+    async def fake_dispatch_hook(event, payload, **kwargs):
+        hook_calls.append((event, dict(payload)))
+        return HookDispatchResult(event=event)
+
+    async def fake_run_react(state, emit):
+        out = dict(state)
+        enq = agent_loop.enqueue_session_steer(
+            sid,
+            "请先给我方案",
+            client_id="cli-steer-1",
+            mode="append",
+            source="desktop",
+        )
+        assert enq["ok"]
+        consumed = await agent_loop._consume_steer_messages(out, emit, modes={"append"})
+        assert consumed is True
+        out["final_response"] = "桌面端方案正文"
+        return out
+
+    _patch_minimal_agent_loop(monkeypatch, tmp_path, fake_run_react=fake_run_react)
+    monkeypatch.setattr(agent_extensions, "dispatch_hook", fake_dispatch_hook)
+
+    def _on_bus(event_sid: str, event: dict):
+        if event_sid == sid:
+            bus_events.append(dict(event))
+
+    add_event_listener(_on_bus)
+    try:
+        async def collect():
+            return [
+                ev
+                async for ev in agent_loop.astream_events(
+                    "我想让这两个工具开放出来",
+                    session_id=sid,
+                    run_id="run-desktop-1",
+                    run_source="desktop",
+                )
+            ]
+
+        streamed = asyncio.run(collect())
+    finally:
+        remove_event_listener(_on_bus)
+
+    # 1) Live bus and streamed events carry explicit source="desktop" even after mid-turn steer
+    finals = [ev for ev in bus_events if ev.get("type") == "final"]
+    assert finals and all(ev.get("source") == "desktop" for ev in finals)
+    assert any(ev.get("type") == "run_finished" and ev.get("source") == "desktop" for ev in streamed)
+
+    # 2) Durable events.jsonl records authoritative source on run_started, initial user turn, final, and run_finished
+    events = SessionEventLog(tmp_path).read_all(sid)
+    run_started = [e for e in events if e.type == "run_started"]
+    assert len(run_started) == 1
+    assert run_started[0].payload.get("source") == "desktop"
+
+    user_turns = [e for e in events if e.type == "user_turn_committed"]
+    assert len(user_turns) == 2
+    assert user_turns[0].payload.get("ui_type") == "user"
+    assert user_turns[0].payload.get("source") == "desktop"
+    assert user_turns[1].payload.get("ui_type") == "user_steer"
+    assert user_turns[1].payload.get("steer_source") == "desktop"
+
+    final_commits = [e for e in events if e.type == "assistant_final_committed"]
+    assert len(final_commits) == 1
+    assert final_commits[0].payload.get("source") == "desktop"
+
+    run_finished = [e for e in events if e.type == "run_finished"]
+    assert len(run_finished) == 1
+    assert run_finished[0].payload.get("source") == "desktop"
+
+    # 3) Stop hook receives explicit source / run_source directly
+    stop_hooks = [payload for name, payload in hook_calls if name == "Stop"]
+    assert stop_hooks
+    assert stop_hooks[-1].get("source") == "desktop"
+    assert stop_hooks[-1].get("run_source") == "desktop"
+
+
+def test_continuation_inherits_chat_run_source_and_respects_explicit_override(monkeypatch, tmp_path):
+    from runtime_v2.event_log import SessionEventLog
+
+    async def fake_run_react(state, emit):
+        out = dict(state)
+        out["final_response"] = "continued"
+        return out
+
+    agent_loop = _patch_minimal_agent_loop(monkeypatch, tmp_path, fake_run_react=fake_run_react)
+    monkeypatch.setattr(
+        agent_loop,
+        "_load_runtime_v2_model_history_dicts",
+        lambda session_id: [{"type": "human", "content": "hi"}],
+    )
+
+    # Case A: Desktop chat turn + steer -> subagent/recovery continuation inherits "desktop"
+    sid_desk = "s-cont-desktop"
+    async def run_desktop_and_continue():
+        async for _ in agent_loop.astream_events("私聊问题", session_id=sid_desk, run_source="desktop"):
+            pass
+        return [
+            ev
+            async for ev in agent_loop.astream_events_continuation(
+                sid_desk,
+                require_pending_subagents=False,
+                continuation_source="subagent",
+            )
+        ]
+
+    desk_cont_events = asyncio.run(run_desktop_and_continue())
+    desk_finals = [ev for ev in desk_cont_events if ev.get("type") == "final"]
+    assert desk_finals and desk_finals[-1].get("source") == "desktop"
+
+    # Case B: Explicit override (e.g. automation continuation) overrides desktop inheritance
+    async def run_automation_override():
+        return [
+            ev
+            async for ev in agent_loop.astream_events_continuation(
+                sid_desk,
+                require_pending_subagents=False,
+                continuation_source="session-control",
+                run_source="automation",
+            )
+        ]
+
+    auto_cont_events = asyncio.run(run_automation_override())
+    auto_finals = [ev for ev in auto_cont_events if ev.get("type") == "final"]
+    assert auto_finals and auto_finals[-1].get("source") == "automation"
+
+    # Case C: IM chat turn -> recovery continuation inherits "im"
+    sid_im = "s-cont-im"
+    async def run_im_and_continue():
+        async for _ in agent_loop.astream_events("飞书问题", session_id=sid_im, run_source="im"):
+            pass
+        return [
+            ev
+            async for ev in agent_loop.astream_events_continuation(
+                sid_im,
+                require_pending_subagents=False,
+                continuation_source="recovery",
+            )
+        ]
+
+    im_cont_events = asyncio.run(run_im_and_continue())
+    im_finals = [ev for ev in im_cont_events if ev.get("type") == "final"]
+    assert im_finals and im_finals[-1].get("source") == "im"
+    im_started = [e for e in SessionEventLog(tmp_path).read_all(sid_im) if e.type == "run_started"]
+    assert im_started[-1].payload.get("mode") == "continuation"
+    assert im_started[-1].payload.get("source") == "im"
+
+
+def test_after_turn_queued_desktop_followup_switches_run_source_away_from_im(monkeypatch, tmp_path):
+    from runtime_v2.event_log import SessionEventLog
+
+    async def fake_run_react(state, emit):
+        return dict(state)
+
+    agent_loop = _patch_minimal_agent_loop(monkeypatch, tmp_path, fake_run_react=fake_run_react)
+    sid = "s-queued-followup-switch"
+
+    queued = agent_loop.sync_session_followup_queue(
+        sid,
+        [{
+            "content": "桌面端排队的下一轮私聊",
+            "ui_content": "桌面端排队的下一轮私聊",
+            "client_id": "desk-q-1",
+            "mode": "append",
+            "source": "desktop",
+        }],
+    )
+    assert queued["ok"]
+
+    state = {
+        "session_id": sid,
+        "_runtime_v2_run_id": "run-im-1",
+        "_run_source": "im",
+        "work_messages": [],
+        "llm_history": [],
+        "dialogue": [],
+        "stream_events": [],
+    }
+
+    consumed = asyncio.run(agent_loop._consume_steer_messages(state, emit=None, after_turn=True))
+    assert consumed is True
+    assert state["_run_source"] == "desktop"
+    assert agent_loop._latest_chat_run_source(sid) == "desktop"
+
+    turns = [e for e in SessionEventLog(tmp_path).read_all(sid) if e.type == "user_turn_committed"]
+    assert len(turns) == 1
+    assert turns[0].payload.get("ui_type") == "user"
+    assert turns[0].payload.get("source") == "desktop"
+
+
+def test_control_service_resolve_run_source():
+    from session_control.service import SessionControlService
+
+    assert SessionControlService._resolve_run_source(
+        {"method": "session.send"},
+        {"_run_source": "im", "_principal": {"id": "other"}},
+    ) == "im"
+    assert SessionControlService._resolve_run_source(
+        {"method": "session.send"},
+        {"_automation_id": "auto-1", "_principal": {"id": "admin"}},
+    ) == "automation"
+    assert SessionControlService._resolve_run_source(
+        {"method": "session.continue"},
+        {"_automation_id": "auto-1", "_principal": {"id": "admin"}},
+    ) == "automation"
+    assert SessionControlService._resolve_run_source(
+        {"method": "session.send"},
+        {"_principal": {"id": "sugar:ou_123"}},
+    ) == "im"
+    assert SessionControlService._resolve_run_source(
+        {"method": "session.send"},
+        {"_source": {"id": "sugar-assistant"}, "_principal": {"id": "device-1"}},
+    ) == "im"
+    assert SessionControlService._resolve_run_source(
+        {"method": "session.send"},
+        {"_principal": {"id": "cli-user"}},
+    ) == "control"
+    assert SessionControlService._resolve_run_source(
+        {"method": "session.continue"},
+        {"_continuation_source": "subagent-results", "_principal": {"id": "admin"}},
+    ) == ""

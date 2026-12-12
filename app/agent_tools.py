@@ -893,7 +893,7 @@ def _token_is_abs_path_candidate(tok: str) -> bool:
         return False
     if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
         return True
-    if s.startswith("\\\\"):
+    if re.match(r"^\\\\[A-Za-z0-9._$?-]", s):
         return True
     if s.startswith("/"):
         return not _windows_skip_posix_path_false_positive(s)
@@ -1175,32 +1175,166 @@ def _paths_from_command_segments(tokens: List[str]) -> List[str]:
     return out
 
 
+def _looks_like_fake_path_span(text: str) -> bool:
+    """Reject multi-statement spans accidentally captured across mismatched quotes."""
+    return any(ch in text for ch in (";", "|", "\n", "\r"))
+
+
+def _mask_safe_quoted_spans(command: str) -> str:
+    """Blank out well-formed quoted spans while leaving broken cross-statement spans scannable."""
+    def _mask(mm: re.Match) -> str:
+        if _looks_like_fake_path_span(mm.group(1) or ""):
+            return mm.group(0)
+        return " " * len(mm.group(0))
+
+    masked = re.sub(r'"([^"]*)"', _mask, command)
+    masked = re.sub(r"'([^']*)'", _mask, masked)
+    return masked
+
+
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+_ASSIGN_RE = re.compile(r"^\$?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)$", re.S)
+_WIN_ASSIGN_OPEN_QUOTE_RE = re.compile(r"^\$?[A-Za-z_][A-Za-z0-9_]*\s*=\s*([\"'])(.*)$", re.S)
+_PARENT_TRAVERSAL_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
+
+
+def _file_url_to_local_path(raw: str) -> Optional[str]:
+    """Convert a ``file://`` URL to a local/UNC path string, or None if invalid/empty."""
+    s = (raw or "").strip()
+    if not s.lower().startswith("file://"):
+        return None
+    try:
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(s)
+        netloc = unquote(parsed.netloc or "")
+        path = unquote(parsed.path or "")
+    except Exception:
+        return None
+    if netloc and netloc.lower() != "localhost":
+        if re.match(r"^[A-Za-z]:$", netloc):
+            # Tolerate non-standard ``file://C:/path`` (two slashes instead of three).
+            path = netloc + path
+        else:
+            # UNC file URL: ``file://server/share/file`` -> ``\\server\share\file``.
+            return "\\\\" + netloc + path.replace("/", "\\")
+    elif re.match(r"^/[A-Za-z]:", path):
+        # ``file:///D:/x`` -> ``/D:/x`` -> ``D:/x``.
+        path = path[1:]
+    if not path or path == "/":
+        return None
+    return path
+
+
+def _coalesce_windows_assignment_quotes(tokens: List[str]) -> List[str]:
+    """Rejoin ``$var="a b"`` / ``VAR='a b'`` tokens split on spaces by Windows ``shlex(posix=False)``.
+
+    Only rejoins when the opening quote appears right after ``=`` without a matching closing
+    quote in the same token, and stops without merging if a statement separator (``;``, ``|``,
+    newline) appears before the closing quote so unbalanced quotes cannot hide subsequent statements.
+    """
+    out: List[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        m = _WIN_ASSIGN_OPEN_QUOTE_RE.match(tok)
+        if m:
+            quote = m.group(1)
+            rest = m.group(2)
+            if quote not in rest and not _looks_like_fake_path_span(rest):
+                joined = [tok]
+                j = i + 1
+                closed = False
+                while j < n:
+                    nxt = tokens[j]
+                    qpos = nxt.find(quote)
+                    if qpos != -1:
+                        if not _looks_like_fake_path_span(nxt[:qpos]):
+                            joined.append(nxt)
+                            closed = True
+                        break
+                    if _looks_like_fake_path_span(nxt):
+                        break
+                    joined.append(nxt)
+                    j += 1
+                if closed:
+                    out.append(" ".join(joined))
+                    i = j + 1
+                    continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _extract_top_level_assignment_paths(command: str) -> list[str]:
+    """Extract absolute/home paths assigned to top-level shell/PowerShell variables.
+
+    Keeps balanced and unbalanced quote paths consistent so assignments like
+    ``$f="C:\\Windows\\win.ini"; Get-Content $f`` cannot bypass workspace checks.
+    """
+    found: list[str] = []
+    # Match start-of-statement `$var="..."` / `VAR='...'` / `$var=C:\...`
+    assign_re = re.compile(
+        r"(?:^|[;&|\n\r])\s*\$?[A-Za-z_][A-Za-z0-9_]*\s*=\s*"
+        r"(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'|><;]+))"
+    )
+    for m in assign_re.finditer(command):
+        val = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not val or _looks_like_fake_path_span(val):
+            continue
+        if val.lower().startswith("file://"):
+            local = _file_url_to_local_path(val)
+            if local:
+                found.append(local)
+            continue
+        if _token_is_abs_path_candidate(val):
+            found.append(val)
+    return _dedupe_path_strings(found)
+
+
 def _extract_absolute_paths_regex_fallback(command: str) -> list[str]:
     """Legacy path sniffing when ``shlex.split`` fails (unbalanced quotes, etc.)."""
     found: list[str] = []
 
-    for m in re.finditer(r'"([^"]*)"', command):
-        inner = (m.group(1) or "").strip()
-        if re.match(r"^[A-Za-z]:[\\/]", inner) or inner.startswith("\\\\") or inner.startswith("/"):
-            found.append(inner)
+    for pat in (r'"([^"]*)"', r"'([^']*)'"):
+        for m in re.finditer(pat, command):
+            inner = (m.group(1) or "").strip()
+            if not inner or _looks_like_fake_path_span(inner):
+                continue
+            if inner.lower().startswith("file://"):
+                local = _file_url_to_local_path(inner)
+                if local:
+                    found.append(local)
+            elif re.match(r"^[A-Za-z]:[\\/]", inner) or re.match(r"^\\\\[A-Za-z0-9._$?-]", inner):
+                found.append(inner)
+            elif inner.startswith("/") and not _windows_skip_posix_path_false_positive(inner):
+                found.append(inner)
 
-    for m in re.finditer(r"'([^']*)'", command):
-        inner = (m.group(1) or "").strip()
-        if re.match(r"^[A-Za-z]:[\\/]", inner) or inner.startswith("\\\\") or inner.startswith("/"):
-            found.append(inner)
+    masked = _mask_safe_quoted_spans(command)
 
-    masked = re.sub(r'"[^"]*"', lambda mm: " " * len(mm.group(0)), command)
-    masked = re.sub(r"'[^']*'", lambda mm: " " * len(mm.group(0)), masked)
+    def _extract_unquoted_file_url(mm: re.Match) -> str:
+        local = _file_url_to_local_path(mm.group(1) or "")
+        if local:
+            found.append(local)
+        return " " * len(mm.group(0))
 
-    posix_paths = re.findall(r"(?:^|[\s|>'\"])(/[^\s\"'>;|<]+)", masked)
+    masked = re.sub(
+        r"(?<![A-Za-z0-9])(file://[^\s\"'|><;]+)",
+        _extract_unquoted_file_url,
+        masked,
+        flags=re.IGNORECASE,
+    )
+
+    posix_paths = re.findall(r"(?:^|[\s|>'\"=])(/[^\s\"'>;|<]+)", masked)
     for p in posix_paths:
         if p and not _windows_skip_posix_path_false_positive(p):
             found.append(p)
 
-    win_paths = re.findall(r"(?<![A-Za-z0-9])([A-Za-z]:\\[^\s\"'|><;]+)", masked)
+    win_paths = re.findall(r"(?<![A-Za-z0-9])([A-Za-z]:[\\/][^\s\"'|><;]+)", masked)
     found.extend(win_paths)
 
-    home_paths = re.findall(r"(?:^|[\s|>'\"])(~[^\s\"'>;|<]*)", masked)
+    home_paths = re.findall(r"(?:^|[\s|>'\"=])(~[^\s\"'>;|<]*)", masked)
     found.extend(home_paths)
 
     return _dedupe_path_strings(found)
@@ -1224,7 +1358,9 @@ def _shell_lex_split_for_workspace_path_scan(command: str) -> List[str]:
     for typical agent commands.
     """
     if platform.system() == "Windows":
-        raw = shlex.split(command, posix=False, comments=False)
+        raw = _coalesce_windows_assignment_quotes(
+            shlex.split(command, posix=False, comments=False)
+        )
         return [_unwrap_outer_shell_quotes(t) for t in raw]
     return shlex.split(command, posix=True, comments=False)
 
@@ -1244,6 +1380,7 @@ def _extract_absolute_paths(command: str) -> list[str]:
     found: list[str] = []
     found.extend(_extract_redirect_path_candidates(tokens))
     found.extend(_paths_from_command_segments(tokens))
+    found.extend(_extract_top_level_assignment_paths(command))
     return _dedupe_path_strings(found)
 
 
@@ -1509,6 +1646,165 @@ def _paths_inside_workspace(cmd: str, workspace: Path, base: Optional[Path] = No
     return not _outside_workspace_tokens(cmd, workspace, base=base)
 
 
+_WINDOWS_PROGRAM_EXEC_SUFFIXES = frozenset({".exe", ".cmd", ".bat"})
+
+_WRITE_OR_DELETE_CMD_PREFIX = (
+    r"(?:rm|rmdir|unlink|del|erase|mv|move|cp|copy|xcopy|robocopy|"
+    r"ren|rename|chmod|chown|chgrp|attrib|truncate|install|dd|tee|"
+    r"remove-item|ri|move-item|mi|copy-item|ci|cpi|rename-item|rni|"
+    r"set-content|sc|add-content|ac|clear-content|clc|out-file|new-item|ni|tee-object)"
+)
+
+
+def _windows_program_files_roots() -> List[Path]:
+    if platform.system() != "Windows":
+        return []
+    raw_roots = [
+        os.environ.get("PROGRAMFILES", ""),
+        os.environ.get("PROGRAMFILES(X86)", ""),
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+    ]
+    roots: List[Path] = []
+    seen: set[str] = set()
+    for raw in raw_roots:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            resolved = Path(text).resolve()
+        except Exception:
+            continue
+        key = str(resolved).lower()
+        if key not in seen:
+            seen.add(key)
+            roots.append(resolved)
+    return roots
+
+
+def _is_allowed_windows_program_executable(cmd: str, raw_path: str, resolved: Path) -> bool:
+    """Allow read-only invocation of installed executables under Windows Program Files.
+
+    Data files (e.g. .ini/.json/.txt), paths escaping Program Files via ``..``,
+    and any write/delete/redirect targeting the executable (directly or via an
+    assigned variable) remain strictly flagged as outside-workspace access.
+    """
+    if platform.system() != "Windows":
+        return False
+    raw = (raw_path or "").strip()
+    if not raw or raw.endswith(("/", "\\")):
+        return False
+    if resolved.suffix.lower() not in _WINDOWS_PROGRAM_EXEC_SUFFIXES:
+        return False
+    roots = _windows_program_files_roots()
+    resolved_canon = resolved.resolve()
+    if not any(_is_path_under(resolved_canon, root) and resolved_canon != root.resolve() for root in roots):
+        return False
+
+    escaped = re.escape(raw)
+    # Never exempt redirect targets or write/delete command targets.
+    if re.search(
+        rf"(?:>>?|\b(?:out-file|set-content|add-content|tee-object|tee)\b"
+        rf"(?:\s+-[A-Za-z0-9_-]+(?:\s+[^\s;|&]+)?)*)\s*[\"']?{escaped}[\"']?",
+        cmd,
+        re.IGNORECASE,
+    ):
+        return False
+    if re.search(
+        rf"(?:^|[;&|(\n\r])\s*{_WRITE_OR_DELETE_CMD_PREFIX}\b[^;&|\n\r]*{escaped}",
+        cmd,
+        re.IGNORECASE,
+    ):
+        return False
+    # If assigned to a shell/PowerShell variable, verify that variable is not
+    # targeted by any redirect or write/delete command either.
+    for m in re.finditer(
+        rf"(\$?[A-Za-z_][A-Za-z0-9_]*)\s*=\s*[\"']?{escaped}[\"']?",
+        cmd,
+        re.IGNORECASE,
+    ):
+        var_name = m.group(1)
+        if var_name.startswith("$"):
+            var_pat = re.escape(var_name)
+        else:
+            var_pat = rf"(?:\$\{{?{re.escape(var_name)}\}}?|%{re.escape(var_name)}%)"
+        if re.search(
+            rf"(?:>>?|\b{_WRITE_OR_DELETE_CMD_PREFIX}\b[^;&|\n\r]*)\s*[\"']?{var_pat}(?![A-Za-z0-9_])",
+            cmd,
+            re.IGNORECASE,
+        ):
+            return False
+    return True
+
+
+def _fallback_tokens_for_unbalanced_shell(cmd: str) -> List[str]:
+    """Extract scannable tokens when ``shlex.split`` fails due to nested/unbalanced quotes.
+
+    Preserves well-formed quoted relative/home paths intact (e.g. ``"..\\..\\my file.txt"``)
+    and tokenizes remaining unquoted segments so relative ``..`` escapes cannot hide behind
+    an unclosed quote.
+    """
+    tokens: List[str] = []
+    for pat in (r'"([^"]*)"', r"'([^']*)'"):
+        for m in re.finditer(pat, cmd):
+            inner = (m.group(1) or "").strip()
+            if not inner or _looks_like_fake_path_span(inner):
+                continue
+            if ".." in inner or inner.startswith("~"):
+                tokens.append(inner)
+    masked = _mask_safe_quoted_spans(cmd)
+    for part in re.split(r"[\s;|&]+", masked):
+        cleaned = part.strip().strip("\"'(),")
+        if cleaned:
+            tokens.append(cleaned)
+    return tokens
+
+
+def _normalize_path_scan_token(raw: str) -> Optional[str]:
+    """把 shell token 规范化成可判断的路径字面量；返回 None 表示不是路径。"""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    # 变量赋值：$var="..." → 取等号右侧，剥尾分号与引号
+    m = _ASSIGN_RE.match(s)
+    if m:
+        s = m.group(1).strip()
+        s = s.rstrip(";").strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+            s = s[1:-1].strip()
+        # 引号未闭合或被切段时，首段仍可能带前导引号；剥掉它才能认出盘符/file://路径，
+        # 避免真实越权被放过。
+        elif s[:1] in ("'", '"'):
+            s = s[1:].strip()
+    elif s.endswith(";"):
+        # 裸 token 尾部附带语句分号（如 `file:///D:/.../r.html;`）
+        s = s.rstrip(";").strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+            s = s[1:-1].strip()
+    if not s:
+        return None
+    # file:// URL → 本地路径
+    if s.lower().startswith("file://"):
+        return _file_url_to_local_path(s)
+    if _URL_SCHEME_RE.match(s):
+        return None  # 其他 scheme 不是本地路径
+    # 盘符 / UNC 原样保留（真实路径，交给后续判断）
+    if re.match(r"^[A-Za-z]:", s) or re.match(r"^\\\\[A-Za-z0-9._$?-]", s):
+        return s
+    # 含转义引号的代码碎片（JSON 字面量、python -c 片段），除非显式含父目录穿越
+    if ('\\"' in s or "\\'" in s) and not _PARENT_TRAVERSAL_RE.search(s):
+        return None
+    # 纯反斜杠/引号/分隔符，没有可识别内容（保留 `..`、`~`、非 Windows `/` 以及含 Unicode 词字符的路径）
+    if not (
+        ".." in s
+        or s.startswith("~")
+        or (platform.system() != "Windows" and s.startswith("/"))
+        or re.search(r"\w", s)
+    ):
+        return None
+    return s
+
+
 def _outside_workspace_tokens(cmd: str, workspace: Path, base: Optional[Path] = None) -> list:
     """Return the raw path tokens in ``cmd`` that resolve outside ``workspace``.
 
@@ -1531,32 +1827,51 @@ def _outside_workspace_tokens(cmd: str, workspace: Path, base: Optional[Path] = 
             seen.add(raw)
             outside.append(raw)
 
-    for raw_path in _extract_absolute_paths(cmd):
-        if _is_posix_special_path_skip_workspace_check(raw_path):
-            continue
+    def _looks_like_external_path_literal(raw: str) -> bool:
+        if re.match(r"^[A-Za-z]:", raw) or raw.startswith("\\\\") or raw.startswith("~"):
+            return True
+        if platform.system() != "Windows" and raw.startswith("/"):
+            return True
+        return bool(_PARENT_TRAVERSAL_RE.search(raw))
+
+    def _check_candidate(raw: str) -> None:
+        if not raw or _is_posix_special_path_skip_workspace_check(raw):
+            return
         try:
-            p = _resolve_shell_token_for_workspace_restrict(raw_path, wroot, base=resolve_base)
+            candidate = _resolve_shell_token_for_workspace_restrict(raw, wroot, base=resolve_base)
         except Exception:
-            continue
-        if not _is_path_under(p, wroot):
-            _remember(raw_path)
+            # 解析不了的 token 不能把整条命令判成越权；
+            # 只要它看起来像绝对路径 / 家目录 / 父目录穿越，仍按越界记录。
+            if _looks_like_external_path_literal(raw):
+                _remember(raw)
+            return
+        if _is_path_under(candidate, wroot):
+            return
+        if _is_allowed_windows_program_executable(cmd, raw, candidate):
+            return
+        _remember(raw)
+
+    for raw_path in _extract_absolute_paths(cmd):
+        normalized = _normalize_path_scan_token(raw_path)
+        if normalized is not None:
+            _check_candidate(normalized)
+
     try:
         tokens = _shell_lex_split_for_workspace_path_scan(cmd)
     except ValueError:
-        # Unbalanced or otherwise unparseable shell syntax is not safe to
-        # classify as a normal workspace command.
-        return [cmd]
+        tokens = _fallback_tokens_for_unbalanced_shell(cmd)
+
     for token in tokens:
         raw = _unwrap_outer_shell_quotes(str(token or "").strip())
         if not raw or raw in {"|", "||", "&&", ";", ">", ">>", "<"}:
             continue
         redirect = re.match(r"^\d*(?:>{1,2}|<)(.+)$", raw)
         if redirect:
-            raw = redirect.group(1).strip()
+            raw = redirect.group(1).strip().strip("\"'")
         if not raw or raw in {"&1", "&2", "&-"}:
             continue
-        lowered = raw.lower()
-        if lowered.startswith(("http://", "https://")):
+        raw = _normalize_path_scan_token(raw)
+        if raw is None:
             continue
         if raw.startswith("-") and not raw.startswith(("-./", "-..\\")):
             continue
@@ -1569,14 +1884,7 @@ def _outside_workspace_tokens(cmd: str, workspace: Path, base: Optional[Path] = 
             continue
         # Drive/UNC/POSIX absolute paths were already checked above. Checking
         # them again is harmless and ensures relative symlinks are resolved.
-        try:
-            candidate = _resolve_shell_token_for_workspace_restrict(raw, wroot, base=resolve_base)
-        except Exception:
-            return [cmd]
-        if _is_posix_special_path_skip_workspace_check(raw):
-            continue
-        if not _is_path_under(candidate, wroot):
-            _remember(raw)
+        _check_candidate(raw)
     return outside
 
 
@@ -4102,7 +4410,9 @@ def apply_patch(patch: str) -> str:
                 if body and any(body):
                     raise ValueError(f"{raw_path}: delete section must not contain hunks")
                 if not path.is_file():
-                    raise ValueError(f"{raw_path}: file does not exist")
+                    raise ValueError(
+                        f"{raw_path}: file does not exist (resolved to {path}; relative paths use WORK_DIR)"
+                    )
                 reason = _delete_path_prohibited_reason(path)
                 if reason:
                     raise ValueError(reason.removeprefix("Error: "))

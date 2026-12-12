@@ -156,20 +156,44 @@ async def _invoke_tool_status(
     arguments: Mapping[str, Any],
 ) -> ToolOutcome:
     """本轮能调用哪些工具。权限按身份逐轮判定，历史里的拒绝不代表现在不可用。"""
-    from session_permissions import available_tools, axes_for, tool_decision, turn_level
+    from session_permissions import (
+        TRUSTED_ONLY_TOOLS,
+        available_tools,
+        axes_for,
+        tool_decision,
+        trusted_tools_allowed,
+        turn_level,
+    )
 
     level = turn_level(context.session_id)
+    axes = axes_for(level)
     wanted = str(arguments.get("tool") or "").strip()
     payload: dict[str, Any] = {
         "level": level,
-        "axes": axes_for(level).as_dict(),
+        "axes": axes.as_dict(),
         "note": "权限只作用于当前轮；下一轮按新的发言者身份重新判定。",
     }
     if wanted:
         allowed, rule, available = tool_decision(wanted, level)
         payload.update({"tool": wanted, "allowed": allowed, "rule": rule, "available_tools": available})
     else:
-        payload["available_tools"] = available_tools(level)
+        available = available_tools(level)
+        payload["available_tools"] = available
+    if available == ["*"]:
+        payload["unrestricted"] = True
+        dir_note = "，仅限会话目录" if axes.directory <= 2 else ""
+        if not trusted_tools_allowed(level):
+            payload["restricted_tools"] = sorted(TRUSTED_ONLY_TOOLS)
+            payload["note"] = (
+                f"本轮不受工具名白名单限制（写文件、跑命令都可以{dir_note}；"
+                "不含仅机主与白名单可用的宿主管理工具）。"
+                "权限只作用于当前轮；下一轮按新的发言者身份重新判定。"
+            )
+        else:
+            payload["note"] = (
+                f"本轮不受工具名白名单限制（写文件、跑命令都可以{dir_note}）。"
+                "权限只作用于当前轮；下一轮按新的发言者身份重新判定。"
+            )
     return ToolOutcome.completed(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -320,7 +344,7 @@ def register_builtin_host_tools() -> None:
             policy=ToolExecutionPolicy(
                 effect="control",
                 early_stream_safe=False,
-                interruptibility="cooperative",
+                interruptibility="non_interruptible",
             ),
         )
     if not host_tool_invokers.has("history_context"):

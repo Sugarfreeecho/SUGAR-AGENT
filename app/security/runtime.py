@@ -289,30 +289,297 @@ def set_session_permission_mode(session_id: str, mode: object) -> PermissionMode
     return normalized
 
 
-def _effective_shell_base(workdir_value: object, workspace: Path) -> Path | None:
+_LEADING_CD_RE = re.compile(
+    r"^\s*(?:cd|chdir|set-location|sl)\s+"
+    r"(?:(?:/d|-literalpath|-path|--)\s+)*"
+    r"(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'|><;&]+))"
+    r"(?=\s*(?:$|&&|\|\||[;|&|\r\n]))",
+    re.IGNORECASE,
+)
+
+_READONLY_SHELL_VERBS = frozenset({
+    # PowerShell read-only inspection cmdlets & aliases
+    "get-childitem", "gci", "dir", "ls",
+    "get-content", "gc", "cat", "type",
+    "get-filehash",
+    "get-item", "gi", "get-itemproperty", "gp",
+    "test-path", "resolve-path", "get-location", "gl", "pwd",
+    "select-string", "sls", "select-object", "select",
+    "where-object", "where",
+    "measure-object", "measure", "sort-object", "sort",
+    "format-table", "ft", "format-list", "fl",
+    "out-string", "write-output", "echo",
+    "cd", "chdir", "set-location", "sl",
+    # POSIX / Windows read-only inspection utilities
+    "head", "tail", "wc", "grep", "egrep", "fgrep", "rg",
+    "stat", "file", "md5sum", "sha256sum", "sha1sum",
+    "diff", "fc", "findstr", "tree", "more", "less",
+    "cut", "uniq", "tr",
+})
+_READONLY_ASSIGN_RE = re.compile(r"^\$?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)$", re.S)
+_BENIGN_STDERR_REDIRECTS = frozenset({"2>$null", "2>/dev/null", "2>&1"})
+
+
+def _extract_leading_cd_target(command: str) -> str | None:
+    """Extract the directory target of a leading ``cd``/``chdir``/``Set-Location``/``sl``."""
+    text = str(command or "")
+    if not text.strip():
+        return None
+    m = _LEADING_CD_RE.match(text)
+    if not m:
+        return None
+    target = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+    if not target or target.startswith(("-", "$", "%")):
+        return None
+    if any(ch in target for ch in (";", "|", "\n", "\r")):
+        return None
+    return target
+
+
+def _is_readonly_shell_command(command: str) -> bool:
+    """Return True iff every statement/pipe segment is a pure read-only inspection command.
+
+    Fail-closed: rejects output redirections (other than ``2>$null``/``2>/dev/null``/``2>&1``),
+    subexpressions/command substitution (``$(`` / backticks), PowerShell scriptblocks
+    (``{...}``), invocation operators (``&``), unbalanced quotes, and any verb outside
+    ``_READONLY_SHELL_VERBS`` (e.g. ``python``, ``Start-Process``, ``iex``, ``Out-File``).
+    """
+    text = str(command or "").strip()
+    if not text:
+        return False
+    if "$(" in text or "`" in text or "{" in text or "}" in text:
+        return False
+    try:
+        from agent_tools import _shell_lex_split_for_workspace_path_scan
+    except Exception:
+        return False
+
+    segments: list[list[str]] = []
+    for line in text.splitlines():
+        line_stripped = line.strip()
+        if not line_stripped:
+            continue
+        try:
+            raw_tokens = _shell_lex_split_for_workspace_path_scan(line_stripped)
+        except Exception:
+            return False
+        cur: list[str] = []
+        for tok in raw_tokens:
+            s = str(tok or "").strip()
+            if not s:
+                continue
+            if s in {"|", "||", "&&", ";"}:
+                if cur:
+                    segments.append(cur)
+                    cur = []
+                continue
+            if s == "&" or s.startswith("&"):
+                return False
+            if s.endswith(";") and len(s) > 1:
+                cur.append(s.rstrip(";").strip())
+                segments.append(cur)
+                cur = []
+                continue
+            cur.append(s)
+        if cur:
+            segments.append(cur)
+
+    if not segments:
+        return False
+
+    has_verb = False
+    for seg in segments:
+        cleaned_seg: list[str] = []
+        for tok in seg:
+            low = tok.lower()
+            if low in _BENIGN_STDERR_REDIRECTS:
+                continue
+            if ">" in tok:
+                return False
+            cleaned_seg.append(tok)
+        if not cleaned_seg:
+            return False
+
+        # Pure variable assignment segment (`$p="..."` or `$p = "..."`)
+        if len(cleaned_seg) == 1 and _READONLY_ASSIGN_RE.match(cleaned_seg[0]):
+            continue
+        if (
+            len(cleaned_seg) == 3
+            and cleaned_seg[1] == "="
+            and re.match(r"^\$?[A-Za-z_][A-Za-z0-9_]*$", cleaned_seg[0])
+        ):
+            continue
+
+        idx = 0
+        while idx < len(cleaned_seg) and _READONLY_ASSIGN_RE.match(cleaned_seg[idx]):
+            idx += 1
+        if idx >= len(cleaned_seg):
+            continue
+
+        verb = cleaned_seg[idx].strip().strip("\"'")
+        # Reject path-qualified binaries (e.g. `.\cat.exe` or `D:\evil\type.bat`).
+        if not verb or "/" in verb or "\\" in verb:
+            return False
+        verb_low = verb.lower()
+        if verb_low not in _READONLY_SHELL_VERBS:
+            return False
+        if verb_low == "sort":
+            for arg in cleaned_seg[idx + 1 :]:
+                al = arg.lower()
+                if al == "-o" or al.startswith("-o") or al == "--output" or al.startswith("--output="):
+                    return False
+        has_verb = True
+
+    return has_verb
+
+
+def _dedupe_paths(paths: list[Path]) -> list[Path]:
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in paths:
+        try:
+            rp = p.resolve()
+        except Exception:
+            rp = p
+        key = str(rp).lower() if os.name == "nt" else str(rp)
+        if key not in seen:
+            seen.add(key)
+            out.append(rp)
+    return out
+
+
+def _sessions_root() -> Path | None:
+    try:
+        from agent_harness import SESSIONS_DIR
+
+        return Path(SESSIONS_DIR).resolve()
+    except Exception:
+        return None
+
+
+def _is_in_sessions_dir(path: Path) -> bool:
+    sroot = _sessions_root()
+    if sroot is None:
+        return False
+    try:
+        target = path.resolve()
+    except Exception:
+        target = path
+    return is_within(target, sroot)
+
+
+def _session_tempoutput_dirs(
+    session_id: str = "",
+    *,
+    include_tool_results: bool = False,
+) -> list[Path]:
+    """Session-narrowed TempOutput directories (never the shared TempOutput root)."""
+    roots: list[Path] = list(authorized_scratch_dirs([], session_id))
+    sid = str(session_id or "").strip()
+    if sid:
+        try:
+            from agent_harness import WORK_DIR
+            import runtime_files
+
+            seg = runtime_files._segment(sid, "standalone")
+            out_root = runtime_files.output_root(WORK_DIR)
+            roots.append(out_root / "scratch" / seg)
+            if include_tool_results:
+                roots.append(out_root / "tool-results" / seg)
+        except Exception:
+            pass
+    return _dedupe_paths(roots)
+
+
+def _writable_roots(workspace: Path | None, session_id: str = "") -> list[Path]:
+    """Allowed writable roots shared by fs.write / fs.delete / process.exec (tier 2)."""
+    roots: list[Path] = []
+    if workspace is not None:
+        roots.append(workspace)
+    roots.extend(_session_tempoutput_dirs(session_id, include_tool_results=False))
+    return _dedupe_paths(roots)
+
+
+def _readable_roots(workspace: Path | None, session_id: str = "") -> list[Path]:
+    """Allowed readable roots shared by fs.read and read-only process.exec (tier 2)."""
+    roots: list[Path] = list(_writable_roots(workspace, session_id))
+    roots.extend(_session_tempoutput_dirs(session_id, include_tool_results=True))
+    try:
+        from agent_harness import PROJECT_ROOT, SKILLS_DIR
+
+        roots.append(PROJECT_ROOT / "app")
+        roots.append(PROJECT_ROOT / "plugins")
+        roots.append(SKILLS_DIR)
+    except Exception:
+        runtime_root = Path(__file__).resolve().parents[2]
+        roots.append(runtime_root / "app")
+        roots.append(runtime_root / "plugins")
+    return _dedupe_paths(roots)
+
+
+def _effective_shell_base(
+    workdir_value: object,
+    workspace: Path,
+    command: str = "",
+) -> Path | None:
     """Resolve the run_shell working directory for path classification.
 
     Mirrors ``agent_tools._resolve_shell_working_dir`` so relative path tokens
     inside the command are resolved exactly like the shell will resolve them.
-    Returns ``None`` when the caller did not pin a working directory (the
-    command then runs at the workspace root, which is the resolver's default).
+    When ``command`` opens with ``cd`` / ``chdir`` / ``Set-Location`` / ``sl``
+    into a subdirectory of ``workspace``, adopts that target as the relative-path
+    base so subsequent ``..\\..`` references staying within ``workspace`` are not
+    misclassified as escapes.
+    Returns ``None`` when neither ``workdir`` nor a leading in-workspace ``cd``
+    pins a working directory (the resolver then defaults to ``workspace``).
     """
 
     raw = str(workdir_value or "").strip()
-    if not raw:
-        return None
-    try:
-        from agent_tools import _resolve_shell_working_dir
-
-        return _resolve_shell_working_dir(raw, workspace)
-    except Exception:
+    workdir_base: Path | None = None
+    if raw:
         try:
-            return canonical_path(raw, workspace)
+            from agent_tools import _resolve_shell_working_dir
+
+            workdir_base = _resolve_shell_working_dir(raw, workspace)
         except Exception:
+            try:
+                workdir_base = canonical_path(raw, workspace)
+            except Exception:
+                workdir_base = None
+        if workdir_base is None:
             return None
 
+    cd_target = _extract_leading_cd_target(command)
+    if cd_target:
+        start_base = workdir_base if workdir_base is not None else workspace.resolve()
+        try:
+            from agent_tools import _resolve_shell_token_for_workspace_restrict
 
-def classify_tool(tool_name: str, arguments: dict[str, Any], workspace: Path) -> CapabilityRequest:
+            cd_base = _resolve_shell_token_for_workspace_restrict(
+                cd_target, workspace, base=start_base
+            )
+            ws_resolved = workspace.resolve()
+            if is_within(cd_base, ws_resolved):
+                if ".." in cd_target:
+                    recheck = _resolve_shell_token_for_workspace_restrict(
+                        cd_target, workspace, base=cd_base
+                    )
+                    if not is_within(recheck, ws_resolved):
+                        return workdir_base
+                return cd_base
+        except Exception:
+            pass
+
+    return workdir_base
+
+
+def classify_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    workspace: Path,
+    *,
+    session_id: str = "",
+) -> CapabilityRequest:
     name = str(tool_name or "").strip()
     args = dict(arguments or {})
     if name in {"scheduled_tasks", "manage_scheduled_task"}:
@@ -437,7 +704,8 @@ def classify_tool(tool_name: str, arguments: dict[str, Any], workspace: Path) ->
     if name == "run_shell":
         command = str(args.get("command") or "")
         workdir_val = str(args.get("workdir") or args.get("working_dir") or "").strip()
-        exec_base = _effective_shell_base(workdir_val, workspace)
+        workdir_base = _effective_shell_base(workdir_val, workspace) if workdir_val else None
+        exec_base = _effective_shell_base(workdir_val, workspace, command=command)
         shell_analysis = analyze_shell_command(command)
         egress_fingerprint = egress_rule_fingerprint(shell_analysis) or ""
         session_grant_digest = (
@@ -458,14 +726,15 @@ def classify_tool(tool_name: str, arguments: dict[str, Any], workspace: Path) ->
                 from session_authorized_dirs import get_authorized_dirs_for_session
             except Exception:
                 get_authorized_dirs_for_session = None
-            _session_id_for_auth = None
-            try:
-                from security.runtime import active_security_context
-                _active = active_security_context()
-                if _active and isinstance(_active, dict):
-                    _session_id_for_auth = str(_active.get("session_id") or "").strip()
-            except Exception:
-                pass
+            _session_id_for_auth = str(session_id or "").strip() or None
+            if not _session_id_for_auth:
+                try:
+                    from security.runtime import active_security_context
+                    _active = active_security_context()
+                    if _active and isinstance(_active, dict):
+                        _session_id_for_auth = str(_active.get("session_id") or "").strip()
+                except Exception:
+                    pass
             if _session_id_for_auth and get_authorized_dirs_for_session:
                 try:
                     _auth_dirs = get_authorized_dirs_for_session(_session_id_for_auth, workspace)
@@ -474,9 +743,18 @@ def classify_tool(tool_name: str, arguments: dict[str, Any], workspace: Path) ->
             else:
                 _auth_dirs = [workspace.resolve()]
             _auth_dirs = authorized_scratch_dirs(_auth_dirs, _session_id_for_auth or "")
+            _exec_dirs = list(_auth_dirs)
+            for _extra in _session_tempoutput_dirs(_session_id_for_auth or "", include_tool_results=False):
+                if not any(is_within(_extra, ad) for ad in _exec_dirs):
+                    _exec_dirs.append(_extra)
+            if _is_readonly_shell_command(command):
+                for _extra in _readable_roots(workspace, _session_id_for_auth or ""):
+                    if not any(is_within(_extra, ad) for ad in _exec_dirs):
+                        _exec_dirs.append(_extra)
             def _is_authorized_path(p: Path) -> bool:
-                for ad in _auth_dirs:
-                    if is_within(p.resolve() if p.exists() else p, ad):
+                target = p.resolve() if p.exists() else p
+                for ad in _exec_dirs:
+                    if is_within(target, ad):
                         return True
                 return False
             try:
@@ -493,7 +771,7 @@ def classify_tool(tool_name: str, arguments: dict[str, Any], workspace: Path) ->
                         outside_tokens.append(raw)
                 if workdir_val:
                     try:
-                        wd_path = exec_base if exec_base is not None else canonical_path(workdir_val, workspace)
+                        wd_path = workdir_base if workdir_base is not None else canonical_path(workdir_val, workspace)
                         if not _is_authorized_path(wd_path):
                             outside_tokens.append(workdir_val)
                     except Exception:
@@ -507,11 +785,11 @@ def classify_tool(tool_name: str, arguments: dict[str, Any], workspace: Path) ->
                 if external and _readonly_git_scope_ok(command, workspace, base=exec_base):
                     external = False
             if workdir_val and not external:
-                if exec_base is None:
+                if workdir_base is None:
                     external = True
                 else:
                     try:
-                        if not _is_authorized_path(exec_base):
+                        if not _is_authorized_path(workdir_base):
                             external = True
                     except Exception:
                         external = True
@@ -657,19 +935,23 @@ def classify_tool(tool_name: str, arguments: dict[str, Any], workspace: Path) ->
             metadata["soft_delete"] = True
         try:
             from session_authorized_dirs import get_authorized_dirs_for_session
-            _sess = None
-            try:
-                from security.runtime import active_security_context as _asc
-                _act = _asc()
-                if _act:
-                    _sess = str(_act.get("session_id") or "").strip()
-            except Exception:
-                _sess = None
+            _sess = str(session_id or "").strip() or None
+            if not _sess:
+                try:
+                    from security.runtime import active_security_context as _asc
+                    _act = _asc()
+                    if _act:
+                        _sess = str(_act.get("session_id") or "").strip()
+                except Exception:
+                    _sess = None
             if _sess:
                 _auth_dirs = get_authorized_dirs_for_session(_sess, workspace)
             else:
                 _auth_dirs = [workspace.resolve()]
             _auth_dirs = authorized_scratch_dirs(_auth_dirs, _sess or "")
+            for _extra in _session_tempoutput_dirs(_sess or "", include_tool_results=False):
+                if not any(is_within(_extra, ad) for ad in _auth_dirs):
+                    _auth_dirs.append(_extra)
             _required = []
             _seen_req = set()
             for pp_str in paths:
@@ -887,6 +1169,9 @@ def authorize_request(
     except Exception:
         authorized_dirs = [workspace.resolve()]
     authorized_dirs = authorized_scratch_dirs(authorized_dirs, session_id)
+    for _extra in _session_tempoutput_dirs(session_id, include_tool_results=False):
+        if not any(is_within(_extra, ad) for ad in authorized_dirs):
+            authorized_dirs.append(_extra)
     engine = PolicyEngine(workspace, store.policy_version(), authorized_dirs=authorized_dirs)
     if request.action.startswith("fs."):
         try:
@@ -939,11 +1224,17 @@ def authorize_request(
                 )
                 cmd = str(request.resource or "")
                 workdir_raw = str(request.metadata.get("workdir") or "").strip()
-                exec_base = (
+                workdir_base = (
                     _effective_shell_base(workdir_raw, workspace)
                     if workdir_raw
                     else None
                 )
+                exec_base = _effective_shell_base(workdir_raw, workspace, command=cmd)
+                exec_allowed_dirs = list(authorized_dirs)
+                if _is_readonly_shell_command(cmd):
+                    for _extra in _readable_roots(workspace, session_id):
+                        if not any(is_within(_extra, ad) for ad in exec_allowed_dirs):
+                            exec_allowed_dirs.append(_extra)
                 outside_tokens = []
                 for raw in _outside_workspace_tokens(cmd, workspace, base=exec_base):
                     if _is_posix_special_path_skip_workspace_check(raw):
@@ -955,12 +1246,12 @@ def authorize_request(
                     except Exception:
                         outside_tokens.append(raw)
                         continue
-                    if not any(is_within(pp, ad) for ad in authorized_dirs):
+                    if not any(is_within(pp, ad) for ad in exec_allowed_dirs):
                         outside_tokens.append(raw)
                 if workdir_raw:
-                    if exec_base is None:
+                    if workdir_base is None:
                         outside_tokens.append(workdir_raw)
-                    elif not any(is_within(exec_base, ad) for ad in authorized_dirs):
+                    elif not any(is_within(workdir_base, ad) for ad in exec_allowed_dirs):
                         outside_tokens.append(workdir_raw)
                 if outside_tokens and _readonly_git_scope_ok(
                     cmd, workspace, base=exec_base
@@ -1097,13 +1388,15 @@ def authorize_tool(
     arguments: dict[str, Any],
     workspace: Path,
 ) -> tuple[CapabilityRequest, SecurityDecision, PermissionContext]:
-    request = classify_tool(tool_name, arguments, workspace)
+    request = classify_tool(tool_name, arguments, workspace, session_id=session_id)
     decision, context = authorize_request(
         session_id=session_id, request=request, workspace=workspace
     )
     # 身份档位只做"降级"：正常策略已经拒绝的保持原判，避免掩盖真实原因。
     if decision.outcome is not DecisionOutcome.DENY:
-        decision = _identity_tool_decision(session_id, tool_name, decision, request)
+        decision = _identity_tool_decision(
+            session_id, tool_name, decision, request, workspace=workspace
+        )
     return request, decision, context
 
 
@@ -1112,25 +1405,44 @@ def _identity_tool_decision(
     tool_name: str,
     decision: SecurityDecision,
     request: CapabilityRequest | None = None,
+    *,
+    workspace: Path | None = None,
 ) -> SecurityDecision:
     """按当轮身份的工具档与目录档拦截；工具清单本身不随身份变化。"""
     if decision.outcome is DecisionOutcome.DENY:
         return decision  # 已有策略拒绝优先，保留原始原因与规则。
     try:
-        from session_permissions import axes_for, denial_payload, tool_decision, turn_level
+        from session_permissions import (
+            available_tools,
+            axes_for,
+            denial_payload,
+            tool_decision,
+            trusted_tools_allowed,
+            turn_level,
+        )
 
         level = turn_level(session_id)
-        blocked = _directory_denial(axes_for(level).directory, decision, request)
+        axes = axes_for(level)
+        blocked = _directory_denial(
+            axes.directory,
+            decision,
+            request,
+            workspace=workspace,
+            session_id=session_id,
+        )
         if blocked:
             from .models import SecurityDecision as _Decision
+            avail = available_tools(level)
             return _Decision(
                 DecisionOutcome.DENY,
                 blocked,
                 "identity.directory_denied",
                 decision.request_digest,
-                {"directory_axis": axes_for(level).directory, "turn_actor": level,
+                {"directory_axis": axes.directory, "turn_actor": level,
                  "identity_denial": {"denied_by": level, "rule": "identity.directory_denied",
-                                     "available_tools": []}},
+                                     "axes": axes.as_dict(),
+                                     "available_tools": avail,
+                                     "unrestricted": avail == ["*"]}},
             )
         allowed, rule, available = tool_decision(tool_name, level)
         if allowed:
@@ -1139,7 +1451,14 @@ def _identity_tool_decision(
     except Exception:
         # 权限模块异常不能把普通工具调用变成放行，也不能误伤本机使用。
         return decision
-    listed = "、".join(available) if available else "（无）"
+    if available == ["*"]:
+        scope_note = "仅限会话目录" if axes.directory <= 2 else "受当前目录策略约束"
+        if not trusted_tools_allowed(level):
+            listed = f"不受工具名限制（写文件、跑命令都可以，{scope_note}；不含仅机主与白名单可用的宿主管理工具）"
+        else:
+            listed = f"不受工具名限制（写文件、跑命令都可以，{scope_note}）"
+    else:
+        listed = "、".join(available) if available else "（无）"
     return SecurityDecision(
         DecisionOutcome.DENY,
         f"工具 {tool_name} 超出当前身份（{payload['denied_by']}）的可用范围；可用工具：{listed}",
@@ -1149,12 +1468,94 @@ def _identity_tool_decision(
     )
 
 
-def _directory_denial(axis: int, decision: SecurityDecision, request: CapabilityRequest | None) -> str:
+def _request_paths_within(
+    request: CapabilityRequest,
+    workspace: Path,
+    allowed_roots: list[Path],
+) -> bool:
+    metadata = dict(getattr(request, "metadata", None) or {})
+    raw_paths = [str(item) for item in (metadata.get("paths") or []) if str(item or "").strip()]
+    if not raw_paths:
+        res = str(getattr(request, "resource", "") or "").strip()
+        if res:
+            raw_paths = [res]
+    if not raw_paths:
+        return False
+    for raw in raw_paths:
+        try:
+            pp = canonical_path(raw, workspace)
+        except Exception:
+            return False
+        if _is_in_sessions_dir(pp):
+            return False
+        if not any(is_within(pp, root) for root in allowed_roots):
+            return False
+    return True
+
+
+def _process_exec_tier2_denial(
+    request: CapabilityRequest,
+    workspace: Path,
+    session_id: str,
+) -> str:
+    cmd = str(getattr(request, "resource", "") or "")
+    metadata = dict(getattr(request, "metadata", None) or {})
+    workdir_raw = str(metadata.get("workdir") or "").strip()
+    workdir_base = _effective_shell_base(workdir_raw, workspace) if workdir_raw else None
+    exec_base = _effective_shell_base(workdir_raw, workspace, command=cmd)
+    readonly = _is_readonly_shell_command(cmd)
+    allowed_roots = (
+        _readable_roots(workspace, session_id)
+        if readonly
+        else _writable_roots(workspace, session_id)
+    )
+    if workdir_raw:
+        if workdir_base is None or _is_in_sessions_dir(workdir_base):
+            return "当前身份目录档为 2（仅会话目录可执行），工作目录超出允许范围，需升级到目录档 3。"
+        if not any(is_within(workdir_base, root) for root in allowed_roots):
+            return "当前身份目录档为 2（仅会话目录可执行），工作目录超出允许范围，需升级到目录档 3。"
+    try:
+        from agent_tools import (
+            _is_posix_special_path_skip_workspace_check,
+            _outside_workspace_tokens,
+            _resolve_shell_token_for_workspace_restrict,
+        )
+
+        for raw in _outside_workspace_tokens(cmd, workspace, base=exec_base):
+            if _is_posix_special_path_skip_workspace_check(raw):
+                continue
+            try:
+                pp = _resolve_shell_token_for_workspace_restrict(
+                    raw, workspace, base=exec_base
+                )
+            except Exception:
+                return "当前身份目录档为 2（仅会话目录可执行），命令引用了会话目录外的路径，需升级到目录档 3。"
+            if _is_in_sessions_dir(pp):
+                return "当前身份目录档为 2（仅会话目录可执行），命令引用了受保护的会话存储目录，需升级到目录档 3。"
+            if not any(is_within(pp, root) for root in allowed_roots):
+                return "当前身份目录档为 2（仅会话目录可执行），命令引用了会话目录外的路径，需升级到目录档 3。"
+    except Exception:
+        return "当前身份目录档为 2（仅会话目录可执行），无法确认命令路径范围，需升级到目录档 3。"
+    return ""
+
+
+def _directory_denial(
+    axis: int,
+    decision: SecurityDecision,
+    request: CapabilityRequest | None,
+    *,
+    workspace: Path | None = None,
+    session_id: str = "",
+) -> str:
     """目录档 1/2 的补充判定。
 
-    档 3 及以上沿用 app_restricted（区外写需审批）；档 2 把区外写/删直接拒绝；
+    档 3 及以上沿用 app_restricted（区外写需审批）；档 2 把区外写/删/执行直接拒绝；
     档 1 连区内写与进程执行也拒绝。会话目录（`sessions/*`）在 1/2 档连读也一并
     拒绝：那是全机会话存储，`read_file`/`grep` 直读等于绕过 `history_context` 的身份过滤。
+
+    fs.write / fs.delete / process.exec 共用 `_writable_roots()`（会话目录 + 本会话 TempOutput）
+    与 `_readable_roots()`（只读 shell 命令额外叠加 runtime/app、plugins/*、skills/*、
+    本会话 TempOutput/tool-results，排除 sessions/*）。
     """
     if axis >= 3:
         return ""
@@ -1166,10 +1567,30 @@ def _directory_denial(axis: int, decision: SecurityDecision, request: Capability
         if action in {"fs.write", "fs.delete", "process.exec"}:
             return "当前身份目录档为 1（会话目录只读），不允许写入、删除或执行进程。"
         return ""
-    if action == "fs.write" and rule not in {"app_restricted.write"}:
-        return "当前身份目录档为 2（仅会话目录可写），工作区外的写入需升级到目录档 3。"
-    if action == "fs.delete" and rule not in {"app_restricted.delete"}:
-        return "当前身份目录档为 2（仅会话目录可写），工作区外的删除需升级到目录档 3。"
+    if action == "fs.write":
+        if workspace is not None and request is not None:
+            if not _request_paths_within(request, workspace, _writable_roots(workspace, session_id)):
+                return "当前身份目录档为 2（仅会话目录可写），工作区外的写入需升级到目录档 3。"
+            return ""
+        if rule not in {"app_restricted.write"}:
+            return "当前身份目录档为 2（仅会话目录可写），工作区外的写入需升级到目录档 3。"
+        return ""
+    if action == "fs.delete":
+        if workspace is not None and request is not None:
+            if not _request_paths_within(request, workspace, _writable_roots(workspace, session_id)):
+                return "当前身份目录档为 2（仅会话目录可写），工作区外的删除需升级到目录档 3。"
+            return ""
+        if rule not in {"app_restricted.delete"}:
+            return "当前身份目录档为 2（仅会话目录可写），工作区外的删除需升级到目录档 3。"
+        return ""
+    if action == "process.exec":
+        if workspace is not None and request is not None:
+            return _process_exec_tier2_denial(request, workspace, session_id)
+        if request is not None and (
+            rule == "process.external" or bool((request.metadata or {}).get("external_workspace"))
+        ):
+            return "当前身份目录档为 2（仅会话目录可执行），命令引用了会话目录外的路径，需升级到目录档 3。"
+        return ""
     return ""
 
 

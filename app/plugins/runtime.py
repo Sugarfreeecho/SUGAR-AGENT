@@ -26,8 +26,10 @@ from myagent_plugin_sdk import PluginApiError, parse_deferred_result, context_pr
 
 try:  # 生产环境按扁平模块导入（app/ 在 sys.path 上）
     from proc_flags import hidden_flags
+    from python_runtime import preferred_node
 except ImportError:  # 以 app.* 包路径导入时（测试 / 工具脚本）
     from app.proc_flags import hidden_flags
+    from app.python_runtime import preferred_node
 
 from .models import PluginDefinition
 from .storage import (
@@ -233,6 +235,21 @@ class _PersistentPluginWorker:
             allow_names=allow_names,
             explicit=explicit,
         )
+        preferred_node_exe = preferred_node(env=os.environ)
+        if preferred_node_exe is not None:
+            node_dir = str(preferred_node_exe.parent)
+            existing_path = str(env.get("PATH") or "")
+            existing_parts = [part for part in existing_path.split(os.pathsep) if part]
+            if not any(
+                os.path.normcase(os.path.abspath(part))
+                == os.path.normcase(os.path.abspath(node_dir))
+                for part in existing_parts
+            ):
+                env["PATH"] = (
+                    os.pathsep.join([node_dir, *existing_parts])
+                    if existing_parts
+                    else node_dir
+                )
         app_dir = str(Path(__file__).resolve().parent.parent)
         try:
             from host_site import host_site_dir
@@ -262,9 +279,16 @@ class _PersistentPluginWorker:
             ]
         elif runtime.runtime_type == "node":
             bun_command = (
-                shutil.which("bun") if runtime.adapter == "opencode" else None
+                shutil.which("bun", path=env.get("PATH"))
+                if runtime.adapter == "opencode"
+                else None
             )
-            node_command = bun_command or shutil.which("node")
+            bundled_node = preferred_node(env=os.environ)
+            node_command = (
+                bun_command
+                or shutil.which("node", path=env.get("PATH"))
+                or (str(bundled_node) if bundled_node is not None else None)
+            )
             if not node_command:
                 raise PluginRuntimeError(
                     f"Plugin {self.plugin.plugin_id!r} requires Node.js but `node` was not found"
@@ -273,6 +297,14 @@ class _PersistentPluginWorker:
                 raise PluginRuntimeError(
                     f"OpenCode TypeScript plugin {self.plugin.plugin_id!r} requires Bun"
                 )
+            node_dir = str(Path(node_command).resolve().parent)
+            existing_path = str(env.get("PATH") or "")
+            existing_parts = [part for part in existing_path.split(os.pathsep) if part]
+            if not any(
+                os.path.normcase(os.path.abspath(part)) == os.path.normcase(os.path.abspath(node_dir))
+                for part in existing_parts
+            ):
+                env["PATH"] = os.pathsep.join([node_dir, *existing_parts]) if existing_parts else node_dir
             command = [node_command, str(self._worker_path(runtime.runtime_type))]
         else:
             raise PluginRuntimeError(
