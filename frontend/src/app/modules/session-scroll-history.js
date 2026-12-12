@@ -460,7 +460,9 @@ function followStreamProcessScroll(ctx, runSessionId, channel) {
         if (!streamScrollFollowRaf) {
             streamScrollFollowRaf = requestAnimationFrame(function () {
                 streamScrollFollowRaf = 0;
-                refreshFeedChunksInCtx(ctx, '.feed-chunk.is-streaming');
+                // .feed-chunk.is-streaming hides the overflow fade via :not(.is-streaming),
+                // and finalization measures overflow once streaming finishes. Skip per-frame
+                // getComputedStyle/scrollHeight scans on live streaming chunks.
                 refreshLiveAutoFollowPins();
             });
         }

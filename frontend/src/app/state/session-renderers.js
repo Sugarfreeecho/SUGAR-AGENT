@@ -261,10 +261,12 @@ function appendArchiveLoadButton(body, opts) {
     var loadBtn = document.createElement('button');
     loadBtn.type = 'button';
     loadBtn.className = 'session-archive-load-btn';
+    if (merged) loadBtn.dataset.merged = '1';
     loadBtn.textContent = archiveLoadButtonText(merged);
     loadBtn.addEventListener('click', async function (e) {
         e.preventDefault();
         e.stopPropagation();
+        if (typeof isArchivedSessionsLoading === 'function' && isArchivedSessionsLoading()) return;
         loadBtn.disabled = true;
         loadBtn.textContent = '加载中...';
         try {
@@ -276,7 +278,7 @@ function appendArchiveLoadButton(body, opts) {
         }
     });
     body.appendChild(loadBtn);
-    requestAnimationFrame(maybeAutoLoadMoreArchivedSessions);
+    if (!merged) requestAnimationFrame(maybeAutoLoadMoreArchivedSessions);
 }
 
 var ARCHIVED_AUTO_LOAD_BOTTOM_PX = 32;
@@ -284,10 +286,12 @@ var ARCHIVED_AUTO_LOAD_BOTTOM_PX = 32;
 /** 滚动到归档目录底部附近时自动加载下一页；按钮仍保留为状态提示和手动兜底。 */
 function maybeAutoLoadMoreArchivedSessions() {
     if (!sessionsList || !sessionStore.archivedLoaded || !sessionStore.hasMoreArchivedSessions()) return;
+    if (typeof isArchivedSessionsLoading === 'function' && isArchivedSessionsLoading()) return;
+    if (typeof getSessionListSearchQuery === 'function' && getSessionListSearchQuery()) return;
     var loadBtn = sessionsList.querySelector('.session-archive-load-btn');
-    if (!loadBtn || loadBtn.disabled) return;
+    if (!loadBtn || loadBtn.disabled || loadBtn.dataset.merged === '1') return;
     var archiveSection = loadBtn.closest('.session-section');
-    if (!archiveSection || archiveSection.classList.contains('is-collapsed')) return;
+    if (!archiveSection || archiveSection.dataset.section !== 'archived' || archiveSection.classList.contains('is-collapsed')) return;
     var distanceToBottom = sessionsList.scrollHeight - sessionsList.scrollTop - sessionsList.clientHeight;
     if (distanceToBottom > ARCHIVED_AUTO_LOAD_BOTTOM_PX) return;
     loadBtn.click();

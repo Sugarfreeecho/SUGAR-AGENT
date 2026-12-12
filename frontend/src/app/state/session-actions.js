@@ -27,9 +27,11 @@ function applySessionSnapshot(snapshot) {
             : 0;
         const visibleCount = sessionStore.archivedVisibleCount;
         const archived = sessions.filter(function (s) { return s && s.id && !!s.archived; });
-        sessionStore.setArchivedLoaded(archived.slice(0, loadedCount), {
+        const keepCount = Math.max(loadedCount, visibleCount);
+        sessionStore.setArchivedLoaded(archived.slice(0, keepCount), {
             visibleCount: visibleCount,
-            totalCount: archivedCount,
+            totalCount: archived.length,
+            exhausted: archived.length <= keepCount,
         });
     }
     if (snapshot.current_session_id || snapshot.currentSessionId) {

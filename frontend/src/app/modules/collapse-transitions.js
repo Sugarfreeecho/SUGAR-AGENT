@@ -20,10 +20,13 @@ document.addEventListener('transitionrun', function (event) {
     }
 });
 
-document.addEventListener('transitionend', function (event) {
+function finishCollapseTransition(event) {
     if (event.propertyName !== 'opacity') return;
     const panel = event.target;
     if (!panel || !panel.matches || !panel.matches(COLLAPSIBLE_PANELS)) return;
 
     panel.style.overflow = isPanelCollapsed(panel) ? '' : 'visible';
-});
+}
+
+document.addEventListener('transitionend', finishCollapseTransition);
+document.addEventListener('transitioncancel', finishCollapseTransition);

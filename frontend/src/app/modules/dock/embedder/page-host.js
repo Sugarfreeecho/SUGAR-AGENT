@@ -172,10 +172,12 @@ class DockPluginPage {
         this.syncSessionPanels();
         if (!this.frame?.contentWindow) return;
         const root = document.documentElement;
+        const pluginTheme = root.classList.contains('theme-dark') ? 'theme-dark'
+            : root.classList.contains('theme-purple') ? 'theme-purple' : 'theme-light';
         this.frame.contentWindow.postMessage({ type: 'myagent:plugin-page-context', version: 1,
             pluginId: this.definition.pluginId, pageId: this.definition.id, tabId: this.tab.id,
             sessionId: this.binding.sessionId, workDir: this.binding.workDir,
-            theme: root.classList.contains('theme-dark') ? 'theme-dark' : root.classList.contains('theme-purple') ? 'theme-purple' : 'theme-light',
+            theme: pluginTheme,
             lang: root.lang || 'zh-CN', fontPx: parseFloat(getComputedStyle(root).fontSize), visible: this.visible,
         }, location.origin);
     }

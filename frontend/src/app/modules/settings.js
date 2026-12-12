@@ -99,9 +99,11 @@ function applyFontSize(px, persist) {
 }
 
 function applyUiTheme(theme, persist) {
-    var next = theme === 'dark' || theme === 'purple' ? theme : 'light';
-    document.documentElement.classList.remove('theme-light', 'theme-dark', 'theme-purple');
-    document.documentElement.classList.add('theme-' + next);
+    var next = theme === 'paper' || theme === 'dark' || theme === 'purple' ? theme : 'light';
+    document.documentElement.classList.remove('theme-light', 'theme-dark', 'theme-purple', 'theme-paper');
+    /* 「护眼」是浅色变体：复用 theme-light 的组件规则，再叠 theme-paper 换色。 */
+    document.documentElement.classList.add(next === 'paper' ? 'theme-light' : 'theme-' + next);
+    if (next === 'paper') document.documentElement.classList.add('theme-paper');
     document.documentElement.setAttribute('data-theme', next);
     if (persist) localStorage.setItem(LS_UI_THEME, next === 'dark' ? 'deep-dark' : next);
 }
@@ -143,6 +145,7 @@ function restoreUiPreferences() {
     applyFontSize(getStoredFontPx(), false);
     var t = localStorage.getItem(LS_UI_THEME);
     if (t === 'deep-dark') applyUiTheme('dark', false);
+    else if (t === 'paper') applyUiTheme('paper', false);
     else if (t === 'dark' || t === 'purple') applyUiTheme('purple', false);
     else applyUiTheme('light', false);
     applySessionListMode(getStoredSessionListMode(), false);

@@ -847,6 +847,7 @@ async function removeDeletedSessionFromUi(sess, rowDiv, opts) {
                     - (deletedArchiveIndex >= 0 && deletedArchiveIndex < sessionStore.archivedVisibleCount ? 1 : 0)
             ),
             totalCount: Math.max(0, sessionStore.archivedCount - 1),
+            exhausted: sessionStore.archivedExhausted,
         });
         syncArchivedSessionStateFromStore();
     }
@@ -1331,6 +1332,11 @@ let archivedSessionsLoaded = false;
 let archivedSessionsCache = null;
 let archivedSessionsCount = 0;
 let archivedSessionsLoadEpoch = 0;
+let archivedSessionsLoadingEpoch = 0;
+
+function isArchivedSessionsLoading() {
+    return archivedSessionsLoadingEpoch > 0 && archivedSessionsLoadingEpoch === archivedSessionsLoadEpoch;
+}
 
 function syncArchivedSessionStateFromStore() {
     archivedSessionsLoaded = !!sessionStore.archivedLoaded;
@@ -1570,6 +1576,7 @@ function applyOptimisticSessionUpdate(sessionId, patch) {
             sessionStore.setArchivedLoaded(archivedList, {
                 visibleCount: visibleCount,
                 totalCount: totalCount,
+                exhausted: sessionStore.archivedExhausted,
             });
             syncArchivedSessionStateFromStore();
         } else if (!!prev.archived !== !!next.archived) {
@@ -1919,7 +1926,8 @@ async function fetchArchivedSessionPage(offset, limit) {
     };
 }
 
-function appendArchivedSessionPage(page, visibleCount) {
+function appendArchivedSessionPage(page, visibleCount, opts) {
+    opts = opts || {};
     const combined = (sessionStore.archivedSessions || []).concat(page.sessions || []);
     const seen = new Set();
     const deduplicated = combined.filter(function (s) {
@@ -1931,10 +1939,12 @@ function appendArchivedSessionPage(page, visibleCount) {
     sessionStore.setArchivedLoaded(deduplicated, {
         visibleCount: visibleCount,
         totalCount: page.totalCount,
+        exhausted: opts.exhausted === true,
     });
 }
 
 async function prefetchNextArchivedPage(loadEpoch) {
+    if (sessionStore.archivedExhausted) return;
     const cachedCount = Array.isArray(sessionStore.archivedSessions)
         ? sessionStore.archivedSessions.length
         : 0;
@@ -1943,22 +1953,31 @@ async function prefetchNextArchivedPage(loadEpoch) {
         sessionStore.archivedVisibleCount + ARCHIVED_SESSIONS_PAGE_SIZE
     );
     if (cachedCount >= wantedCount) return;
-    const page = await fetchArchivedSessionPage(cachedCount, wantedCount - cachedCount);
+    const requestLimit = wantedCount - cachedCount;
+    const page = await fetchArchivedSessionPage(cachedCount, requestLimit);
     if (loadEpoch !== archivedSessionsLoadEpoch) return;
-    appendArchivedSessionPage(page, sessionStore.archivedVisibleCount);
+    appendArchivedSessionPage(page, sessionStore.archivedVisibleCount, {
+        exhausted: page.sessions.length < requestLimit,
+    });
 }
 
 async function loadArchivedSessions(opts) {
     opts = opts || {};
+    if (opts.auto && isArchivedSessionsLoading()) return;
     const loadEpoch = ++archivedSessionsLoadEpoch;
+    archivedSessionsLoadingEpoch = loadEpoch;
+    let madeVisibleProgress = false;
     try {
         if (!sessionStore.archivedLoaded) {
-            const initialPage = await fetchArchivedSessionPage(0, ARCHIVED_SESSIONS_PAGE_SIZE * 2);
+            const initialLimit = ARCHIVED_SESSIONS_PAGE_SIZE * 2;
+            const initialPage = await fetchArchivedSessionPage(0, initialLimit);
             if (loadEpoch !== archivedSessionsLoadEpoch) return;
             sessionStore.setArchivedLoaded(initialPage.sessions, {
                 visibleCount: ARCHIVED_SESSIONS_PAGE_SIZE,
                 totalCount: initialPage.totalCount,
+                exhausted: initialPage.sessions.length < initialLimit,
             });
+            madeVisibleProgress = sessionStore.archivedVisibleCount > 0;
         } else if (opts.background || opts.refresh || !sessionStore.hasMoreArchivedSessions()) {
             const refreshLimit = Math.max(
                 ARCHIVED_SESSIONS_PAGE_SIZE * 2,
@@ -1969,25 +1988,48 @@ async function loadArchivedSessions(opts) {
             sessionStore.setArchivedLoaded(refreshedPage.sessions, {
                 visibleCount: sessionStore.archivedVisibleCount,
                 totalCount: refreshedPage.totalCount,
+                exhausted: refreshedPage.sessions.length < refreshLimit,
             });
         } else {
-            if (sessionStore.revealNextArchivedPage() === 0) {
+            let revealed = sessionStore.revealNextArchivedPage();
+            let renderedNow = false;
+            if (revealed === 0) {
                 const cachedCount = Array.isArray(sessionStore.archivedSessions)
                     ? sessionStore.archivedSessions.length
                     : 0;
                 const nextPage = await fetchArchivedSessionPage(cachedCount, ARCHIVED_SESSIONS_PAGE_SIZE);
                 if (loadEpoch !== archivedSessionsLoadEpoch) return;
-                appendArchivedSessionPage(nextPage, sessionStore.archivedVisibleCount);
-                sessionStore.revealNextArchivedPage();
+                appendArchivedSessionPage(nextPage, sessionStore.archivedVisibleCount, {
+                    exhausted: nextPage.sessions.length < ARCHIVED_SESSIONS_PAGE_SIZE,
+                });
+                revealed = sessionStore.revealNextArchivedPage();
+                if (revealed === 0 && !sessionStore.archivedExhausted) {
+                    sessionStore.setArchivedLoaded(sessionStore.archivedSessions || [], {
+                        visibleCount: sessionStore.archivedVisibleCount,
+                        totalCount: nextPage.totalCount,
+                        exhausted: true,
+                    });
+                }
             }
+            madeVisibleProgress = revealed > 0;
             syncArchivedSessionStateFromStore();
-            renderSessionListIfChanged(true);
-            clearSessionListError();
-            try {
-                await prefetchNextArchivedPage(loadEpoch);
-            } catch (prefetchErr) {
-                console.error('预加载下一批归档目录失败:', prefetchErr);
+            if (revealed > 0 || !sessionStore.hasMoreArchivedSessions()) {
+                renderSessionListIfChanged(false);
+                renderedNow = true;
             }
+            clearSessionListError();
+            if (sessionStore.hasMoreArchivedSessions() && !sessionStore.archivedExhausted) {
+                try {
+                    await prefetchNextArchivedPage(loadEpoch);
+                } catch (prefetchErr) {
+                    console.error('预加载下一批归档目录失败:', prefetchErr);
+                }
+            }
+            if (loadEpoch !== archivedSessionsLoadEpoch) return;
+            syncArchivedSessionStateFromStore();
+            renderSessionListIfChanged(!renderedNow && !!opts.forceRender);
+            clearSessionListError();
+            return;
         }
         if (loadEpoch !== archivedSessionsLoadEpoch) return;
         syncArchivedSessionStateFromStore();
@@ -1996,6 +2038,20 @@ async function loadArchivedSessions(opts) {
     } catch (err) {
         console.error('加载归档目录失败:', err);
         if (!opts.background) throw err;
+    } finally {
+        const finishedCurrentLoad = archivedSessionsLoadingEpoch === loadEpoch;
+        if (finishedCurrentLoad) archivedSessionsLoadingEpoch = 0;
+        if (
+            finishedCurrentLoad
+            && loadEpoch === archivedSessionsLoadEpoch
+            && !opts.background
+            && madeVisibleProgress
+            && sessionStore.hasMoreArchivedSessions()
+            && typeof maybeAutoLoadMoreArchivedSessions === 'function'
+            && typeof requestAnimationFrame === 'function'
+        ) {
+            requestAnimationFrame(maybeAutoLoadMoreArchivedSessions);
+        }
     }
 }
 

@@ -19,6 +19,8 @@ const sessionStore = {
     archivedLoaded: false,
     archivedSessions: null,
     archivedVisibleCount: 0,
+    archivedExhausted: false,
+    archivedExhaustedServerCount: null,
     unreadComplete: new Set(),
     // Results are ordered by the server's durable run generation, never HTTP
     // arrival order. Retain identities for legacy live-terminal deduplication.
@@ -264,7 +266,7 @@ const sessionStore = {
         this.streamActiveById = nextStreamActive;
         this._reorderSessionOrder();
         if (Number.isFinite(Number(archivedCount)) && Number(archivedCount) >= 0) {
-            this.archivedCount = Number(archivedCount);
+            this.setArchivedCount(archivedCount);
         }
         if (unreadChanged && typeof persistSessionUnread === 'function') persistSessionUnread();
     },
@@ -393,9 +395,18 @@ const sessionStore = {
     },
 
     setArchivedCount(count) {
-        if (Number.isFinite(Number(count)) && Number(count) >= 0) {
-            this.archivedCount = Number(count);
+        const parsed = Number(count);
+        if (!Number.isFinite(parsed) || parsed < 0) return;
+        if (this.archivedLoaded && this.archivedExhausted) {
+            const loadedLen = Array.isArray(this.archivedSessions) ? this.archivedSessions.length : 0;
+            if (this.archivedExhaustedServerCount != null && parsed <= this.archivedExhaustedServerCount) {
+                this.archivedCount = Math.min(parsed, loadedLen);
+                return;
+            }
+            this.archivedExhausted = false;
+            this.archivedExhaustedServerCount = null;
         }
+        this.archivedCount = parsed;
     },
 
     setArchivedLoaded(sessions, options) {
@@ -403,10 +414,14 @@ const sessionStore = {
         const filtered = Array.isArray(sessions)
             ? sessions.filter(function (s) { return s && s.id && !!s.archived; })
             : [];
+        const exhausted = options.exhausted === true;
         const requestedTotal = options.totalCount != null ? Number(options.totalCount) : filtered.length;
-        const totalCount = Number.isFinite(requestedTotal)
+        const rawTotalCount = Number.isFinite(requestedTotal)
             ? Math.max(0, requestedTotal)
             : filtered.length;
+        const totalCount = exhausted
+            ? Math.min(rawTotalCount, filtered.length)
+            : rawTotalCount;
         const list = filtered.slice(0, totalCount).map(session => this.normalizeSessionRunState(session));
         const requestedVisible = options.visibleCount != null ? Number(options.visibleCount) : list.length;
         this.archivedLoaded = true;
@@ -416,12 +431,16 @@ const sessionStore = {
             Number.isFinite(requestedVisible) ? requestedVisible : list.length
         ));
         this.archivedCount = totalCount;
+        this.archivedExhausted = exhausted;
+        this.archivedExhaustedServerCount = exhausted ? rawTotalCount : null;
     },
 
     clearArchivedLoaded() {
         this.archivedLoaded = false;
         this.archivedSessions = null;
         this.archivedVisibleCount = 0;
+        this.archivedExhausted = false;
+        this.archivedExhaustedServerCount = null;
     },
 
     archivedList() {
@@ -440,6 +459,10 @@ const sessionStore = {
     },
 
     hasMoreArchivedSessions() {
+        if (this.archivedLoaded && this.archivedExhausted) {
+            const loadedLen = Array.isArray(this.archivedSessions) ? this.archivedSessions.length : 0;
+            return this.archivedVisibleCount < loadedLen;
+        }
         return this.archivedVisibleCount < this.archivedCount;
     },
 

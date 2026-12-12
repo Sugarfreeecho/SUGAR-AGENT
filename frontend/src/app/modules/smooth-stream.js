@@ -239,7 +239,9 @@ function createSmoothFollowController() {
                 // async card content can change scrollHeight without issuing a
                 // new token delta. cancel()/unpin() releases the observer at the
                 // actual stream or reader boundary.
-                port.setAttribute('data-smooth-follow-owned', '1');
+                if (!port.getAttribute || port.getAttribute('data-smooth-follow-owned') !== '1') {
+                    port.setAttribute('data-smooth-follow-owned', '1');
+                }
                 return;
             }
             var spring = computeSmoothFollowSpringStep(
@@ -283,7 +285,9 @@ function createSmoothFollowController() {
             }
             state.lastWrittenTop = state.animatedTop;
             state.ownedUntil = now + 100;
-            port.setAttribute('data-smooth-follow-owned', '1');
+            if (!port.getAttribute || port.getAttribute('data-smooth-follow-owned') !== '1') {
+                port.setAttribute('data-smooth-follow-owned', '1');
+            }
             port.scrollTop = state.animatedTop;
         });
         if (typeof uiPerformance !== 'undefined') uiPerformance.sample(currentSessionId, 'follow.work', performance.now() - frameStartedAt);

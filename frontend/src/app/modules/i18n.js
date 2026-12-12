@@ -45,7 +45,7 @@ const UI_TRANSLATIONS_EN = {
     '确认删除': 'Delete',
     '关闭': 'Close', '语言': 'Language', '中文': 'Chinese', '英文': 'English',
     '字体大小': 'Font size', '小号': 'Small', '标准': 'Default', '大号': 'Large',
-    '界面风格': 'Appearance', '深色': 'Dark', '紫色': 'Purple', '浅色（默认）': 'Light (default)',
+    '界面风格': 'Appearance', '深色': 'Dark', '紫色': 'Purple', '护眼': 'Paper', '浅色（默认）': 'Light (default)',
     '会话目录': 'Session list', '会话目录风格': 'Session list style', '会话目录显示模式': 'Session list display mode',
     '紧凑': 'Compact', '详细': 'Detailed', '环境与 API': 'Environment & API', '高级设置': 'Advanced settings',
     '编辑完整 .env，保存后立即写回磁盘（部分项需重启服务）。': 'Edit the complete .env file. Changes are saved to disk immediately (some require a service restart).',

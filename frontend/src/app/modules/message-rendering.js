@@ -1270,8 +1270,8 @@ function syncProcessAggregateHeightUi(agg) {
     if (!agg.classList.contains('is-collapsed')) {
         agg.classList.remove('is-height-expanded');
         agg.classList.remove('has-height-overflow');
-        btn.hidden = true;
-        btn.setAttribute('aria-expanded', 'false');
+        if (!btn.hidden) btn.hidden = true;
+        if (btn.getAttribute('aria-expanded') !== 'false') btn.setAttribute('aria-expanded', 'false');
         return;
     }
     var expanded = agg.classList.contains('is-height-expanded');
@@ -1300,8 +1300,13 @@ function applyProcessBodyViewportClamp(agg, viewportHeight) {
     var applied = '';
     var viewport = document.getElementById('chat-container');
     if (viewport && agg.isConnected && !agg.classList.contains('is-collapsed')) {
-        var available = Math.floor((viewportHeight == null
-            ? viewport.getBoundingClientRect().height : viewportHeight) - 8);
+        var resolvedHeight = viewportHeight;
+        if (resolvedHeight == null) {
+            resolvedHeight = (typeof processViewportClampHeight === 'number' && processViewportClampHeight > 0)
+                ? processViewportClampHeight
+                : viewport.getBoundingClientRect().height;
+        }
+        var available = Math.floor(resolvedHeight - 8);
         if (available > 0) {
             // 让 CSS 一次求最小值；不再逐框清空样式、强制布局、再写回。
             applied = 'min(72vh, 41.6rem, ' + available + 'px)';
@@ -1378,19 +1383,23 @@ function bindProcessAggregateHeightButton(agg) {
         });
     }
     var body = agg.querySelector('.process-aggregate-body');
+    function scheduleHeightUiIfNeeded() {
+        // Expanded process panels hide the resize handle and receive viewport clamp updates
+        // from scheduleProcessViewportClampSweep; avoid per-line layout sync during streaming.
+        if (!agg.classList.contains('is-collapsed') && body && body.style.maxHeight && btn && btn.hidden) {
+            return;
+        }
+        scheduleProcessAggregateHeightUi(agg);
+    }
     if (body && !agg._processHeightMutationObserver && typeof MutationObserver !== 'undefined') {
-        agg._processHeightMutationObserver = new MutationObserver(function () {
-            scheduleProcessAggregateHeightUi(agg);
-        });
+        agg._processHeightMutationObserver = new MutationObserver(scheduleHeightUiIfNeeded);
         agg._processHeightMutationObserver.observe(body, {
             childList: true,
             subtree: true,
         });
     }
     if (!agg._processHeightResizeObserver && typeof ResizeObserver !== 'undefined') {
-        agg._processHeightResizeObserver = new ResizeObserver(function () {
-            scheduleProcessAggregateHeightUi(agg);
-        });
+        agg._processHeightResizeObserver = new ResizeObserver(scheduleHeightUiIfNeeded);
         if (body) agg._processHeightResizeObserver.observe(body);
         var brief = agg.querySelector('.process-aggregate-brief');
         if (brief) agg._processHeightResizeObserver.observe(brief);
