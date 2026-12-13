@@ -87,6 +87,8 @@ class Inbound:
     raw: Any = None
     # v2 扩展元数据（均有默认值，兼容旧调用）
     quoted_text: str = ""
+    quoted_sender: str = ""
+    quoted_time: str = ""
     mentions: list[dict[str, Any]] = field(default_factory=list)
     is_mention_all: bool = False
     sender_meta: dict[str, Any] = field(default_factory=dict)

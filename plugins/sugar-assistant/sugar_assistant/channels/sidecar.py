@@ -276,6 +276,8 @@ class SidecarChannel(ChannelAppBase):
             attachments=attachments,
             reply_to=str(message.get("replyTo") or "") or None,
             quoted_text=str(message.get("quotedText") or ""),
+            quoted_sender=str(message.get("quotedSender") or ""),
+            quoted_time=str(message.get("quotedTime") or ""),
             mentions=mentions,
             is_mention_all=bool(message.get("isMentionAll")),
             sender_meta=sender_meta,
@@ -287,6 +289,9 @@ class SidecarChannel(ChannelAppBase):
                 "cardAction": bool(message.get("cardAction")),
                 "botMentioned": bool(message.get("botMentioned", True)),
                 "messageType": str(message.get("messageType") or ""),
+                "quotedSender": str(message.get("quotedSender") or ""),
+                "quotedSenderId": str(message.get("quotedSenderId") or ""),
+                "quotedTime": str(message.get("quotedTime") or ""),
                 "quotedAttachments": message.get("quotedAttachments") if isinstance(message.get("quotedAttachments"), list) else [],
             },
         )

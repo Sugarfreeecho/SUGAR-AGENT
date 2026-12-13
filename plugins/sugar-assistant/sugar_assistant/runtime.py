@@ -17,6 +17,7 @@ import re
 import shutil
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any, Callable
 
 from .admission import Admission
@@ -145,6 +146,61 @@ def split_chunks(text: str, limit: int = 3000) -> list[str]:
     return [f"{chunk}\n\n（{idx}/{total}）" for idx, chunk in enumerate(raw_chunks, start=1)]
 
 
+_OPAQUE_ID_PATTERNS = (
+    re.compile(r"^(?:ou|on|oc|cli)_[0-9A-Za-z_-]{6,}$"),
+    re.compile(r"^[0-9A-Fa-f]{24,}$"),
+    re.compile(r"^\d{8,}$"),
+    re.compile(r"^用户[0-9A-Za-z]{4,}$"),
+)
+
+
+def _looks_like_opaque_id(value: str, *, sender_id: str = "") -> bool:
+    s = str(value or "").strip()
+    if not s:
+        return True
+    if "@" in s:
+        return True
+    if sender_id and len(s) >= 4 and sender_id.endswith(s):
+        return True
+    return any(p.match(s) for p in _OPAQUE_ID_PATTERNS)
+
+
+def _format_quote_time(raw: Any) -> str:
+    """将各类时间戳（秒/毫秒/ISO 8601/已格式化字符串）规范为本地 YYYY-MM-DD HH:MM:SS。"""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, (int, float)):
+        num = float(raw)
+        if num <= 0:
+            return ""
+        if num >= 1e12:
+            num /= 1000.0
+        elif num < 1e9:
+            return ""
+        try:
+            return datetime.fromtimestamp(num).strftime("%Y-%m-%d %H:%M:%S")
+        except (OSError, OverflowError, ValueError):
+            return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    if re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?$", s):
+        return s
+    if re.match(r"^\d+(?:\.\d+)?$", s):
+        try:
+            return _format_quote_time(float(s))
+        except ValueError:
+            return ""
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return s
+
+
 @dataclass
 class HandleResult:
     ok: bool
@@ -270,6 +326,95 @@ class TransportRuntime:
             return "群聊未 @ 助手"
         return None
 
+    def _resolve_quoted_sender(self, inbound: Inbound, adapter: Any = None) -> str:
+        """解析被引用消息的发出人名称：助手 / 联系人备注 / 机主白名单 / 适配器标准化名。"""
+        raw = inbound.raw if isinstance(inbound.raw, dict) else {}
+        sender_name = str(inbound.quoted_sender or raw.get("quotedSender") or "").strip()
+        sender_id = str(raw.get("quotedSenderId") or "").strip()
+        if not sender_name and not sender_id:
+            return ""
+
+        low_name = sender_name.lower()
+        low_id = sender_id.lower()
+        if low_name in {"bot", "app", "assistant", "self", "me"} or sender_name == "助手":
+            return "助手"
+        if not sender_name and low_id in {"bot", "app", "assistant"}:
+            return "助手"
+
+        if adapter is not None and hasattr(adapter, "normalize_peer_name"):
+            for cand in (sender_name, sender_id):
+                if not cand:
+                    continue
+                try:
+                    norm = str(adapter.normalize_peer_name(cand) or "").strip()
+                except Exception:
+                    norm = ""
+                if norm and not _looks_like_opaque_id(norm, sender_id=sender_id):
+                    return norm
+
+        if sender_name and not _looks_like_opaque_id(sender_name, sender_id=sender_id):
+            return sender_name
+
+        ch = str(inbound.channel.channel or "").strip()
+        acct = str(inbound.channel.account or "default").strip()
+        probes: set[str] = set()
+        for tok in (sender_id, sender_name):
+            if not tok:
+                continue
+            probes.add(tok)
+            if ch:
+                probes.add(f"{ch}:{tok}")
+                probes.add(f"{ch}:{acct}:{tok}")
+
+        if probes and self.console is not None and hasattr(self.console, "persons"):
+            try:
+                for person in self.console.persons() or []:
+                    keys = {str(person.get("name") or "").strip()}
+                    for lst_key in ("aliases", "ids"):
+                        for a in (person.get(lst_key) or []):
+                            if str(a).strip():
+                                keys.add(str(a).strip())
+                    alias = str(person.get("alias") or "").strip()
+                    if alias:
+                        for part in alias.replace("，", ",").split(","):
+                            if part.strip():
+                                keys.add(part.strip())
+                    keys.discard("")
+                    if probes & keys:
+                        pname = str(person.get("name") or "").strip()
+                        if pname:
+                            return pname
+            except Exception:
+                pass
+
+        for tok in (sender_id, sender_name):
+            if not tok:
+                continue
+            for k in (f"{ch}:{acct}:{tok}", f"{ch}:{tok}", tok):
+                remark = str(self.principal_labels.get(k) or "").strip()
+                if remark:
+                    return "机主" if remark.lower() == "owner" else remark
+
+        cur_uid = (inbound.sender.user_id or "").strip()
+        cur_pkey = inbound.sender.key()
+        if (cur_uid and cur_uid in probes) or (cur_pkey and cur_pkey in probes):
+            cur_disp = (inbound.sender.display or "").strip()
+            if cur_disp and adapter is not None and hasattr(adapter, "normalize_peer_name"):
+                try:
+                    cur_disp = str(adapter.normalize_peer_name(cur_disp) or "").strip() or cur_disp
+                except Exception:
+                    pass
+            if cur_disp and not _looks_like_opaque_id(cur_disp, sender_id=cur_uid):
+                return cur_disp
+            known = self._resolve_known_peer_name(inbound)
+            if known:
+                return known
+
+        if probes & self.owner_principals:
+            return "机主"
+
+        return sender_name or sender_id
+
     def _format_inbound_text(self, inbound: Inbound, adapter: Any) -> str:
         """组合引用原文、附件元数据（15.1 按需下载）、@ 成员补全与发送者画像。"""
         text = inbound.text or ""
@@ -316,10 +461,24 @@ class TransportRuntime:
                             break
                 except Exception:
                     pass
-        if inbound.quoted_text:
-            qheader = f"[引用消息 message_id={inbound.reply_to}]" if inbound.reply_to else "[引用消息]"
-            qblock = f"{qheader}\n{inbound.quoted_text}"
-            resolved_q = inbound.raw.get("_resolvedQuotedAttachments") if isinstance(inbound.raw, dict) else None
+        raw_map = inbound.raw if isinstance(inbound.raw, dict) else {}
+        q_sender = self._resolve_quoted_sender(inbound, adapter)
+        q_time = _format_quote_time(inbound.quoted_time or raw_map.get("quotedTime") or "")
+        q_body = str(inbound.quoted_text or "")
+        if q_sender and q_body:
+            for prefix in (f"{q_sender}：", f"{q_sender}:"):
+                if q_body.startswith(prefix) and q_body[len(prefix):].strip():
+                    q_body = q_body[len(prefix):].lstrip()
+                    break
+        resolved_q = raw_map.get("_resolvedQuotedAttachments")
+        if q_body or (isinstance(resolved_q, list) and resolved_q) or (inbound.reply_to and (q_sender or q_time)):
+            header_parts = ["引用消息"]
+            if q_sender:
+                header_parts.append(f"发出人={q_sender}")
+            if q_time:
+                header_parts.append(f"时间={q_time}")
+            qheader = "[" + " ".join(header_parts) + "]"
+            qblock = f"{qheader}\n{q_body}" if q_body else qheader
             if isinstance(resolved_q, list) and resolved_q:
                 qlines: list[str] = []
                 for qa in resolved_q:

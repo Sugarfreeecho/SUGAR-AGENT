@@ -61,7 +61,7 @@ const VIDEO_EXTS = new Set([".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"])
 /** peerId / chatId → 最近 contextToken */
 const lastContextTokens = new Map()
 
-/** 持久化引用消息缓存：msgId → { text, sender } */
+/** 持久化引用消息缓存：msgId → { id, text, sender, ts } */
 const quoteCache = new Map()
 function loadQuoteCache() {
   try {
@@ -76,12 +76,13 @@ function loadQuoteCache() {
     /* ignore corrupt cache */
   }
 }
-function rememberQuote(id, text, sender = "") {
+function rememberQuote(id, text, sender = "", ts = Date.now()) {
   const key = String(id || "").trim()
   const body = String(text || "").trim()
   if (!key || !body) return
   if (quoteCache.has(key)) quoteCache.delete(key)
-  quoteCache.set(key, { id: key, text: body.slice(0, 600), sender })
+  const tsMs = Number(ts) > 0 ? Number(ts) : Date.now()
+  quoteCache.set(key, { id: key, text: body.slice(0, 600), sender: String(sender || ""), ts: tsMs })
   while (quoteCache.size > QUOTE_CACHE_MAX) {
     const first = quoteCache.keys().next().value
     quoteCache.delete(first)
@@ -186,7 +187,12 @@ function extractQuote(raw) {
   for (const item of items) {
     const ref = item?.ref_msg
     if (!ref) continue
-    const refId = String(ref.message_item?.msg_id || ref.svr_id || "").trim()
+    const msgItemId = String(ref.message_item?.msg_id || "").trim()
+    const svrId = String(ref.svr_id || "").trim()
+    const refId = msgItemId || svrId
+    const cached =
+      (msgItemId && quoteCache.has(msgItemId) ? quoteCache.get(msgItemId) : null) ||
+      (svrId && quoteCache.has(svrId) ? quoteCache.get(svrId) : null)
     let quotedText = ""
     if (ref.message_item?.text_item?.text) {
       quotedText = String(ref.message_item.text_item.text).trim()
@@ -197,14 +203,17 @@ function extractQuote(raw) {
     } else if (ref.title) {
       quotedText = String(ref.title).trim()
     }
-    if (!quotedText && refId && quoteCache.has(refId)) {
-      quotedText = quoteCache.get(refId).text
+    if (!quotedText && cached?.text) {
+      quotedText = String(cached.text)
     }
+    const quotedSender = String(cached?.sender || "").trim()
+    const rawTs = Number(ref.message_item?.create_time_ms || ref.message_item?.update_time_ms || cached?.ts || 0)
+    const quotedTime = rawTs > 0 ? String(rawTs) : ""
     if (refId || quotedText) {
-      return { replyTo: refId, quotedText }
+      return { replyTo: refId, quotedText, quotedSender, quotedTime }
     }
   }
-  return { replyTo: "", quotedText: "" }
+  return { replyTo: "", quotedText: "", quotedSender: "", quotedTime: "" }
 }
 
 function describeRawMediaKind(item) {
@@ -287,9 +296,13 @@ const monitor = new ChannelMonitor({
       lastContextTokens.set(message.peerId, message.contextToken)
     }
     const attachments = await downloadInboundAttachments(message)
-    const { replyTo, quotedText } = extractQuote(message.raw)
-    if (message.messageId && message.text) {
-      rememberQuote(message.messageId, message.text, message.peerId)
+    const { replyTo, quotedText, quotedSender, quotedTime } = extractQuote(message.raw)
+    const msgTs = Number(message.raw?.create_time_ms || message.receivedAt || Date.now())
+    const cacheSummary =
+      String(message.text || "").trim() ||
+      attachments.map((a) => `[${a.kind}] ${a.name || ""}`.trim()).filter(Boolean).join(" ")
+    if (message.messageId && cacheSummary) {
+      rememberQuote(message.messageId, cacheSummary, message.peerId, msgTs)
     }
     emit({
       type: "inbound",
@@ -303,6 +316,9 @@ const monitor = new ChannelMonitor({
       attachments,
       replyTo,
       quotedText,
+      quotedSender,
+      quotedSenderId: quotedSender && quotedSender !== "bot" ? quotedSender : "",
+      quotedTime,
       botMentioned: true,
       receivedAt: message.receivedAt || Date.now(),
     })
@@ -339,7 +355,7 @@ async function handleSend(command) {
       })
       if (res?.serverMessageId) {
         lastServerId = String(res.serverMessageId)
-        rememberQuote(lastServerId, chunk, "bot")
+        rememberQuote(lastServerId, chunk, "bot", Date.now())
       }
     }
   }
@@ -364,7 +380,7 @@ async function handleSend(command) {
     }
     if (res?.serverMessageId) {
       lastServerId = String(res.serverMessageId)
-      rememberQuote(lastServerId, `[${kind}] ${fileName}`, "bot")
+      rememberQuote(lastServerId, `[${kind}] ${fileName}`, "bot", Date.now())
     }
   }
 

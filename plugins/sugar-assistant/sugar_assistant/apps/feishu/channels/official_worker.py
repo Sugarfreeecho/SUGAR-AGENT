@@ -737,16 +737,29 @@ def main() -> int:
         if text and _is_echo(inbound.conversation.chat_id, text):
             return
 
-        # 11.1 #7 / 11.2 引用回复原文与附件元数据反查
+        # 11.1 #7 / 11.2 引用回复原文、发出人、发出时间与附件元数据反查
         quoted_text = ""
+        quoted_sender = ""
+        quoted_sender_id = ""
+        quoted_time = ""
         quoted_attachments: list[dict] = []
         if inbound.reply_to:
             try:
                 qdetail = feishu_openapi.get_quoted_message_detail(inbound.reply_to)
-                quoted_text = str(qdetail.get("text") or "")
+                quoted_text = str(qdetail.get("body") or qdetail.get("text") or "")
+                quoted_sender = str(qdetail.get("sender") or "")
+                quoted_sender_id = str(qdetail.get("sender_id") or "")
+                quoted_time = str(qdetail.get("create_time") or "")
+                if qdetail.get("sender_type") != "app" and quoted_sender_id:
+                    cached_name = _user_name(quoted_sender_id)
+                    if cached_name:
+                        quoted_sender = cached_name
                 quoted_attachments = list(qdetail.get("attachments") or [])
             except Exception:
                 quoted_text = ""
+                quoted_sender = ""
+                quoted_sender_id = ""
+                quoted_time = ""
                 quoted_attachments = []
 
         last_message[inbound.conversation.chat_id] = inbound.message_id
@@ -768,6 +781,9 @@ def main() -> int:
             "messageId": inbound.message_id,
             "replyTo": inbound.reply_to or "",
             "quotedText": quoted_text,
+            "quotedSender": quoted_sender,
+            "quotedSenderId": quoted_sender_id,
+            "quotedTime": quoted_time,
             "quotedAttachments": quoted_attachments,
             "text": text,
             "attachments": attachments,

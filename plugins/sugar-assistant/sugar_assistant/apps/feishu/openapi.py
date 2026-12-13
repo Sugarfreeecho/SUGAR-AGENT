@@ -284,22 +284,72 @@ def extract_message_attachments(item: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _format_feishu_create_time(raw: Any) -> tuple[str, int]:
+    """把飞书 create_time（毫秒或秒级时间戳）转为本地 YYYY-MM-DD HH:MM:SS 与毫秒数。"""
+    from datetime import datetime
+
+    try:
+        val = int(str(raw or "").strip())
+    except (TypeError, ValueError):
+        return "", 0
+    if val <= 0:
+        return "", 0
+    if val >= 10**12:
+        ts_ms = val
+        ts_sec = val / 1000.0
+    elif val >= 10**9:
+        ts_ms = val * 1000
+        ts_sec = float(val)
+    else:
+        return "", 0
+    try:
+        return datetime.fromtimestamp(ts_sec).strftime("%Y-%m-%d %H:%M:%S"), ts_ms
+    except (OSError, OverflowError, ValueError):
+        return "", ts_ms
+
+
 def get_quoted_message_detail(message_id: str) -> dict[str, Any]:
-    """11.2 反查引用消息原文与结构化附件，供引用图片自动下载及引用文件元数据补全。"""
+    """11.2 反查引用消息原文、发出人、发出时间与结构化附件，供引用图片自动下载及引用文件元数据补全。"""
     items = get_message_items(message_id)
     if not items:
-        return {"text": "", "attachments": []}
+        return {
+            "text": "",
+            "body": "",
+            "sender": "",
+            "sender_id": "",
+            "sender_type": "",
+            "create_time": "",
+            "create_time_ms": 0,
+            "attachments": [],
+        }
     item = items[0]
     sender = item.get("sender") or {}
     who = str(sender.get("sender_type") or "user")
     sid = str(sender.get("id") or "")
-    label = "助手" if who == "app" else (sid[-8:] if sid else "对方")
+    if who == "app":
+        label = "助手"
+    else:
+        resolved_name = ""
+        if sid:
+            try:
+                profile = get_user_profile(sid)
+                resolved_name = str(profile.get("name") or profile.get("nickname") or "").strip()
+            except Exception:
+                resolved_name = ""
+        label = resolved_name or (sid[-8:] if sid else "对方")
+    formatted_ts, ts_ms = _format_feishu_create_time(item.get("create_time"))
     text = extract_message_text(item)
     if len(text) > 600:
         text = text[:600] + f"…（已省略 {len(text) - 600} 字）"
     atts = extract_message_attachments(item)
     return {
         "text": f"{label}：{text}" if text else "",
+        "body": text,
+        "sender": label,
+        "sender_id": sid,
+        "sender_type": who,
+        "create_time": formatted_ts,
+        "create_time_ms": ts_ms,
         "attachments": atts,
     }
 

@@ -42,6 +42,8 @@ def _serialize_inbound(inbound: Inbound) -> dict[str, Any]:
         "reply_to": inbound.reply_to,
         "received_at": inbound.received_at,
         "quoted_text": inbound.quoted_text,
+        "quoted_sender": inbound.quoted_sender,
+        "quoted_time": inbound.quoted_time,
         "mentions": list(inbound.mentions),
         "is_mention_all": inbound.is_mention_all,
         "merged_message_ids": list(inbound.merged_message_ids),
@@ -83,6 +85,8 @@ def _deserialize_inbound(row: dict[str, Any]) -> Inbound:
         reply_to=row.get("reply_to"),
         received_at=float(row.get("received_at") or time.time()),
         quoted_text=str(row.get("quoted_text") or ""),
+        quoted_sender=str(row.get("quoted_sender") or ""),
+        quoted_time=str(row.get("quoted_time") or ""),
         mentions=list(row.get("mentions") or []),
         is_mention_all=bool(row.get("is_mention_all")),
         merged_message_ids=list(row.get("merged_message_ids") or []),
@@ -320,7 +324,7 @@ class SugarAssistantService:
             merged_raw["botMentioned"] = True
         if any(bool((it.raw or {}).get("self")) for it in items if isinstance(it.raw, dict)):
             merged_raw["self"] = True
-        for rk in ("chatName", "peerName"):
+        for rk in ("chatName", "peerName", "quotedSender", "quotedSenderId", "quotedTime"):
             if not merged_raw.get(rk):
                 for it in items:
                     if isinstance(it.raw, dict) and it.raw.get(rk):
@@ -338,6 +342,16 @@ class SugarAssistantService:
             for it in items:
                 if it.quoted_text:
                     merged["quoted_text"] = it.quoted_text
+                    break
+        if not merged.get("quoted_sender"):
+            for it in items:
+                if it.quoted_sender:
+                    merged["quoted_sender"] = it.quoted_sender
+                    break
+        if not merged.get("quoted_time"):
+            for it in items:
+                if it.quoted_time:
+                    merged["quoted_time"] = it.quoted_time
                     break
         merged["is_mention_all"] = any(it.is_mention_all for it in items)
         merged["text"] = "\n\n".join(parts)

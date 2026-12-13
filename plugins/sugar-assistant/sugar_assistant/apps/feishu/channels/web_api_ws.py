@@ -363,8 +363,11 @@ class FeishuWebApiListener:
         if not text and not attachments:
             return
 
-        # 引用回复摘要与引用附件元数据
+        # 引用回复摘要、发出人、发出时间与引用附件元数据
         quoted_text = ""
+        quoted_sender = ""
+        quoted_sender_id = ""
+        quoted_time = ""
         quoted_attachments: list[dict[str, Any]] = []
         parent_id = str(item.get("parent_id") or item.get("root_id") or "").strip()
         if parent_id and parent_id != "0" and parent_id != msg_id:
@@ -373,6 +376,24 @@ class FeishuWebApiListener:
                 if parents:
                     p = parents[0]
                     ptxt = str(p.get("text") or "").strip()
+                    p_from = str(p.get("from_id") or "").strip()
+                    p_from_type = int(p.get("from_type") or 0)
+                    p_ctime = int(p.get("create_time") or 0)
+                    quoted_sender_id = p_from
+                    if p_ctime > 0:
+                        quoted_time = str(p_ctime)
+                    if p_from_type == 2:
+                        quoted_sender = "助手"
+                    elif p_from:
+                        try:
+                            p_chatters = await asyncio.to_thread(web_api.pull_chatters_by_ids, [p_from], cfg)
+                            p_ch = p_chatters.get(p_from) or {}
+                            if p_ch.get("is_bot"):
+                                quoted_sender = "助手"
+                            else:
+                                quoted_sender = str(p_ch.get("name") or p_from[-6:])
+                        except Exception:
+                            quoted_sender = p_from[-6:]
                     p_atts = list(p.get("attachments") or [])
                     att_hints: list[str] = []
                     for pa in p_atts:
@@ -416,11 +437,16 @@ class FeishuWebApiListener:
             attachments=attachments,
             reply_to=parent_id if (parent_id and parent_id != "0") else "",
             quoted_text=quoted_text,
+            quoted_sender=quoted_sender,
+            quoted_time=quoted_time,
             is_mention_all=is_mention_all,
             raw={
                 "via": "web_api_ws",
                 "chatName": chat_name,
                 "quotedText": quoted_text,
+                "quotedSender": quoted_sender,
+                "quotedSenderId": quoted_sender_id,
+                "quotedTime": quoted_time,
                 "quotedAttachments": quoted_attachments,
                 "botMentioned": True if not is_group else bot_mentioned,
                 "messageType": item.get("msg_type_name") or "text",

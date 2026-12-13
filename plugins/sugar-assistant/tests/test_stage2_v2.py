@@ -160,7 +160,8 @@ class Stage2V2Tests(unittest.TestCase):
             self.assertEqual(len(downloaded_calls), 2)
             self.assertEqual(downloaded_calls[1]["file_key"], "img_q1")
             submitted3 = host.submitted[-1]["text"]
-            self.assertIn("[引用消息 message_id=om_old_99]", submitted3)
+            self.assertIn("[引用消息]", submitted3)
+            self.assertNotIn("[引用消息 message_id=", submitted3)
             self.assertIn("[引用图片] 已保存到本地：", submitted3)
             self.assertIn("[引用未下载文件] 旧表.xlsx，file_key=file_q2，message_id=om_old_99", submitted3)
             # pending_attachments.json 应已登记引用文件与图片，downloads_index.json 已登记 img_q1

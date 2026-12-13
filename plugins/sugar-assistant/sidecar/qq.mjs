@@ -42,6 +42,7 @@ try {
 
 const dataDir = process.env.SUGAR_DATA_DIR || fileURLToPath(new URL("../state", import.meta.url))
 const inboundDir = path.join(dataDir, "inbound", "qq")
+const refCachePath = path.join(dataDir, "qq-ref-cache.json")
 const emit = (payload) => process.stdout.write(JSON.stringify(payload) + "\n")
 
 const TEXT_CHUNK_LIMIT = 2000
@@ -73,19 +74,59 @@ const bot = new QQBot({
 /** chatId → { scope: "c2c"|"group", targetId, msgId, receivedAt, used } */
 const lastInbound = new Map()
 
-/** refIdx / msgId → { text, sender } */
+/** 持久化引用消息缓存：refIdx / msgId → { key, text, sender, senderId, ts } */
 const refCache = new Map()
-function rememberRef(key, text, sender = "") {
+function loadRefCache() {
+  try {
+    if (!fs.existsSync(refCachePath)) return
+    const parsed = JSON.parse(fs.readFileSync(refCachePath, "utf8"))
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed.slice(-REF_CACHE_MAX)) {
+        if (entry && entry.key && entry.text) refCache.set(String(entry.key), entry)
+      }
+    }
+  } catch {
+    /* ignore corrupt cache */
+  }
+}
+function parseTimestampMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw >= 1e12 ? Math.trunc(raw) : Math.trunc(raw * 1000)
+  }
+  const s = String(raw || "").trim()
+  if (!s) return 0
+  if (/^\d+$/.test(s)) {
+    const n = Number(s)
+    return n >= 1e12 ? n : n * 1000
+  }
+  const parsed = Date.parse(s)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+}
+function rememberRef(key, text, sender = "", ts = Date.now(), senderId = "") {
   const k = String(key || "").trim()
   const body = String(text || "").trim()
   if (!k || !body) return
   if (refCache.has(k)) refCache.delete(k)
-  refCache.set(k, { text: body.slice(0, 600), sender })
+  const tsMs = parseTimestampMs(ts) || Date.now()
+  refCache.set(k, {
+    key: k,
+    text: body.slice(0, 600),
+    sender: String(sender || ""),
+    senderId: String(senderId || ""),
+    ts: tsMs,
+  })
   while (refCache.size > REF_CACHE_MAX) {
     const first = refCache.keys().next().value
     refCache.delete(first)
   }
+  try {
+    fs.mkdirSync(path.dirname(refCachePath), { recursive: true })
+    fs.writeFileSync(refCachePath, JSON.stringify(Array.from(refCache.values())), "utf8")
+  } catch {
+    /* best effort */
+  }
 }
+loadRefCache()
 
 function safeFileName(name, fallback) {
   const base = path.basename(String(name || "").trim()).replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
@@ -238,17 +279,14 @@ async function downloadInboundAttachment(att, index) {
 function extractQuote(message) {
   const refIdx = String(message.refMsgIdx || "").trim()
   const elements = Array.isArray(message.msgElements) ? message.msgElements : []
-  if (elements.length > 0 && refIdx) {
-    const first = elements[0]
-    const inlineText = String(first?.content || "").trim()
-    if (inlineText) {
-      return { replyTo: refIdx, quotedText: inlineText }
-    }
-  }
-  if (refIdx && refCache.has(refIdx)) {
-    return { replyTo: refIdx, quotedText: refCache.get(refIdx).text }
-  }
-  return { replyTo: refIdx, quotedText: "" }
+  const first = elements.length > 0 ? elements[0] : null
+  const inlineText = String(first?.content || "").trim()
+  const cached = refIdx && refCache.has(refIdx) ? refCache.get(refIdx) : null
+  const quotedText = inlineText || String(cached?.text || "")
+  const quotedSender = String(cached?.sender || "").trim()
+  const quotedSenderId = String(cached?.senderId || (quotedSender && quotedSender !== "bot" ? quotedSender : "")).trim()
+  const quotedTime = cached?.ts ? String(cached.ts) : ""
+  return { replyTo: refIdx, quotedText, quotedSender, quotedSenderId, quotedTime }
 }
 
 function chunkText(text, limit = TEXT_CHUNK_LIMIT) {
@@ -333,9 +371,10 @@ async function handleSend(command) {
       const resolved = resolveSendTarget(command)
       const resp = await sendWithFallback(resolved, (target) => bot.sendText(target, chunk))
       if (resp?.id) lastId = String(resp.id)
+      const nowMs = Date.now()
       const refIdx = resp?.ext_info?.ref_idx
-      if (refIdx) rememberRef(refIdx, chunk, "bot")
-      if (lastId) rememberRef(lastId, chunk, "bot")
+      if (refIdx) rememberRef(refIdx, chunk, "bot", nowMs)
+      if (lastId) rememberRef(lastId, chunk, "bot", nowMs)
     }
   }
 
@@ -356,7 +395,9 @@ async function handleSend(command) {
     const msgId = res?.message?.id || res?.upload?.id
     if (msgId) lastId = String(msgId)
     const refIdx = res?.message?.ext_info?.ref_idx
-    if (refIdx) rememberRef(refIdx, `[${kind}] ${fileName}`, "bot")
+    const nowMs = Date.now()
+    if (refIdx) rememberRef(refIdx, `[${kind}] ${fileName}`, "bot", nowMs)
+    if (msgId) rememberRef(msgId, `[${kind}] ${fileName}`, "bot", nowMs)
   }
 
   return lastId
@@ -392,9 +433,14 @@ bot.on("message", async (_ctx, message) => {
   }
 
   const text = typeof message.content === "string" ? message.content.trim() : ""
-  const { replyTo, quotedText } = extractQuote(message)
-  if (message.msgIdx && text) rememberRef(message.msgIdx, text, message.senderName || peerId)
-  if (message.messageId && text) rememberRef(message.messageId, text, message.senderName || peerId)
+  const { replyTo, quotedText, quotedSender, quotedSenderId, quotedTime } = extractQuote(message)
+  const msgTs = parseTimestampMs(message.timestamp) || Date.now()
+  const cacheSummary =
+    text ||
+    attachments.map((a) => `[${a.kind}] ${a.name || ""}`.trim()).filter(Boolean).join(" ")
+  const senderLabel = String(message.senderName || peerId)
+  if (message.msgIdx && cacheSummary) rememberRef(message.msgIdx, cacheSummary, senderLabel, msgTs, peerId)
+  if (message.messageId && cacheSummary) rememberRef(message.messageId, cacheSummary, senderLabel, msgTs, peerId)
 
   emit({
     type: "inbound",
@@ -409,6 +455,9 @@ bot.on("message", async (_ctx, message) => {
     attachments,
     replyTo,
     quotedText,
+    quotedSender,
+    quotedSenderId,
+    quotedTime,
     // QQ 官方群机器人只推送 @ 机器人的消息
     botMentioned: true,
     receivedAt: Date.now(),
