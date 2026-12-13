@@ -846,6 +846,8 @@ def _reserve_session_chat_start(sid: str, run_id: str = "") -> Optional[str]:
     # interrupt_reason=followup behind. Never start a competing /chat writer.
     if _is_subagent_execution_active(x):
         return None
+    if _foreign_live_run_owner(x) is not None:
+        return None
     _prune_stale_chat_start(x)
     with _chat_start_lock:
         if x in _chat_starting_by_session:
@@ -1062,13 +1064,62 @@ def _append_recovered_approval_result(record: dict, execution: dict) -> bool:
     return True
 
 
+def _cleanup_orphan_runs_before_interaction_recovery(sid: str) -> int:
+    """Close a dead/orphaned run before interaction-recovery reserves /chat.
+
+    Resolving an interaction appends durable events immediately before
+    scheduling recovery, refreshing ``snapshot["updated_at"]`` to now. Without
+    closing an orphaned run from a dead process first, ``_reserve_session_chat_start``
+    would see ``_runtime_v2_active_runs_are_recent(snapshot) == True`` and abort
+    recovery for the entire orphan grace window.
+    """
+    try:
+        from runtime_v2 import runtime_v2_primary
+
+        if not runtime_v2_primary():
+            return 0
+    except Exception:
+        return 0
+    sid = str(sid or "").strip()
+    if not sid or _has_local_run_activity(sid) or _has_running_subagent_activity(sid):
+        return 0
+    from agent_loop import _steer_transaction
+
+    with _steer_transaction(sid):
+        owner = _react_run_fence_owner(sid)
+        if owner.status in {"live", "unknown"}:
+            return 0
+        snapshot = _runtime_v2_snapshot(sid)
+        active_runs = snapshot.get("active_runs") if isinstance(snapshot, dict) else None
+        if not isinstance(active_runs, list) or not active_runs:
+            return 0
+        if owner.status != "dead" and _runtime_observability_active_runs_are_recent(sid, snapshot):
+            return 0
+        return _cleanup_orphan_runtime_v2_active_runs_locked(
+            sid,
+            reason="no_local_activity",
+            respect_grace=False,
+            snapshot=snapshot,
+        )
+
+
 async def _run_human_interaction_recovery_background(session_id: str) -> None:
     sid = str(session_id or "").strip()
     if not sid:
         return
+    foreign_owner = await asyncio.to_thread(_foreign_live_run_owner, sid)
+    if foreign_owner is not None:
+        logger.warning(
+            "Human interaction recovery skipped for %s: owned by live process %s",
+            sid,
+            foreign_owner.pid,
+        )
+        return
+    await asyncio.to_thread(_cleanup_orphan_runs_before_interaction_recovery, sid)
     recovery_run_id = "interaction-recovery-" + uuid.uuid4().hex
     start_token = await _reserve_session_chat_start_off_loop(sid, recovery_run_id) or ""
     if not start_token:
+        logger.warning("Human interaction recovery could not reserve session %s", sid)
         return
     try:
         def should_stop(sid_: str) -> bool:
@@ -1120,6 +1171,23 @@ def _react_run_fence_owner(sid: str):
     except (AttributeError, OSError, TypeError, ValueError):
         return RunFenceOwner("unknown")
     return inspect_session_run_fence(session_path)
+
+
+def _foreign_live_run_owner(session_id: str):
+    """Return the fence owner when another live (or unverifiable) process owns the session."""
+    owner = _react_run_fence_owner(session_id)
+    if owner.status == "unknown":
+        return owner
+    if owner.status == "live" and owner.pid != os.getpid():
+        return owner
+    return None
+
+
+def _foreign_owner_conflict_message(owner) -> str:
+    pid = getattr(owner, "pid", None)
+    if pid:
+        return f"该会话仍被另一个后端进程（PID {pid}）占用，无法在当前实例接管；请先停止旧进程后重试。"
+    return "该会话仍被另一个后端进程占用，无法在当前实例接管；请先停止旧进程后重试。"
 
 
 def run_has_live_owner(session_id: str, run_id: str = "") -> bool:
@@ -5992,6 +6060,12 @@ async def resolve_session_interaction(session_id: str, interaction_id: str, requ
         from human_interaction import get_human_interaction_service, has_registered_waiter
 
         had_waiter = has_registered_waiter(session_id, "question", interaction_id)
+        if not had_waiter:
+            from human_interaction.service import HumanInteractionConflict
+
+            foreign_owner = await asyncio.to_thread(_foreign_live_run_owner, session_id)
+            if foreign_owner is not None:
+                raise HumanInteractionConflict(_foreign_owner_conflict_message(foreign_owner))
         record = await asyncio.to_thread(
             get_human_interaction_service().resolve_question,
             session_id,
@@ -6020,6 +6094,12 @@ async def cancel_session_interaction(session_id: str, interaction_id: str, reque
         from human_interaction import get_human_interaction_service, has_registered_waiter
 
         had_waiter = has_registered_waiter(session_id, "question", interaction_id)
+        if not had_waiter:
+            from human_interaction.service import HumanInteractionConflict
+
+            foreign_owner = await asyncio.to_thread(_foreign_live_run_owner, session_id)
+            if foreign_owner is not None:
+                raise HumanInteractionConflict(_foreign_owner_conflict_message(foreign_owner))
         cancel_reason = str((body or {}).get("reason") or "user_cancelled")
         if cancel_reason == "superseded_by_history_mutation":
             # Stop the old run before its waiter wakes. Otherwise it may append
@@ -6151,6 +6231,9 @@ async def resolve_session_approval(session_id: str, approval_id: str, request: R
 
             if _has_local_worker_activity(session_id):
                 raise HumanInteractionConflict("会话正在执行，请等待当前执行结束后恢复审批。")
+            foreign_owner = await asyncio.to_thread(_foreign_live_run_owner, session_id)
+            if foreign_owner is not None:
+                raise HumanInteractionConflict(_foreign_owner_conflict_message(foreign_owner))
             original_record = await asyncio.to_thread(service.verified_approval_request, session_id, approval_id)
             recovery = await asyncio.to_thread(ExecutionJournal(service.mirror.event_log.root,
                 service.mirror.event_log._path_resolver).read, session_id)
@@ -7439,15 +7522,20 @@ async def chat(
             if not start_token:
                 await _rollback_unstarted_chat()
                 run_state = await asyncio.to_thread(_session_run_state_fields, sid)
+                foreign_owner = await asyncio.to_thread(_foreign_live_run_owner, sid)
+                busy_payload = {
+                    "ok": False,
+                    "reason": "busy",
+                    "session_id": sid,
+                    "requested_run_id": run_id,
+                    "active_run": run_state.get("active_run"),
+                    "stream_connections": int(run_state.get("stream_connections") or 0),
+                }
+                if foreign_owner is not None:
+                    busy_payload["foreign_owner_pid"] = foreign_owner.pid
+                    busy_payload["error"] = _foreign_owner_conflict_message(foreign_owner)
                 return JSONResponse(
-                    content={
-                        "ok": False,
-                        "reason": "busy",
-                        "session_id": sid,
-                        "requested_run_id": run_id,
-                        "active_run": run_state.get("active_run"),
-                        "stream_connections": int(run_state.get("stream_connections") or 0),
-                    },
+                    content=busy_payload,
                     status_code=409,
                 )
             tracked_reservation = _owns_session_chat_start(sid, start_token)

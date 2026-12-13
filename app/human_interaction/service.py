@@ -820,12 +820,37 @@ async def wait_for_user_answers(
                     mark_local("ask_question_card_emitted")
             finally:
                 trace.log()
+        def _disk_signature():
+            try:
+                return (
+                    service._pending_counts_signature(service._pending_counts_path(session_id)),
+                    service._pending_counts_signature(service.mirror.event_log.event_path(session_id)),
+                )
+            except Exception:
+                return None
+
+        last_disk_sig = _disk_signature()
+        last_disk_check = time.monotonic()
         while not future.done():
             if interrupt_check is not None and interrupt_check():
                 return await cancel_request("run_interrupted")
             try:
                 return await asyncio.wait_for(asyncio.shield(future), timeout=0.25)
             except asyncio.TimeoutError:
+                now = time.monotonic()
+                if last_disk_sig is not None and now - last_disk_check >= 1.0:
+                    last_disk_check = now
+                    current_sig = _disk_signature()
+                    if current_sig is not None and current_sig != last_disk_sig:
+                        last_disk_sig = current_sig
+                        try:
+                            latest = await asyncio.to_thread(service.get, session_id, iid)
+                        except Exception:
+                            latest = None
+                        if isinstance(latest, dict) and latest.get("status") != "pending":
+                            if not future.done():
+                                future.set_result(latest)
+                            return latest
                 continue
         return future.result()
     except asyncio.CancelledError:
