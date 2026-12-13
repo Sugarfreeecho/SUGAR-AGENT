@@ -475,13 +475,6 @@ def download_media_bot(api, message_id: str, message_type: str, file_key: str,
     target = os.path.join(dest_dir, safe)
     if is_generated_name and os.path.exists(target) and os.path.getsize(target) > 0:
         return target  # 15.3 命中已有本地文件去重
-    if not is_generated_name and os.path.exists(target):
-        stem, ext = os.path.splitext(safe)
-        for idx in range(2, 1000):
-            cand = os.path.join(dest_dir, f"{stem} ({idx}){ext}")
-            if not os.path.exists(cand):
-                target = cand
-                break
     request = (
         GetMessageResourceRequest.builder()
         .message_id(message_id)
@@ -495,9 +488,9 @@ def download_media_bot(api, message_id: str, message_type: str, file_key: str,
     payload = response.file.read()
     if len(payload) > max_bytes:
         raise RuntimeError(f"附件超过 {max_bytes // (1024 * 1024)}MB 上限，未下载")
-    with open(target, "wb") as fh:
-        fh.write(payload)
-    return target
+    from sugar_assistant.file_dedupe import write_bytes_dedup
+
+    return write_bytes_dedup(payload, dest_dir, safe, allow_reuse=is_generated_name)
 
 
 def add_reaction_bot(api, message_id: str, phase: str) -> bool:

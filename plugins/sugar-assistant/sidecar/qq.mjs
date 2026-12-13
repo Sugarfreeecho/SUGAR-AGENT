@@ -17,6 +17,7 @@
  *
  * 协议：JSON Lines v2（与 SidecarChannel 双向对接）。
  */
+import crypto from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -91,17 +92,56 @@ function safeFileName(name, fallback) {
   return base || fallback
 }
 
-function pickUniquePath(dir, rawName) {
+function sha256Buffer(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex")
+}
+
+function sha256File(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex")
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+function saveBufferDedup(dir, rawName, buf) {
   fs.mkdirSync(dir, { recursive: true })
   const clean = safeFileName(rawName, `file-${Date.now()}.bin`)
   const ext = path.extname(clean)
   const stem = ext ? clean.slice(0, -ext.length) : clean
+  const incomingHash = sha256Buffer(buf)
+  const numberedRe = new RegExp(`^${escapeRegExp(stem)} \\((\\d+)\\)${escapeRegExp(ext)}$`)
+  const existing = []
+  try {
+    for (const entry of fs.readdirSync(dir)) {
+      if (entry === clean) {
+        existing.push([0, path.join(dir, entry)])
+      } else {
+        const m = numberedRe.exec(entry)
+        if (m) existing.push([Number(m[1]), path.join(dir, entry)])
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  existing.sort((a, b) => a[0] - b[0])
+  for (const [, cand] of existing) {
+    try {
+      const st = fs.statSync(cand)
+      if (st.isFile() && st.size === buf.byteLength && sha256File(cand) === incomingHash) {
+        return cand
+      }
+    } catch {
+      /* ignore */
+    }
+  }
   let candidate = path.join(dir, clean)
   let seq = 2
   while (fs.existsSync(candidate)) {
     candidate = path.join(dir, `${stem} (${seq})${ext}`)
     seq += 1
   }
+  fs.writeFileSync(candidate, buf)
   return candidate
 }
 
@@ -172,8 +212,7 @@ async function downloadInboundAttachment(att, index) {
           const base = targetName.replace(/\.[^.]+$/, "")
           targetName = `${base || `voice-${Date.now()}`}.wav`
         }
-        const savePath = pickUniquePath(inboundDir, targetName)
-        fs.writeFileSync(savePath, buf)
+        const savePath = saveBufferDedup(inboundDir, targetName, buf)
         return {
           kind,
           path: savePath,

@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 from collections import deque
 from typing import Any
@@ -1363,32 +1364,39 @@ def download_resource(
         ext = {"image": ".jpg", "voice": ".opus", "video": ".mp4"}.get(kind, ".bin")
         raw_name = f"{message_id}{ext}"
     safe = "".join(ch for ch in raw_name if ch not in '\\/:*?"<>|').strip()[:120] or f"{message_id}.bin"
-    target = _pick_download_target(dest_dir, safe, allow_reuse=is_generated_name)
-    if is_generated_name and os.path.exists(target) and os.path.getsize(target) > 0:
-        return target
+    base_target = os.path.join(dest_dir, safe)
+    if is_generated_name and os.path.exists(base_target) and os.path.getsize(base_target) > 0:
+        return base_target
+    from ....file_dedupe import commit_temp_file
+
     req = urllib.request.Request(url, headers={"user-agent": DEFAULT_UA, "Cookie": _cookie_header(cookies)})
     total = 0
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        cl = resp.headers.get("Content-Length")
-        if cl and cl.isdigit() and int(cl) > limit:
-            raise RuntimeError(
-                f"webapi: 附件体积 {round(int(cl) / (1024 * 1024), 1)}MB 超过 {limit // (1024 * 1024)}MB 限制"
-            )
-        with open(target, "wb") as fh:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > limit:
-                    fh.close()
-                    try:
-                        os.remove(target)
-                    except OSError:
-                        pass
-                    raise RuntimeError(f"webapi: 附件超过 {limit // (1024 * 1024)}MB 下载上限")
-                fh.write(chunk)
-    return target if total > 0 else ""
+    tmp_target = os.path.join(dest_dir, f".{uuid.uuid4().hex}.part")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit() and int(cl) > limit:
+                raise RuntimeError(
+                    f"webapi: 附件体积 {round(int(cl) / (1024 * 1024), 1)}MB 超过 {limit // (1024 * 1024)}MB 限制"
+                )
+            with open(tmp_target, "wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limit:
+                        raise RuntimeError(f"webapi: 附件超过 {limit // (1024 * 1024)}MB 下载上限")
+                    fh.write(chunk)
+        if total <= 0:
+            return ""
+        return commit_temp_file(tmp_target, dest_dir, safe, allow_reuse=is_generated_name)
+    finally:
+        if os.path.exists(tmp_target):
+            try:
+                os.unlink(tmp_target)
+            except OSError:
+                pass
 
 
 # ------------------------------------------------------------------ 出站发送与 Reaction

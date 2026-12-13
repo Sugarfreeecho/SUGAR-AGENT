@@ -424,15 +424,26 @@ class FeishuApp(ChannelAppBase):
                 ext = {"image": ".jpg", "voice": ".opus", "video": ".mp4"}.get(kind, ".bin")
                 raw_name = f"{message_id}{ext}"
             safe = "".join(ch for ch in raw_name if ch not in '\\/:*?"<>|').strip()[:120] or f"{message_id}.bin"
-            dest_path = feishu_web_api._pick_download_target(dest_dir, safe, allow_reuse=is_gen)
-            if is_gen and os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
-                return dest_path
+            base_dest = os.path.join(dest_dir, safe)
+            if is_gen and os.path.isfile(base_dest) and os.path.getsize(base_dest) > 0:
+                return base_dest
+            import uuid as _uuid
+            from ...file_dedupe import commit_temp_file
+
+            tmp_dest = os.path.join(dest_dir, f".{_uuid.uuid4().hex}.part")
             limit = max_bytes if max_bytes > 0 else feishu_openapi.MAX_DOWNLOAD_BYTES
-            res = feishu_openapi.download_resource(
-                message_id, file_key, kind=kind, dest_path=dest_path, max_bytes=limit,
-            )
-            if res.get("ok") and res.get("path") and os.path.isfile(str(res["path"])):
-                return str(res["path"])
+            try:
+                res = feishu_openapi.download_resource(
+                    message_id, file_key, kind=kind, dest_path=tmp_dest, max_bytes=limit,
+                )
+                if res.get("ok") and res.get("path") and os.path.isfile(str(res["path"])):
+                    return commit_temp_file(str(res["path"]), dest_dir, safe, allow_reuse=is_gen)
+            finally:
+                if os.path.exists(tmp_dest):
+                    try:
+                        os.unlink(tmp_dest)
+                    except OSError:
+                        pass
             err = str(res.get("error") or "")
             # 明确的体积超限 / 业务错误（如 234003 File not in msg）直接抛出，不盲目降级掩盖原因
             if any(tok in err for tok in ("超过", "234003", "File not in msg")):

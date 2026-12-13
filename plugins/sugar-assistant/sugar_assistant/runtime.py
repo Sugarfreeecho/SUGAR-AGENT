@@ -1505,14 +1505,11 @@ class TransportRuntime:
             except ValueError:
                 pass
             try:
-                os.makedirs(dl_dir, exist_ok=True)
-                dest = os.path.join(dl_dir, os.path.basename(real_src))
-                if not os.path.exists(dest):
-                    try:
-                        shutil.move(real_src, dest)
-                    except OSError:
-                        shutil.copy2(real_src, dest)
+                from .file_dedupe import commit_temp_file
+
+                dest = commit_temp_file(real_src, dl_dir, os.path.basename(real_src))
                 att.path = dest
+                att.name = os.path.basename(dest)
             except OSError:
                 continue
 
