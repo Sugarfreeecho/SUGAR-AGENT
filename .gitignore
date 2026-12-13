@@ -101,3 +101,6 @@ utf8_probe_*/
 # plugins/remotion 由本机手工维护，未在 app/plugins/tiers.json 登记；
 # 如需随仓库分发，删掉这一行并登记到 extension 档。
 plugins/remotion/
+
+# 独立仓库维护的插件（由独立私有仓 Sugarfreeecho/sugar-assistant.git 管理）
+plugins/sugar-assistant/
