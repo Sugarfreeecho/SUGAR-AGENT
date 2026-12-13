@@ -7,12 +7,16 @@ the writer still exists because operating systems reuse PIDs after a crash.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Mapping, Optional
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -126,3 +130,103 @@ def inspect_session_run_fence(session_path: Path | str) -> RunFenceOwner:
     except (OSError, TypeError, ValueError):
         return RunFenceOwner("unknown")
     return inspect_run_fence(path)
+
+
+def capture_supervisor_identity(
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[tuple[int, float]]:
+    """Capture (pid, start_time) for MYAGENT_SUPERVISOR_PID when verifiable.
+
+    Returns ``None`` when no supervisor PID is configured (standalone mode) or
+    when the host cannot verify process liveness. Returns ``(pid, -1.0)`` if
+    the configured supervisor has already exited before startup completed.
+    """
+    source = os.environ if env is None else env
+    raw = str(source.get("MYAGENT_SUPERVISOR_PID") or "").strip()
+    if not raw:
+        return None
+    try:
+        pid = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0 or pid == os.getpid():
+        return None
+    status, started_at = _process_start_time(pid)
+    if status == "dead":
+        return pid, -1.0
+    if status == "live" and started_at is not None:
+        return pid, float(started_at)
+    return None
+
+
+def is_supervisor_alive(pid: int, expected_started_at: float) -> bool:
+    """Return False once the tracked supervisor has exited or its PID was reused."""
+    if expected_started_at < 0:
+        return False
+    status, actual_start = _process_start_time(pid)
+    if status == "dead":
+        return False
+    if (
+        status == "live"
+        and actual_start is not None
+        and abs(float(actual_start) - float(expected_started_at)) >= 0.01
+    ):
+        return False
+    # Treat transient "unknown" conservatively to avoid killing a healthy backend.
+    return True
+
+
+def start_supervisor_watchdog(
+    on_supervisor_gone: Callable[[], None],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    poll_interval: float = 1.0,
+    force_exit_timeout: float = 25.0,
+    on_force_exit: Optional[Callable[[], None]] = None,
+) -> Optional[threading.Event]:
+    """Watch MYAGENT_SUPERVISOR_PID and trigger shutdown if the supervisor dies.
+
+    Prevents a detached desktop/tray backend from becoming an orphan that keeps
+    holding ports, sidecars, and session run fences after the supervisor crashes
+    or is force-killed.
+    """
+    identity = capture_supervisor_identity(env)
+    if identity is None:
+        return None
+    sup_pid, sup_started_at = identity
+    interval = max(0.1, float(poll_interval))
+    stop_event = threading.Event()
+
+    def _watch() -> None:
+        while not stop_event.is_set():
+            if not is_supervisor_alive(sup_pid, sup_started_at):
+                logger.warning(
+                    "Supervisor process %s is no longer running; shutting down orphaned backend",
+                    sup_pid,
+                )
+                try:
+                    on_supervisor_gone()
+                except Exception:
+                    logger.exception("Supervisor watchdog shutdown callback failed")
+                if force_exit_timeout > 0 and not stop_event.wait(force_exit_timeout):
+                    logger.error(
+                        "Orphaned backend did not exit within %.1fs after supervisor %s died; forcing exit",
+                        force_exit_timeout,
+                        sup_pid,
+                    )
+                    force_fn = on_force_exit or (lambda: os._exit(0))
+                    try:
+                        force_fn()
+                    except Exception:
+                        os._exit(0)
+                return
+            if stop_event.wait(interval):
+                return
+
+    thread = threading.Thread(
+        target=_watch,
+        name=f"supervisor-watchdog-{sup_pid}",
+        daemon=True,
+    )
+    thread.start()
+    return stop_event

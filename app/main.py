@@ -265,6 +265,14 @@ if __name__ == "__main__":
 
     server = uvicorn.Server(uvicorn.Config(fastapi_app, host=_listen_host, port=_listen_port,
                                           timeout_graceful_shutdown=10))
+    from run_ownership import start_supervisor_watchdog
     from runtime_lifecycle import set_exit_callback
     set_exit_callback(lambda: setattr(server, "should_exit", True))
-    server.run()
+    supervisor_watchdog_stop = start_supervisor_watchdog(
+        lambda: setattr(server, "should_exit", True),
+    )
+    try:
+        server.run()
+    finally:
+        if supervisor_watchdog_stop is not None:
+            supervisor_watchdog_stop.set()

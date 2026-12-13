@@ -93,6 +93,7 @@ function writeStatus(extra = {}) {
       version: app.getVersion(),
       port: activePort,
       baseUrl: baseUrl(),
+      desktopPid: process.pid,
       backendPid: backend ? backend.pid : null,
       runtimeDir: RUNTIME_DIR,
       workDir: resolveLayout().workDir,
@@ -1004,6 +1005,29 @@ if (!gotLock) {
     // 常驻托盘：不在这里退出。
   })
 
+  function cleanupBridgesAndBackend() {
+    if (restartTimer !== null) clearTimeout(restartTimer)
+    restartTimer = null
+    const lb = lifecycleBridge
+    lifecycleBridge = null
+    if (lb) lb.close()
+    const nb = notificationBridge
+    notificationBridge = null
+    if (nb) nb.close()
+    stopBackend()
+  }
+
+  function handleTerminationSignal(signal) {
+    if (quitting) return
+    log(`收到终止信号 ${signal}，清理后端并退出`)
+    quitting = true
+    cleanupBridgesAndBackend()
+    app.quit()
+  }
+
+  process.on('SIGTERM', () => handleTerminationSignal('SIGTERM'))
+  process.on('SIGINT', () => handleTerminationSignal('SIGINT'))
+
   app.on('before-quit', () => {
     quitting = true
     if (restartTimer !== null) clearTimeout(restartTimer)
@@ -1011,8 +1035,6 @@ if (!gotLock) {
   })
 
   app.on('will-quit', () => {
-    if (lifecycleBridge) lifecycleBridge.close()
-    if (notificationBridge) notificationBridge.close()
-    stopBackend()
+    cleanupBridgesAndBackend()
   })
 }

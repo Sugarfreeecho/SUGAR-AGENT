@@ -12577,11 +12577,15 @@ async def astream_events(
         user_message.content,
         kind="question",
     )
-    session_manager.clear_interrupt(session_id, runtime_v2_run_id)
-    from execution_services.integration import resume_execution
-    await resume_execution(session_id)
     steer_control = _register_steer_run_control(session_id, runtime_v2_run_id)
     state["_steer_control"] = steer_control
+    try:
+        session_manager.clear_interrupt(session_id, runtime_v2_run_id)
+        from execution_services.integration import resume_execution
+        await resume_execution(session_id)
+    except BaseException:
+        _clear_steer_run_control(session_id, steer_control)
+        raise
 
     queue: asyncio.Queue = asyncio.Queue()
     consumer_attached = True
@@ -12937,9 +12941,13 @@ async def astream_events_continuation(
     _workflow_callbacks().call(
         "initialize_state", state, prior_work_messages_for_judge
     )
-    session_manager.clear_interrupt(session_id, runtime_v2_run_id)
     steer_control = _register_steer_run_control(session_id, runtime_v2_run_id)
     state["_steer_control"] = steer_control
+    try:
+        session_manager.clear_interrupt(session_id, runtime_v2_run_id)
+    except BaseException:
+        _clear_steer_run_control(session_id, steer_control)
+        raise
 
     queue: asyncio.Queue = asyncio.Queue()
     consumer_attached = True
