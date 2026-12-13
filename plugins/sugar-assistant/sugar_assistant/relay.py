@@ -155,6 +155,39 @@ class EventRelay:
         key = self.runtime.sessions.current_conversation(session_id)
         return bool(key and self.runtime.sessions.kind_of(key) == "group")
 
+    def _handle_watchdog_timeout(self, session_id: str) -> str:
+        """14.5 显式配置了看门狗阈值时超时中止，并记录 timeout 断点供用户回「继续」续跑。"""
+        if getattr(self.runtime, "checkpoints", None) is not None:
+            self.runtime.checkpoints.mark_interrupted(session_id, reason="timeout")
+        if self.watchdog_seconds >= 30:
+            canceller = getattr(self.runtime, "cancel_pending_prompts", None)
+            if callable(canceller):
+                try:
+                    canceller(session_id, reason="watchdog_timeout")
+                except Exception as exc:
+                    LOG.warning("看门狗取消待答提示失败（session=%s）：%s", session_id[:8], exc)
+            try:
+                self.runtime.host.interrupt(session_id)
+            except Exception as exc:
+                LOG.warning("看门狗中断会话失败（session=%s）：%s", session_id[:8], exc)
+            self.runtime.on_host_event(
+                session_id,
+                "长时间无新输出，已自动停下；如需继续请回复「继续」。",
+                kind="error",
+                event_id=f"watchdog:{session_id}:{int(time.time())}",
+            )
+        else:
+            self.runtime._log(
+                "delivery",
+                session_id=session_id,
+                status="expired",
+                message_kind="final",
+                detail="看门狗超时结束",
+            )
+            self.runtime._finalize_session_ops(session_id, "expired")
+        self._reset_turn(session_id)
+        return "timeout"
+
     async def consume(self, session_id: str, *, replay_recent: bool = False) -> str:
         """消费一条会话的事件流，基于无输出看门狗（无硬时长上限）。"""
         subscribe = getattr(self.runtime.host, "subscribe", None)
@@ -166,6 +199,8 @@ class EventRelay:
         started = loop.time()
         last_activity = started
         first_seen = False
+        prompt_wait_started: float | None = None
+        prompt_paused_sec = 0.0
         self._state(session_id)["started_at"] = started
         poll_slice = self.poll_slice
         if self.watchdog_seconds > 0:
@@ -176,58 +211,38 @@ class EventRelay:
         try:
             while True:
                 # 周期检查审批/提问超时（60s 群聊 / 180s 私聊审批自动拒绝；300s ask 自动视为不回答）
-                if self.runtime.expire_prompts():
+                # 放工作线程执行，避免同步调宿主桥 approval.resolve 触发事件循环死锁保护。
+                expired = await asyncio.to_thread(self.runtime.expire_prompts)
+                if expired:
                     last_activity = loop.time()
+                now_mono = loop.time()
+                has_pending_prompt = bool(self.runtime.prompts.pending(session_id))
+                if has_pending_prompt:
+                    if prompt_wait_started is None:
+                        prompt_wait_started = now_mono
+                elif prompt_wait_started is not None:
+                    prompt_paused_sec += max(0.0, now_mono - prompt_wait_started)
+                    prompt_wait_started = None
                 wait_timeout = poll_slice
-                # IM 单轮总时长预算（默认 120s）：若正在等用户答审批/提问卡则不中断
-                if self.turn_budget_sec > 0:
-                    elapsed = loop.time() - started
+                # IM 单轮总时长预算（默认 120s）：等用户答审批/提问的时间不计入执行预算
+                if self.turn_budget_sec > 0 and not has_pending_prompt:
+                    elapsed = max(0.0, (now_mono - started) - prompt_paused_sec)
                     budget_remaining = self.turn_budget_sec - elapsed
-                    if budget_remaining <= 0 and not self.runtime.prompts.pending(session_id):
+                    if budget_remaining <= 0:
                         st = self._state(session_id)
-                        return self._handle_turn_budget(
+                        return await asyncio.to_thread(
+                            self._handle_turn_budget,
                             session_id,
                             reason="time",
                             elapsed=elapsed,
                             tool_calls=int(st.get("tool_calls") or 0),
                         )
-                    if budget_remaining > 0:
-                        wait_timeout = min(wait_timeout, budget_remaining)
+                    wait_timeout = min(wait_timeout, budget_remaining)
                 if self.watchdog_seconds > 0:
-                    idle = loop.time() - last_activity
+                    idle = now_mono - last_activity
                     remaining = self.watchdog_seconds - idle
                     if remaining <= 0:
-                        # 14.5 显式配置了看门狗阈值时才超时中止，并记录 timeout 断点供用户回「继续」续跑
-                        if getattr(self.runtime, "checkpoints", None) is not None:
-                            self.runtime.checkpoints.mark_interrupted(session_id, reason="timeout")
-                        if self.watchdog_seconds >= 30:
-                            canceller = getattr(self.runtime, "cancel_pending_prompts", None)
-                            if callable(canceller):
-                                try:
-                                    canceller(session_id, reason="watchdog_timeout")
-                                except Exception:
-                                    pass
-                            try:
-                                self.runtime.host.interrupt(session_id)
-                            except Exception:
-                                pass
-                            self.runtime.on_host_event(
-                                session_id,
-                                "长时间无新输出，已自动停下；如需继续请回复「继续」。",
-                                kind="error",
-                                event_id=f"watchdog:{session_id}:{int(time.time())}",
-                            )
-                        else:
-                            self.runtime._log(
-                                "delivery",
-                                session_id=session_id,
-                                status="expired",
-                                message_kind="final",
-                                detail="看门狗超时结束",
-                            )
-                            self.runtime._finalize_session_ops(session_id, "expired")
-                        self._reset_turn(session_id)
-                        return "timeout"
+                        return await asyncio.to_thread(self._handle_watchdog_timeout, session_id)
                     wait_timeout = min(wait_timeout, remaining)
                 # 切勿用 asyncio.wait_for 直接包 stream.__anext__()：超时取消会把
                 # CancelledError 抛进异步生成器（subscribe_session_events），触发其 finally
@@ -251,7 +266,7 @@ class EventRelay:
                 if not first_seen:
                     first_seen = True
                     LOG.info("relay 首个事件 %.2fs session=%s", last_activity - started, session_id[:8])
-                ended = self.handle_event(session_id, event, seen_approvals)
+                ended = await asyncio.to_thread(self.handle_event, session_id, event, seen_approvals)
                 if ended:
                     self._reset_turn(session_id)
                     return ended
@@ -281,6 +296,43 @@ class EventRelay:
         """同步处理单个事件；返回非空字符串表示这一轮结束。"""
         kind = str(event.get("type") or "")
         payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+        # 无论来自桌面端还是 IM 端，审批/提问一旦终结立即关闭本地待答标记，避免幽灵超时或误拦后续消息
+        if kind in {"approval_resolved", "approval_cancelled", "approval_expired"}:
+            approval_id = str(event.get("approval_id") or payload.get("approval_id") or "").strip()
+            if approval_id:
+                status_map = {
+                    "approval_resolved": "answered",
+                    "approval_cancelled": "cancelled",
+                    "approval_expired": "expired",
+                }
+                self.runtime.prompts.close(approval_id, status=status_map[kind])
+            return ""
+        if kind in {
+            "question_resolved",
+            "interaction_resolved",
+            "question_cancelled",
+            "interaction_cancelled",
+            "question_expired",
+            "interaction_expired",
+        }:
+            interaction_id = str(
+                event.get("interaction_id")
+                or payload.get("interaction_id")
+                or event.get("prompt_id")
+                or payload.get("prompt_id")
+                or ""
+            ).strip()
+            if interaction_id:
+                st = (
+                    "answered"
+                    if kind.endswith("_resolved")
+                    else ("cancelled" if kind.endswith("_cancelled") else "expired")
+                )
+                self.runtime.prompts.close(interaction_id, status=st)
+                card_answers = getattr(self.runtime, "_card_answers", None)
+                if isinstance(card_answers, dict):
+                    card_answers.pop(interaction_id, None)
+            return ""
         source = str(event.get("source") or payload.get("source") or "").strip().lower()
         # 10.5.4 桌面端/WebUI/Remote 发起的轮次不推送到 IM
         if source in {"desktop", "webui", "remote"}:
@@ -496,8 +548,8 @@ class EventRelay:
                 try:
                     dummy = build_prompt(kind="approval", session_id=session_id, prompt_id=approval_id)
                     submit(dummy, {"decision": "deny"})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    LOG.warning("自动拒绝重复审批失败（session=%s approval=%s）：%s", session_id[:8], approval_id, exc)
             return
 
         in_group = self._is_group(session_id)
@@ -508,8 +560,8 @@ class EventRelay:
                 try:
                     dummy = build_prompt(kind="approval", session_id=session_id, prompt_id=approval_id)
                     submit(dummy, {"decision": "deny"})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    LOG.warning("群聊无 owner_chat_id 自动拒绝审批失败（session=%s approval=%s）：%s", session_id[:8], approval_id, exc)
             if tool_key:
                 self.runtime._rejected_approvals.setdefault(session_id, set()).add(tool_key)
             self.runtime._log(
@@ -533,8 +585,8 @@ class EventRelay:
                     try:
                         dummy = build_prompt(kind="approval", session_id=session_id, prompt_id=approval_id)
                         submit(dummy, {"decision": "deny"})
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        LOG.warning("非审批白名单自动拒绝审批失败（session=%s approval=%s）：%s", session_id[:8], approval_id, exc)
                 self.runtime.on_host_event(
                     session_id,
                     f"操作「{title}」需要审批权限，当前账号（{sender_key}）不在审批白名单内，已自动拒绝。",
@@ -542,15 +594,30 @@ class EventRelay:
                     event_id=f"approval-denied:{approval_id}",
                 )
                 return
+
+        force_approval = bool(event.get("force_approval") or payload.get("force_approval"))
+        raw_allow_session = event.get("allow_session_available")
+        if raw_allow_session is None:
+            raw_allow_session = payload.get("allow_session_available")
+        allow_session_available = (not force_approval) and (raw_allow_session is not False)
+
+        approval_options = [
+            Option("allow_once", "同意（只这一次）"),
+            Option("deny", "拒绝"),
+        ]
+        card_options = [
+            {"label": "同意", "value": "1"},
+            {"label": "拒绝", "value": "2"},
+        ]
+        if allow_session_available:
+            approval_options.append(Option("allow_session", "始终允许（仅本会话同类操作）"))
+            card_options.append({"label": "始终允许（本会话）", "value": "3"})
+
         prompt = build_prompt(
             kind="approval",
             session_id=session_id,
             prompt_id=approval_id,
-            approval_options=[
-                Option("allow_once", "同意（只这一次）"),
-                Option("deny", "拒绝"),
-                Option("allow_session", "始终允许（仅本会话同类操作）"),
-            ],
+            approval_options=approval_options,
             in_group=in_group,
             tool_key=tool_key,
             target_chat=self.runtime.owner_chat_id if in_group else "",
@@ -562,11 +629,7 @@ class EventRelay:
         card = {
             "title": "需要你确认一个操作",
             "body": f"{title}" + (f"\n{detail}" if detail else ""),
-            "options": [
-                {"label": "同意", "value": "1"},
-                {"label": "拒绝", "value": "2"},
-                {"label": "始终允许（本会话）", "value": "3"},
-            ],
+            "options": card_options,
         }
 
         # 8.3.3 群聊严禁把审批卡发到群里，仅转推机主私聊（不在群里留冗余提示）

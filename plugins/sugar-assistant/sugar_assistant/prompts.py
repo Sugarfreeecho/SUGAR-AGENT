@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -80,7 +81,14 @@ class Prompt:
             for index, option in enumerate(self.approval_options, start=1):
                 lines.append(f"{index}. {option.label}")
             lines.append("")
-            lines.append("直接回数字即可：1 = 同意，2 = 拒绝，3 = 本会话始终允许（也可回「同意」或「拒绝」）。")
+            has_session = any(
+                "session" in o.option_id or "always" in o.option_id
+                for o in (self.approval_options or ())
+            )
+            if has_session:
+                lines.append("直接回数字即可：1 = 同意，2 = 拒绝，3 = 本会话始终允许（也可回「同意」或「拒绝」）。")
+            else:
+                lines.append("直接回数字即可：1 = 同意，2 = 拒绝（也可回「同意」或「拒绝」；高危操作仅支持单次确认）。")
             return "\n".join(lines)
         total = len(self.questions)
         lines: list[str] = []
@@ -129,71 +137,82 @@ class ParseResult:
     payload: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     ambiguous: tuple[str, ...] = ()
+    submit_failed: bool = False
 
 
 class PromptRegistry:
-    """待答提示的登记处（含超时自动清理，防止过期标记永久拦截消息）。"""
+    """待答提示的登记处（线程安全 + 超时自动清理，防止过期标记永久拦截消息）。"""
 
     def __init__(self, *, clock=time.time) -> None:
         self._clock = clock
+        self._lock = threading.RLock()
         self._prompts: dict[str, Prompt] = {}
         self._by_code: dict[str, str] = {}
         self._by_message: dict[tuple[str, str], str] = {}
 
     # ------------------------------------------------------------------ 写
     def add(self, prompt: Prompt) -> Prompt:
-        self.expire_due()
-        if not prompt.short_code:
-            prompt.short_code = self._new_code()
-        prompt.ambiguous = bool(self.pending(prompt.session_id))
-        self._prompts[prompt.id] = prompt
-        self._by_code[prompt.short_code.upper()] = prompt.id
-        return prompt
+        with self._lock:
+            self.expire_due()
+            if not prompt.short_code:
+                prompt.short_code = self._new_code()
+            prompt.ambiguous = bool(self.pending(prompt.session_id))
+            self._prompts[prompt.id] = prompt
+            self._by_code[prompt.short_code.upper()] = prompt.id
+            return prompt
 
     def attach_message(self, prompt: Prompt, chat_id: str, message_id: str) -> None:
-        prompt.message_ref = (chat_id, message_id)
-        self._by_message[(chat_id, message_id)] = prompt.id
+        with self._lock:
+            prompt.message_ref = (chat_id, message_id)
+            self._by_message[(chat_id, message_id)] = prompt.id
 
     def close(self, prompt_id: str, status: str = "answered") -> None:
-        prompt = self._prompts.get(prompt_id)
-        if prompt is not None:
-            prompt.status = status
-            self._by_code.pop(prompt.short_code.upper(), None)
+        with self._lock:
+            prompt = self._prompts.get(prompt_id)
+            if prompt is not None:
+                prompt.status = status
+                self._by_code.pop(prompt.short_code.upper(), None)
 
     def expire_due(self, now: float | None = None) -> list[Prompt]:
         """清理所有已到期的 pending 提示并返回列表，供上层决定是否自动拒绝/通知。"""
-        current = self._clock() if now is None else now
-        expired: list[Prompt] = []
-        for prompt in list(self._prompts.values()):
-            if prompt.status == "pending" and prompt.is_expired(current):
-                prompt.status = "expired"
-                self._by_code.pop(prompt.short_code.upper(), None)
-                expired.append(prompt)
-        return expired
+        with self._lock:
+            current = self._clock() if now is None else now
+            expired: list[Prompt] = []
+            for prompt in list(self._prompts.values()):
+                if prompt.status == "pending" and prompt.is_expired(current):
+                    prompt.status = "expired"
+                    self._by_code.pop(prompt.short_code.upper(), None)
+                    expired.append(prompt)
+            return expired
 
     # ------------------------------------------------------------------ 读
     def pending(self, session_id: str, *, now: float | None = None) -> list[Prompt]:
-        self.expire_due(now)
-        return [p for p in self._prompts.values() if p.status == "pending" and p.session_id == session_id]
+        with self._lock:
+            self.expire_due(now)
+            return [p for p in self._prompts.values() if p.status == "pending" and p.session_id == session_id]
 
     def pending_for_chat(self, chat_id: str, *, now: float | None = None) -> list[Prompt]:
-        self.expire_due(now)
-        if not chat_id:
-            return []
-        return [p for p in self._prompts.values() if p.status == "pending" and p.target_chat == chat_id]
+        with self._lock:
+            self.expire_due(now)
+            if not chat_id:
+                return []
+            return [p for p in self._prompts.values() if p.status == "pending" and p.target_chat == chat_id]
 
     def by_code(self, code: str) -> Prompt | None:
-        self.expire_due()
-        pid = self._by_code.get(code.upper())
-        return self._prompts.get(pid) if pid else None
+        with self._lock:
+            self.expire_due()
+            pid = self._by_code.get(code.upper())
+            return self._prompts.get(pid) if pid else None
 
     def get(self, prompt_id: str) -> Prompt | None:
-        return self._prompts.get(prompt_id)
+        with self._lock:
+            return self._prompts.get(prompt_id)
 
     def by_message(self, chat_id: str, message_id: str) -> Prompt | None:
-        self.expire_due()
-        pid = self._by_message.get((chat_id, message_id))
-        return self._prompts.get(pid) if pid else None
+        with self._lock:
+            self.expire_due()
+            pid = self._by_message.get((chat_id, message_id))
+            return self._prompts.get(pid) if pid else None
 
     # ------------------------------------------------------------------ 内部
     def _new_code(self) -> str:
@@ -252,24 +271,51 @@ def parse_reply(
     return _parse_question(target, body)
 
 
+def looks_like_approval_reply(text: str) -> bool:
+    """判断一条回复是否在尝试作答审批（数字编号或同意/拒绝/始终允许等关键词）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    match = _CODE_RE.match(raw)
+    body = match.group(2).strip() if match else raw
+    lower = body.lower()
+    if not lower:
+        return False
+    if lower.isdigit():
+        return True
+    return any(
+        lower == word or lower.startswith(word)
+        for word in (*_ALWAYS_WORDS, *_DENY_WORDS, *_ALLOW_WORDS)
+    )
+
+
 def _parse_approval(prompt: Prompt, body: str) -> ParseResult:
     text = body.strip().lower()
     if not text:
         return ParseResult(ok=False, error="回复为空，未提交")
+    options = list(prompt.approval_options or ())
+    has_session = any("session" in o.option_id or "always" in o.option_id for o in options)
     if any(text == word or text.startswith(word) for word in _ALWAYS_WORDS):
-        return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "approve", "scope": "session"})
+        if has_session:
+            return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "approve", "scope": "session"})
+        return ParseResult(ok=False, error="该高危操作不支持本会话始终允许，请回 1（同意）或 2（拒绝）。")
     if any(text == word or text.startswith(word) for word in _DENY_WORDS):
         return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "deny"})
     if any(text == word or text.startswith(word) for word in _ALLOW_WORDS):
         return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "approve", "scope": "once"})
     if text.isdigit():
         index = int(text)
-        if 1 <= index <= len(prompt.approval_options or ()):
-            option = prompt.approval_options[index - 1]
+        if 1 <= index <= len(options):
+            option = options[index - 1]
             if "always" in option.option_id or "session" in option.option_id:
                 return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": "approve", "scope": "session"})
             decision = "approve" if "allow" in option.option_id or option.option_id.endswith("yes") else "deny"
             return ParseResult(ok=True, prompt_id=prompt.id, payload={"decision": decision, "scope": "once"})
+        if options:
+            return ParseResult(
+                ok=False,
+                error=f"该审批仅支持 1~{len(options)} 选项，请回 1（同意）或 2（拒绝）。",
+            )
     return ParseResult(ok=False, error="没看懂：回「同意」或「拒绝」")
 
 

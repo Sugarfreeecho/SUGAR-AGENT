@@ -258,7 +258,12 @@ class SugarAssistantService:
         if result.reply:
             await asyncio.to_thread(self.runtime.reply_now, inbound, result.reply)
         if result.ok and result.session_id:
-            self._spawn_relay(result.session_id)
+            if result.status == "prompt":
+                existing = self._relay_tasks.get(result.session_id)
+                if existing is None or existing.done():
+                    self._spawn_relay(result.session_id)
+            elif result.status != "command":
+                self._spawn_relay(result.session_id)
         return result
 
     async def _handle_batched(self, inbound: Inbound, *, prepend: list[Inbound] | None = None) -> HandleResult:

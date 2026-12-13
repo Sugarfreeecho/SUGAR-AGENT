@@ -46,6 +46,7 @@ from .prompts import (
     build_other_answer,
     build_prompt,
     build_skipped_answer,
+    looks_like_approval_reply,
     parse_reply,
 )
 from .quota import QuotaModel
@@ -675,14 +676,20 @@ class TransportRuntime:
                                 reply="该交互卡片已提交或已过期，无需重复点击。", level=level)
         if pending_prompts:
             # 8.3.2 审批仅允许授权人员作答
+            approval_unauthorized = False
             if len(pending_prompts) == 1 and pending_prompts[0].kind == "approval":
-                if not self.can_approve(inbound.sender.key(), user_id=inbound.sender.user_id,
-                                        level="owner" if is_owner else level):
-                    if _looks_like_answer(stripped_text):
-                        self.ops.transition(op, "done")
-                        return HandleResult(ok=False, status="denied", op_id=op.id,
-                                            session_id=pending_prompts[0].session_id,
-                                            reply="你不在审批白名单内，无法操作该审批。", level=level)
+                approval_unauthorized = not self.can_approve(
+                    inbound.sender.key(),
+                    user_id=inbound.sender.user_id,
+                    level="owner" if is_owner else level,
+                )
+                if approval_unauthorized and (
+                    _looks_like_answer(stripped_text) or looks_like_approval_reply(stripped_text)
+                ):
+                    self.ops.transition(op, "done")
+                    return HandleResult(ok=False, status="denied", op_id=op.id,
+                                        session_id=pending_prompts[0].session_id,
+                                        reply="你不在审批白名单内，无法操作该审批。", level=level)
             # 3.5 群聊提问仅限原发起人作答
             q_unauthorized = False
             if len(pending_prompts) == 1 and pending_prompts[0].kind == "question":
@@ -698,7 +705,7 @@ class TransportRuntime:
                     return HandleResult(ok=False, status="denied", op_id=op.id,
                                         session_id=q_prompt.session_id,
                                         reply="群聊提问仅限原发起人作答。", level=level)
-            if not q_unauthorized:
+            if not q_unauthorized and not approval_unauthorized:
                 prompt_before = pending_prompts[0]
                 quoted_ref = (inbound.conversation.chat_id, inbound.reply_to) if inbound.reply_to else None
                 parsed = self._answer_prompts(pending_prompts, stripped_text, quoted=quoted_ref)
@@ -712,7 +719,7 @@ class TransportRuntime:
                               operation=(matched_prompt.tool_key if matched_prompt else ""), elapsed_ms=elapsed_ms)
                     return HandleResult(ok=True, status="prompt", op_id=op.id,
                                         session_id=matched_prompt.session_id, reply="已提交。", level=level)
-                if parsed.ambiguous:
+                if parsed.ambiguous or parsed.submit_failed:
                     self.ops.transition(op, "done")
                     return HandleResult(ok=False, status="prompt_invalid", op_id=op.id,
                                         session_id=prompt_before.session_id, reason=parsed.error,
@@ -751,7 +758,8 @@ class TransportRuntime:
                         return HandleResult(ok=False, status="prompt_invalid", op_id=op.id,
                                             session_id=target_question.session_id, reason=free_parsed.error,
                                             reply=free_parsed.error, level=level)
-                if _looks_like_answer(stripped_text):
+                has_approval = any(p.kind == "approval" for p in pending_prompts)
+                if _looks_like_answer(stripped_text) or (has_approval and looks_like_approval_reply(stripped_text)):
                     self.ops.transition(op, "done")
                     return HandleResult(ok=False, status="prompt_invalid", op_id=op.id,
                                         session_id=prompt_before.session_id, reason=parsed.error,
@@ -795,7 +803,32 @@ class TransportRuntime:
         elif self._persona_hashes.get(binding.session_id) != persona_sig:
             updater = getattr(self.host, "update_system_prompt", None)
             if callable(updater):
-                updater(binding.session_id, persona_text)
+                writeback_ok = False
+                reason = ""
+                try:
+                    writeback_ok = bool(updater(binding.session_id, persona_text))
+                except Exception as exc:
+                    reason = str(exc)[:200] or type(exc).__name__
+                if not writeback_ok:
+                    if not reason:
+                        err_getter = getattr(self.host, "pop_prompt_writeback_error", None)
+                        if callable(err_getter):
+                            reason = str(err_getter(binding.session_id) or "")[:200]
+                    reason = reason or "update_system_prompt returned False"
+                    self._log(
+                        "prompt_writeback_failed",
+                        session_id=binding.session_id,
+                        channel=inbound.channel.channel,
+                        persona_sig=persona_sig,
+                        reason=reason,
+                        fallback="one_shot_override",
+                    )
+                    LOG.warning(
+                        "人设 prompt 写回失败（session=%s，sig=%s，已降级为单次 runtime_override）：%s",
+                        binding.session_id,
+                        persona_sig,
+                        reason,
+                    )
             self._persona_hashes[binding.session_id] = persona_sig
 
         # 15.1 / 15.4 准入通过后的直接触发消息：自动下载 <30MB 的图片与文件（以及引用图片），归拢到 downloads/，语音自动转文字
@@ -859,6 +892,8 @@ class TransportRuntime:
                                     reason=f"起一轮失败：{reason}", op_id=op.id, level=level)
             self.sessions.drop(self.sessions.key_for(inbound))
             binding, _created = self.sessions.resolve(inbound, title=title, system_prompt=persona_text)
+            if _created:
+                self._persona_hashes[binding.session_id] = persona_sig
             self._log("rebind", channel=inbound.channel.channel, session_id=binding.session_id)
             try:
                 submitted_run_id = str(self.host.submit(binding.session_id, body_text, op_id=op.id, actor=actor) or "")
@@ -1807,20 +1842,51 @@ class TransportRuntime:
             target_chat = prompt.target_chat
             elapsed_ms = round(max(0.0, self._clock() - prompt.created_at) * 1000)
             if prompt.kind == "approval":
+                resolved_on_host = False
+                resolve_err = ""
                 if callable(submit):
                     try:
                         submit(prompt, {"decision": "deny"})
-                    except Exception:
-                        pass
-                if prompt.tool_key:
+                        resolved_on_host = True
+                    except Exception as exc:
+                        resolve_err = str(exc)[:200] or type(exc).__name__
+                        LOG.warning(
+                            "审批超时自动拒绝失败（session=%s approval=%s）：%s",
+                            prompt.session_id[:8],
+                            prompt.id,
+                            resolve_err,
+                        )
+                else:
+                    resolved_on_host = True
+                if not resolved_on_host and callable(canceller):
+                    try:
+                        resolved_on_host = bool(canceller(prompt, reason="timeout"))
+                    except Exception as exc:
+                        resolve_err = resolve_err or (str(exc)[:200] or type(exc).__name__)
+                if prompt.tool_key and resolved_on_host:
                     self._rejected_approvals.setdefault(prompt.session_id, set()).add(prompt.tool_key)
                 self._log("approval_timeout", session_id=prompt.session_id, prompt_id=prompt.id,
-                          in_group=prompt.in_group, operation=prompt.tool_key, elapsed_ms=elapsed_ms)
+                          in_group=prompt.in_group, operation=prompt.tool_key, elapsed_ms=elapsed_ms,
+                          resolved=resolved_on_host)
+                if not resolved_on_host:
+                    self._log(
+                        "approval_timeout_resolve_failed",
+                        session_id=prompt.session_id,
+                        prompt_id=prompt.id,
+                        in_group=prompt.in_group,
+                        operation=prompt.tool_key,
+                        error=resolve_err,
+                    )
                 # 卡片所在会话下方留一句提示（群聊审批转推到 owner_chat_id 的发回机主私聊，严禁发进群）
                 if not prompt.in_group or target_chat:
+                    timeout_msg = (
+                        "审批已超时，任务自动进行。"
+                        if resolved_on_host
+                        else "审批已超时，但自动拒绝未成功，请在桌面端手动处理审批。"
+                    )
                     self.on_host_event(
                         prompt.session_id,
-                        "审批已超时，任务自动进行。",
+                        timeout_msg,
                         kind="status",
                         event_id=f"approval-timeout:{prompt.id}",
                         to_chat=target_chat,
@@ -1914,7 +1980,14 @@ class TransportRuntime:
         try:
             submit(prompt, result.payload)
         except Exception as exc:
-            return ParseResult(ok=False, error=str(exc))
+            LOG.warning(
+                "提交提示答案失败（session=%s kind=%s id=%s）：%s",
+                prompt.session_id[:8],
+                prompt.kind,
+                prompt.id,
+                exc,
+            )
+            return ParseResult(ok=False, prompt_id=prompt.id, error=str(exc), submit_failed=True)
         if prompt.kind == "approval" and (result.payload or {}).get("decision") == "deny" and prompt.tool_key:
             # 8.3.5 被拒后本轮不再重复弹同一操作
             self._rejected_approvals.setdefault(prompt.session_id, set()).add(prompt.tool_key)
@@ -1961,7 +2034,8 @@ class TransportRuntime:
         if callable(ap_lister):
             for row in ap_lister(session_id) or []:
                 approval_id = str(row.get("approval_id") or row.get("interaction_id") or "")
-                if not approval_id or self.prompts.get(approval_id) is not None:
+                existing_ap = self.prompts.get(approval_id) if approval_id else None
+                if not approval_id or (existing_ap is not None and existing_ap.status != "expired"):
                     continue
                 tool_key = str(row.get("tool") or row.get("tool_name") or row.get("title") or "")
                 if in_group and not self.owner_chat_id:
@@ -1973,15 +2047,19 @@ class TransportRuntime:
                         except Exception:
                             pass
                     continue
+                force_approval = bool(row.get("force_approval"))
+                allow_session_available = (not force_approval) and (row.get("allow_session_available") is not False)
+                ap_options = [
+                    Option("allow_once", "同意（只这一次）"),
+                    Option("deny", "拒绝"),
+                ]
+                if allow_session_available:
+                    ap_options.append(Option("allow_session", "始终允许（仅本会话同类操作）"))
                 self.prompts.add(build_prompt(
                     kind="approval",
                     session_id=session_id,
                     prompt_id=approval_id,
-                    approval_options=[
-                        Option("allow_once", "同意（只这一次）"),
-                        Option("deny", "拒绝"),
-                        Option("allow_session", "始终允许（仅本会话同类操作）"),
-                    ],
+                    approval_options=ap_options,
                     in_group=in_group,
                     tool_key=tool_key,
                     target_chat=self.owner_chat_id if in_group else "",
