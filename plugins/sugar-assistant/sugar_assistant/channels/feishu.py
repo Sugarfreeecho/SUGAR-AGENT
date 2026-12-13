@@ -147,10 +147,18 @@ def _text_of(raw: Any, message_type: str) -> str:
                 if not isinstance(item, dict):
                     continue
                 tag = item.get("tag")
-                if tag in {"text", "a", "at"}:
-                    val = str(item.get("text") or item.get("user_name") or "").strip()
+                if tag in {"text", "a"}:
+                    val = str(item.get("text") or "")
                     if val:
                         parts.append(val)
+                elif tag == "at":
+                    uid = str(item.get("user_id") or "").strip()
+                    val = str(item.get("user_name") or item.get("text") or uid).strip()
+                    if uid == "all" or val == "所有人":
+                        parts.append("@所有人 ")
+                    elif val:
+                        token = val if val.startswith("@") else f"@{val}"
+                        parts.append(f"{token} ")
                 elif tag == "img" and item.get("image_key"):
                     img_idx += 1
                     parts.append(f"[图片#{img_idx}]")
@@ -163,8 +171,27 @@ def _text_of(raw: Any, message_type: str) -> str:
     return ""
 
 
-def parse_event(payload: Any) -> Inbound:
-    """把飞书事件 JSON 变成统一 Inbound，精确区分 @所有人 与 @具体成员/机器人。"""
+def _strip_leading_bot_token(text: str, tokens: list[str]) -> str:
+    """仅剥离消息最开头触发用的 @机器人 占位符/名字，正文中间或末尾的 @ 保持原样。"""
+    out = text
+    changed = True
+    while changed:
+        changed = False
+        stripped = out.lstrip()
+        for tok in tokens:
+            if not tok:
+                continue
+            if stripped.startswith(tok):
+                after = stripped[len(tok):]
+                if not after or after[0].isspace() or after[0] in {"/", "／", "，", ",", "。", ":", "：", "!", "！", "?", "？"}:
+                    out = after.lstrip()
+                    changed = True
+                    break
+    return out
+
+
+def parse_event(payload: Any, *, bot_open_id: str = "", bot_name: str = "") -> Inbound:
+    """把飞书事件 JSON 变成统一 Inbound，精确区分 @所有人、@本机器人 与 @其他成员（绝不误扣 @别人）。"""
     event = _attr(payload, "event", payload)
     message = _attr(event, "message")
     sender = _attr(event, "sender")
@@ -177,20 +204,74 @@ def parse_event(payload: Any) -> Inbound:
     mentions_list: list[dict[str, Any]] = []
     is_mention_all = False
     bot_mentioned = False
+
+    bot_oid = str(bot_open_id or "").strip()
+    bot_nm = str(bot_name or "").strip()
+    has_bot_identity = bool(bot_oid or bot_nm)
+
+    parsed_mentions: list[dict[str, Any]] = []
     for mention in raw_mentions:
         key = str(_attr(mention, "key", "") or "")
         name = str(_attr(mention, "name", "") or "")
         mid_obj = _attr(mention, "id", {}) or {}
         open_id = str(_attr(mid_obj, "open_id", "") or "")
-        if key == "@_all" or name == "所有人":
+        is_all = (key == "@_all" or name == "所有人")
+        parsed_mentions.append({
+            "key": key,
+            "name": name,
+            "open_id": open_id,
+            "is_all": is_all,
+        })
+
+    non_all_mentions = [m for m in parsed_mentions if not m["is_all"]]
+    leading_text = text.lstrip()
+
+    bot_strip_tokens: list[str] = []
+    for m in parsed_mentions:
+        key = m["key"]
+        name = m["name"]
+        open_id = m["open_id"]
+        if m["is_all"]:
             is_mention_all = True
+            if key and key in text:
+                text = text.replace(key, "@所有人")
+            continue
+
+        if has_bot_identity:
+            is_self_bot = bool(
+                (bot_oid and open_id and open_id == bot_oid)
+                or (bot_nm and name and name == bot_nm)
+            )
         else:
+            # 未传入机器人身份时（兼容旧单测/离线解析）：仅把消息最开头首个 @ 视为触发机器人的 @，其余一律按 @别人 保留
+            is_self_bot = bool(
+                (key and leading_text.startswith(key))
+                or (name and leading_text.startswith(f"@{name}"))
+            ) and (len(non_all_mentions) == 1 or m is non_all_mentions[0])
+
+        if is_self_bot:
             bot_mentioned = True
-            mentions_list.append({"key": key, "name": name, "open_id": open_id})
-        if key:
-            text = text.replace(key, " ")
-        if name:
-            text = text.replace(f"@{name}", " ")
+            if key:
+                bot_strip_tokens.append(key)
+            if name:
+                bot_strip_tokens.append(f"@{name}")
+
+        mentions_list.append({
+            "key": key,
+            "name": name,
+            "open_id": open_id,
+            "is_bot": is_self_bot,
+        })
+
+    # 先剥离消息最开头的 @本机器人 触发词；其余位置（含句中 @机器人 和全部 @别人）把 @_user_N 还原成 @名字
+    if bot_strip_tokens:
+        text = _strip_leading_bot_token(text, bot_strip_tokens)
+    for m in mentions_list:
+        key = m["key"]
+        name = m["name"]
+        if key and key in text:
+            text = text.replace(key, f"@{name}" if name else key)
+
     text = "\n".join(" ".join(line.split()) for line in text.splitlines()).strip()
 
     chat_id = str(_attr(message, "chat_id", "") or "")

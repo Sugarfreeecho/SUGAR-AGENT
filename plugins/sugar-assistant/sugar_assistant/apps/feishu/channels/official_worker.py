@@ -594,6 +594,20 @@ def main() -> int:
     _card_states: dict[str, dict] = {}  # open_message_id -> {card, selected, locked, ts}
     _self_cli_id = ""
     _bot_name = os.getenv("FEISHU_BOT_NAME", "").strip()
+    _bot_identity_cache: dict[str, Any] = {"ts": 0.0, "open_id": "", "name": _bot_name}
+
+    def _bot_identity() -> tuple[str, str]:
+        now = time.time()
+        if _bot_identity_cache["open_id"] and now - float(_bot_identity_cache["ts"]) < 600:
+            return str(_bot_identity_cache["open_id"]), str(_bot_identity_cache["name"])
+        try:
+            info = feishu_openapi.get_bot_info()
+        except Exception:
+            info = {}
+        oid = str(info.get("open_id") or _bot_identity_cache.get("open_id") or "").strip()
+        nm = str(info.get("app_name") or _bot_name or _bot_identity_cache.get("name") or "").strip()
+        _bot_identity_cache.update({"ts": now, "open_id": oid, "name": nm})
+        return oid, nm
 
     def _user_name(user_id: str) -> str:
         uid = str(user_id or "").strip()
@@ -681,7 +695,8 @@ def main() -> int:
 
     def on_event(data) -> None:
         try:
-            inbound = parse_event(data)
+            bot_oid, bot_nm = _bot_identity()
+            inbound = parse_event(data, bot_open_id=bot_oid, bot_name=bot_nm)
             if str((inbound.raw or {}).get("sender_type") or "") == "app":
                 return
         except Exception as exc:
@@ -1207,6 +1222,23 @@ def main() -> int:
                                      for m in raw_mentions)
                         bot_mentioned = bool(self_id and self_id in mention_ids)
                         text = str(content.get("text") or "").strip()
+                        parsed_poll_mentions: list[dict[str, Any]] = []
+                        for rm in raw_mentions:
+                            rkey = str(rm.get("key") or "")
+                            rname = str(rm.get("name") or "")
+                            roid = str(((rm.get("id") or {}).get("open_id") or ""))
+                            if rkey == "@_all" or rname == "所有人":
+                                if rkey and rkey in text:
+                                    text = text.replace(rkey, "@所有人")
+                            else:
+                                if rkey and rkey in text and rname:
+                                    text = text.replace(rkey, f"@{rname}")
+                                parsed_poll_mentions.append({
+                                    "key": rkey,
+                                    "name": rname,
+                                    "open_id": roid,
+                                    "is_bot": bool(self_id and roid == self_id),
+                                })
                         is_self = str(sender.get("id") or "") == self_id
                         if is_self and chat_owner(chat) != "bot" and not text.startswith("/"):
                             continue
@@ -1255,6 +1287,7 @@ def main() -> int:
                             "messageId": mid,
                             "text": text,
                             "attachments": attachments,
+                            "mentions": parsed_poll_mentions,
                             "isMentionAll": is_all,
                             "botMentioned": True if item.get("chat_type") != "group" else bot_mentioned,
                             "messageType": msg_type,

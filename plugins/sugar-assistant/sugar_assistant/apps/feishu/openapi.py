@@ -172,7 +172,18 @@ def extract_message_text(item: dict[str, Any]) -> str:
     except ValueError:
         parsed = {}
     if msg_type == "text":
-        return str(parsed.get("text") or "").strip()
+        text = str(parsed.get("text") or "").strip()
+        for m in item.get("mentions") or []:
+            if not isinstance(m, dict):
+                continue
+            key = str(m.get("key") or "")
+            name = str(m.get("name") or "")
+            if key == "@_all" or name == "所有人":
+                if key and key in text:
+                    text = text.replace(key, "@所有人")
+            elif key and key in text and name:
+                text = text.replace(key, f"@{name}")
+        return text
     if msg_type == "post":
         parts: list[str] = []
         block = parsed.get("zh_cn") or parsed.get("en_us") or parsed
@@ -191,7 +202,11 @@ def extract_message_text(item: dict[str, Any]) -> str:
                     if tag in {"text", "a"} and cell.get("text"):
                         seg.append(str(cell["text"]))
                     elif tag == "at":
-                        seg.append(f"@{cell.get('user_name') or cell.get('user_id') or ''}")
+                        uname = str(cell.get("user_name") or cell.get("user_id") or "").strip()
+                        if uname == "all" or uname == "所有人":
+                            seg.append("@所有人 ")
+                        elif uname:
+                            seg.append(f"{uname if uname.startswith('@') else '@' + uname} ")
                     elif tag == "img":
                         seg.append(f"[图片:{cell.get('image_key') or ''}]")
                 line = "".join(seg).strip()

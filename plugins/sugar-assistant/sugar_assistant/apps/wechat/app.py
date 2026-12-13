@@ -13,7 +13,7 @@ import json
 import os
 from typing import Any
 
-from ... import paths, voice_asr
+from ... import group_history, paths, voice_asr
 from ...channels.base import ChannelAppBase, InboundSink
 from ...channels.sidecar import SidecarChannel, SidecarSpec
 from ...models import Capabilities, Delivery, SendOutcome, SendResult
@@ -141,6 +141,20 @@ class WeChatApp(ChannelAppBase):
 
     def sanitize_outbound(self, text: str, *, kind: str = "final") -> str:
         return sanitize_plain_im_text(text)
+
+    def fetch_recent_history_items(self, chat_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """读取微信本地持久化群历史缓存（wechat-group-history.json），供 4.1 增量去重注入。"""
+        base = self._data_dir or paths.data_dir()
+        return group_history.load_local_group_history_items(
+            os.path.join(base, "wechat-group-history.json"),
+            chat_id,
+            limit=limit,
+            overflow_dir=os.path.join(base, "history_overflow"),
+        )
+
+    def fetch_recent_history(self, chat_id: str, limit: int = 20) -> str:
+        items = self.fetch_recent_history_items(chat_id, limit)
+        return "\n".join(str(it.get("line") or "") for it in items if it.get("line"))
 
     def app_system_prompt(self, *, account: str = "", kind: str = "p2p") -> str:
         """微信应用级 + iLink Bot 通道级 System Prompt。"""

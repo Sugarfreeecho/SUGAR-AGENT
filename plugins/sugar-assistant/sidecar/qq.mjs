@@ -43,6 +43,7 @@ try {
 const dataDir = process.env.SUGAR_DATA_DIR || fileURLToPath(new URL("../state", import.meta.url))
 const inboundDir = path.join(dataDir, "inbound", "qq")
 const refCachePath = path.join(dataDir, "qq-ref-cache.json")
+const groupHistoryPath = path.join(dataDir, "qq-group-history.json")
 const emit = (payload) => process.stdout.write(JSON.stringify(payload) + "\n")
 
 const TEXT_CHUNK_LIMIT = 2000
@@ -52,6 +53,8 @@ const DOWNLOAD_RETRY_DELAY_MS = 600
 const PASSIVE_REPLY_LIMIT = 4
 const PASSIVE_REPLY_TTL_MS = 5 * 60 * 1000
 const REF_CACHE_MAX = 500
+const GROUP_HISTORY_MAX_PER_GROUP = 100
+const GROUP_HISTORY_MAX_GROUPS = 50
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"])
 const VIDEO_EXTS = new Set([".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"])
@@ -127,6 +130,112 @@ function rememberRef(key, text, sender = "", ts = Date.now(), senderId = "") {
   }
 }
 loadRefCache()
+
+/** 持久化群聊本地历史缓存：groupId → [{ id, ts, sender, senderId, text, is_self }] */
+const groupHistory = new Map()
+function loadGroupHistory() {
+  try {
+    if (!fs.existsSync(groupHistoryPath)) return
+    const parsed = JSON.parse(fs.readFileSync(groupHistoryPath, "utf8"))
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [gid, list] of Object.entries(parsed)) {
+        if (gid && Array.isArray(list)) {
+          groupHistory.set(gid, list.slice(-GROUP_HISTORY_MAX_PER_GROUP))
+        }
+      }
+    }
+  } catch {
+    /* ignore corrupt cache */
+  }
+}
+function rememberGroupHistory(groupId, entry) {
+  const gid = String(groupId || "").trim()
+  const body = String(entry?.text || "").trim()
+  if (!gid || !body) return
+  const list = groupHistory.get(gid) || []
+  const mid = String(entry?.id || "").trim()
+  if (mid && list.some((e) => e && e.id === mid)) return
+  list.push({
+    id: mid,
+    ts: parseTimestampMs(entry?.ts) || Date.now(),
+    sender: String(entry?.sender || ""),
+    senderId: String(entry?.senderId || ""),
+    text: body.slice(0, 1200),
+    is_self: Boolean(entry?.is_self),
+  })
+  while (list.length > GROUP_HISTORY_MAX_PER_GROUP) list.shift()
+  groupHistory.delete(gid)
+  groupHistory.set(gid, list)
+  while (groupHistory.size > GROUP_HISTORY_MAX_GROUPS) {
+    const first = groupHistory.keys().next().value
+    groupHistory.delete(first)
+  }
+  try {
+    fs.mkdirSync(path.dirname(groupHistoryPath), { recursive: true })
+    fs.writeFileSync(groupHistoryPath, JSON.stringify(Object.fromEntries(groupHistory.entries())), "utf8")
+  } catch {
+    /* best effort */
+  }
+}
+loadGroupHistory()
+
+function parseGroupMentions(message, rawContent, botAppId) {
+  let text = String(rawContent || "")
+  const rawMentions = Array.isArray(message.mentions) ? message.mentions : []
+  let isMentionAll = /@全体成员|@所有人/.test(text)
+  let botMentioned =
+    message.kind !== "group" ||
+    message.rawEventType === "GROUP_AT_MESSAGE_CREATE"
+  const mentions = []
+  const botMarkerIds = new Set()
+  if (botAppId) botMarkerIds.add(String(botAppId))
+
+  for (const m of rawMentions) {
+    if (!m || typeof m !== "object") continue
+    if (m.scope === "all") {
+      isMentionAll = true
+      continue
+    }
+    const uid = String(m.member_openid || m.user_openid || m.id || "").trim()
+    const name = String(m.nickname || m.username || "").trim()
+    const isSelfBot = Boolean(m.is_you || (botAppId && uid === String(botAppId)))
+    if (isSelfBot) {
+      botMentioned = true
+      if (uid) botMarkerIds.add(uid)
+      if (m.id) botMarkerIds.add(String(m.id))
+    }
+    if (uid || name) {
+      mentions.push({
+        id: uid,
+        open_id: uid,
+        name,
+        is_bot: Boolean(isSelfBot || m.bot),
+        is_self: isSelfBot,
+      })
+    }
+  }
+
+  for (const bid of botMarkerIds) {
+    const testRe = new RegExp(`<@!?${escapeRegExp(bid)}>`)
+    if (testRe.test(text)) {
+      botMentioned = true
+      text = text.replace(new RegExp(`<@!?${escapeRegExp(bid)}>\\s*`, "g"), "")
+    }
+  }
+
+  for (const m of mentions) {
+    if (m.is_self) continue
+    const label = m.name || m.id
+    if (!m.id || !label) continue
+    const re = new RegExp(`<@!?${escapeRegExp(m.id)}>`, "g")
+    if (re.test(text)) {
+      text = text.replace(re, `@${label}`)
+    }
+  }
+  text = text.replace(/<@!?([A-Za-z0-9_-]+)>/g, "@$1")
+  text = text.trim()
+  return { text, mentions, isMentionAll, botMentioned }
+}
 
 function safeFileName(name, fallback) {
   const base = path.basename(String(name || "").trim()).replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
@@ -375,6 +484,16 @@ async function handleSend(command) {
       const refIdx = resp?.ext_info?.ref_idx
       if (refIdx) rememberRef(refIdx, chunk, "bot", nowMs)
       if (lastId) rememberRef(lastId, chunk, "bot", nowMs)
+      if (resolved.target.scope === "group") {
+        rememberGroupHistory(resolved.target.targetId, {
+          id: lastId || refIdx || `out-${nowMs}`,
+          ts: nowMs,
+          sender: "助手",
+          senderId: "bot",
+          text: chunk,
+          is_self: true,
+        })
+      }
     }
   }
 
@@ -398,6 +517,16 @@ async function handleSend(command) {
     const nowMs = Date.now()
     if (refIdx) rememberRef(refIdx, `[${kind}] ${fileName}`, "bot", nowMs)
     if (msgId) rememberRef(msgId, `[${kind}] ${fileName}`, "bot", nowMs)
+    if (resolved.target.scope === "group") {
+      rememberGroupHistory(resolved.target.targetId, {
+        id: msgId || refIdx || `out-media-${nowMs}`,
+        ts: nowMs,
+        sender: "助手",
+        senderId: "bot",
+        text: `[${kind}] ${fileName}`,
+        is_self: true,
+      })
+    }
   }
 
   return lastId
@@ -432,7 +561,8 @@ bot.on("message", async (_ctx, message) => {
     attachments.push(await downloadInboundAttachment(rawAttachments[i], i))
   }
 
-  const text = typeof message.content === "string" ? message.content.trim() : ""
+  const rawContent = typeof message.content === "string" ? message.content : ""
+  const { text, mentions, isMentionAll, botMentioned } = parseGroupMentions(message, rawContent, appId)
   const { replyTo, quotedText, quotedSender, quotedSenderId, quotedTime } = extractQuote(message)
   const msgTs = parseTimestampMs(message.timestamp) || Date.now()
   const cacheSummary =
@@ -441,6 +571,16 @@ bot.on("message", async (_ctx, message) => {
   const senderLabel = String(message.senderName || peerId)
   if (message.msgIdx && cacheSummary) rememberRef(message.msgIdx, cacheSummary, senderLabel, msgTs, peerId)
   if (message.messageId && cacheSummary) rememberRef(message.messageId, cacheSummary, senderLabel, msgTs, peerId)
+  if (isGroup && cacheSummary) {
+    rememberGroupHistory(groupId, {
+      id: String(message.messageId || message.msgIdx || `in-${msgTs}`),
+      ts: msgTs,
+      sender: senderLabel,
+      senderId: peerId,
+      text: cacheSummary,
+      is_self: false,
+    })
+  }
 
   emit({
     type: "inbound",
@@ -453,13 +593,14 @@ bot.on("message", async (_ctx, message) => {
     contextToken: String(message.messageId || ""),
     text,
     attachments,
+    mentions,
+    isMentionAll,
     replyTo,
     quotedText,
     quotedSender,
     quotedSenderId,
     quotedTime,
-    // QQ 官方群机器人只推送 @ 机器人的消息
-    botMentioned: true,
+    botMentioned,
     receivedAt: Date.now(),
   })
 })

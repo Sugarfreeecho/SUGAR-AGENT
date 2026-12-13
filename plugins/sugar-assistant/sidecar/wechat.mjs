@@ -39,6 +39,7 @@ const dataDir = process.env.SUGAR_DATA_DIR || fileURLToPath(new URL("../state", 
 const statePath = process.env.WECHAT_STATE || path.join(dataDir, "wechat-account.json")
 const inboundDir = path.join(dataDir, "inbound", "wechat")
 const quoteCachePath = path.join(dataDir, "wechat-quote-cache.json")
+const groupHistoryPath = path.join(dataDir, "wechat-group-history.json")
 
 if (!statePath || !fs.existsSync(statePath)) {
   console.error("还没有微信登录态，请先扫码登录（控制台 → 微信 → 扫码登录，或执行 node sidecar/wechat-login.mjs）")
@@ -55,6 +56,8 @@ if (!account?.token) {
 const emit = (payload) => process.stdout.write(JSON.stringify(payload) + "\n")
 const TEXT_CHUNK_LIMIT = 2000
 const QUOTE_CACHE_MAX = 500
+const GROUP_HISTORY_MAX_PER_GROUP = 100
+const GROUP_HISTORY_MAX_GROUPS = 50
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"])
 const VIDEO_EXTS = new Set([".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"])
 
@@ -95,6 +98,58 @@ function rememberQuote(id, text, sender = "", ts = Date.now()) {
   }
 }
 loadQuoteCache()
+
+/** 持久化微信群聊本地历史缓存：groupId → [{ id, ts, sender, senderId, text, is_self }] */
+const knownGroupIds = new Set()
+const groupHistory = new Map()
+function loadGroupHistory() {
+  try {
+    if (!fs.existsSync(groupHistoryPath)) return
+    const parsed = JSON.parse(fs.readFileSync(groupHistoryPath, "utf8"))
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [gid, list] of Object.entries(parsed)) {
+        if (gid && Array.isArray(list)) {
+          knownGroupIds.add(gid)
+          groupHistory.set(gid, list.slice(-GROUP_HISTORY_MAX_PER_GROUP))
+        }
+      }
+    }
+  } catch {
+    /* ignore corrupt cache */
+  }
+}
+function rememberGroupHistory(groupId, entry) {
+  const gid = String(groupId || "").trim()
+  const body = String(entry?.text || "").trim()
+  if (!gid || !body) return
+  knownGroupIds.add(gid)
+  const list = groupHistory.get(gid) || []
+  const mid = String(entry?.id || "").trim()
+  if (mid && list.some((e) => e && e.id === mid)) return
+  const tsMs = Number(entry?.ts) > 0 ? Number(entry.ts) : Date.now()
+  list.push({
+    id: mid,
+    ts: tsMs,
+    sender: String(entry?.sender || ""),
+    senderId: String(entry?.senderId || ""),
+    text: body.slice(0, 1200),
+    is_self: Boolean(entry?.is_self),
+  })
+  while (list.length > GROUP_HISTORY_MAX_PER_GROUP) list.shift()
+  groupHistory.delete(gid)
+  groupHistory.set(gid, list)
+  while (groupHistory.size > GROUP_HISTORY_MAX_GROUPS) {
+    const first = groupHistory.keys().next().value
+    groupHistory.delete(first)
+  }
+  try {
+    fs.mkdirSync(path.dirname(groupHistoryPath), { recursive: true })
+    fs.writeFileSync(groupHistoryPath, JSON.stringify(Object.fromEntries(groupHistory.entries())), "utf8")
+  } catch {
+    /* best effort */
+  }
+}
+loadGroupHistory()
 
 function safeFileName(name, fallback) {
   const base = path.basename(String(name || "").trim()).replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
@@ -304,6 +359,17 @@ const monitor = new ChannelMonitor({
     if (message.messageId && cacheSummary) {
       rememberQuote(message.messageId, cacheSummary, message.peerId, msgTs)
     }
+    if (message.groupId && cacheSummary) {
+      rememberGroupHistory(message.groupId, {
+        id: String(message.messageId || `in-${msgTs}`),
+        ts: msgTs,
+        sender: message.peerId,
+        senderId: message.peerId,
+        text: cacheSummary,
+        is_self: false,
+      })
+    }
+    const isMentionAll = /@所有人|@全体成员/.test(String(message.text || ""))
     emit({
       type: "inbound",
       account: account.accountId || "default",
@@ -314,6 +380,7 @@ const monitor = new ChannelMonitor({
       contextToken: message.contextToken || "",
       text: message.text || "",
       attachments,
+      isMentionAll,
       replyTo,
       quotedText,
       quotedSender,
@@ -355,7 +422,18 @@ async function handleSend(command) {
       })
       if (res?.serverMessageId) {
         lastServerId = String(res.serverMessageId)
-        rememberQuote(lastServerId, chunk, "bot", Date.now())
+        const nowMs = Date.now()
+        rememberQuote(lastServerId, chunk, "bot", nowMs)
+        if (knownGroupIds.has(to) || to.includes("@chatroom")) {
+          rememberGroupHistory(to, {
+            id: lastServerId,
+            ts: nowMs,
+            sender: "助手",
+            senderId: "bot",
+            text: chunk,
+            is_self: true,
+          })
+        }
       }
     }
   }
@@ -380,7 +458,18 @@ async function handleSend(command) {
     }
     if (res?.serverMessageId) {
       lastServerId = String(res.serverMessageId)
-      rememberQuote(lastServerId, `[${kind}] ${fileName}`, "bot", Date.now())
+      const nowMs = Date.now()
+      rememberQuote(lastServerId, `[${kind}] ${fileName}`, "bot", nowMs)
+      if (knownGroupIds.has(to) || to.includes("@chatroom")) {
+        rememberGroupHistory(to, {
+          id: lastServerId,
+          ts: nowMs,
+          sender: "助手",
+          senderId: "bot",
+          text: `[${kind}] ${fileName}`,
+          is_self: true,
+        })
+      }
     }
   }
 

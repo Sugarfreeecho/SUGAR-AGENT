@@ -336,10 +336,25 @@ class FeishuWebApiListener:
         if is_self_sender and not is_self_note and not text.startswith("/"):
             return
 
-        # 群聊 @ 检测
+        # 群聊 @ 检测与结构化 mentions 补全（绝不扣掉 @别人）
         at_user_ids = [str(x) for x in (item.get("at_user_ids") or [])]
         bot_mentioned = bool(item.get("at_me") or (self.user_id and self.user_id in at_user_ids))
         is_mention_all = ("@所有人" in text) or ("@_all" in text)
+        mentions_list: list[dict[str, Any]] = []
+        if is_group and at_user_ids:
+            try:
+                at_chatters = await asyncio.to_thread(web_api.pull_chatters_by_ids, at_user_ids, cfg)
+            except Exception:
+                at_chatters = {}
+            for uid in at_user_ids:
+                ch_info = at_chatters.get(uid) or {}
+                mname = str(ch_info.get("name") or "").strip()
+                mentions_list.append({
+                    "id": uid,
+                    "open_id": uid,
+                    "name": mname,
+                    "is_bot": bool(ch_info.get("is_bot") or (self.user_id and uid == self.user_id)),
+                })
 
         # 登记附件元数据（由 Core 在准入通过后对触发消息的 <30MB 图片/文件自动下载，非触发消息不浪费带宽）
         attachments: list[Attachment] = []
@@ -439,6 +454,7 @@ class FeishuWebApiListener:
             quoted_text=quoted_text,
             quoted_sender=quoted_sender,
             quoted_time=quoted_time,
+            mentions=mentions_list,
             is_mention_all=is_mention_all,
             raw={
                 "via": "web_api_ws",

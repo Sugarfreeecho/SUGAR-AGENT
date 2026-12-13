@@ -93,7 +93,9 @@ def _format_entries(
             "id": msg_id,
             "ts": ts,
             "sender": sender,
+            "sender_id": sender_id,
             "is_self": is_self,
+            "text": content,
             "line": f"{sender}: {content}",
         })
     return entries

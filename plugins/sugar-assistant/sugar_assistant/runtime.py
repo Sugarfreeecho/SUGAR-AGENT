@@ -415,14 +415,104 @@ class TransportRuntime:
 
         return sender_name or sender_id
 
+    def _resolve_person_name_for_id(
+        self,
+        channel: str,
+        account: str,
+        *,
+        name: str = "",
+        user_id: str = "",
+        adapter: Any = None,
+    ) -> str:
+        """将任意通道成员的不透明 ID（如 QQ openid / 微信 ID / 飞书占位名）尽量映射为人物卡真名或机主备注。"""
+        cand_name = str(name or "").strip()
+        cand_id = str(user_id or "").strip()
+        if not cand_name and not cand_id:
+            return ""
+        if cand_name.lower() in {"bot", "app", "assistant"} or cand_name == "助手":
+            return "助手"
+        if adapter is not None and hasattr(adapter, "normalize_peer_name"):
+            for tok in (cand_name, cand_id):
+                if not tok:
+                    continue
+                try:
+                    norm = str(adapter.normalize_peer_name(tok) or "").strip()
+                except Exception:
+                    norm = ""
+                if norm and not _looks_like_opaque_id(norm, sender_id=cand_id):
+                    return norm
+        if cand_name and not _looks_like_opaque_id(cand_name, sender_id=cand_id):
+            return cand_name
+        ch = str(channel or "").strip()
+        acct = str(account or "default").strip()
+        probes: set[str] = set()
+        for tok in (cand_id, cand_name):
+            if not tok:
+                continue
+            probes.add(tok)
+            if ch:
+                probes.add(f"{ch}:{tok}")
+                probes.add(f"{ch}:{acct}:{tok}")
+        if probes and self.console is not None and hasattr(self.console, "persons"):
+            try:
+                for person in self.console.persons() or []:
+                    keys = {str(person.get("name") or "").strip()}
+                    for lst_key in ("aliases", "ids"):
+                        for a in (person.get(lst_key) or []):
+                            if str(a).strip():
+                                keys.add(str(a).strip())
+                    alias = str(person.get("alias") or "").strip()
+                    if alias:
+                        for part in alias.replace("，", ",").split(","):
+                            if part.strip():
+                                keys.add(part.strip())
+                    keys.discard("")
+                    if probes & keys:
+                        pname = str(person.get("name") or "").strip()
+                        if pname:
+                            return pname
+            except Exception:
+                pass
+        for tok in (cand_id, cand_name):
+            if not tok:
+                continue
+            for k in (f"{ch}:{acct}:{tok}", f"{ch}:{tok}", tok):
+                remark = str(self.principal_labels.get(k) or "").strip()
+                if remark:
+                    return "机主" if remark.lower() == "owner" else remark
+        if probes & self.owner_principals:
+            return "机主"
+        return cand_name or cand_id
+
     def _format_inbound_text(self, inbound: Inbound, adapter: Any) -> str:
         """组合引用原文、附件元数据（15.1 按需下载）、@ 成员补全与发送者画像。"""
         text = inbound.text or ""
-        if adapter is not None and hasattr(adapter, "resolve_mentions") and inbound.conversation.kind == "group":
-            try:
-                text = adapter.resolve_mentions(inbound.conversation.chat_id, text, inbound.mentions)
-            except Exception:
-                pass
+        if inbound.conversation.kind == "group":
+            enriched_mentions: list[dict[str, Any]] = []
+            for m in inbound.mentions or []:
+                if not isinstance(m, dict):
+                    continue
+                mc = dict(m)
+                if not mc.get("is_bot") and not mc.get("is_self"):
+                    uid = str(mc.get("open_id") or mc.get("id") or "").strip()
+                    raw_mname = str(mc.get("name") or "").strip()
+                    resolved = self._resolve_person_name_for_id(
+                        inbound.channel.channel,
+                        inbound.channel.account,
+                        name=raw_mname,
+                        user_id=uid,
+                        adapter=adapter,
+                    )
+                    if resolved:
+                        mc["name"] = resolved
+                        if uid and resolved != uid and f"@{uid}" in text:
+                            text = text.replace(f"@{uid}", f"@{resolved}")
+                enriched_mentions.append(mc)
+            if adapter is not None and hasattr(adapter, "resolve_mentions"):
+                try:
+                    text = adapter.resolve_mentions(inbound.conversation.chat_id, text, enriched_mentions)
+                except Exception:
+                    pass
         blocks: list[str] = []
         # 5.2 自动匹配 persons.json 注入已知称呼与关系（不编造）
         if self.console is not None and hasattr(self.console, "persons"):
@@ -634,6 +724,19 @@ class TransportRuntime:
                     continue
                 eid = str(entry.get("id") or "").strip()
                 line = str(entry.get("line") or "").strip()
+                entry_text = str(entry.get("text") or "").strip()
+                entry_sender = str(entry.get("sender") or "").strip()
+                entry_sid = str(entry.get("sender_id") or "").strip()
+                if entry_text and not entry.get("is_self") and (entry_sid or _looks_like_opaque_id(entry_sender)):
+                    resolved_sender = self._resolve_person_name_for_id(
+                        inbound.channel.channel,
+                        inbound.channel.account,
+                        name=entry_sender,
+                        user_id=entry_sid,
+                        adapter=adapter,
+                    )
+                    if resolved_sender:
+                        line = f"{resolved_sender}: {entry_text}"
                 try:
                     ets = int(entry.get("ts") or 0)
                 except (TypeError, ValueError):
@@ -902,7 +1005,7 @@ class TransportRuntime:
                         self._relocate_inbound_attachments(target_question.session_id, inbound)
                         self._index_downloaded_attachments(inbound)
                         self._transcribe_voice_attachments(inbound, adapter)
-                    free_text = strip_leading_mentions(self._format_inbound_text(inbound, adapter)).strip() or stripped_text
+                    free_text = self._format_inbound_text(inbound, adapter).strip() or stripped_text
                     if free_text:
                         free_parsed = self._submit_other_answer(target_question, free_text)
                         if free_parsed.ok:

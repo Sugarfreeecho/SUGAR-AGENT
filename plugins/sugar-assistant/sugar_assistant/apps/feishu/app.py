@@ -484,18 +484,53 @@ class FeishuApp(ChannelAppBase):
         return members
 
     def resolve_mentions(self, chat_id: str, text: str, mentions: list[dict[str, Any]] | None = None) -> str:
-        """5.4 / 5.5 被 @ 人画像补全：只查本群成员（5 分钟缓存），同名列出、查不到写未匹配。"""
+        """5.4 / 5.5 被 @ 人画像补全：优先用事件自带 mentions 的精确 ID，否则查本群成员（5 分钟缓存），同名列出、查不到写未匹配。"""
         if not text or "@" not in text:
             return text
-        members = self._get_group_members(chat_id)
-        if not members:
-            return text
+
+        structured_by_name: dict[str, list[dict[str, Any]]] = {}
+        for m in mentions or []:
+            if not isinstance(m, dict):
+                continue
+            mname = str(m.get("name") or "").strip()
+            if mname:
+                structured_by_name.setdefault(mname, []).append(m)
+
+        bot_names: set[str] = set()
+        for bname in (self._bot_display_name(),):
+            if bname:
+                bot_names.add(bname)
+
+        members_loaded = False
+        members: list[dict] = []
+
+        def _members() -> list[dict]:
+            nonlocal members_loaded, members
+            if not members_loaded:
+                members_loaded = True
+                members = self._get_group_members(chat_id)
+            return members
 
         def repl(match: re.Match) -> str:
             token = match.group(1)
             if token in {"所有人", "all", "_all"}:
                 return match.group(0)
-            hits = [m for m in members if str(m.get("name") or "").strip() == token]
+            sm_list = structured_by_name.get(token) or []
+            if sm_list:
+                if any(bool(m.get("is_bot")) for m in sm_list):
+                    return f"@{token}（助手）"
+                oids = [str(m.get("open_id") or m.get("id") or "").strip() for m in sm_list]
+                oids = [x for x in dict.fromkeys(oids) if x]
+                if len(oids) == 1:
+                    return f"@{token}（ID:{oids[0]}）"
+                if len(oids) > 1:
+                    return f"@{token}（ID:{' / '.join(oids[:5])}）"
+            if token in bot_names:
+                return f"@{token}（助手）"
+            mem = _members()
+            if not mem:
+                return match.group(0)
+            hits = [m for m in mem if str(m.get("name") or "").strip() == token]
             if not hits:
                 return f"@{token}（本群未匹配）"
             if len(hits) == 1:

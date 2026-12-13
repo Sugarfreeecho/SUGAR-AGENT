@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from ... import paths, secrets as secret_store, voice_asr
+from ... import group_history, paths, secrets as secret_store, voice_asr
 from ...channels.base import ChannelAppBase, InboundSink
 from ...channels.sidecar import SidecarChannel, SidecarSpec
 from ...models import Capabilities, Delivery, SendOutcome, SendResult
@@ -143,6 +143,50 @@ class QQApp(ChannelAppBase):
 
     def sanitize_outbound(self, text: str, *, kind: str = "final") -> str:
         return sanitize_plain_im_text(text)
+
+    def fetch_recent_history_items(self, chat_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """读取 QQ 本地持久化群历史缓存（qq-group-history.json），供 4.1 增量去重注入。"""
+        base = self._data_dir or paths.data_dir()
+        return group_history.load_local_group_history_items(
+            os.path.join(base, "qq-group-history.json"),
+            chat_id,
+            limit=limit,
+            overflow_dir=os.path.join(base, "history_overflow"),
+        )
+
+    def fetch_recent_history(self, chat_id: str, limit: int = 20) -> str:
+        items = self.fetch_recent_history_items(chat_id, limit)
+        return "\n".join(str(it.get("line") or "") for it in items if it.get("line"))
+
+    def resolve_mentions(self, chat_id: str, text: str, mentions: list[dict[str, Any]] | None = None) -> str:
+        """QQ 群聊 @ 成员补全：保留正文中的 @别人，若 QQ 网关剥掉了正文里的 @ 标记但 mentions 里有记录，则补注被 @ 成员。"""
+        if not mentions:
+            return text
+        extra_tags: list[str] = []
+        out = text or ""
+        for m in mentions:
+            if not isinstance(m, dict):
+                continue
+            if m.get("is_self") or m.get("is_bot"):
+                continue
+            name = str(m.get("name") or "").strip()
+            uid = str(m.get("open_id") or m.get("id") or "").strip()
+            if not name and not uid:
+                continue
+            label = name or uid
+            tag = f"@{label}（ID:{uid}）" if (uid and label != uid) else f"@{label}"
+            if name and f"@{name}" in out:
+                if f"@{name}（ID:" not in out and uid and name != uid:
+                    out = out.replace(f"@{name}", tag)
+            elif uid and f"@{uid}" in out:
+                if label != uid:
+                    out = out.replace(f"@{uid}", tag)
+            else:
+                extra_tags.append(tag)
+        if extra_tags:
+            prefix = f"[同时@了：{' '.join(dict.fromkeys(extra_tags))}]"
+            out = f"{prefix}\n{out}" if out else prefix
+        return out
 
     def app_system_prompt(self, *, account: str = "", kind: str = "p2p") -> str:
         """QQ 应用级 + QQ 官方机器人通道级 System Prompt。"""
