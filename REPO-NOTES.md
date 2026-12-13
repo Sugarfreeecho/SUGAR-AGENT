@@ -58,3 +58,29 @@ bash tools/upgrade.sh /path/to/SugarAgent-1.5.9-arm64.zip
 ```
 
 会备份并回填 `runtime/{.config,workspace,plugins}`——第三方插件代码装在 app 包内的 `runtime/plugins` 下，直接覆盖安装会丢（1.5.8 升级时踩过这个坑）。
+
+## 与上游 GitHub 仓库的关系
+
+本仓库**不是**上游，是「1.5.8 迁移包」的源码快照。上游是公开仓库
+[`Sugarfreeecho/SUGAR-AGENT`](https://github.com/Sugarfreeecho/SUGAR-AGENT)（默认分支 `master`）。
+
+已配置为只读的对比基线：
+
+```bash
+git remote -v          # origin → https://github.com/Sugarfreeecho/SUGAR-AGENT.git
+git fetch origin       # 当前是 --depth=1 浅克隆，只看最新提交
+git updiff --stat      # 忽略行尾/空白的差异统计（alias 已配）
+git updown -- app/     # 后者不存在，别用；用 git diff -w origin/master -- app/
+git uplog              # 上游最近 5 条提交
+```
+
+**不要往上游推送**：两边没有共同祖先，`git push origin main:master` 会被拒；
+强推会覆盖上游历史，而内容其实是重复的——2026-12-13 对比 `origin/master`（`2f2bf2d chore(release): bump desktop version 1.5.7 -> 1.5.8`）：
+
+- `app/**.py` 源码**内容一致**，差异全部来自行尾：迁移包里的文件是 CRLF，上游是 LF
+  （`git diff -w --ignore-blank-lines HEAD origin/master -- app/` 为空）
+- 上游比快照多 1289 个文件：`tests/`、`docs/`、`examples/`、`scripts/`、`patches/`、`SPEC.md`、`RUN.sh` 等，迁移包不收录
+- 快照比上游多 426 个：已构建产物（`app/templates/dist`、`browser-extension/dist` 的哈希文件名）、
+  `workspace/skills` 技能模板 286 个、`app/.requirements.installed`、`README-FIRST.md`
+
+所以这个仓库的定位是：**在这台机器上可复现地构建 macOS 安装包**；要开发/提 PR 请用上游仓库。
