@@ -358,6 +358,30 @@ def constrain_call(sid, descriptor, args, workspace, *, inject=True):
     return args
 
 
+def validate_append_system_prompt(raw):
+    from session_system_context import validate_system_context
+
+    if raw == "":
+        return {"mode": "append", "text": ""}
+    if not isinstance(raw, dict) or set(raw) - {"mode", "text"}:
+        raise ControlError("invalid_config", "Invalid system_prompt")
+    mode = raw.get("mode", "append")
+    text = raw.get("text", "")
+    if mode == "replace":
+        raise ControlError("forbidden", "system_prompt mode 'replace' is not allowed", status=403)
+    if mode == "":
+        if isinstance(text, str) and not text.strip():
+            return {"mode": "append", "text": ""}
+        raise ControlError("invalid_config", "system_prompt mode must be 'append'")
+    if mode != "append":
+        raise ControlError("invalid_config", "system_prompt mode must be 'append'")
+    try:
+        normalized_text, normalized_mode = validate_system_context(text, "append")
+    except ValueError as exc:
+        raise ControlError("invalid_config", str(exc)) from exc
+    return {"mode": normalized_mode, "text": normalized_text}
+
+
 class ConfigRepository:
     def __init__(self, manager):
         self.manager = manager
@@ -384,5 +408,24 @@ class ConfigRepository:
             for field in ("model_profile_id", "reasoning_effort"):
                 if field in config:
                     meta[field] = config[field]
+            manager._save_metadata_unlocked(sid, meta)
+        return self.get(sid)
+
+    def update_system_prompt(self, sid, system_prompt, expected):
+        prompt = validate_append_system_prompt(system_prompt)
+        manager = self.manager
+        with manager._session_metadata_lock(sid):
+            meta = manager._load_metadata_unlocked(sid)
+            if not meta:
+                raise ControlError("session_not_found", "Session not found", status=404)
+            revision = int(meta.get("runtime_config_revision", 0))
+            if type(expected) is not int or expected != revision:
+                raise ControlError("revision_conflict", "Reload configuration before saving", status=409, details={"revision": revision})
+            config = copy.deepcopy(from_metadata(meta))
+            config["system_prompt"] = prompt
+            meta["session_runtime_config"] = config
+            meta["runtime_config_revision"] = revision + 1
+            meta["system_context"] = prompt["text"]
+            meta["system_context_mode"] = prompt["mode"]
             manager._save_metadata_unlocked(sid, meta)
         return self.get(sid)
