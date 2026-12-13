@@ -136,6 +136,9 @@ class SessionControlService:
         if p.permits("write"):
             # 插件需要 session.update 才能改标题/模型/目录、给群会话打共享标记
             caps += ["session.create", "session.send", "session.steer", "session.interrupt", "session.update"]
+            # 窄接口：仅插件可改自己归属会话的 system_prompt，不给 device/远程配对等身份
+            if getattr(p, "credential_kind", "") == "plugin":
+                caps.append("session.prompt.set")
         if p.permits("approvals"):
             caps += ["approval.list", "approval.resolve"]
         return Principal(p.device_id, p.name, p.permits("admin"), {"scope": "all", "capabilities": caps}, p.credential_kind)
@@ -583,6 +586,29 @@ class SessionControlService:
                                         error={"code": error.code, "message": error.message, "status": error.status, "details": error.details})
             raise error
 
+    @staticmethod
+    def _trusted_source_id(principal, raw_request) -> str:
+        raw_source = (raw_request or {}).get("_source")
+        if isinstance(raw_source, dict):
+            source_id = str(raw_source.get("id") or "").strip()
+            if source_id:
+                return source_id
+        for ancestor in reversed(getattr(principal, "source_ancestors", None) or ()):
+            if isinstance(ancestor, dict):
+                source_id = str(ancestor.get("id") or "").strip()
+                if source_id:
+                    return source_id
+        return ""
+
+    @staticmethod
+    def _created_by_matches_source(created_by: str, source_id: str) -> bool:
+        owner = str(created_by or "").strip()
+        src = str(source_id or "").strip()
+        if not owner or not src or src == "control":
+            return False
+        prefixes = (src, f"host:{src}", f"sugar:{src}")
+        return any(owner == prefix or owner.startswith(prefix + ":") for prefix in prefixes)
+
     async def _mutate(self, principal, method, p, operation):
         sid = p.get("session_id", "")
         if method == "session.create":
@@ -599,10 +625,11 @@ class SessionControlService:
             target = str(uuid.uuid5(uuid.UUID(operation["id"]), "session"))
             if not self.manager.get_session_summary(target):
                 if hasattr(self.manager, "create_session_with_id"):
-                    origin = str((p.get("_source") or {}).get("id") or "control")
+                    raw_request = operation.get("request") or {}
+                    origin = self._trusted_source_id(principal, raw_request) or "control"
                     await asyncio.to_thread(self.manager.create_session_with_id, target, work_dir=workspace,
                                             model_profile_id=p.get("model_profile_id", ""),
-                                            created_by=str(p.get("_subject") or principal.id or ""), origin=origin)
+                                            created_by=str(raw_request.get("_subject") or principal.id or ""), origin=origin)
                 else:
                     raise ControlError("unsupported_backend", "Backend lacks deterministic session creation", status=409)
             if p.get("name"):
@@ -622,6 +649,44 @@ class SessionControlService:
             if "expected_revision" not in p:
                 raise ControlError("revision_required", "expected_revision is required", status=409)
             result = self.configs.update(sid, cfg, p["expected_revision"])
+            return {**result, "effective_from": "next_turn"}
+        if method == "session.prompt.set":
+            unknown = set(p) - {"session_id", "system_prompt", "expected_revision"}
+            if unknown:
+                raise ControlError(
+                    "invalid_params",
+                    "Unsupported session.prompt.set fields: " + ", ".join(sorted(unknown)),
+                    status=400,
+                )
+            if "system_prompt" not in p:
+                raise ControlError("invalid_params", "system_prompt is required", status=400)
+            if "expected_revision" not in p or p["expected_revision"] is None:
+                raise ControlError("revision_required", "expected_revision is required", status=409)
+            if type(p["expected_revision"]) is not int or p["expected_revision"] < 0:
+                raise ControlError("invalid_params", "expected_revision must be a non-negative integer", status=400)
+            source_id = self._trusted_source_id(principal, operation.get("request"))
+            if not source_id or source_id == "control":
+                raise ControlError(
+                    "forbidden",
+                    "session.prompt.set requires a trusted non-control plugin source",
+                    status=403,
+                )
+            meta = self.manager._load_metadata(sid) or {}
+            meta_origin = str(meta.get("origin") or "").strip()
+            if meta_origin and meta_origin != "control":
+                if meta_origin != source_id:
+                    raise ControlError(
+                        "forbidden",
+                        "Session belongs to another source; cannot update system_prompt",
+                        status=403,
+                    )
+            elif not self._created_by_matches_source(meta.get("created_by", ""), source_id):
+                raise ControlError(
+                    "forbidden",
+                    "Session origin is missing and created_by does not match this plugin; please create a new session",
+                    status=403,
+                )
+            result = self.configs.update_system_prompt(sid, p["system_prompt"], p["expected_revision"])
             return {**result, "effective_from": "next_turn"}
         if method == "session.fork":
             result = await asyncio.to_thread(self.manager.branch_session_at_event_index, sid, int(p.get("before_index", self.manager.get_ui_event_count(sid))),

@@ -74,6 +74,7 @@ CONTROL_LEVELS: dict[str, int] = {
     "session.steer.cancel": 2, "session.interrupt": 2, "session.notice": 2,
     "session.archive": 2, "operation.cancel": 2,
     "session.create": 3, "session.fork": 3, "session.update": 3, "session.delete": 3,
+    "session.prompt.set": 3,
     "session.export": 3, "session.import": 3, "session.continue": 3, "session.recover": 3,
     "session.config.update": 4, "approval.resolve": 4, "approval.list": 4,
     "device.list": 4, "device.revoke": 4, "audit.list": 4, "operation.wait": 1,
