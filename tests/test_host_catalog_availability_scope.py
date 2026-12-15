@@ -33,6 +33,27 @@ def test_catalog_reads_plugin_state_once_and_observes_next_pass_changes(monkeypa
     assert get_manager.call_count == 3
 
 
+def test_different_plugins_share_one_manager_and_state_read(tmp_path, monkeypatch):
+    import plugins.host as host
+    import plugins.manager as manager
+
+    real = manager.PluginManager((tmp_path,), tmp_path / "state.json")
+    real.state.set_enabled("first", True)
+    real.state.set_enabled("second", False)
+    read = Mock(wraps=real.state.read)
+    monkeypatch.setattr(real.state, "read", read)
+    get_manager = Mock(return_value=real)
+    monkeypatch.setattr(manager, "get_plugin_manager", get_manager)
+    monkeypatch.setattr(manager, "plugins_enabled", lambda: True)
+    with host.bundled_host_availability_scope():
+        assert host.bundled_host_plugin_enabled("first")
+        real.state.set_enabled("second", True)
+        assert not host.bundled_host_plugin_enabled("second")
+    assert read.call_count == get_manager.call_count == 1
+    assert host.bundled_host_plugin_enabled("second")
+    assert read.call_count == get_manager.call_count == 2
+
+
 def test_unreadable_state_disables_every_binding_in_the_same_pass(monkeypatch):
     import plugins.host as host
     import plugins.manager as manager

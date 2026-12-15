@@ -238,8 +238,9 @@ def _execution_wrapper(namespace):
     # loop, with a controlled core executor. This tests ordering and history
     # isolation through the actual wrapper rather than a copied implementation.
     tree = ast.parse((APP / "agent_loop.py").read_text(encoding="utf-8"))
-    node = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "execute_one")
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "agent_loop.py", "exec"), namespace)
+    nodes = [node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
+             and node.name in {"execute_one", "_execute_one_impl"}]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "agent_loop.py", "exec"), namespace)
     return namespace["execute_one"]
 
 
@@ -252,7 +253,7 @@ def test_execution_unwrap_precedes_hooks_audit_and_core_preserves_history(monkey
         events.append((event, payload["tool_name"], payload["tool_input"]))
         return SimpleNamespace(updated_input=None, requires_approval=False, blocked=False,
                                should_pause=False, additional_context="")
-    async def core(call):
+    async def core(call, state, emit):
         events.append(("execute", call["name"], call["args"]))
         return {"type": "tool", "tool_name": call["name"], "tool_id": call["id"], "tool_failed": False}
     namespace = dict(vars(agent_loop)) | {"state": {"session_id": "test"}, "llm_stream_seq": 1,

@@ -278,6 +278,31 @@ class PluginManager:
             return override
         return self.state.is_enabled(namespace, default=tiers.default_enabled(namespace))
 
+    def catalog_enablement_reader(self):
+        """One lazy, consistent state snapshot for a synchronous catalog pass."""
+        entries = None
+
+        def enabled(plugin_id: str) -> bool:
+            nonlocal entries
+            namespace = normalize_namespace(plugin_id)
+            override = tiers.env_override(namespace)
+            if override is not None:
+                return override
+            if entries is None:
+                try:
+                    entries = self.state.read()["plugins"]
+                except Exception:
+                    # Fail closed for the rest of this pass. Invocation and the
+                    # next revision check both read the live state again.
+                    entries = False
+                    raise
+            if entries is False:
+                return False
+            entry = entries.get(namespace)
+            return bool(entry["enabled"]) if entry else tiers.default_enabled(namespace)
+
+        return enabled
+
     def is_hidden_in_settings(self, plugin_id: str) -> bool:
         return tiers.hidden_in_settings(plugin_id)
 

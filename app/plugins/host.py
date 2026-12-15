@@ -115,23 +115,35 @@ def bundled_host_availability_scope():
         _AVAILABILITY_SNAPSHOT.reset(token)
 
 
-def is_bundled_trusted_host_plugin(plugin: PluginDefinition) -> bool:
-    """Return whether a native plugin is installed directly under ``plugins/``.
-
-    The bundled directory is the host-controlled trust boundary.  Requiring the
-    resolved root to be exactly ``plugins/<plugin id>`` prevents manifests from
-    granting in-process trust to plugins discovered from user or nested paths,
-    while allowing newly bundled plugin directories without a second allowlist.
-    """
-
+def _trusted_host_root(plugin: PluginDefinition) -> Path:
+    """Validate the physical boundary before every adapter lookup, even a hit."""
     if plugin.source_format != "native":
-        return False
+        raise ValueError("expected native plugin")
+    snapshot = _AVAILABILITY_SNAPSHOT.get()
+    bundled = snapshot.get("bundled_root") if snapshot is not None else None
+    if bundled is None:
+        bundled = _BUNDLED_ROOT.resolve(strict=True)
+        if snapshot is not None:
+            snapshot["bundled_root"] = bundled
+    expected = _BUNDLED_ROOT / plugin.plugin_id
+    root = plugin.root.resolve(strict=True)
     try:
-        bundled_root = _BUNDLED_ROOT.resolve(strict=True)
-        root = plugin.root.resolve(strict=True)
-        expected_root = (_BUNDLED_ROOT / plugin.plugin_id).resolve(strict=True)
-        root.relative_to(bundled_root)
-        return root.is_dir() and root == expected_root
+        root.relative_to(bundled)
+    except ValueError as exc:
+        raise PluginSecurityError(
+            f"Plugin {plugin.plugin_id!r} requested trusted_host outside the bundled root"
+        ) from exc
+    if not root.is_dir() or (
+        str(plugin.root) != str(expected) and root != expected.resolve(strict=True)
+    ):
+        raise ValueError("unexpected host plugin location")
+    return root
+
+
+def is_bundled_trusted_host_plugin(plugin: PluginDefinition) -> bool:
+    try:
+        _trusted_host_root(plugin)
+        return True
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -145,18 +157,15 @@ def _host_entry(plugin: PluginDefinition) -> Path | None:
     entry = str(raw.get("entry") or "").strip()
     if not entry:
         return None
-    root = plugin.root.resolve()
     try:
-        root.relative_to(_BUNDLED_ROOT.resolve())
-    except ValueError as exc:
-        raise PluginSecurityError(
-            f"Plugin {plugin.plugin_id!r} requested trusted_host outside the bundled root"
-        ) from exc
-    if not is_bundled_trusted_host_plugin(plugin):
+        root = _trusted_host_root(plugin)
+    except PluginSecurityError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
         raise PluginSecurityError(
             f"Plugin {plugin.plugin_id!r} is not installed at "
             f"plugins/{plugin.plugin_id} under the bundled root"
-        )
+        ) from exc
     candidate = (root / entry).resolve()
     try:
         candidate.relative_to(root)
@@ -218,7 +227,11 @@ def bundled_host_plugin_enabled(plugin_id: str) -> bool:
             if cached is None:
                 # tier default + per-plugin environment override + persisted state
                 try:
-                    cached = get_plugin_manager().is_enabled(key)
+                    if "reader" not in snapshot:
+                        manager = get_plugin_manager()
+                        factory = getattr(manager, "catalog_enablement_reader", None)
+                        snapshot["reader"] = factory() if factory else manager.is_enabled
+                    cached = snapshot["reader"](key)
                 except Exception:
                     # One failed read disables this plugin for this catalog
                     # pass; retry on the next pass or actual invocation.
