@@ -50,6 +50,44 @@ def _patch_minimal_agent_loop(monkeypatch, tmp_path, *, fake_run_react):
     return agent_loop
 
 
+def test_im_images_survive_commit_but_not_event_serialization(monkeypatch, tmp_path):
+    from PIL import Image
+    from agent_openai import messages_to_openai_params
+    from runtime_v2.event_log import SessionEventLog
+
+    path = tmp_path / "new folder" / "shot.png"
+    path.parent.mkdir()
+    Image.new("RGB", (42, 42)).save(path)
+    prompt = f"引用\\n本地文件路径：{path}\\n@助手 看图"
+    sid = "s-im-images"
+    requests = []
+
+    async def fake_run_react(state, emit):
+        requests.append(messages_to_openai_params(state["llm_history"]))
+        assert agent.enqueue_session_steer(sid, prompt, mode="append", source="im")["ok"]
+        assert await agent._consume_steer_messages(state, emit, modes={"append"})
+        requests.append(messages_to_openai_params(state["llm_history"]))
+        return {**state, "final_response": "已收到"}
+
+    agent = _patch_minimal_agent_loop(monkeypatch, tmp_path, fake_run_react=fake_run_react)
+    monkeypatch.setattr(agent, "WORK_DIR", tmp_path)
+    monkeypatch.setenv("IM_INLINE_IMAGES", "on")
+
+    async def collect():
+        return [ev async for ev in agent.astream_events(
+            prompt, session_id=sid, run_id="im-1", run_source="im", ui_user_content=prompt)]
+
+    streamed = asyncio.run(collect())
+    assert len(requests) == 2, streamed
+    for index, request in enumerate(requests, 1):
+        assert str(request).count("data:image/png;base64,") == index
+        assert "shot.png" not in str(request)
+    events = SessionEventLog(tmp_path).read_all(sid)
+    assert len([e for e in events if e.type == "user_turn_committed"]) == 2
+    assert "base64" not in str(events) and "shot.png" not in str(events)
+    assert not list(tmp_path.rglob("image.*"))
+
+
 def test_desktop_run_with_mid_turn_steer_preserves_source_across_bus_log_and_stop_hook(monkeypatch, tmp_path):
     import agent_extensions
     import agent_loop
@@ -138,7 +176,11 @@ def test_desktop_run_with_mid_turn_steer_preserves_source_across_bus_log_and_sto
 
 
 def test_continuation_inherits_chat_run_source_and_respects_explicit_override(monkeypatch, tmp_path):
+    from agent_goal import GoalManager
     from runtime_v2.event_log import SessionEventLog
+
+    # The source-only fixture has no goal snapshot repository.
+    monkeypatch.setattr(GoalManager, "get", lambda self, session_id: None)
 
     async def fake_run_react(state, emit):
         out = dict(state)

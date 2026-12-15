@@ -1,7 +1,11 @@
 import asyncio
 import json
+import os
 import shutil
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -74,6 +78,243 @@ def greet(name):
         encoding="utf-8",
     )
     return root
+
+
+@pytest.mark.parametrize("stat_only", [True, False])
+def test_log_rotation_preserves_worker_but_source_edits_reload(tmp_path, monkeypatch, stat_only):
+    from plugins import PluginRuntimeRegistry, load_plugin, security
+
+    monkeypatch.setattr(security, "_signature_cache_path", lambda: None)
+    if stat_only:
+        monkeypatch.setattr(security, "_SIGNATURE_MAX_DIGEST_BYTES", 1)
+    root = _make_python_plugin(tmp_path)
+    logs = root / "bin" / "log"
+    logs.mkdir(parents=True)
+    log = logs / "data.log"
+    log.write_text("first", encoding="utf-8")
+    registry = PluginRuntimeRegistry(storage_root=tmp_path / "storage")
+
+    def current():
+        plugin = load_plugin(root)
+        registry.hook_descriptions([plugin])
+        pid = registry.snapshot()["workers"][0]["pid"]
+        assert pid and not registry.errors
+        return plugin.content_signature, pid
+
+    try:
+        initial = current()
+        assert initial[0].startswith("stat:") == stat_only
+        stamp = log.stat().st_mtime_ns + 2_000_000_000
+        os.utime(log, ns=(stamp, stamp))
+        assert current() == initial
+        log.write_text("second, longer", encoding="utf-8")
+        assert current() == initial
+        log.rename(logs / "data.log.1")
+        (logs / "today.LOG").write_text("new", encoding="utf-8")
+        assert current() == initial
+        (logs / "data.log.1").unlink()
+        (logs / "today.LOG").unlink()
+        assert current() == initial
+        (logs / "reader.py").write_text("value = 1", encoding="utf-8")
+        changed = current()
+        assert changed[0] != initial[0] and changed[1] != initial[1]
+        (root / "plugin.py").write_text("from myagent_plugin_sdk import Plugin\nplugin = Plugin()\n")
+        assert current()[0] != changed[0]
+    finally:
+        registry.close()
+
+
+def test_large_log_never_switches_digest_mode_and_declared_files_stay_signed(tmp_path, monkeypatch):
+    from plugins import load_plugin, security
+
+    monkeypatch.setattr(security, "_signature_cache_path", lambda: None)
+    root = _make_python_plugin(tmp_path)
+    initial = load_plugin(root).content_signature
+    logs = root / "logs"
+    logs.mkdir()
+    with (logs / "events.log.2026-12-14.gz").open("wb") as stream:
+        stream.truncate(security._SIGNATURE_MAX_DIGEST_BYTES + 1)
+    assert load_plugin(root).content_signature == initial
+    config = logs / "config.json"
+    config.write_text("{}")
+    assert load_plugin(root).content_signature != initial
+    manifest = root / ".myagent-plugin" / "plugin.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["runtime"]["entrypoint"] = "./logs/entry.log"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    entrypoint = logs / "entry.log"
+    entrypoint.write_text("original")
+    before = load_plugin(root).content_signature
+    entrypoint.write_text("changed")
+    assert load_plugin(root).content_signature != before
+
+
+def test_pending_describe_cannot_repopulate_invalidated_worker(tmp_path, monkeypatch):
+    from plugins import PluginRuntimeRegistry, load_plugin, runtime
+
+    plugin = load_plugin(_make_python_plugin(tmp_path))
+    registry = PluginRuntimeRegistry(storage_root=tmp_path / "storage")
+    monkeypatch.setattr(runtime, "_HOOK_DESCRIBE_BUDGET", .1)
+    release = threading.Event()
+    entered = threading.Event()
+    calls = []
+
+    def request(worker, method, params, **kwargs):
+        calls.append(worker)
+        hook_id = "new"
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+            hook_id = "old"
+        return {"api_version": "1", "commands": [], "tools": [],
+                "hooks": [{"event": "SessionStart", "id": hook_id}]}
+
+    monkeypatch.setattr(runtime._PersistentPluginWorker, "request", request)
+    try:
+        assert registry.hook_descriptions([plugin]) == []
+        assert entered.wait(2)
+        old_future, _ = next(iter(registry._pending_describes.values()))
+        registry.invalidate(plugin_id=plugin.plugin_id)
+        assert registry.hook_descriptions([plugin])[0]["id"] == "new"
+        release.set()
+        old_future.result(timeout=2)
+        assert registry.hook_descriptions([plugin])[0]["id"] == "new"
+        assert len(calls) == 2 and calls[0] is not calls[1]
+    finally:
+        release.set()
+        registry.close()
+
+
+def test_hook_discovery_shares_one_budget_and_keeps_ready_workers(tmp_path, monkeypatch, caplog):
+    import agent_extensions as ext
+    from plugins import PluginManager, PluginRuntimeRegistry, runtime
+
+    root = tmp_path / "plugins"
+    for name in ("demo.a", "demo.b", "demo.fast"):
+        _make_python_plugin(root, plugin_id=name)
+    manager = PluginManager([root], tmp_path / "plugin-state.json")
+    registry = PluginRuntimeRegistry(storage_root=tmp_path / "storage")
+    monkeypatch.setenv("PLUGINS_ENABLED", "1")
+    monkeypatch.setenv("HOOKS_ENABLED", "1")
+    monkeypatch.setattr(ext, "plugin_manager", lambda: manager)
+    monkeypatch.setattr(ext, "_project_root", lambda: tmp_path)
+    monkeypatch.setattr(ext, "get_plugin_runtime_registry", lambda: registry)
+    monkeypatch.setattr(ext, "_plugin_cache", None)
+    monkeypatch.setattr(runtime, "_HOOK_DESCRIBE_BUDGET", .15)
+    release = threading.Event()
+    calls = []
+
+    def request(worker, method, params, *, timeout_seconds=None):
+        plugin_id = worker.plugin.plugin_id
+        if method == "hook.call":
+            return {"decision": "continue", "additional_context": plugin_id}
+        assert method == "plugin.describe"
+        calls.append(plugin_id)
+        if plugin_id != "demo.fast":
+            assert release.wait(5)
+        return {"api_version": "1", "commands": [], "tools": [],
+                "hooks": [{"event": "PreToolUse", "id": "record"}]}
+
+    monkeypatch.setattr(runtime._PersistentPluginWorker, "request", request)
+    loaded = manager.load_enabled()
+    try:
+        started = time.monotonic()
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda _: ext._dispatch_hook_definitions(loaded), range(4)))
+        assert time.monotonic() - started < 1.5
+        assert all([row.plugin_id for row in items] == ["demo.fast"] for items in results)
+        assert sorted(calls) == ["demo.a", "demo.b", "demo.fast"]
+        assert "still pending" in caplog.text
+        assert len(registry.errors) == 2
+
+        async def exercise():
+            first = await ext.dispatch_hook("PreToolUse", {"tool_name": "demo"})
+            assert [row.plugin_id for row in first.results] == ["demo.fast"]
+            pending = list(registry._pending_describes.values())
+            release.set()
+            for future, _ in pending:
+                future.result(timeout=3)
+            second = await ext.dispatch_hook("PreToolUse", {"tool_name": "demo"})
+            assert sorted(row.plugin_id for row in second.results) == ["demo.a", "demo.b", "demo.fast"]
+            assert not registry.errors
+            # A forced rescan creates new PluginDefinitions with identical signatures.
+            ext.load_plugins(force=True)
+            with monkeypatch.context() as patch:
+                patch.setattr(ext, "_runtime_hook_definitions", lambda _: pytest.fail("warm cache miss"))
+                third = await ext.dispatch_hook("PreToolUse", {"tool_name": "demo"})
+                assert third.executed_hooks == 3
+            registry.invalidate(plugin_id="demo.b")
+            assert len(ext._dispatch_hook_definitions(loaded)) == 3
+            assert sorted(calls) == ["demo.a", "demo.b", "demo.b", "demo.fast"]
+
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        registry.close()
+
+
+def test_hook_catalog_lock_contention_is_bounded_and_retried(tmp_path, monkeypatch, caplog):
+    from plugins import PluginRuntimeRegistry, load_plugin, runtime
+
+    plugin = load_plugin(_make_python_plugin(tmp_path))
+    registry = PluginRuntimeRegistry(storage_root=tmp_path / "storage")
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_registry():
+        with registry._lock:
+            entered.set()
+            assert release.wait(5)
+
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            holder = pool.submit(hold_registry)
+            try:
+                assert entered.wait(2)
+                with monkeypatch.context() as patch:
+                    patch.setattr(runtime, "_HOOK_DESCRIBE_BUDGET", .05)
+                    assert registry.hook_descriptions([plugin]) == []
+                    assert "registry lock timed out" in caplog.text
+            finally:
+                release.set()
+            holder.result(timeout=2)
+        registry.hook_descriptions([plugin])
+        assert registry.snapshot()["workers"][0]["pid"] and not registry.errors
+    finally:
+        registry.close()
+
+
+def test_hook_cache_rechecks_approval_before_resolving_or_invoking(tmp_path, monkeypatch):
+    from plugins import PluginRuntimeRegistry, load_plugin, runtime
+    from plugins.host_hooks import runtime_hook_definitions
+
+    plugin = load_plugin(_make_python_plugin(tmp_path))
+    registry = PluginRuntimeRegistry(storage_root=tmp_path / "storage", enforce_trust=True)
+    calls = []
+    approved = [True]
+    monkeypatch.setattr("security.extensions.extension_registration_is_approved", lambda _: approved[0])
+
+    def request(worker, method, params, **kwargs):
+        calls.append(method)
+        return {"api_version": "1", "commands": [], "tools": [],
+                "hooks": [{"event": "SessionStart", "id": "record"}]}
+
+    monkeypatch.setattr(runtime._PersistentPluginWorker, "request", request)
+
+    def resolve():
+        return registry.hook_definitions_for_dispatch(
+            [plugin], lambda: runtime_hook_definitions(registry, [plugin]))
+
+    try:
+        assert resolve()[0].id == "record"
+        approved[0] = False
+        assert resolve() == ()
+        with pytest.raises(runtime.PluginRuntimeError, match="unapproved"):
+            registry.invoke_hook(plugin.plugin_id, plugin.content_signature, "SessionStart", "record", {}, [plugin])
+        assert calls == ["plugin.describe"]
+        approved[0] = True
+        assert resolve()[0].id == "record"
+    finally:
+        registry.close()
 
 
 def test_native_manifest_v1_accepts_python_runtime(tmp_path):

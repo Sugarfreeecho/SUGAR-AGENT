@@ -24,6 +24,7 @@ from .models import (
     SecurityDecision,
     normalize_permission_mode,
 )
+from .shell_analysis import _split_segments as _shell_segments
 from .shell_analysis import analyze_shell_command, egress_rule_fingerprint
 from .policy import (
     FORCED_APPROVAL_RULES,
@@ -62,19 +63,33 @@ _POLICY_TAMPER = re.compile(
 )
 # The tamper red line is about *changing* the controls, not about naming them.
 # "git status -- app/security/policy.py" and "grep permission_mode app" were
-# denied as policy tampering even though they only read. A command that starts
-# as an inspection and never redirects, pipes, or invokes a writer is exempt.
+# denied as policy tampering even though they only read. A command whose every
+# stage only reads is exempt.
 _READONLY_INSPECTION = re.compile(
     r"(?is)^\s*(?:git\s+(?:status|diff|log|show|ls-files|grep|rev-parse|blame|cat-file)"
     r"|rg|ag|grep|findstr|select-string|cat|type|more|less|head|tail|wc"
     r"|get-content|get-childitem|get-item|test-path|dir|ls|tree)\b"
 )
 _READONLY_ESCAPE = re.compile(
-    r"(?i)(?:>>?|\||;|&&|\|\||\$\(|`|\brm\b|\bdel\b|\berase\b|remove-item|"
+    r"(?i)(?:>>?|;|&&|\|\||\$\(|`|\brm\b|\bdel\b|\berase\b|remove-item|"
     r"set-content|add-content|out-file|copy-item|move-item|new-item|rename-item|"
     r"set-itemproperty|invoke-expression|\biex\b|\bpython\b|\bnode\b|"
     r"\bpowershell\b|\bcmd\b|\bwsl\b|\btee\b)"
 )
+# A pipe is not a write. `Get-Item app\security\policy.py | Format-Table` only
+# reads, yet the old "no pipe anywhere" test killed the exemption and the call
+# was denied as policy tampering. Each stage is judged on its own verb instead:
+# the first must be an inspection, later ones may only format/print what they
+# receive. A stage that writes or shells out still ends the exemption.
+_READONLY_PIPE_STAGE = re.compile(
+    r"(?is)^\s*(?:format-(?:table|list|wide|custom)|sort-object|group-object|"
+    r"select-object|where-object|measure-object|get-unique|compare-object|"
+    r"convertto-(?:json|csv|html|xml)|out-string|out-host|out-null|"
+    r"more|less|head|tail|grep|findstr|sort|uniq|cut|wc|tr|nl|column|cat)\b"
+)
+# `2>&1` / `2>$null` move a stream, they do not write a file; without this a
+# read-only inspection that quiets stderr would still look like a redirect.
+_STREAM_REDIRECT = re.compile(r"(?i)[0-9*]?>\s*(?:&\s*[0-9]|\$null)\b")
 # Reading credential-bearing files is treated as an ordinary read: allowed
 # inside the workspace, approval-required outside. Only *export* remains an
 # unconditional denial (copy out, upload, network send, credential-store dump).
@@ -196,6 +211,31 @@ def _delete_targets_text(command: str) -> list[str]:
     return targets
 
 
+def _readonly_inspection(command: str) -> bool:
+    """True when every stage of the command only reads and prints.
+
+    Segments are split on quote-aware control operators, so a pipe inside a
+    quoted pattern cannot fake a stage boundary. Each stage stands on its own:
+    an inspection may be chained to another inspection with ``;`` or hand off
+    to a formatter with ``|``, but one writing stage is enough to lose the
+    exemption.
+    """
+
+    segments = _shell_segments(str(command or ""))
+    if not segments:
+        return False
+    for index, (segment, previous_op) in enumerate(segments):
+        stage = _STREAM_REDIRECT.sub(" ", segment)
+        if _READONLY_ESCAPE.search(stage):
+            return False
+        if _READONLY_INSPECTION.search(stage):
+            continue
+        if index and previous_op == "|" and _READONLY_PIPE_STAGE.search(stage):
+            continue
+        return False
+    return True
+
+
 def _policy_tamper_match(command: str) -> str:
     """Return the matched control path, unless the command only inspects it."""
 
@@ -205,7 +245,7 @@ def _policy_tamper_match(command: str) -> str:
     match = _POLICY_TAMPER.search(text)
     if not match:
         return ""
-    if _READONLY_INSPECTION.search(text) and not _READONLY_ESCAPE.search(text):
+    if _readonly_inspection(text):
         return ""
     return match.group(0)
 
@@ -1413,9 +1453,11 @@ def _identity_tool_decision(
         return decision  # 已有策略拒绝优先，保留原始原因与规则。
     try:
         from session_permissions import (
+            SHOW_USER_CHANNELS,
             available_tools,
             axes_for,
             denial_payload,
+            get_turn_actor,
             tool_decision,
             trusted_tools_allowed,
             turn_level,
@@ -1423,6 +1465,21 @@ def _identity_tool_decision(
 
         level = turn_level(session_id)
         axes = axes_for(level)
+        # show_user 只在有界面承载的通道上有意义。桥接通道（welink/feishu/…）
+        # 不消费展示事件，放行只会让 agent 误以为交付完成，用户却打不开。
+        channel = str(get_turn_actor(session_id).get("channel") or "").strip().lower()
+        if tool_name == "show_user" and channel and channel not in SHOW_USER_CHANNELS:
+            from .models import SecurityDecision as _ChannelDecision
+            return _ChannelDecision(
+                DecisionOutcome.DENY,
+                f"工具 show_user 在当前通道（{channel}）没有展示承载，展示请求不会到达用户。"
+                "改用回复正文交付：写出本地绝对路径或 Markdown 链接，桥接会自动上传并给出分享链接。",
+                "identity.channel_unsupported",
+                decision.request_digest,
+                {"identity_denial": {"tool": "show_user", "channel": channel,
+                                     "rule": "identity.channel_unsupported",
+                                     "turn_actor": level}},
+            )
         blocked = _directory_denial(
             axes.directory,
             decision,

@@ -873,6 +873,10 @@ def load_plugin(path: Path | str) -> PluginDefinition:
         supported_components=tuple(supported),
         unsupported_components=tuple(unsupported),
     )
+    signed_files = [manifest_path, *hooks, *mcp_sources, *skills, *agents, *prompts]
+    if runtime is not None:
+        signed_files.append(runtime.entrypoint)
+    signed_files.extend(command.source_path for command in commands.values() if command.source_path)
     definition = PluginDefinition(
         plugin_id=namespace,
         name=name,
@@ -894,7 +898,7 @@ def load_plugin(path: Path | str) -> PluginDefinition:
         commands=commands,
         mcp_servers=mcp_servers,
         permissions=permissions,
-        content_signature=plugin_content_signature(root),
+        content_signature=plugin_content_signature(root, declared_files=signed_files),
         compatibility=compatibility,
         raw_manifest=copy.deepcopy(manifest),
     )

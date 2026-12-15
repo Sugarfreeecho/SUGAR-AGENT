@@ -421,3 +421,56 @@ def test_ordinary_denial_keeps_original_message():
     assert row["identity_denial"] is False
     assert row["tool_detail_llm"] == row["tool_detail_ui"]
     assert "危险命令" in row["tool_detail_llm"]
+
+
+def test_show_user_is_denied_on_a_bridge_channel_without_ui():
+    """桥接通道不消费 show_user 事件，放行只会让 agent 误以为已交付。"""
+    from security.runtime import _identity_tool_decision
+
+    allow = SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest")
+    sp.set_turn_actor("s-show-bridge", level="private", subject="u1", channel="welink")
+    try:
+        denied = _identity_tool_decision("s-show-bridge", "show_user", allow)
+        assert denied.outcome is DecisionOutcome.DENY
+        assert denied.rule_id == "identity.channel_unsupported"
+        assert "回复正文" in denied.reason
+        assert denied.constraints["identity_denial"]["channel"] == "welink"
+    finally:
+        sp.clear_turn_actor("s-show-bridge")
+
+
+def test_show_user_denial_does_not_depend_on_identity():
+    """有没有承载是通道属性：机主在桥接通道里同样看不到展示。"""
+    from security.runtime import _identity_tool_decision
+
+    allow = SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest")
+    sp.set_turn_actor("s-show-owner", level="owner", subject="host", channel="feishu")
+    try:
+        assert _identity_tool_decision("s-show-owner", "show_user", allow).rule_id == "identity.channel_unsupported"
+    finally:
+        sp.clear_turn_actor("s-show-owner")
+
+
+def test_show_user_stays_available_on_local_ui():
+    from security.runtime import _identity_tool_decision
+
+    allow = SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest")
+    sp.clear_turn_actor("s-show-local")
+    assert _identity_tool_decision("s-show-local", "show_user", allow) is allow
+
+
+def test_group_allows_only_read_declared_mcp_tools(monkeypatch):
+    """group 档按 MCP 声明 effect 放行只读工具，写/未声明一律拒绝。"""
+    import agent_mcp
+
+    status = "mcp_huawei-login-service_huawei_login_service_huawei_login_status"
+    refresh = "mcp_huawei-login-service_huawei_login_service_huawei_login_refresh"
+    monkeypatch.setattr(agent_mcp, "get_tool_contract", lambda name: {
+        status: {"effect": "read"},
+        refresh: {"effect": "workspace_write"},
+    }.get(name, {}))
+    assert sp.tool_decision(status, "group")[0] is True
+    assert sp.tool_decision(refresh, "group")[0] is False
+    assert sp.tool_decision("mcp_unknown_server_unknown_tool", "group")[0] is False
+    assert sp.tool_decision(status, "stranger")[0] is False
+    assert sp.tool_decision("run_shell", "group")[0] is False

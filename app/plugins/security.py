@@ -8,7 +8,7 @@ import re
 import threading
 from collections import OrderedDict
 from pathlib import Path, PurePosixPath
-from typing import Iterator
+from typing import Iterable, Iterator
 
 
 class PluginError(ValueError):
@@ -30,6 +30,12 @@ class PluginStateError(PluginError):
 _SAFE_NAMESPACE = re.compile(r"[^a-z0-9._-]+")
 _SIGNATURE_IGNORED_DIRS = frozenset(
     {".git", ".myagent-runtime", "__pycache__", "node_modules"}
+)
+# Match log output and common numeric/time-based rotations, never a whole
+# directory. A plugin may ship code or configuration under bin/log too.
+_RUNTIME_LOG = re.compile(
+    r"\.log(?:\.(?:\d+|\d{4}-\d{2}-\d{2}(?:_\d{2}(?:-\d{2}){0,2})?))?(?:\.gz|\.bz2|\.xz)?\Z",
+    re.IGNORECASE,
 )
 
 # Hot-reload checks ask for a plugin signature on every discovery pass. Reading
@@ -161,7 +167,7 @@ def iter_safe_plugin_files(root: Path) -> Iterator[Path]:
                 yield child
 
 
-def _plugin_tree_fingerprint(resolved_root: Path) -> "tuple[str, int]":
+def _plugin_tree_fingerprint(resolved_root: Path, declared_logs: frozenset[Path] = frozenset()) -> "tuple[str, int]":
     """Summarise file names, sizes and mtimes without reading plugin bytes.
 
     Returns the fingerprint plus the total regular-file bytes it covers, so
@@ -196,6 +202,8 @@ def _plugin_tree_fingerprint(resolved_root: Path) -> "tuple[str, int]":
                             )
                         rows.append((relative, "L", len(target), 0))
                         continue
+                    if _RUNTIME_LOG.search(entry.name) and path not in declared_logs:
+                        continue
                     try:
                         stat_result = entry.stat(follow_symlinks=False)
                     except OSError as exc:
@@ -222,7 +230,7 @@ def _plugin_tree_fingerprint(resolved_root: Path) -> "tuple[str, int]":
     return digest.hexdigest(), total_bytes
 
 
-def _read_plugin_content_digest(resolved_root: Path) -> str:
+def _read_plugin_content_digest(resolved_root: Path, declared_logs: frozenset[Path] = frozenset()) -> str:
     """Hash relative names and bytes; only runs when the tree fingerprint moved."""
 
     digest = hashlib.sha256()
@@ -255,6 +263,8 @@ def _read_plugin_content_digest(resolved_root: Path) -> str:
         digest.update(len(target).to_bytes(8, "big"))
         digest.update(target)
     for path in sorted(iter_safe_plugin_files(resolved_root), key=lambda p: p.as_posix()):
+        if _RUNTIME_LOG.search(path.name) and path not in declared_logs and not path.is_symlink():
+            continue
         relative = path.relative_to(resolved_root).as_posix().encode("utf-8")
         digest.update(b"F")
         digest.update(len(relative).to_bytes(8, "big"))
@@ -383,7 +393,7 @@ def error_matches_plugin(
     return re.search(pattern, text.lower()) is not None
 
 
-def plugin_content_signature(root: Path) -> str:
+def plugin_content_signature(root: Path, *, declared_files: Iterable[Path] = ()) -> str:
     """Hash relative names and bytes for deterministic hot-reload detection."""
 
     try:
@@ -391,7 +401,10 @@ def plugin_content_signature(root: Path) -> str:
     except (OSError, RuntimeError) as exc:
         raise PluginValidationError(f"Plugin root does not exist: {root}") from exc
     cache_key = os.path.normcase(str(resolved_root))
-    fingerprint, content_bytes = _plugin_tree_fingerprint(resolved_root)
+    # An explicitly declared entrypoint/configuration remains signed even if
+    # it has an unusual extension. Link validation also precedes log filtering.
+    declared_logs = frozenset(path for path in declared_files if _RUNTIME_LOG.search(path.name))
+    fingerprint, content_bytes = _plugin_tree_fingerprint(resolved_root, declared_logs)
     with _SIGNATURE_CACHE_LOCK:
         _load_signature_cache()
         cached = _SIGNATURE_CACHE.get(cache_key)
@@ -401,7 +414,7 @@ def plugin_content_signature(root: Path) -> str:
     if content_bytes > _SIGNATURE_MAX_DIGEST_BYTES:
         signature = "stat:" + fingerprint
     else:
-        signature = _read_plugin_content_digest(resolved_root)
+        signature = _read_plugin_content_digest(resolved_root, declared_logs)
     with _SIGNATURE_CACHE_LOCK:
         _SIGNATURE_CACHE[cache_key] = (fingerprint, signature)
         _SIGNATURE_CACHE.move_to_end(cache_key)

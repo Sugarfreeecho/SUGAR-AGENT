@@ -942,6 +942,8 @@ def _hook_signature(
                     item.id,
                     item.matcher,
                     item.priority,
+                    item.failure_policy,
+                    item.command.timeout_seconds,
                 )
                 for item in runtime_definitions
             ],
@@ -963,6 +965,14 @@ def _runtime_hook_definitions(loaded: PluginLoadResult) -> tuple[Any, ...]:
     )
 
 
+def _dispatch_hook_definitions(loaded: PluginLoadResult) -> tuple[Any, ...]:
+    if not loaded.plugins:
+        return _runtime_hook_definitions(loaded)
+    return get_plugin_runtime_registry().hook_definitions_for_dispatch(
+        loaded.plugins, lambda: _runtime_hook_definitions(loaded),
+    )
+
+
 def hook_manager_for_current_loop(
     *,
     force: bool = False,
@@ -971,12 +981,9 @@ def hook_manager_for_current_loop(
 ) -> HookManager:
     """Return a manager whose asyncio locks belong to the current loop.
 
-    On a signature drift (plugin files touched, hooks toggled) the last
-    known-good manager is served immediately and exactly one background
-    rebuild is scheduled, so a hook-definition change costs one request of
-    staleness instead of a seconds-long rebuild on the message path.  Hook
-    managers are loop-agnostic: their per-event asyncio locks are created
-    lazily against whatever loop dispatches next.
+    Project and declarative config changes reuse the last manager during a
+    background rebuild. Runtime hook changes apply immediately so a newly
+    ready worker participates in the next event, and removed hooks stay out.
     """
 
     return _hook_manager_for_loop(
@@ -997,11 +1004,12 @@ def _hook_manager_for_loop(
     if loaded is None or force:
         loaded = load_plugins(force=force)
     if runtime_definitions is None:
-        runtime_definitions = _runtime_hook_definitions(loaded)
+        runtime_definitions = _runtime_hook_definitions(loaded) if force else _dispatch_hook_definitions(loaded)
     signature = _hook_signature(loaded, runtime_definitions)
     with _lock:
         cached = _hook_managers.get(loop)
-        if not force and cached is not None and cached[0] != signature:
+        if (not force and cached is not None and cached[0] != signature
+                and getattr(cached[1], "_runtime_definitions", ()) == runtime_definitions):
             # Stale-while-revalidate: serve the old manager, rebuild off path.
             _schedule_hook_manager_rebuild(loop, signature, loaded, runtime_definitions)
             return cached[1]
@@ -1023,6 +1031,7 @@ def _hook_manager_for_loop(
                 ),
             )
             manager.extend_definitions(runtime_definitions)
+            manager._runtime_definitions = runtime_definitions
             _hook_managers[loop] = (signature, manager)
             return manager
         return cached[1]
@@ -1099,6 +1108,7 @@ def _build_hook_manager(
         ),
     )
     manager.extend_definitions(runtime_definitions)
+    manager._runtime_definitions = runtime_definitions
     return manager
 
 
@@ -1536,7 +1546,7 @@ def _prepare_hook_dispatch(loop: asyncio.AbstractEventLoop):
             loaded = load_plugins(refresh_loop=loop)
         loaded_at = time.perf_counter()
         with local_step("hook_runtime_definitions"):
-            runtime_definitions = _runtime_hook_definitions(loaded)
+            runtime_definitions = _dispatch_hook_definitions(loaded)
         definitions_at = time.perf_counter()
         with local_step("hook_manager"):
             manager = _hook_manager_for_loop(

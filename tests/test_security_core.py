@@ -1521,6 +1521,12 @@ def test_deletion_never_suggests_a_command_prefix_rule(tmp_path):
     "grep -rn permission_mode app/security",
     'Get-Content "app/security/policy.py"',
     "git log -1 --oneline -- app/security/runtime.py",
+    # 管道本身不是写入：只读检查接格式化/筛选照样只读。
+    r"Get-Item .\app\security\runtime.py | Format-Table",
+    "Get-Content app/security/policy.py | Select-String permission_mode",
+    'Get-ChildItem "app/security" -Recurse | Select-Object Name | Sort-Object Name',
+    "git log -1 -- app/security/runtime.py; git status --porcelain",
+    "Get-Item app/security/policy.py 2>&1 | Format-List",
 ])
 def test_inspecting_policy_paths_is_not_tampering(command, tmp_path):
     """只读地提到策略路径不算篡改：拦截的是修改，不是查看。"""
@@ -1533,6 +1539,11 @@ def test_inspecting_policy_paths_is_not_tampering(command, tmp_path):
     'Remove-Item -Force "app/security/policy.py"',
     'git status --porcelain -- app/security/policy.py > out.txt',
     'python -c "open(\'app/security/policy.py\',\'w\').write(\'x\')"',
+    # 管道末端一旦写入，整体仍算篡改。
+    "Get-Content app/security/policy.py | Set-Content app/security/policy.py",
+    "Get-Item app/security/policy.py | Out-File out.txt",
+    "git status -- app/security; Remove-Item app/security/policy.py",
+    "Get-Content app/security/policy.py | ForEach-Object { Set-Content app/security/x $_ }",
 ])
 def test_writing_to_policy_paths_is_tampering(command, tmp_path):
     request = classify_tool("run_shell", {"command": command}, tmp_path)

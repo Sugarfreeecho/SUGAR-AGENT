@@ -17,10 +17,11 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 from myagent_plugin_sdk import PluginApiError, parse_deferred_result, context_provider_spec, context_provider_result
 
@@ -42,6 +43,9 @@ from .storage import (
 
 _FUNCTION_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _MAX_FUNCTION_NAME = 64
+# One foreground budget for the entire catalog. A slow import can finish in
+# the background under its own runtime timeout without restarting the worker.
+_HOOK_DESCRIBE_BUDGET = 2.0
 logger = logging.getLogger(__name__)
 _OPTIONAL_CONTEXT_FIELDS = frozenset(
     {
@@ -58,6 +62,10 @@ _OPTIONAL_CONTEXT_FIELDS = frozenset(
 
 class PluginRuntimeError(RuntimeError):
     """Raised when a plugin worker cannot describe or invoke a capability."""
+
+
+class _HookCatalogBusy(PluginRuntimeError):
+    """The registry could not be acquired within the hook discovery budget."""
 
 
 class DeferredTokenExpiredError(PluginRuntimeError):
@@ -168,6 +176,7 @@ class _PersistentPluginWorker:
         self._workspace_root = str(workspace_root or "").strip()
         self._storage_layout_value: Optional[PluginStorageLayout] = None
         self._process: Optional[subprocess.Popen[str]] = None
+        self._retired = False
         self._responses: "queue.Queue[Any]" = queue.Queue()
         self._request_lock = threading.Lock()
         self._state_lock = threading.RLock()
@@ -376,6 +385,8 @@ class _PersistentPluginWorker:
 
     def start(self) -> None:
         with self._state_lock:
+            if self._retired:
+                raise PluginRuntimeError(f"Plugin {self.plugin.plugin_id!r} worker retired")
             if self._process is not None and self._process.poll() is None:
                 return
             # A previous worker may have exited after placing its terminal
@@ -538,15 +549,26 @@ class _PersistentPluginWorker:
             except queue.Empty:
                 break
 
-    def close(self) -> None:
+    def close(self, *, deadline: Optional[float] = None) -> None:
         process = self._process
         if process is not None and process.poll() is None:
             try:
-                self.request("plugin.shutdown", {})
-                process.wait(timeout=2)
+                if deadline is None:
+                    self.request("plugin.shutdown", {})
+                    process.wait(timeout=2)
+                elif deadline > time.monotonic():
+                    self.request("plugin.shutdown", {}, timeout_seconds=max(.001, deadline - time.monotonic()))
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
             except Exception:
                 pass
         self.terminate()
+
+    def retire_starting_worker(self) -> None:
+        """Prevent a queued describe from starting a process after invalidation."""
+        with self._state_lock:
+            self._retired = True
+        self.terminate()
+        self._responses.put(PluginRuntimeError("Worker retired during describe"))
 
 
 class PluginRuntimeRegistry:
@@ -586,6 +608,9 @@ class PluginRuntimeRegistry:
             else ""
         )
         self._describe_cache: Dict[Tuple[str, str], Mapping[str, Any]] = {}
+        self._pending_describes: Dict[Tuple[str, str], tuple[Future, float]] = {}
+        self._hook_cache: Optional[tuple[tuple, tuple]] = None
+        self._hook_revision = 0
         self._workers: Dict[Tuple[str, str], _PersistentPluginWorker] = {}
         self._tool_bindings: Dict[str, RuntimeToolBinding] = {}
         self._deferred_leases: Dict[Tuple[str, str], RuntimeDeferredLease] = (
@@ -659,6 +684,8 @@ class PluginRuntimeRegistry:
 
     def invalidate(self, *, preserve_deferred: bool = False, plugin_id: str | None = None) -> None:
         with self._lock:
+            self._hook_cache = None
+            self._hook_revision += 1
             affected = {key for key in self._workers if plugin_id is None or key[0] == plugin_id}
             workers = tuple(self._workers[key] for key in affected)
             deferred_cancellations = []
@@ -680,6 +707,7 @@ class PluginRuntimeRegistry:
                     _merge_supplied_context(context, worker.plugin, supplied)
                     deferred_cancellations.append((worker, token, context))
             for key in affected:
+                self._discard_pending(key, self._workers[key])
                 self._describe_cache.pop(key, None)
                 self._workers.pop(key, None)
             self._tool_bindings = {
@@ -715,7 +743,7 @@ class PluginRuntimeRegistry:
         self.invalidate(preserve_deferred=preserve_deferred)
 
     def _synchronise_workers(
-        self, plugins: Sequence[PluginDefinition]
+        self, plugins: Sequence[PluginDefinition], *, shutdown_deadline: Optional[float] = None,
     ) -> Dict[Tuple[str, str], _PersistentPluginWorker]:
         active = {
             (plugin.plugin_id, plugin.content_signature): plugin
@@ -723,6 +751,11 @@ class PluginRuntimeRegistry:
             if plugin.runtime is not None
         }
         stale_keys = [key for key in self._workers if key not in active]
+        if stale_keys:
+            self._hook_cache = None
+            self._hook_revision += 1
+        for key in stale_keys:
+            self._discard_pending(key, self._workers[key])
         stale_workers = [self._workers.pop(key) for key in stale_keys]
         previous_lease_count = len(self._deferred_leases)
         self._deferred_leases = {
@@ -737,15 +770,17 @@ class PluginRuntimeRegistry:
         for plugin_id in set(self._errors_by_plugin) - {key[0] for key in active}:
             self._errors_by_plugin.pop(plugin_id, None)
         for key, plugin in active.items():
-            self._workers.setdefault(
-                key,
-                _PersistentPluginWorker(
+            if key not in self._workers:
+                self._workers[key] = _PersistentPluginWorker(
                     plugin,
                     storage_root=self._storage_root,
                     workspace_root=self._workspace_root,
-                ),
-            )
-        self._close_workers(stale_workers)
+                )
+        if shutdown_deadline is None:
+            self._close_workers(stale_workers)
+        else:
+            for worker in stale_workers:
+                worker.close(deadline=shutdown_deadline)
         return {key: self._workers[key] for key in active}
 
     @staticmethod
@@ -789,35 +824,81 @@ class PluginRuntimeRegistry:
         result = {**result, "context_providers": definitions}
         return copy.deepcopy(result)
 
+    def _approved(self, plugin: PluginDefinition) -> bool:
+        if not self._enforce_trust:
+            return True
+        from security.extensions import extension_registration_is_approved, plugin_descriptor
+
+        return extension_registration_is_approved(plugin_descriptor(plugin))
+
+    def _discard_pending(self, key: tuple[str, str], worker: _PersistentPluginWorker) -> None:
+        pending = self._pending_describes.pop(key, None)
+        if pending and not pending[0].cancel() and not pending[0].done():
+            worker.retire_starting_worker()
+
+    def _start_hook_describe(
+        self, key: tuple[str, str], worker: _PersistentPluginWorker, deadline: float,
+    ) -> None:
+        # Only the registry consumes the result and publishes it. A retired
+        # worker therefore cannot refill the cache, even on a same-key reload.
+        future = Future()
+
+        def describe() -> None:
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                response = worker.request(
+                    "plugin.describe", {}, timeout_seconds=worker.plugin.runtime.timeout_seconds,
+                )
+            except PluginRuntimeError as exc:
+                future.set_exception(exc)
+            except Exception as exc:
+                future.set_exception(PluginRuntimeError(f"Plugin {key[0]!r} describe failed: {exc}"))
+            else:
+                future.set_result(response)
+
+        threading.Thread(target=describe, name=f"hook-describe-{key[0]}", daemon=True).start()
+        self._pending_describes[key] = future, deadline
+
     def _capabilities(
-        self, plugins: Sequence[PluginDefinition], *, context_only: bool = False, only_plugin_id: str = ""
+        self, plugins: Sequence[PluginDefinition], *, context_only: bool = False,
+        only_plugin_id: str = "", hook_only: bool = False,
     ) -> Dict[str, tuple[PluginDefinition, Mapping[str, Any]]]:
         from plugin_context import declared
-        workers = self._synchronise_workers(plugins)
+        workers = self._workers if hook_only else self._synchronise_workers(plugins)
         result: Dict[str, tuple[PluginDefinition, Mapping[str, Any]]] = {}
         deadline = time.monotonic() + 8 if context_only else None
         for plugin in sorted(plugins, key=lambda item: item.plugin_id):
-            if plugin.runtime is None:
+            if plugin.runtime is None or (only_plugin_id and plugin.plugin_id != only_plugin_id):
                 continue
-            if context_only and (not declared(plugin) or (only_plugin_id and plugin.plugin_id != only_plugin_id)):
+            if context_only and not declared(plugin):
                 continue
             key = (plugin.plugin_id, plugin.content_signature)
+            if not self._approved(plugin):
+                self._errors_by_plugin[plugin.plugin_id] = (
+                    "Plugin registration is not approved, or its content changed; "
+                    "approve the current digest in Security settings before it can start."
+                )
+                continue
             try:
-                if self._enforce_trust:
-                    from security.extensions import (
-                        extension_registration_is_approved,
-                        plugin_descriptor,
-                    )
-
-                    if not extension_registration_is_approved(plugin_descriptor(plugin)):
-                        self._errors_by_plugin[plugin.plugin_id] = (
-                            "Plugin registration is not approved, or its content changed; "
-                            "approve the current digest in Security settings before it can start."
-                        )
-                        continue
                 description = self._describe_cache.get(key)
                 if description is None:
-                    if context_only:
+                    pending = self._pending_describes.get(key)
+                    if pending:
+                        future, _ = pending
+                        timeout = None if deadline is None else min(2, max(0, deadline - time.monotonic()))
+                        if hook_only:
+                            timeout = 0
+                        if not wait([future], timeout=timeout).done:
+                            message = f"Plugin {plugin.plugin_id!r} describe still pending after catalog deadline"
+                            if self._errors_by_plugin.get(plugin.plugin_id) != message:
+                                logger.warning("%s (hook budget %.2fs)", message, _HOOK_DESCRIBE_BUDGET)
+                            raise PluginRuntimeError(message)
+                        self._pending_describes.pop(key, None)
+                        response = future.result()
+                    elif hook_only:
+                        raise PluginRuntimeError(f"Plugin {plugin.plugin_id!r} description unavailable")
+                    elif context_only:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise PluginRuntimeError("Context catalog exceeded its collection budget")
@@ -1003,13 +1084,77 @@ class PluginRuntimeRegistry:
         return context_provider_result(worker.request('context.collect', {'id': registered['id'], 'context': trusted},
                                                      timeout_seconds=registered['timeout_seconds']))
 
+    @contextmanager
+    def _hook_catalog_lock(self, deadline: Optional[float] = None):
+        if deadline is None:
+            deadline = time.monotonic() + _HOOK_DESCRIBE_BUDGET
+        if not self._lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            logger.warning("Hook catalog registry lock timed out after %.2fs", _HOOK_DESCRIBE_BUDGET)
+            raise _HookCatalogBusy("Hook catalog is busy")
+        try:
+            yield deadline
+        finally:
+            self._lock.release()
+
+    def hook_definitions_for_dispatch(
+        self, plugins: Sequence[PluginDefinition], build: Callable[[], tuple],
+    ) -> tuple:
+        """Cache only complete catalogs. Project hook files are checked separately."""
+        runtimes = tuple(p for p in plugins if p.runtime is not None)
+        key = tuple((p.plugin_id, p.content_signature, p.root, p.runtime) for p in runtimes)
+        cached = self._hook_cache
+        if cached is not None and cached[0] == key and all(self._approved(p) for p in runtimes):
+            return cached[1]
+        revision = self._hook_revision
+        definitions = build()
+        if self._lock.acquire(blocking=False):
+            try:
+                # Another caller may have consumed a late result while this
+                # caller was converting a partial catalog to hook definitions.
+                if revision != self._hook_revision or self._errors_by_plugin or self._pending_describes:
+                    return definitions
+                descriptions = [self._describe_cache.get((p.plugin_id, p.content_signature)) for p in runtimes]
+                if all(descriptions) and len(definitions) == sum(len(d["hooks"]) for d in descriptions):
+                    self._hook_cache = key, definitions
+            finally:
+                self._lock.release()
+        return definitions
+
     def hook_descriptions(
         self, plugins: Iterable[PluginDefinition]
     ) -> list[Dict[str, Any]]:
-        plugin_rows = tuple(plugins)
-        with self._lock:
+        try:
+            return self._collect_hook_descriptions(tuple(plugins))
+        except _HookCatalogBusy:
+            # The lock timeout was logged. Keep declarative hooks available.
+            return []
+
+    def _collect_hook_descriptions(self, plugin_rows: Sequence[PluginDefinition]) -> list[Dict[str, Any]]:
+        with self._hook_catalog_lock() as deadline:
+            workers = self._synchronise_workers(plugin_rows, shutdown_deadline=deadline)
+            revision = self._hook_revision
+            pending = []
+            for key, worker in workers.items():
+                if key in self._describe_cache or not self._approved(worker.plugin):
+                    continue
+                if key not in self._pending_describes:
+                    self._start_hook_describe(key, worker, deadline)
+                pending.append(self._pending_describes[key])
+        # Never hold the registry lock during a cold import. All callers share
+        # the original deadline, even when several events arrive concurrently.
+        # Leave a small part of the budget for concurrent waiters to collect
+        # results under the lock, including when the worker isn't ready yet.
+        reserve = min(.05, _HOOK_DESCRIBE_BUDGET / 10)
+        for future, first_deadline in pending:
+            remaining = min(deadline, first_deadline) - reserve - time.monotonic()
+            if remaining > 0 and not future.done():
+                wait([future], timeout=remaining)
+
+        with self._hook_catalog_lock(deadline):
+            if revision != self._hook_revision:
+                return []
             rows = []
-            for plugin_id, (plugin, description) in self._capabilities(plugin_rows).items():
+            for plugin_id, (plugin, description) in self._capabilities(plugin_rows, hook_only=True).items():
                 seen: set[tuple[str, str]] = set()
                 try:
                     for raw in description["hooks"]:
@@ -1046,6 +1191,8 @@ class PluginRuntimeRegistry:
                 except (PluginRuntimeError, TypeError, ValueError) as exc:
                     self._errors_by_plugin[plugin_id] = str(exc)
                     rows = [row for row in rows if row["plugin_id"] != plugin_id]
+            if self._errors_by_plugin or self._pending_describes:
+                self._hook_cache = None
             return rows
 
     def command_descriptions(
@@ -1334,10 +1481,15 @@ class PluginRuntimeRegistry:
         payload: Mapping[str, Any],
         plugins: Sequence[PluginDefinition],
     ) -> Any:
-        with self._lock:
-            _plugin, worker = self._plugin_and_worker(
-                plugin_id, plugin_signature, plugins
-            )
+        # The hook was already described. Recheck its live owner without
+        # synchronously describing every other plugin (including slow imports).
+        with self._hook_catalog_lock():
+            key = (plugin_id, plugin_signature)
+            plugin = next((p for p in plugins if p.plugin_id == plugin_id
+                           and p.content_signature == plugin_signature and p.runtime is not None), None)
+            worker = self._workers.get(key)
+            if plugin is None or worker is None or key not in self._describe_cache or not self._approved(plugin):
+                raise PluginRuntimeError(f"Plugin {plugin_id!r} changed, disabled, or unapproved")
         return worker.request(
             "hook.call",
             {
@@ -1345,6 +1497,7 @@ class PluginRuntimeRegistry:
                 "hook_id": hook_id,
                 "payload": dict(payload or {}),
             },
+            timeout_seconds=plugin.runtime.timeout_seconds,
         )
 
     def invoke_command(

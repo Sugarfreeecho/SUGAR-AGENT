@@ -64,6 +64,11 @@ TRUSTED_ONLY_TOOLS = frozenset({
 })
 TRUSTED_MIN_RANK = LEVEL_RANK[WHITELIST]
 
+# show_user 的展示事件由本机界面消费：本机入口 channel 为空，WebUI/桌面详情栏
+# 能渲染。桥接通道（welink/feishu/wechat/qq…）没有渲染它的代码，调用只会拿到
+# display_requested，用户端什么也看不到。通道必须显式登记后才放行。
+SHOW_USER_CHANNELS: frozenset[str] = frozenset()
+
 # 控制面方法 → 所需"会话控制"档；未列出的方法按 4 档处理（fail closed）。
 CONTROL_LEVELS: dict[str, int] = {
     "session.list": 1, "session.get": 1, "session.history": 1, "session.search": 1,
@@ -223,6 +228,10 @@ def tool_decision(
         return False, "identity.tool_denied.denylist", available
     if name in TRUSTED_ONLY_TOOLS and not trusted_tools_allowed(level):
         return False, "identity.tool_denied.trusted_only", available
+    if axis == 2 and _mcp_declared_read(name):
+        # MCP 工具给模型的名字是 mcp_<server>_<tool>，与 READ_TOOLS 的裸名
+        # 不同层；只读与否以各自 MCP 配置声明的 effect 为准。
+        return True, "", available
     if allowset is None:
         return True, "", available
     if name in allowset:
@@ -230,6 +239,25 @@ def tool_decision(
     rule = "identity.tool_denied.none" if axis <= 1 else (
         "identity.tool_denied.readonly" if axis == 2 else "identity.tool_denied.allowlist")
     return False, rule, available
+
+
+def _mcp_declared_read(tool_name: str) -> bool:
+    """True only when the MCP contract declares this tool read-only.
+
+    Unknown or write-declaring tools stay denied (fail closed); the import is
+    local because agent_mcp pulls in the harness at module load.
+    """
+
+    name = str(tool_name or "")
+    if not name.startswith("mcp_"):
+        return False
+    try:
+        from agent_mcp import get_tool_contract
+
+        contract = get_tool_contract(name)
+    except Exception:
+        return False
+    return str((contract or {}).get("effect") or "").strip().lower() == "read"
 
 
 def available_tools(level: object, *, allow: list | None = None, deny: list | None = None) -> list[str]:
