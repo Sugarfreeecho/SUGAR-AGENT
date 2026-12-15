@@ -36,6 +36,7 @@ from openai.types.chat import ChatCompletion
 from agent_messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
 from agent_think import strip_think_blocks
 from attachments.content import durable_content, project_request_images, chat_tool_images, scan_enabled
+from attachments.im import InlineImage
 from llm import TransportEvent, merge_streamed_tool_name
 from llm.types import HttpStreamTransportError, response_status_code, safe_response_text
 from json_encoding import encode_plain_json, _orjson as _wire_orjson
@@ -1447,6 +1448,8 @@ _MEDIA_DATA_KINDS = {"image": "image", "audio": "audio", "video": "video"}
 
 def _part_media_kind(part: Any) -> str:
     """Classify one content part by modality; '' means it carries no media."""
+    if isinstance(part, InlineImage):
+        return "image"
     if not isinstance(part, dict):
         return ""
     return _MEDIA_PART_KINDS.get(str(part.get("type") or "").strip().lower(), "")
@@ -1752,6 +1755,9 @@ def messages_to_openai_params(
             if isinstance(m.content, list):
                 content_parts: List[Dict[str, Any]] = []
                 for raw_part in m.content:
+                    if isinstance(raw_part, InlineImage):
+                        content_parts.append(raw_part)
+                        continue
                     if not isinstance(raw_part, dict):
                         content_parts.append({"type": "text", "text": str(raw_part)})
                         continue

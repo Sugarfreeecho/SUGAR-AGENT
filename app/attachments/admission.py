@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .encoding import decode_base64, encoded_base64_length
 from .errors import AttachmentError
+from .im import InlineImage, inline_image
 from .remote import RemoteImagePolicy, download_image
 from .store import AttachmentStore
 from .types import ADMISSIBLE_IMAGE_SUFFIXES as IMAGE_SUFFIXES, SaveImageAttachment
@@ -23,6 +24,7 @@ class AdmissionContext:
     store: AttachmentStore
     remote_policy: RemoteImagePolicy | None = None
     verify_refs: bool = True
+    inline_local: bool = False
 
 
 def _holds_no_admissible_block(value) -> bool:
@@ -114,10 +116,12 @@ def admit_content(content, context, *, scan_paths=False, scan_remote=False, stri
         error = exc if isinstance(exc, AttachmentError) else AttachmentError("Image cannot be admitted", "ATTACHMENT_CORRUPT")
         return {"type": "text", "text": f"[image unavailable: {error.code}]"}
 
-    def stage(source):
+    def stage(source, *, local=False):
         if len(pending) + len(references) >= store.limits.max_images_per_message:
             raise AttachmentError("Too many images in message", "TOO_MANY_IMAGES")
-        part = {"type": "image"}
+        if local and context.inline_local and len(source.data) > 20 * 1024 * 1024:
+            raise AttachmentError("Image exceeds byte limit", "IMAGES_TOO_LARGE")
+        part = InlineImage() if local and context.inline_local else {"type": "image"}
         pending.append(source)
         placeholders.append(part)
         return part
@@ -143,12 +147,25 @@ def admit_content(content, context, *, scan_paths=False, scan_remote=False, stri
         )
         if managed_id is not None:
             return reference(store.ref_by_id(managed_id))
-        return stage(store.prepare_path(path))
+        if context.inline_local:
+            # Decode on a cache miss only. Bound the read even if the file grows.
+            limit = min(store.limits.max_image_bytes, 20 * 1024 * 1024)
+            size = path.stat().st_size
+            if size > limit:
+                raise AttachmentError("Image exceeds byte limit", "IMAGES_TOO_LARGE")
+            if path.suffix.lower() == ".bmp":
+                return stage(store.prepare_path(path), local=True)
+            with path.open("rb") as stream:
+                data = stream.read(size + 1)
+            if len(data) != size:
+                raise AttachmentError("Image changed during read", "ATTACHMENT_CORRUPT")
+            return stage(SaveImageAttachment(data, "", path.name), local=True)
+        return stage(store.prepare_path(path), local=True)
 
     def data_part(media, data):
         if not isinstance(data, str) or len(data) > encoded_base64_length(store.limits.max_image_bytes):
             raise AttachmentError("Invalid or oversized image encoding", "IMAGES_TOO_LARGE")
-        return stage(SaveImageAttachment(decode_base64(data), media))
+        return stage(SaveImageAttachment(decode_base64(data), media), local=True)
 
     def remote_part(url):
         if policy.mode == "disabled":
@@ -170,7 +187,9 @@ def admit_content(content, context, *, scan_paths=False, scan_remote=False, stri
                 continue
             kind = block.get("type")
             try:
-                if kind == "text":
+                if isinstance(block, InlineImage):
+                    out.append(block)
+                elif kind == "text":
                     text = str(block.get("text") or "")
                     matches = [(m.start(), m.end(), "data", m) for m in DATA_IMAGE_RE.finditer(text)]
                     if scan_remote and not block.get("imagesAdmitted"):
@@ -207,6 +226,9 @@ def admit_content(content, context, *, scan_paths=False, scan_remote=False, stri
                             usable = False
                         if usable:
                             out.append(path_part(Path(path).expanduser()))
+                            continue
+                        if context.inline_local:
+                            out.append({"type": "text", "text": "[图片文件不可用]"})
                             continue
                         # Silent downgrade here used to surface as a generic
                         # "file" part downstream, which made the whole request
@@ -254,8 +276,15 @@ def admit_content(content, context, *, scan_paths=False, scan_remote=False, stri
             raise AttachmentError("Too many images in message", "TOO_MANY_IMAGES")
         if sum(len(s.data) for s in pending) + sum(r["bytes"] for r in references) > store.limits.max_message_image_bytes:
             raise AttachmentError("Message image bytes exceeded", "IMAGES_TOO_LARGE")
-        refs = store.save_images_sync(pending) if pending else []
-        for block, ref in zip(placeholders, refs):
+        durable, targets = [], []
+        for block, source in zip(placeholders, pending):
+            if isinstance(block, InlineImage):
+                block.url, block.size = inline_image(source, store.limits)
+            else:
+                durable.append(source)
+                targets.append(block)
+        refs = store.save_images_sync(durable) if durable else []
+        for block, ref in zip(targets, refs):
             block["attachment"] = ref
     except AttachmentError as exc:
         from .metrics import count
@@ -273,7 +302,7 @@ def admit_content(content, context, *, scan_paths=False, scan_remote=False, stri
             if not isinstance(value, list):
                 return value
             return [{"type": "text", "text": f"[image unavailable: {exc.code}; entire image batch rejected]"}
-                    if block.get("type") == "image" else {**block, "content": reject_images(block["content"])}
+                    if block.get("type") == "image" or isinstance(block, InlineImage) else {**block, "content": reject_images(block["content"])}
                     if isinstance(block.get("content"), list) else block for block in value]
         result = reject_images(result)
     if isinstance(content, str) and result == [{"type": "text", "text": content}]:

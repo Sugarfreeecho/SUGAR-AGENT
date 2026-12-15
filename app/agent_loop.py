@@ -5316,6 +5316,17 @@ async def _consume_steer_messages(
                 content = [{"type": "text", "text": text}, *[x for x in content if x.get("type") != "text"]]
             elif prompt_hook.updated_input is not None:
                 content = text
+        if _normalize_run_source(item.get("source")) == "im":
+            from attachments import get_attachment_store
+            from attachments.admission import AdmissionContext, admit_content_async
+            from attachments.im import inline_enabled, prepare_im_input
+            text, blocks = prepare_im_input(text, content)
+            ui_text, _ = prepare_im_input(ui_text)
+            content = await admit_content_async(
+                blocks if isinstance(blocks, list) else text,
+                AdmissionContext(get_attachment_store(WORK_DIR), inline_local=inline_enabled()),
+                scan_paths=True, scan_remote=True,
+            )
         msg = UserMessage(content=content)
         try:
             committed = _runtime_v2_commit_user_turn(
@@ -12349,6 +12360,12 @@ async def astream_events(
     顺序执行 react_node → validate_final（无独立校验 LLM）→ finish，通过队列实时向前端推送事件。
     """
     executor_http_client.interactions.clear()
+    im_input = _normalize_run_source(run_source) == "im"
+    if im_input:
+        from attachments.im import inline_enabled, prepare_im_input
+        user_input, user_content = prepare_im_input(user_input, user_content)
+        if ui_user_content:
+            ui_user_content, _ = prepare_im_input(ui_user_content)
     submitted_user_input = user_input
     pre_run_timings: Dict[str, int] = {}
     run_bootstrap: Optional[Dict[str, Any]] = None
@@ -12529,7 +12546,7 @@ async def astream_events(
     # 内联图片/路径图片的准入要解码并归一化（12MP 约 1.6s），必须离开事件循环。
     admitted_content = await admit_content_async(
         user_content if isinstance(user_content, list) else user_input,
-        AdmissionContext(get_attachment_store(WORK_DIR)),
+        AdmissionContext(get_attachment_store(WORK_DIR), inline_local=im_input and inline_enabled()),
         scan_paths=True,
         scan_remote=True,
     )

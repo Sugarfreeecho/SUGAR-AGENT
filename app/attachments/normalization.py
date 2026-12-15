@@ -49,10 +49,16 @@ def dimensions(width, height, max_pixels, max_dimension=8192):
     return max(1, math.floor(width * ratio)), max(1, math.floor(height * ratio))
 
 
-def normalize_image(data, media_type, limits=None, policy=None, max_dimension=8192):
+def normalize_image(data, media_type, limits=None, policy=None, max_dimension=8192, *, inline=False):
     image, actual = decode_image(data, media_type, limits)
     policy = policy or ImageRequestPolicy()
-    if _can_pass_through(image, actual, data, policy, max_dimension):
+    if inline:
+        if (len(data) <= min(128 * 1024, policy.max_bytes)
+                and max(image.size) <= max_dimension and image.width * image.height <= policy.max_pixels
+                and image.mode in {"RGB", "RGBA", "L"} and getattr(image, "n_frames", 1) == 1
+                and not _has_extra_metadata(image)):
+            return data, actual, image.size, image.size
+    elif _can_pass_through(image, actual, data, policy, max_dimension):
         # 已在预算内且无需转码：直接复用原始字节（对齐 Claude Code 的 early-return）。
         return data, actual, image.size, image.size
     image = ImageOps.exif_transpose(image)

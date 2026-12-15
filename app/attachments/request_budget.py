@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from .encoding import encoded_base64_length
+from .im import InlineImage
 
 
 @dataclass(frozen=True)
@@ -34,18 +35,21 @@ def offloaded_image_prefix_count(lengths, policy):
     return count
 
 
-def walk_images(blocks):
+def walk_images(blocks, *, include_inline=False):
     for block in blocks if isinstance(blocks, list) else []:
         if not isinstance(block, dict):
             continue
-        if block.get("type") == "image" and isinstance(block.get("attachment"), dict):
+        if include_inline and isinstance(block, InlineImage):
+            yield block
+        elif block.get("type") == "image" and isinstance(block.get("attachment"), dict):
             yield block
         elif isinstance(block.get("content"), list):
-            yield from walk_images(block["content"])
+            yield from walk_images(block["content"], include_inline=include_inline)
 
 
 def offload_request_images_with_policy(messages, policy, byte_length, placeholder):
-    lengths = [byte_length(b["attachment"]) for m in messages for b in walk_images(m.get("content"))]
+    lengths = [b.size if isinstance(b, InlineImage) else byte_length(b["attachment"])
+               for m in messages for b in walk_images(m.get("content"), include_inline=True)]
     if policy.representation == "base64":
         lengths = [encoded_base64_length(n) for n in lengths]
     remaining = offloaded_image_prefix_count(lengths, policy)
@@ -56,7 +60,10 @@ def offload_request_images_with_policy(messages, policy, byte_length, placeholde
             return blocks
         out = []
         for block in blocks:
-            if block.get("type") == "image" and remaining:
+            if isinstance(block, InlineImage) and remaining:
+                remaining -= 1
+                out.append({"type": "text", "text": "[图片超过请求预算]"})
+            elif block.get("type") == "image" and remaining:
                 remaining -= 1
                 out.append({"type": "text", "text": placeholder(block["attachment"])})
             elif isinstance(block.get("content"), list):

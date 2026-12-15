@@ -5,6 +5,7 @@ import re
 
 from . import budget_policy, get_attachment_store, prompt_language, request_policy
 from .encoding import encoded_base64_length
+from .im import InlineImage
 from .messages_text import file_handle_text, offloaded_image_text, request_image_handle_text, text_only_image_text
 from .request_budget import offload_request_images_with_policy, walk_images
 
@@ -52,10 +53,15 @@ def project_request_images(messages, *, image_enabled=True, client=None, store=N
         if image_states is not None:
             from .request_budget import offloaded_image_prefix_count
             policy = budget_policy(client)
-            sizes = [versions[ref["attachmentId"]].bytes for ref in occurrences]
+            inputs = [b for m in messages for b in walk_images(m.get("content"), include_inline=True)]
+            sizes = [b.size if isinstance(b, InlineImage) else versions[b["attachment"]["attachmentId"]].bytes
+                     for b in inputs]
             lengths = [encoded_base64_length(size) for size in sizes] if policy.representation == "base64" else sizes
             omitted = offloaded_image_prefix_count(lengths, policy)
-            for index, ref in enumerate(occurrences):
+            for index, block in enumerate(inputs):
+                if isinstance(block, InlineImage):
+                    continue
+                ref = block["attachment"]
                 version = versions[ref["attachmentId"]]
                 image_states.append({"attachmentId": ref["attachmentId"], "state": "omitted_budget" if index < omitted else "prepared",
                                      "requestWidth": version.width, "requestHeight": version.height})
@@ -73,7 +79,10 @@ def project_request_images(messages, *, image_enabled=True, client=None, store=N
             return content
         out = []
         for block in content:
-            if block.get("type") == "image" and block.get("attachment"):
+            if isinstance(block, InlineImage):
+                out.append({"type": "image_url", "image_url": {"url": block.url}}
+                           if image_enabled else {"type": "text", "text": "[当前模型不支持图片]"})
+            elif block.get("type") == "image" and block.get("attachment"):
                 ref = block["attachment"]
                 if not image_enabled:
                     out.append({"type": "text", "text": text_only_image_text(ref, language)})
