@@ -33,6 +33,13 @@ logger = logging.getLogger(__name__)
 
 _TOKENIZER: Any = None
 _LOAD_FAILED: bool = False
+# Only this vocabulary has verified hard boundaries after a blank line
+# followed by non-whitespace. Custom tokenizers keep the whole-text path.
+_BLOCK_TOKENIZER_SHA = "ecb6f9fc369894346f0511f4074ca75cee5cd5f3b06d02f1ba35fcd39f8e121d"
+_BLOCK_TOKENIZER = None
+_BLOCK_COUNTS: OrderedDict[str, int] = OrderedDict()
+_BLOCK_MIN_HISTORY = 65536
+_BLOCK_CHECKPOINT_LIMIT = 512
 _TOKENIZER_LOAD_LOCK = threading.Lock()
 _FULL_INPUT_TOKEN_CACHE: Dict[Tuple[Any, ...], Tuple[float, int]] = {}
 _FULL_INPUT_TOKEN_CACHE_LOCK = threading.Lock()
@@ -291,7 +298,7 @@ def _default_tokenizer_dir() -> Path:
 
 def _get_tokenizer() -> Optional[Any]:
     """返回 `tokenizers.Tokenizer` 实例，失败则 None（之后始终走字符/4）。"""
-    global _TOKENIZER, _LOAD_FAILED
+    global _TOKENIZER, _LOAD_FAILED, _BLOCK_TOKENIZER
     if _LOAD_FAILED:
         return None
     if _TOKENIZER is not None:
@@ -312,7 +319,12 @@ def _get_tokenizer() -> Optional[Any]:
         try:
             from tokenizers import Tokenizer  # type: ignore
 
-            _TOKENIZER = Tokenizer.from_file(str(path))
+            raw = path.read_bytes()
+            tokenizer = Tokenizer.from_buffer(raw) if hasattr(Tokenizer, "from_buffer") else Tokenizer.from_file(str(path))
+            if (hasattr(Tokenizer, "from_buffer") and hasattr(tokenizer, "encode_batch")
+                    and hashlib.sha256(raw).hexdigest() == _BLOCK_TOKENIZER_SHA):
+                _BLOCK_TOKENIZER = tokenizer
+            _TOKENIZER = tokenizer
             logger.info("已加载 tokenizer.json 用于 token 估算（tokenizers，无 PyTorch 依赖）：%s", path)
             return _TOKENIZER
         except Exception as e:
@@ -387,8 +399,103 @@ def count_text_tokens(text: str) -> int:
         return _count_by_chars_4(s)
 
 
+def _token_blocks(text: str):
+    """Content-defined cuts resynchronize after edits to the system or history.
+
+    The bundled pre-tokenizer isolates runs ending in newlines. No added
+    token spans a newline, no normalizer rewrites it, and there is no BOS/EOS
+    per encode. Keep all whitespace on the left and never split a BPE piece.
+    """
+    start = 0
+    for match in re.finditer(r"\n\n(?=\S)", text):
+        end = match.end()
+        if end - start < 4096:
+            continue
+        # A stable anchor avoids shifting every later cut on a small edit.
+        if end - start < 32768 and hashlib.sha256(
+            text[end:end + 64].encode(errors="surrogatepass")
+        ).digest()[0] >= 64:
+            continue
+        block = text[start:end]
+        yield hashlib.sha256(block.encode(errors="surrogatepass")).hexdigest(), block
+        start = end
+    if start < len(text):
+        block = text[start:]
+        yield hashlib.sha256(block.encode(errors="surrogatepass")).hexdigest(), block
+
+
+def _use_token_blocks(text: str) -> bool:
+    return (len(text) >= _BLOCK_MIN_HISTORY and _get_tokenizer() is not None
+            and _TOKENIZER is _BLOCK_TOKENIZER and _BLOCK_TOKENIZER is not None
+            and count_text_tokens is _ORIGINAL_TEXT_COUNTER)
+
+
+_ORIGINAL_TEXT_COUNTER = count_text_tokens
+
+
+def _count_token_blocks(text: str, checkpoint=None) -> int:
+    total = encoded_chars = 0
+    missing = {}
+    for digest, block in _token_blocks(text):
+        with _INCREMENTAL_TOKEN_CACHE_LOCK:
+            count = _BLOCK_COUNTS.get(digest)
+            if count is not None:
+                _BLOCK_COUNTS.move_to_end(digest)
+        if count is None and checkpoint:
+            count = checkpoint.get(digest)
+        if type(count) is int and 0 < count <= len(block) * 4:
+            total += count
+        else:
+            missing[digest] = (block, missing.get(digest, (None, 0))[1] + 1)
+
+    # Bound concurrent encodes and transient Encoding buffers. Group similar
+    # lengths so one unusually large block cannot hold up every batch.
+    pending = sorted(missing, key=lambda key: len(missing[key][0]), reverse=True)
+    for index in range(0, len(pending), 4):
+        keys = pending[index:index + 4]
+        blocks = [missing[key][0] for key in keys]
+        try:
+            counts = [len(enc) for enc in _BLOCK_TOKENIZER.encode_batch(blocks)]
+        except Exception:
+            # Do not cache a transient fallback as a local vocabulary count.
+            return count_text_tokens(text)
+        with _INCREMENTAL_TOKEN_CACHE_LOCK:
+            for key, count in zip(keys, counts):
+                block, repetitions = missing[key]
+                total += count * repetitions
+                encoded_chars += len(block)
+                _BLOCK_COUNTS[key] = count
+                if len(_BLOCK_COUNTS) > 4096:
+                    _BLOCK_COUNTS.popitem(last=False)
+    _record_token_path("full" if encoded_chars == len(text) else "blocks", encoded_chars)
+    _MESSAGE_TOKEN_PATH_STATS["block_encoded_chars"] = (
+        _MESSAGE_TOKEN_PATH_STATS.get("block_encoded_chars", 0) + encoded_chars
+    )
+    return total
+
+
+def _local_checkpoint(messages, previous):
+    # Only include digests present in this session, never text or provider
+    # counts. Piggyback on the existing atomic prompt usage snapshot.
+    if _BLOCK_TOKENIZER is None or not (previous or _BLOCK_COUNTS):
+        return {}
+    text = _flatten_messages_incremental(messages)
+    if not _use_token_blocks(text):
+        return {}
+    result = {}
+    for digest, _ in _token_blocks(text):
+        with _INCREMENTAL_TOKEN_CACHE_LOCK:
+            count = _BLOCK_COUNTS.get(digest, previous.get(digest))
+        if type(count) is int:
+            result[digest] = count
+        if len(result) >= _BLOCK_CHECKPOINT_LIMIT:
+            break
+    return result
+
+
 def count_message_tokens(messages: List[Any]) -> int:
-    return count_text_tokens(_flatten_messages_for_count(messages))
+    text = _flatten_messages_for_count(messages)
+    return _count_token_blocks(text) if _use_token_blocks(text) else count_text_tokens(text)
 
 
 # Incremental exact token count for a growing flattened history.
@@ -456,6 +563,7 @@ def _record_token_path(path: str, chars: int = 0) -> None:
 
 def _clear_flatten_token_cache() -> None:
     with _INCREMENTAL_TOKEN_CACHE_LOCK:
+        _BLOCK_COUNTS.clear()
         _FLATTEN_TOKEN_CACHE.clear()
         _FLATTEN_TOKEN_EXACT.clear()
         _FLATTEN_TEXT_CACHE.clear()
@@ -513,7 +621,7 @@ def _warm_flatten_text_cache(messages: List[Any]) -> None:
     _SEED_LAST = "text-only:len=%d" % len(text)
 
 
-def count_message_tokens_incremental(messages: List[Any]) -> int:
+def count_message_tokens_incremental(messages: List[Any], *, checkpoint=None) -> int:
     """Token count of the flattened history, tokenizing only newly appended text.
 
     Two lookup tiers, cheapest first:
@@ -537,6 +645,8 @@ def count_message_tokens_incremental(messages: List[Any]) -> int:
     text = _flatten_messages_incremental(messages)
     if not text and not messages:
         return 0
+    if _use_token_blocks(text):
+        return _count_token_blocks(text, checkpoint)
     with _INCREMENTAL_TOKEN_CACHE_LOCK:
         exact = _FLATTEN_TOKEN_EXACT.get(text)
         cached_rows = tuple(_FLATTEN_TOKEN_CACHE) if exact is None else ()
@@ -674,6 +784,9 @@ def _load_prompt_usage_baseline(session_id: str) -> Optional[Dict[str, Any]]:
     return {
         "ts": time.monotonic(),
         "hashes": list(hashes),
+        "local_blocks": (payload["local_blocks"] if payload.get("local_tokenizer") == _BLOCK_TOKENIZER_SHA
+                         and isinstance(payload.get("local_blocks"), dict)
+                         and len(payload["local_blocks"]) <= _BLOCK_CHECKPOINT_LIMIT else {}),
         "message_fingerprint": str(payload.get("message_fingerprint") or ""),
         "tool_fingerprint": str(payload.get("tool_fingerprint") or ""),
         "count": count,
@@ -698,6 +811,8 @@ def _persist_prompt_usage_baseline(session_id: str, baseline: Dict[str, Any]) ->
                 {
                     "version": 1,
                     "hashes": list(baseline.get("hashes") or []),
+                    "local_tokenizer": _BLOCK_TOKENIZER_SHA,
+                    "local_blocks": baseline.get("local_blocks") or {},
                     "message_fingerprint": baseline.get("message_fingerprint") or "",
                     "tool_fingerprint": baseline.get("tool_fingerprint") or "",
                     "count": int(baseline.get("count") or 0),
@@ -741,8 +856,11 @@ def record_prompt_tokens_for_messages(
     tool_fingerprint = _tool_definitions_fingerprint(tools)
     fingerprint = _request_token_fingerprint(message_fingerprint, tool_fingerprint)
     now = time.monotonic()
+    with _PROMPT_USAGE_CACHE_LOCK:
+        previous = (_PROMPT_USAGE_BASELINE_CACHE.get(sid) or {}).get("local_blocks") or {}
     baseline = {
         "ts": now,
+        "local_blocks": _local_checkpoint(stripped, previous),
         "hashes": hashes,
         "message_fingerprint": message_fingerprint,
         "tool_fingerprint": tool_fingerprint,
@@ -808,44 +926,46 @@ def estimate_full_input_tokens_for_messages(
         if baseline:
             with _PROMPT_USAGE_CACHE_LOCK:
                 _PROMPT_USAGE_BASELINE_CACHE.setdefault(sid, baseline)
-    with _PROMPT_USAGE_CACHE_LOCK:
-        if baseline:
-            base_count = int(baseline.get("count") or 0)
-            base_tokens = int(baseline.get("tokens") or 0)
-            base_fingerprint = str(baseline.get("message_fingerprint") or "")
-            base_tool_fingerprint = str(baseline.get("tool_fingerprint") or "")
-            if (
-                base_count > 0
-                and base_tokens > 0
-                and base_tool_fingerprint == tool_fingerprint
-                and base_count <= len(hashes)
-                and _messages_token_fingerprint_from_hashes(hashes[:base_count]) == base_fingerprint
-            ):
-                suffix = stripped[base_count:]
-                suffix_tokens = int(estimate_tokens(suffix)) if suffix else 0
-                margin = max(8, len(suffix) * 4) if suffix else 0
-                estimated = base_tokens + suffix_tokens + margin
-                # Warm the text construction only; provider usage must never
-                # become a supposedly local count in another request/session.
-                _warm_flatten_text_cache(stripped)
+    # Published baselines are immutable. Never hold the process-wide lock
+    # while tokenizing a suffix or rebuilding a long flattened history.
+    if baseline:
+        base_count = int(baseline.get("count") or 0)
+        base_tokens = int(baseline.get("tokens") or 0)
+        base_fingerprint = str(baseline.get("message_fingerprint") or "")
+        base_tool_fingerprint = str(baseline.get("tool_fingerprint") or "")
+        if (
+            base_count > 0
+            and base_tokens > 0
+            and base_tool_fingerprint == tool_fingerprint
+            and base_count <= len(hashes)
+            and _messages_token_fingerprint_from_hashes(hashes[:base_count]) == base_fingerprint
+        ):
+            suffix = stripped[base_count:]
+            suffix_tokens = int(estimate_tokens(suffix)) if suffix else 0
+            margin = max(8, len(suffix) * 4) if suffix else 0
+            estimated = base_tokens + suffix_tokens + margin
+            # Warm the text construction only; provider usage must never
+            # become a supposedly local count in another request/session.
+            _warm_flatten_text_cache(stripped)
+            with _PROMPT_USAGE_CACHE_LOCK:
                 _PROMPT_USAGE_EXACT_CACHE[(sid, fingerprint)] = (now, estimated, "provider_prefix")
                 _evict_prompt_usage_exact_cache_locked(now)
-                result = (int(estimated), "provider_prefix")
-                return result if return_source else result[0]
-            base_hashes = list(baseline.get("hashes") or [])
-            common = 0
-            for left, right in zip(base_hashes, hashes):
-                if left != right:
-                    break
-                common += 1
-            changed_tail = (len(base_hashes) - common) + (len(hashes) - common)
-            if (
-                base_tool_fingerprint == tool_fingerprint
-                and common > 0
-                and common >= max(1, min(len(base_hashes), len(hashes)) // 2)
-                and changed_tail <= 4
-            ):
-                calibration = dict(baseline)
+            result = (int(estimated), "provider_prefix")
+            return result if return_source else result[0]
+        base_hashes = list(baseline.get("hashes") or [])
+        common = 0
+        for left, right in zip(base_hashes, hashes):
+            if left != right:
+                break
+            common += 1
+        changed_tail = (len(base_hashes) - common) + (len(hashes) - common)
+        if (
+            base_tool_fingerprint == tool_fingerprint
+            and common > 0
+            and common >= max(1, min(len(base_hashes), len(hashes)) // 2)
+            and changed_tail <= 4
+        ):
+            calibration = dict(baseline)
     tool_tokens = count_tool_definition_tokens(tools)
     # Incremental count: this history is the previous step's plus a few appends, so
     # tokenizing the whole thing every step is O(all history) for O(new) changes.
@@ -854,7 +974,12 @@ def estimate_full_input_tokens_for_messages(
     # ``message_token_estimator`` is the injection seam (see its definition).
     global _TOKEN_SITE_HINT
     _TOKEN_SITE_HINT = "request"
-    estimated = int(message_token_estimator(stripped)) + tool_tokens
+    if message_token_estimator is count_message_tokens_incremental:
+        estimated = count_message_tokens_incremental(
+            stripped, checkpoint=(baseline or {}).get("local_blocks")
+        ) + tool_tokens
+    else:
+        estimated = int(message_token_estimator(stripped)) + tool_tokens
     _TOKEN_SITE_HINT = ""
     source = "local_estimate"
     if calibration:

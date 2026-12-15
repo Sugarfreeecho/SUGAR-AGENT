@@ -40,6 +40,30 @@ async def test_known_goal_is_admitted_before_a_slow_inventory_scan(monkeypatch):
         await task
 
 
+@run_async
+async def test_cold_discovery_is_bounded_and_resumes_after_known_goals(monkeypatch):
+    import agent_goal
+    import session_control.public as public
+
+    goal = _load_plugin_module('goal_batch_test', 'plugins/agent-goal/runner.py')
+    goal._COLD_BATCH_SIZE = 2
+    calls = []
+    async def inventory(*args, **kwargs):
+        assert kwargs['include_archived']
+        calls.append('inventory')
+        return [{'id': key} for key in ['known', 'a', 'b', 'c', 'd', 'e']]
+    async def run(owner, function, ids):
+        calls.append(ids)
+        return []
+    monkeypatch.setattr(agent_goal, 'active_goal_session_ids', lambda: ['known'])
+    monkeypatch.setattr(public, 'control_application', lambda: SimpleNamespace(service=SimpleNamespace(
+        monitors=SimpleNamespace(sessions=inventory), resources=SimpleNamespace(io=SimpleNamespace(run=run)))))
+    goal._host = SimpleNamespace(manager=object())
+    for _ in range(4):
+        await goal._tick()
+    assert calls == [['known'], 'inventory', ['a', 'b'], ['known'], ['c', 'd'], ['known'], ['e'], ['known']]
+
+
 @pytest.mark.parametrize('method', ['session.send', 'session.continue'])
 @pytest.mark.parametrize('backlog', [False, True])
 @run_async

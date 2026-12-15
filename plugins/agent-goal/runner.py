@@ -18,6 +18,8 @@ _workers: dict[str, asyncio.Task] = {}
 _host: Any = None
 _next_full_scan = 0.
 _candidate_offset = 0
+_COLD_BATCH_SIZE = 16
+_cold_pending: list[str] = []
 _progress: dict[str, dict] = {}
 _progress_lock = threading.RLock()
 _event_listener = None
@@ -132,7 +134,11 @@ def _reconcile_incomplete_run(manager: Any, session_id: str) -> bool:
     getter = getattr(manager, "get", None)
     if not callable(getter):
         return True
-    goal = getter(session_id) or {}
+    goal = getter(session_id)
+    if not goal:
+        # No continuation is possible. Avoid a second consistent snapshot
+        # read via should_continue for the vast majority of cold sessions.
+        return False
     current_run_id = str(goal.get("current_run_id") or "").strip()
     if not current_run_id:
         return True
@@ -272,7 +278,7 @@ async def _tick() -> None:
 
 
 async def _tick_traced(trace) -> None:
-    global _next_full_scan, _candidate_offset
+    global _next_full_scan, _cold_pending
     from agent_goal import active_goal_session_ids
     from session_control.public import control_application
     now = time.monotonic()
@@ -280,12 +286,15 @@ async def _tick_traced(trace) -> None:
     # A just-finished Goal must not queue behind a periodic inventory scan of
     # every archived/inactive conversation. Keep the scan as a recovery path.
     known = active_goal_session_ids()
-    candidates = list(known)
+    known_ids = set(known)
     dispatched = 0
-    while True:
-        with trace.step('known_discovery' if candidates == known else 'cold_discovery'):
+
+    async def dispatch(candidates, stage):
+        nonlocal dispatched
+        with trace.step(stage):
             runnable = await control.resources.io.run("agent-goal", _discover, candidates) if candidates else []
-        if runnable:
+        if runnable and stage == 'known_discovery':
+            global _candidate_offset
             offset = _candidate_offset % len(runnable)
             runnable = runnable[offset:] + runnable[:offset]
             _candidate_offset += 32
@@ -295,13 +304,25 @@ async def _tick_traced(trace) -> None:
                     await _continue(sid, wait=False)
                 trace.mark('first_admission')
                 dispatched += 1
+
+    await dispatch(list(known), 'known_discovery')
+    if dispatched >= 32:
+        return
+    if not _cold_pending:
         if now < _next_full_scan:
-            break
-        _next_full_scan = now + 60.
-        known_ids = set(known)
+            return
         with trace.step('full_inventory'):
-            candidates = [row["id"] for row in await control.monitors.sessions(_host.manager, include_archived=True)
-                          if row["id"] not in known_ids]
+            rows = await control.monitors.sessions(_host.manager, include_archived=True)
+            _cold_pending = [row["id"] for row in reversed(rows) if row["id"] not in known_ids]
+    # Yield the shared IO capacity between polls. Resume the same inventory
+    # even if the next minute boundary passes before we reach its last row.
+    count = min(_COLD_BATCH_SIZE, 32 - dispatched, len(_cold_pending))
+    if count:
+        batch = [sid for sid in reversed(_cold_pending[-count:]) if sid not in known_ids]
+        await dispatch(batch, 'cold_discovery')
+        del _cold_pending[-count:]
+    if not _cold_pending:
+        _next_full_scan = time.monotonic() + 60.
 
 
 async def start(host_module: Any = None) -> bool:
@@ -319,6 +340,7 @@ async def start(host_module: Any = None) -> bool:
     # Let it capture the retired generation before registering its replacement.
     await asyncio.sleep(0)
     _next_full_scan = 0.
+    _cold_pending.clear()
     _scheduler = hub.subscribe(MonitorKey.make("goal", str(_host.manager.sessions_dir), namespace="agent-goal"),
         "agent-goal", _tick, interval=_POLL_SECONDS,
         events=("run_finished", "run_failed", "run_interrupted", "interaction_resolved", "extension_state_changed"))

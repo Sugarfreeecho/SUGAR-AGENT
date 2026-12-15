@@ -31330,6 +31330,12 @@ async function consumeAgentSseResponseInner(response, runCtx, runSessionId, stre
                     if (!parsed.ephemeral) streamEventIdx += 1;
                     continue;
                 }
+                if (runCtx && runCtx.firstProcessTiming && eventSessionId === runSessionId
+                    && parsed.type === 'status' && parsed.content === 'New Agent Loop Start'
+                    && !parsed.replayed_snapshot && !parsed.agent_id
+                    && (!parsed.run_id || parsed.run_id === runCtx.runId)) {
+                    observeFirstProcessFrame(runCtx, runSessionId);
+                }
                 if (reduced.runStateChanged) {
                     if (parsed.type === 'run_finished' || parsed.type === 'run_interrupted' || parsed.type === 'run_failed') {
                         if (runCtx) {
@@ -31798,6 +31804,44 @@ window.addEventListener('online', function () {
 
 function nowPipelineMs() {
     return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+}
+
+// Live sends only. The second frame is an upper bound for the first
+// rendering opportunity after the synchronous SSE handler inserts the group.
+function observeFirstProcessFrame(ctx, sid) {
+    const timing = ctx.firstProcessTiming;
+    ctx.firstProcessTiming = null;
+    const received = nowPipelineMs();
+    reportClientPipelineStep(timing, 'send_to_status', timing.startedAt, { unix_ms: Date.now() });
+    reportClientPipelineStep(timing, 'fetch_to_status', timing.fetchStartedAt);
+    function active() {
+        return !document.hidden && currentSessionId === sid && ctx.runId === timing.runId;
+    }
+    function unavailable() {
+        flushClientPipelineTiming(timing, 'status_only');
+    }
+    if (!active() || typeof requestAnimationFrame !== 'function') {
+        unavailable();
+        return;
+    }
+    function onVisibilityChange() {
+        if (document.hidden) unavailable();
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange, { once: true });
+    requestAnimationFrame(function () {
+        const group = ctx.currentProcessGroup;
+        requestAnimationFrame(function () {
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+            if (timing._timingFlushed) return;
+            if (!active() || !group || !group.isConnected || !group.getClientRects().length) {
+                unavailable();
+                return;
+            }
+            reportClientPipelineStep(timing, 'status_to_frame', received);
+            reportClientPipelineStep(timing, 'send_to_frame', timing.startedAt, { unix_ms: Date.now() });
+            flushClientPipelineTiming(timing, 'first_frame');
+        });
+    });
 }
 
 function isClientPipelineTerminalStep(label, step) {
@@ -34559,6 +34603,12 @@ async function sendMessage(options) {
         reportClientPipelineStep(clientTimingCtx, 'build_form_data', _clientStepStart, { followupSteer: !!renderAsSteer });
         _clientStepStart = nowPipelineMs();
         optimisticRunState.submitted = true;
+        runCtx.firstProcessTiming = {
+            label: 'client_first_process_timing', sessionId: runSessionId,
+            runId: clientRunId, mode: clientTimingCtx.mode, startedAt: clientPipelineStartedAt,
+            fetchStartedAt: _clientStepStart
+        };
+        reportClientPipelineStep(runCtx.firstProcessTiming, 'send_to_fetch', clientPipelineStartedAt);
         let response = null;
         for (let migrationAttempt = 0; migrationAttempt < 120; migrationAttempt += 1) {
             response = await fetch('/chat', { method: 'POST', body: formData, signal: ac.signal });

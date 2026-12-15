@@ -52,6 +52,7 @@ class RequestPreparationTrace:
         self._lock = threading.Lock()
         self._send_paths = []
         self._dropped_send_paths = 0
+        self._header_wall_ms = None
 
     def new_send_path(self, role: str) -> Optional[RequestSendPath]:
         with self._lock:
@@ -69,9 +70,24 @@ class RequestPreparationTrace:
             if previous is None or value < previous:
                 self._anchors[name] = value
 
+    def mark_first_headers(self, connection: dict, at: float) -> None:
+        # A hedge may win on an existing socket while another worker is
+        # connecting. Only publish connection phases from the winning send.
+        with self._lock:
+            if at >= self._anchors.get("http_headers_started", float("inf")):
+                return
+            for key in ("http_attempt_started", "connect_tcp_started", "connect_tcp_complete",
+                        "start_tls_started", "start_tls_complete"):
+                self._anchors.pop(key, None)
+                if key in connection:
+                    self._anchors[key] = connection[key]
+            self._anchors["http_headers_started"] = at
+            self._header_wall_ms = round((time.time() - (time.perf_counter() - at)) * 1000)
+
     def snapshot(self) -> dict:
         with self._lock:
             anchors = dict(self._anchors)
+            header_wall_ms = self._header_wall_ms
             send_paths = list(self._send_paths)
             dropped_send_paths = self._dropped_send_paths
         result = {
@@ -81,7 +97,18 @@ class RequestPreparationTrace:
             "tool_return_boundary": "execute_one_core_return_before_workspace_audit",
             "http_send_observed": "http_send_entered" in anchors,
         }
+        if header_wall_ms is not None:
+            result["http_headers_unix_ms"] = header_wall_ms
         spans = {
+            "entry_to_status_ms": ("astream_entry", "start_status_emit"),
+            "status_to_http_send_ms": ("start_status_emit", "http_send_entered"),
+            "status_to_headers_ms": ("start_status_emit", "http_headers_started"),
+            # httpcore exposes neither DNS nor pool acquisition separately.
+            "pre_connect_ms": ("http_attempt_started", "connect_tcp_started"),
+            "dns_tcp_ms": ("connect_tcp_started", "connect_tcp_complete"),
+            "tls_ms": ("start_tls_started", "start_tls_complete"),
+            "post_tls_to_headers_ms": ("start_tls_complete", "http_headers_started"),
+            "attempt_to_headers_ms": ("http_attempt_started", "http_headers_started"),
             "tool_return_to_http_send_ms": ("tool_returned", "http_send_entered"),
             "tool_return_to_headers_ms": ("tool_returned", "http_headers_started"),
             "tool_return_to_body_ms": ("tool_returned", "http_body_started"),
@@ -165,6 +192,8 @@ def new_request_trace(state: dict, react_iter: int, preparation_started: float, 
         session_id, run_id, int(react_iter),
         previous_tool_iter=previous_iter,
         anchors={
+            "astream_entry": state.get("_astream_entry_perf") if int(react_iter) == 1 else None,
+            "start_status_emit": state.get("_start_status_perf") if int(react_iter) == 1 else None,
             "preparation_started": preparation_started,
             "worker_scheduled": time.perf_counter(),
             "tool_returned": tool_returned,

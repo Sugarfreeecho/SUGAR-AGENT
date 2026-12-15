@@ -2589,7 +2589,7 @@ def _pre_api_timing_log(session_id: str, timings: Dict[str, int], **extra: Any) 
         # call site). Printed without a "ms" suffix so they are not mistaken for
         # timings, and reported per round so a "full" pass is visible next to the
         # time it caused.
-        for name in ("exact", "prefix", "full", "full_chars"):
+        for name in ("exact", "prefix", "full", "full_chars", "blocks", "block_encoded_chars"):
             if name in extra:
                 parts.append(f"tok_{name}={extra.pop(name)}")
         sites = {k: v for k, v in extra.items() if ":" in str(k)}
@@ -4537,6 +4537,27 @@ def _model_tool_definition_name(definition: Any) -> str:
 
 
 @local_operation("registry_revision", slow_ms=50)
+async def _catalog_worker(session_id, stage, func, *args, **kwargs):
+    """Distinguish executor pressure, catalog work and delayed loop resumption."""
+    submitted = time.perf_counter()
+
+    def work():
+        entered = time.perf_counter()
+        cpu_started = time.thread_time()
+        result = func(*args, **kwargs)
+        return result, entered, time.perf_counter(), time.thread_time() - cpu_started
+
+    result, entered, finished, cpu = await asyncio.to_thread(work)
+    resumed = time.perf_counter()
+    if resumed - submitted >= 0.050:
+        logger.info(
+            "catalog_worker session=%s stage=%s queue_ms=%.1f work_ms=%.1f resume_ms=%.1f thread_cpu_ms=%.1f",
+            session_id, stage, (entered - submitted) * 1000, (finished - entered) * 1000,
+            (resumed - finished) * 1000, cpu * 1000,
+        )
+    return result
+
+
 async def _combined_tool_registry_revision(
     session_meta: Mapping[str, Any],
     session_id: str = "",
@@ -4569,18 +4590,16 @@ async def _combined_tool_registry_revision(
     extension_revision = extension_catalog_generation()
     _extension_ms = _timing_ms(_stage_started)
     _stage_started = time.perf_counter()
-    _host_thread_cpu_started = time.thread_time()
-    host_revision = host_tool_invokers.catalog_revision()
+    host_revision = await _catalog_worker(session_id, "host_revision", host_tool_invokers.catalog_revision)
     _host_ms = _timing_ms(_stage_started)
-    _host_thread_cpu_ms = int(max(0.0, (time.thread_time() - _host_thread_cpu_started) * 1000.0))
     _stage_started = time.perf_counter()
     executor_revision = executor_config_generation()
     _executor_ms = _timing_ms(_stage_started)
     _revision_ms = _timing_ms(_revision_started)
     if _revision_ms >= 50:
         logger.info(
-            "tool_registry_revision_detail total_ms=%d mcp_ms=%d session_shape_ms=%d extension_ms=%d host_ms=%d host_thread_cpu_ms=%d executor_ms=%d",
-            _revision_ms, _mcp_ms, _shape_ms, _extension_ms, _host_ms, _host_thread_cpu_ms, _executor_ms,
+            "tool_registry_revision_detail total_ms=%d mcp_ms=%d session_shape_ms=%d extension_ms=%d host_ms=%d executor_ms=%d",
+            _revision_ms, _mcp_ms, _shape_ms, _extension_ms, _host_ms, _executor_ms,
         )
     model_shape = None
     if session_id and tool_search.load_config().enabled != "off":
@@ -4841,8 +4860,8 @@ async def build_combined_tool_registry_for_session(
         except Exception as exc:
             logger.warning("bundled host plugin catalog failed and was skipped: %s", exc)
             loaded_plugins = ()
-        combined_tools, source_by_name = await asyncio.to_thread(
-            _build_host_tool_catalog, session_meta, loaded_plugins)
+        combined_tools, source_by_name = await _catalog_worker(
+            sid, "host_definitions", _build_host_tool_catalog, session_meta, loaded_plugins)
     finally:
         if timing_callback is not None:
             timing_callback("host_tool_definitions", started)
@@ -5033,8 +5052,8 @@ async def build_combined_tool_registry_for_session(
     if timing_callback is not None:
         timing_callback("tool_registry_policy", policy_started)
     disclosure_started = time.perf_counter()
-    await asyncio.to_thread(
-        tool_search.assemble, registry,
+    await _catalog_worker(
+        sid, "disclosure", tool_search.assemble, registry,
         context_window=tool_context_window,
         pinned_names=agent_mcp.get_pinned_tool_names(),
     )
@@ -12370,7 +12389,9 @@ async def astream_events(
     pre_run_timings: Dict[str, int] = {}
     run_bootstrap: Optional[Dict[str, Any]] = None
     _t_stream_entry = time.perf_counter()
-    logger.info("run_phase astream_entry session=%s", session_id)
+    runtime_v2_run_id = str(run_id or "").strip() or str(uuid.uuid4())
+    logger.info("run_phase astream_entry session=%s run_id=%s", session_id, runtime_v2_run_id)
+    init_timings = {}
 
     # A message can arrive long after the startup pre-warm: the pool drops idle
     # connections after 300 s, and a 310 s gap measured a fresh 371 ms connect.
@@ -12405,7 +12426,7 @@ async def astream_events(
         session_id = sid_in
         if _runtime_v2_is_primary():
             _t_bootstrap = time.perf_counter()
-            run_bootstrap = _load_runtime_v2_run_bootstrap(session_id)
+            run_bootstrap = await asyncio.to_thread(_load_runtime_v2_run_bootstrap, session_id)
             key_context = str(run_bootstrap.get("context_summary") or "")
             _pre_api_timing_mark(pre_run_timings, "load_run_bootstrap", _t_bootstrap)
         else:
@@ -12414,6 +12435,8 @@ async def astream_events(
         session_id, _, _, _, key_context, _metadata = (
             session_manager.get_or_create_session(session_id)
         )
+    init_timings["session_bootstrap"] = _timing_ms(_t_stream_entry)
+    _t_pre = time.perf_counter()
     if requested_prompt_language:
         prompt_language = normalize_prompt_language(requested_prompt_language)
     else:
@@ -12425,19 +12448,23 @@ async def astream_events(
         session_manager.set_session_prompt_language(session_id, prompt_language)
     except Exception:
         logger.debug("Unable to persist prompt language for session=%s", session_id, exc_info=True)
-    runtime_v2_run_id = str(run_id or "").strip() or str(uuid.uuid4())
+    init_timings["language"] = _timing_ms(_t_pre)
     plugin_command_context = ""
     _t_plugin_dispatch = time.perf_counter()
     try:
         from agent_extensions import dispatch_plugin_command
 
+        # Only slash commands consume a workspace context. Looking up a
+        # missing session can otherwise trigger recursive directory discovery.
+        is_command = str(user_input or "").startswith("/") and not str(user_input).startswith("//")
+        session_root = str(await asyncio.to_thread(session_work_dir, session_id)) if is_command else ""
         command_result = await dispatch_plugin_command(
             user_input,
             {
                 "session_id": session_id,
                 "run_id": runtime_v2_run_id,
-                "project_root": str(session_work_dir(session_id)),
-                "workspace_root": str(session_work_dir(session_id)),
+                "project_root": session_root,
+                "workspace_root": session_root,
                 "app_root": str(PROJECT_ROOT),
                 "shared_root": str(WORK_DIR),
                 "prompt_language": prompt_language,
@@ -12460,6 +12487,8 @@ async def astream_events(
         logger.exception("Plugin command dispatch failed")
         yield {"type": "error", "content": f"Plugin command failed: {exc}"}
         return
+    init_timings["plugin_dispatch"] = _timing_ms(_t_plugin_dispatch)
+    _t_prompt_hook = time.perf_counter()
     prompt_hook_context = plugin_command_context
     try:
         # UserPromptSubmit runs before the main state/runner exists. Pump its
@@ -12490,23 +12519,27 @@ async def astream_events(
                 emit=pre_hook_events.put,
             )
         )
-        while not prompt_hook_task.done():
-            try:
-                pre_hook_event = await asyncio.wait_for(
-                    pre_hook_events.get(), timeout=0.25
-                )
-            except asyncio.TimeoutError:
-                continue
-            yield pre_hook_event
-        prompt_hook = await prompt_hook_task
+        # Queue completion behind any approvals already emitted. No polling
+        # timeout on a quiet hook, and only one pending waiter on cancellation.
+        hook_finished = object()
+        prompt_hook_task.add_done_callback(lambda _: pre_hook_events.put_nowait(hook_finished))
+        try:
+            while True:
+                pre_hook_event = await pre_hook_events.get()
+                if pre_hook_event is hook_finished:
+                    break
+                yield pre_hook_event
+            prompt_hook = await prompt_hook_task
+        finally:
+            if not prompt_hook_task.done():
+                prompt_hook_task.cancel()
+                await asyncio.gather(prompt_hook_task, return_exceptions=True)
         logger.info(
             "run_phase prompt_hook_done session=%s ms=%s blocked=%s",
             session_id,
-            int(max(0.0, (time.perf_counter() - _t_plugin_dispatch) * 1000)),
+            _timing_ms(_t_prompt_hook),
             bool(getattr(prompt_hook, "blocked", False)),
         )
-        while not pre_hook_events.empty():
-            yield pre_hook_events.get_nowait()
         if prompt_hook.updated_input is not None:
             user_input = str(
                 prompt_hook.updated_input.get("prompt", prompt_hook.updated_input.get("user_input", user_input))
@@ -12526,7 +12559,11 @@ async def astream_events(
         logger.exception("UserPromptSubmit Hook dispatch failed")
         yield {"type": "error", "content": f"Hook dispatch failed: {exc}"}
         return
+    init_timings["prompt_hook"] = _timing_ms(_t_prompt_hook)
+    _t_pre = time.perf_counter()
     setup_logging(user_input, session_id or "")
+    init_timings["logging"] = _timing_ms(_t_pre)
+    _t_history = time.perf_counter()
     if run_bootstrap is not None:
         llm_history_dicts = list(run_bootstrap.get("messages") or [])
     else:
@@ -12541,6 +12578,8 @@ async def astream_events(
     prev_work_messages = [_dict_to_message(m) for m in work_messages_dicts]
     prev_llm_history = [_dict_to_message(m) for m in llm_history_dicts]
     _pre_api_timing_mark(pre_run_timings, "decode_histories", _t_pre)
+    init_timings["history"] = _timing_ms(_t_history)
+    _t_pre = time.perf_counter()
     from attachments.admission import AdmissionContext, admit_content_async
     from attachments import get_attachment_store
     # 内联图片/路径图片的准入要解码并归一化（12MP 约 1.6s），必须离开事件循环。
@@ -12550,6 +12589,8 @@ async def astream_events(
         scan_paths=True,
         scan_remote=True,
     )
+    init_timings["attachment_admission"] = _timing_ms(_t_pre)
+    _t_pre = time.perf_counter()
     user_message = UserMessage(content=admitted_content)
     context_token_mode = get_context_token_mode(context_token_mode)
 
@@ -12583,6 +12624,7 @@ async def astream_events(
         "_tool_review_assistant_context": [],
         "_tool_review_user_followups": [],
         "_pre_run_timings": pre_run_timings,
+        "_astream_entry_perf": _t_stream_entry,
         "_context_token_mode": context_token_mode,
         "_prompt_language": prompt_language,
     }
@@ -12594,14 +12636,26 @@ async def astream_events(
         user_message.content,
         kind="question",
     )
-    steer_control = _register_steer_run_control(session_id, runtime_v2_run_id)
-    state["_steer_control"] = steer_control
-    try:
+    init_timings["initialize_state"] = _timing_ms(_t_pre)
+
+    def acquire_run():
+        started = time.perf_counter()
+        state["_steer_control"] = _register_steer_run_control(session_id, runtime_v2_run_id)
+        init_timings["register_fence"] = _timing_ms(started)
+        started = time.perf_counter()
         session_manager.clear_interrupt(session_id, runtime_v2_run_id)
+        init_timings["clear_interrupt"] = _timing_ms(started)
+
+    try:
+        await run_fact_commit(acquire_run, trace_state=state)
+        steer_control = state["_steer_control"]
+        _t_pre = time.perf_counter()
         from execution_services.integration import resume_execution
         await resume_execution(session_id)
+        init_timings["resume_execution"] = _timing_ms(_t_pre)
     except BaseException:
-        _clear_steer_run_control(session_id, steer_control)
+        if "_steer_control" in state:
+            _clear_steer_run_control(session_id, state["_steer_control"])
         raise
 
     queue: asyncio.Queue = asyncio.Queue()
@@ -12680,12 +12734,14 @@ async def astream_events(
     async def run_body() -> None:
         nonlocal state
         await power_guard.start(on_runtime_resume)
-        execution_metrics.start_run(
-            session_id,
-            runtime_v2_run_id,
-            "chat",
-            user_input,
+        _t_metrics = time.perf_counter()
+        await run_fact_commit(
+            execution_metrics.start_run, session_id, runtime_v2_run_id,
+            "chat", user_input, trace_state=state,
         )
+        init_timings["start_metrics"] = _timing_ms(_t_metrics)
+        _pipeline_timing_log("run_init_timing", session_id, init_timings,
+                             run_id=runtime_v2_run_id, wall_ms=_timing_ms(_t_stream_entry))
         state["_run_start_perf"] = time.perf_counter()
         logger.info(
             "run_phase runner_started session=%s since_entry_ms=%s",
@@ -12725,14 +12781,18 @@ async def astream_events(
             user_ui_event["steer"] = True
         if preserve_unread_result:
             user_ui_event["preserve_unread_result"] = True
-        atomic_user_turn = _runtime_v2_commit_user_turn(
-            state,
-            user_message,
-            ui_content=str(user_ui_event.get("content") or ""),
-            ui_type=user_ui_type,
-            operation_id=str(user_operation_id or "").strip(),
-            ui_metadata={"preserve_unread_result": True} if preserve_unread_result else None,
-        )
+
+        def commit_turn():
+            with local_step("user_turn_commit"):
+                return _runtime_v2_commit_user_turn(
+                    state, user_message,
+                    ui_content=str(user_ui_event.get("content") or ""),
+                    ui_type=user_ui_type,
+                    operation_id=str(user_operation_id or "").strip(),
+                    ui_metadata={"preserve_unread_result": True} if preserve_unread_result else None,
+                )
+
+        atomic_user_turn = await run_fact_commit(commit_turn, trace_state=state)
         if not atomic_user_turn:
             _runtime_v2_append_model_message(state, user_message)
         if str(user_operation_id or "").strip():
@@ -12777,6 +12837,7 @@ async def astream_events(
             mode="chat",
             user_event_type=user_ui_type,
         )
+        _t_run_start = time.perf_counter()
         session_start_hook = await _dispatch_state_hook(
             "SessionStart",
             state,
@@ -12796,8 +12857,12 @@ async def astream_events(
             )
             await _workflow_callbacks().call_async("pause", state, session_start_reason, emit)
             raise RuntimeError(session_start_reason)
-        await _workflow_callbacks().call_async("completion_boundary", state, emit)
+        run_start_timings["session_start_hook"] = _timing_ms(_t_run_start)
         _t_run_start = time.perf_counter()
+        await _workflow_callbacks().call_async("completion_boundary", state, emit)
+        run_start_timings["completion_boundary"] = _timing_ms(_t_run_start)
+        _t_run_start = time.perf_counter()
+        state["_start_status_perf"] = _t_run_start
         await emit({"type": "status", "content": "New Agent Loop Start"})
         run_start_timings["emit_start_status"] = _timing_ms(_t_run_start)
         _pipeline_step_timing_log(
@@ -12813,6 +12878,7 @@ async def astream_events(
             session_id,
             run_start_timings,
             run_id=runtime_v2_run_id,
+            entry_to_status_ms=round((state["_start_status_perf"] - _t_stream_entry) * 1000),
             user_event_type=user_ui_type,
         )
         state = await _run_react_and_final_pipeline(

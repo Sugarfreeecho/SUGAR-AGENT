@@ -84,7 +84,7 @@ async function testHistoryRebuildAcceptsPendingToolReplay() {
     console, Date, Number, String, Promise, AbortController,
     SSE_CONNECT_TIMEOUT_MS: 20000, clearTimeout() {},
     currentSessionId: 's', streamHistoryRecoveryBySession: new Set(['s']),
-    executionRecordsBySession: new Map(),
+    executionRecordsBySession: new Map(), sessionStreamAttachments: new Set(),
     appendLog: () => null,
     sessionStore,
     getSessionRunState: () => null,

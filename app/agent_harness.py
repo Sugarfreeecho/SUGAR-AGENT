@@ -983,59 +983,59 @@ LOG_TOTAL_MAX_MB = _env_int("LOG_TOTAL_MAX_MB", 512)
 LOG_PRUNE_MODE = os.getenv("LOG_PRUNE_MODE", "report").strip().lower()
 _PROTECTED_LOG_FILES = frozenset({"agent_terminal.log", "agent_update.log", "launcher_console.log"})
 _LOG_PRUNE_DONE = False
+_LOG_PRUNE_LOCK = threading.Lock()
 
 
-def _log_file_mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
-
-
-def _log_file_size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
+def schedule_log_prune() -> None:
+    """Keep the directory walk off both the startup loop and the first turn."""
+    global _LOG_PRUNE_DONE
+    with _LOG_PRUNE_LOCK:
+        if _LOG_PRUNE_DONE:
+            return
+        try:
+            threading.Thread(target=_prune_log_dir_once, name="log-retention", daemon=True).start()
+        except RuntimeError:
+            logger.warning("Could not schedule log retention", exc_info=True)
+            return
+        _LOG_PRUNE_DONE = True
 
 
 def _prune_log_dir_once() -> None:
-    """按保留期与总量上限盘点日志；LOG_PRUNE_MODE=delete 时才真正删除。"""
-    global _LOG_PRUNE_DONE
-    if _LOG_PRUNE_DONE:
-        return
-    _LOG_PRUNE_DONE = True
+    """Use one metadata snapshot per file, then recheck before deleting."""
+    cutoff = time.time() - LOG_RETENTION_DAYS * 86400
+    candidates, remaining = [], []
+    total = 0
     try:
-        files = [
-            p for p in LOG_DIR.iterdir()
-            if p.is_file()
-            and p.name not in _PROTECTED_LOG_FILES
-            and (p.name.endswith(".log") or ".log." in p.name)
-        ]
+        with os.scandir(LOG_DIR) as entries:
+            for entry in entries:
+                if entry.name in _PROTECTED_LOG_FILES or not (
+                    entry.name.endswith(".log") or ".log." in entry.name
+                ):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                record = (info.st_mtime_ns, info.st_size, entry.path)
+                if LOG_RETENTION_DAYS > 0 and info.st_mtime < cutoff:
+                    candidates.append(record)
+                else:
+                    remaining.append(record)
+                    total += info.st_size
     except OSError:
         return
-    if not files:
-        return
-    now = time.time()
-    expired = []
-    if LOG_RETENTION_DAYS > 0:
-        cutoff = now - LOG_RETENTION_DAYS * 86400
-        expired = [p for p in files if _log_file_mtime(p) < cutoff]
-    remaining = [p for p in files if p not in expired]
-    oversize = []
-    if LOG_TOTAL_MAX_MB > 0:
-        total = sum(_log_file_size(p) for p in remaining)
-        limit = LOG_TOTAL_MAX_MB * 1024 * 1024
-        if total > limit:
-            for path in sorted(remaining, key=_log_file_mtime):
-                if total <= limit:
-                    break
-                oversize.append(path)
-                total -= _log_file_size(path)
-    candidates = expired + oversize
+    limit = LOG_TOTAL_MAX_MB * 1024 * 1024
+    if limit > 0 and total > limit:
+        for record in sorted(remaining, key=lambda item: item[0]):
+            if total <= limit:
+                break
+            candidates.append(record)
+            total -= record[1]
     if not candidates:
         return
-    freed_mb = sum(_log_file_size(p) for p in candidates) / 1048576
+    freed_mb = sum(record[1] for record in candidates) / 1048576
     if LOG_PRUNE_MODE != "delete":
         logger.info(
             "log_prune_report mode=report files=%d mb=%.1f retention_days=%s total_max_mb=%s",
@@ -1043,13 +1043,18 @@ def _prune_log_dir_once() -> None:
         )
         return
     removed = 0
-    for path in candidates:
+    removed_bytes = 0
+    for mtime_ns, size, path in candidates:
         try:
-            path.unlink()
+            current = os.stat(path, follow_symlinks=False)
+            if (current.st_mtime_ns, current.st_size) != (mtime_ns, size):
+                continue
+            os.unlink(path)
             removed += 1
+            removed_bytes += size
         except OSError:
             continue
-    logger.info("log_prune_done removed=%d mb=%.1f", removed, freed_mb)
+    logger.info("log_prune_done removed=%d mb=%.1f", removed, removed_bytes / 1048576)
 
 
 def _append_session_index(session_id: str, log_path: Path) -> None:
@@ -1114,7 +1119,7 @@ def setup_logging(user_input: str, session_id: str = "", *, name_hint: str = "")
         console_handler.setFormatter(log_safety.PayloadSafeFormatter('%(asctime)s - %(levelname)s - %(message)s'))
         logger.addHandler(console_handler)
 
-    _prune_log_dir_once()
+    schedule_log_prune()  # CLI and other hosts without a Web UI lifespan.
     logger.info(
         "log_ready path=%s session=%s payload_mode=%s",
         log_path.name, session_id or "-", log_safety.MODE,
@@ -1367,8 +1372,9 @@ class RequestResponseLogger(httpx.Client):
         from agent_request_timing import current_request_trace
 
         local_request_trace = (current or {}).get("local_request_trace") or current_request_trace()
+        connection = {"http_attempt_started": time.perf_counter()}
         if local_request_trace is not None:
-            local_request_trace.mark("http_send_entered")
+            local_request_trace.mark("http_send_entered", connection["http_attempt_started"])
         mark_send_path("http_send_entered")
         if local_request_trace is not None:
             if current is None:
@@ -1397,10 +1403,16 @@ class RequestResponseLogger(httpx.Client):
             # upgrades do not silently collapse new transport phases.
             name = str(event_name)
             if local_request_trace is not None:
-                if name.endswith("send_request_headers.started"):
-                    local_request_trace.mark("http_headers_started")
-                elif name.endswith("send_request_body.started"):
-                    local_request_trace.mark("http_body_started")
+                now = time.perf_counter()
+                phase = name.rsplit(".", 2)[-2:]
+                if len(phase) == 2 and phase[0] in {"connect_tcp", "start_tls"}:
+                    if phase[1] in {"started", "complete"}:
+                        connection["_".join(phase)] = now
+                elif getattr((info or {}).get("request"), "method", None) not in (b"CONNECT", "CONNECT"):
+                    if name.endswith("send_request_headers.started"):
+                        local_request_trace.mark_first_headers(connection, now)
+                    elif name.endswith("send_request_body.started"):
+                        local_request_trace.mark("http_body_started", now)
             at_ms = int(max(0.0, (time.perf_counter() - started_at) * 1000.0))
             events = current.setdefault("events", [])
             events.append({"event": name, "at_ms": at_ms})
@@ -6297,6 +6309,18 @@ class SessionManager:
         self._sync_ui_event_count_in_metadata(session_id, n)
         return n
 
+    @staticmethod
+    def _clear_success_attention(row: dict) -> bool:
+        if row.get("unread_result_status") == "failed" or not (
+            row.get("unread_result") or row.get("unread_result_at") or row.get("unread_result_run_id")
+        ):
+            return False
+        row["unread_result"] = False
+        row.pop("unread_result_at", None)
+        row.pop("unread_result_status", None)
+        row.pop("unread_result_run_id", None)
+        return True
+
     def _apply_appended_ui_event_side_effects(self, session_id: str, event_copy: Dict[str, Any]) -> None:
         if (
             event_copy.get("type") == "user"
@@ -6320,6 +6344,9 @@ class SessionManager:
                 # 预取草稿的“转正”点：首条真实 user 事件落盘即视为用户真正开始
                 # 使用该会话，从此刻起它才进入会话列表（见 list_sessions）。
                 promoted_from_draft = bool(meta.pop("draft", False))
+                clear_attention = (not event_copy.get("preserve_unread_result")
+                                   and meta.get("unread_result_status") != "failed")
+                attention_changed = clear_attention and self._clear_success_attention(meta)
                 self._save_metadata_unlocked(session_id, meta)
             changed = False
             with self._lock:
@@ -6329,14 +6356,16 @@ class SessionManager:
                         sess["updated_at"] = activity_at
                         if promoted_from_draft:
                             sess.pop("draft", None)
+                        if clear_attention:
+                            attention_changed |= self._clear_success_attention(sess)
                         changed = True
                         break
             if changed:
                 self._save_index()
             if promoted_from_draft:
                 self._notify_session_state_changed(session_id, {"draft"})
-            if not event_copy.get("preserve_unread_result"):
-                self.clear_session_unread_result(session_id)
+            if attention_changed:
+                self._notify_session_state_changed(session_id, {"unread_result"})
         elif event_copy.get("type") == "final":
             # ``final`` commits visible assistant text, but the run can still
             # fail in history finalization, SessionEnd hooks, or its durable
@@ -9096,13 +9125,8 @@ class SessionManager:
             # resolve it. Only a successful subsequent run replaces the error.
             if metadata.get("unread_result_status") == "failed":
                 return False
-            metadata_changed = bool(metadata.get("unread_result") or metadata.get("unread_result_at")
-                                    or metadata.get("unread_result_run_id"))
+            metadata_changed = self._clear_success_attention(metadata)
             if metadata_changed:
-                metadata["unread_result"] = False
-                metadata.pop("unread_result_at", None)
-                metadata.pop("unread_result_status", None)
-                metadata.pop("unread_result_run_id", None)
                 self._save_metadata_unlocked(sid, metadata)
         changed = False
         with self._lock:
@@ -9111,13 +9135,7 @@ class SessionManager:
                     current_run_id = str(sess.get("unread_result_run_id") or "").strip()
                     if expected and current_run_id and current_run_id != expected:
                         break
-                    if not (sess.get("unread_result") or sess.get("unread_result_at") or current_run_id):
-                        break
-                    sess["unread_result"] = False
-                    sess.pop("unread_result_at", None)
-                    sess.pop("unread_result_status", None)
-                    sess.pop("unread_result_run_id", None)
-                    changed = True
+                    changed = self._clear_success_attention(sess)
                     break
         if changed:
             self._save_index()
@@ -9154,7 +9172,7 @@ class SessionManager:
             self._set_interrupt_cache_from_metadata(sid, metadata)
 
     def clear_interrupt(self, session_id: str, run_id: str = ""):
-        """清除会话中断标记（新任务启动前调用）。始终写回 False，避免残留 true。"""
+        """清除旧中断标记，保留已指向本轮的中断。"""
         sid = (session_id or "").strip()
         if not sid:
             return
@@ -9164,6 +9182,14 @@ class SessionManager:
             if not metadata:
                 return
             if rid:
+                # /chat reserves the run before the stream worker starts. A
+                # second clear must recheck interrupts but need not write twice.
+                if (metadata.get("active_run_id") == rid
+                        and self._run_start_rank(metadata, rid) is not None
+                        and metadata.get("interrupt_requested") is False
+                        and "interrupt_run_id" not in metadata and "interrupt_reason" not in metadata):
+                    self._set_interrupt_cache_from_metadata(sid, metadata)
+                    return
                 metadata["active_run_id"] = rid
                 self._remember_run_start_order(metadata, rid)
                 interrupt_run_id = str(metadata.get("interrupt_run_id") or "").strip()

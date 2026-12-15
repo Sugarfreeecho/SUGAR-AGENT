@@ -24,6 +24,33 @@ def manager(tmp_path):
     return SessionManager(sessions_dir, index_file), session_id
 
 
+def test_duplicate_run_reservation_rechecks_interrupt_without_rewrite(manager, monkeypatch):
+    from unittest.mock import Mock
+    store, sid = manager
+    save = Mock(wraps=store._save_metadata_unlocked)
+    monkeypatch.setattr(store, "_save_metadata_unlocked", save)
+    store.clear_interrupt(sid, "active")
+    store.clear_interrupt(sid, "active")
+    assert save.call_count == 1
+    store.request_interrupt(sid, "active")
+    store.clear_interrupt(sid, "active")
+    assert store.is_interrupt_requested(sid, "active")
+
+
+def test_new_turn_updates_preview_and_clears_attention_in_one_write(manager, monkeypatch):
+    from unittest.mock import Mock
+    store, sid = manager
+    store.mark_session_unread_result(sid, status="success", run_id="done")
+    save_meta = Mock(wraps=store._save_metadata_unlocked)
+    save_index = Mock(wraps=store._save_index)
+    monkeypatch.setattr(store, "_save_metadata_unlocked", save_meta)
+    monkeypatch.setattr(store, "_save_index", save_index)
+    store._apply_appended_ui_event_side_effects(sid, {"type": "user", "content": "next"})
+    assert save_meta.call_count == save_index.call_count == 1
+    assert store._load_metadata(sid)["unread_result"] is False
+    assert store.get_session_summary(sid)["last_user_preview"] == "next"
+
+
 def test_read_and_retry_preserve_failure_until_a_new_success(manager):
     from agent_harness import SessionManager
 

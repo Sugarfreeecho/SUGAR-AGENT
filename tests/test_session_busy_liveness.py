@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 
 @pytest.fixture
-def idle_session(monkeypatch):
+def idle_session(monkeypatch, tmp_path):
     import runtime_v2
     import webui
 
@@ -26,6 +26,9 @@ def idle_session(monkeypatch):
     monkeypatch.setattr(webui, "_react_recovery_workers", {})
     monkeypatch.setattr(webui, "_human_interaction_recovery_workers", {})
     monkeypatch.setattr(webui, "session_manager", SimpleNamespace(
+        # The real reservation checks a physical fence. Missing the resolver
+        # means unknown ownership and correctly prevents a new writer.
+        _resolve_session_path=lambda sid: tmp_path / sid,
         can_continue_react_session=lambda _sid: False,
         get_interrupt_reason=lambda _sid: "",
         clear_interrupt=lambda _sid, _run_id="": None,
@@ -191,7 +194,7 @@ def test_fresh_start_is_still_protected(idle_session):
         _drop(webui, sid)
 
 
-def test_chat_retry_clears_residual_start_after_manual_stop(idle_session, monkeypatch):
+def test_chat_retry_clears_residual_start_after_manual_stop(idle_session, monkeypatch, caplog):
     """Explicit user /chat after a manual stop must still recover a stale reservation."""
     webui = idle_session
     sid = "paused-residual"
@@ -201,7 +204,10 @@ def test_chat_retry_clears_residual_start_after_manual_stop(idle_session, monkey
     monkeypatch.setattr(webui, "_session_run_state_fields", lambda _sid: {"stream_active": False, "active_run": None, "stream_connections": 0})
     monkeypatch.setattr(webui, "discover_skills", lambda: [])
 
+    caplog.set_level("INFO", logger="agent_harness")
+
     async def fake_stream(*_args, **_kwargs):
+        yield {"type": "status", "content": "New Agent Loop Start"}
         yield {"type": "final", "content": "ok"}
 
     monkeypatch.setattr(webui, "astream_events", fake_stream)
@@ -231,6 +237,7 @@ def test_chat_retry_clears_residual_start_after_manual_stop(idle_session, monkey
         chunks = asyncio.run(run())
         assert any('"type": "final"' in str(c) for c in chunks)
         assert sid not in webui._chat_starting_by_session
+        assert "chat_first_status session=paused-residual run_id=new-run" in caplog.text
     finally:
         _drop(webui, sid)
 

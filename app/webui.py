@@ -6734,7 +6734,8 @@ async def client_timing(request: Request):
                 if clean_step_extra:
                     detail += "(" + ",".join(f"{k}={v}" for k, v in clean_step_extra.items()) + ")"
             step_parts.append(detail)
-        logger.info(
+        timing_logger = logging.getLogger("agent_harness") if label == "client_first_process_timing" else logger
+        timing_logger.info(
             "%s session=%s total=%sms run_id=%s mode=%s final_step=%s steps=%s",
             label,
             session_id,
@@ -7379,6 +7380,8 @@ async def chat(
     attachments: str = Form(""),
     preserve_unread_result: bool = Form(False),
 ):
+    chat_received = time.perf_counter()
+    chat_received_wall_ms = time.time_ns() // 1_000_000
     # Validate durable references before reserving a session start token.
     queued_followup = queued_followup is True
     authorized_image_refs = {}
@@ -7431,6 +7434,7 @@ async def chat(
             except Exception:
                 logger.warning("chat early-exit steer rollback failed: session=%s", sid, exc_info=True)
 
+    validated = time.perf_counter()
     try:
         if sid:
             try:
@@ -7541,6 +7545,8 @@ async def chat(
             tracked_reservation = _owns_session_chat_start(sid, start_token)
             await asyncio.to_thread(session_manager.clear_interrupt, sid, run_id)
 
+        reserved = time.perf_counter()
+
         def should_stop(sid_: str) -> bool:
             return session_manager.is_interrupt_requested(sid_, run_id)
 
@@ -7621,6 +7627,8 @@ async def chat(
                 status_code=409,
             )
 
+        prepared = time.perf_counter()
+
         async def event_generator():
             connection_task = _register_active_chat_connection(sid) if sid else None
             main_loop = asyncio.get_running_loop()
@@ -7654,6 +7662,7 @@ async def chat(
 
             async def consume_agent_stream() -> None:
                 try:
+                    worker_entered = time.perf_counter()
                     async for event in astream_events(
                         agent_message,
                         session_id=sid,
@@ -7668,6 +7677,20 @@ async def chat(
                         run_source="desktop",
                     ):
                         put_from_worker(event)
+                        if isinstance(event, dict):
+                            ui = event.get("ui_event") or event
+                            if (isinstance(ui, dict) and ui.get("type") == "status"
+                                    and ui.get("content") == "New Agent Loop Start"):
+                                logging.getLogger("agent_harness").info(
+                                    "chat_first_status session=%s run_id=%s received_unix_ms=%d "
+                                    "validate_ms=%.1f reserve_ms=%.1f prepare_ms=%.1f "
+                                    "worker_start_ms=%.1f agent_ms=%.1f total_ms=%.1f",
+                                    sid, run_id, chat_received_wall_ms, (validated - chat_received) * 1000,
+                                    (reserved - validated) * 1000, (prepared - reserved) * 1000,
+                                    (worker_entered - prepared) * 1000,
+                                    (time.perf_counter() - worker_entered) * 1000,
+                                    (time.perf_counter() - chat_received) * 1000,
+                                )
                 except asyncio.CancelledError:
                     pass
                 except Exception as exc:
@@ -11821,6 +11844,8 @@ async def start_webui_lifecycle() -> None:
             logger.info("startup_step %s ms=%d", label, int(elapsed_ms))
         return result
 
+    from agent_harness import schedule_log_prune
+    schedule_log_prune()
     await _step("session_control", _session_control_application.start)
     # Shared by button, remote-control and plugin get_or_create_session calls.
     # Refills run on a worker so filesystem latency cannot block event ingress.

@@ -115,6 +115,41 @@ def test_parallel_requests_keep_transport_marks_on_their_own_trace():
     assert traces[0].snapshot()["run_id"] != traces[1].snapshot()["run_id"]
 
 
+def test_first_send_connection_phases_and_start_status():
+    from agent_harness import RequestResponseLogger
+    from agent_request_timing import new_request_trace
+
+    def handler(request):
+        callback = request.extensions["trace"]
+        for event in ("connection.connect_tcp.started", "connection.connect_tcp.complete",
+                      "connection.start_tls.started", "connection.start_tls.complete",
+                      "http11.send_request_headers.started"):
+            callback(event, {})
+        return httpx.Response(200)
+
+    state = dict(session_id="s", _runtime_v2_run_id="r", _astream_entry_perf=1, _start_status_perf=1.25)
+    trace = new_request_trace(state, 1, 1.3)
+    with RequestResponseLogger(transport=httpx.MockTransport(handler)) as client:
+        with request_timing_scope(trace):
+            client.send(client.build_request("GET", "https://benchmark.invalid/local"))
+    result = trace.snapshot()
+    assert result["entry_to_status_ms"] == 250
+    assert result["status_to_headers_ms"] >= result["status_to_http_send_ms"]
+    assert result["http_headers_unix_ms"] > 0
+    assert all(result[k] >= 0 for k in ("pre_connect_ms", "dns_tcp_ms", "tls_ms", "post_tls_to_headers_ms"))
+    assert "entry_to_status_ms" not in new_request_trace(state, 2, 2).snapshot()
+
+
+def test_reused_hedge_cannot_inherit_other_attempts_tcp_or_tls():
+    trace = RequestPreparationTrace("s", "r", 1)
+    trace.mark_first_headers({"http_attempt_started": 1, "connect_tcp_started": 1.1,
+                              "connect_tcp_complete": 1.2}, 2)
+    trace.mark_first_headers({"http_attempt_started": 1.3}, 1.5)
+    result = trace.snapshot()
+    assert result["attempt_to_headers_ms"] == 200
+    assert "dns_tcp_ms" not in result and "tls_ms" not in result
+
+
 def test_stream_candidate_thread_inherits_request_trace():
     from agent_messages import UserMessage
     from agent_openai import run_chat_completion_stream_worker
