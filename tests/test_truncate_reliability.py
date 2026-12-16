@@ -159,6 +159,39 @@ def test_repeated_truncate_of_same_target_is_idempotent(tmp_path):
     assert state2["already_applied"] is False
 
 
+def test_stale_tab_truncate_of_later_turn_is_not_treated_as_already_applied(tmp_path):
+    """标签页 A 已裁掉第 2 轮时，过时标签页 B 试图改写第 3 轮不得误判已生效。"""
+    from runtime_v2 import RuntimeHistoryOps
+
+    mirror = RuntimeMirror(tmp_path)
+    mirror.mirror_ui_event("s1", {"type": "user", "content": "turn1"})
+    a1 = mirror.mirror_ui_event("s1", {"type": "final", "content": "ans1"})
+    u2 = mirror.mirror_ui_event("s1", {"type": "user", "content": "turn2"})
+    mirror.mirror_ui_event("s1", {"type": "final", "content": "ans2"})
+    u3 = mirror.mirror_ui_event("s1", {"type": "user", "content": "turn3"})
+    mirror.mirror_ui_event("s1", {"type": "final", "content": "ans3"})
+
+    trunc_ev = RuntimeHistoryOps(tmp_path).truncate_visible_history_before_seq(
+        "s1", target_seq=u2.seq, keep_to_seq=a1.seq,
+    )
+    projection = RuntimeUiProjection(tmp_path)
+
+    # 重试同一目标 u2 → 幂等已生效
+    same = {}
+    assert projection.resolve_truncate_boundary("s1", 2, u2.seq, history_state=same) is None
+    assert same["already_applied"] is True
+
+    # 过时标签页请求裁剪较晚的 u3（预期保留 turn2，但 turn2 已被删）→ 必须拒绝
+    stale_later = {}
+    assert projection.resolve_truncate_boundary("s1", 4, u3.seq, history_state=stale_later) is None
+    assert stale_later["already_applied"] is False
+
+    # 非消息事件的 seq（如 visible_range_changed 本身）→ 必须拒绝
+    non_msg = {}
+    assert projection.resolve_truncate_boundary("s1", 2, trunc_ev.seq, history_state=non_msg) is None
+    assert non_msg["already_applied"] is False
+
+
 def test_manager_truncate_counts_committed_without_snapshot_as_applied(tmp_path, monkeypatch):
     """事实已落盘但快照写失败：必须回成功（快照会在下次读取时重建）。"""
     import agent_harness

@@ -3387,16 +3387,12 @@ async def _finalize_agent_run_lifecycle(
                 has_pending = bool(getattr(session_manager, "has_pending_subagent_notifications", None)
                                    and session_manager.has_pending_subagent_notifications(session_id))
             if anchored or has_pending:
-                # 本任务此刻还没返回，session_lifecycle.is_run_active 仍会把它当成
-                # 活着的 run；等 run 真正结束后再唤醒一次，晚到结果就不必等
-                # 30 秒的兜底扫描。
-                import asyncio as _asyncio
-
+                # 本任务此刻还没返回，session_lifecycle.is_run_live 仍会把它当成
+                # 活着的 run；把延迟唤醒排在通知器的常驻事件循环上，避免 WebUI
+                # /chat 的临时 worker 事件循环退出后把定时器一起丢掉。
                 from agent_subagent_notifications import notify_pending as _notify_pending
 
-                _asyncio.get_running_loop().call_later(
-                    1.0, _notify_pending, session_manager, session_id,
-                )
+                _notify_pending(session_manager, session_id, delay=1.0)
         except Exception:
             logger.warning(
                 "subagent result anchoring failed: session=%s run_id=%s",

@@ -97,4 +97,56 @@ function run({ tokens, addressed }) {
   assert.equal(calls.clear, 0);
 }
 
-console.log('subagent context meter runtime: 3 scenarios passed');
+// 4) 同会话背靠背 scheduleContextTokensAfterPaint（updateSessionTitle + switchSession）：
+//    第二笔请求被在途去重时，第一笔返回后仍必须触发 recordContextTokens 绘制标题栏。
+(async () => {
+  const scrollSource = fs.readFileSync(
+    path.join(root, 'frontend/src/app/modules/session-scroll-history.js'),
+    'utf8',
+  );
+  const sStart = scrollSource.indexOf('let contextTokenRequestSeq = 0;');
+  const sEnd = scrollSource.indexOf('function recordContextTokens(');
+  assert.ok(sStart >= 0 && sEnd > sStart, 'missing refreshContextTokensFromServer source');
+  let resolveFetch;
+  const painted = [];
+  const cachedOnly = [];
+  const rafQueue = [];
+  const ctx = vm.createContext({
+    console,
+    Date,
+    Object,
+    encodeURIComponent,
+    currentSessionId: 'child-1',
+    contextBreakdownRefetchTried: Object.create(null),
+    selectContextTokens: () => null,
+    getContextTokenVersion: () => 1,
+    contextBreakdownOrNull: () => null,
+    setContextTokenLabel() {},
+    applyContextTokenLabelForCurrentSession() {},
+    setContextTokensForSession(sid, est) { cachedOnly.push([sid, est]); },
+    recordContextTokens(sid, est) { painted.push([sid, est]); },
+    requestAnimationFrame(fn) { rafQueue.push(fn); },
+    fetch: () => new Promise((resolve) => {
+      resolveFetch = () => resolve({
+        ok: true,
+        json: async () => ({ ok: true, estimated: 12345, threshold: 512000 }),
+      });
+    }),
+  });
+  vm.runInContext(scrollSource.slice(sStart, sEnd), ctx);
+  // 模拟 switchSession：updateSessionTitle 与 switchSession 紧接各调一次
+  ctx.scheduleContextTokensAfterPaint('child-1');
+  ctx.scheduleContextTokensAfterPaint('child-1');
+  // 跑两帧 rAF 让两笔回调依次执行
+  for (let frame = 0; frame < 2; frame++) {
+    const batch = rafQueue.splice(0, rafQueue.length);
+    for (const fn of batch) fn();
+  }
+  assert.equal(typeof resolveFetch, 'function', 'first request must have started fetch');
+  resolveFetch();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(painted, [['child-1', 12345]], 'deduped same-session fetch must still paint the header');
+  assert.deepEqual(cachedOnly, [], 'must not fall into stale-seq cache-only branch');
+  console.log('subagent context meter runtime: 4 scenarios passed');
+})().catch((err) => { console.error(err); process.exitCode = 1; });

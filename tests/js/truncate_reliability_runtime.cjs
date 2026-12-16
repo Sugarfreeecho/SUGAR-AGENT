@@ -154,6 +154,30 @@ async function main() {
     assert.equal(second.error, 'run_active');
     assert(posts > postsBefore, 'a later attempt must submit again, not poll a stale receipt');
   }
-  console.log('truncate reliability runtime: 10 scenarios passed');
+  {
+    // 202 受理后内层竞态返回 history_op_busy：换新 request_id 在窗口内自动重试成功。
+    let clock = 0, posts = 0, ids = new Set(), seq = 0;
+    const ctx = context(async (url, options) => {
+      if (options.method === 'POST') {
+        posts++;
+        ids.add((url.match(/request_id=([^&]+)/) || [])[1]);
+        return reply({ ok: true, status: 'pending' });
+      }
+      if (posts === 1) {
+        return reply({ ok: false, status: 'completed', error: 'history_op_busy', retry_after_ms: 1000 });
+      }
+      return reply({ ok: true, status: 'completed' });
+    }, {
+      window: { crypto: { randomUUID: () => `uuid-${++seq}` } },
+      Date: { now: () => clock },
+      setTimeout(resolve, delay) { if (delay <= 3000) { clock += delay; resolve(); } return 1; },
+      clearTimeout() {},
+    });
+    const result = await ctx.truncateSessionOnServer(2, {});
+    assert.equal(result.ok, true);
+    assert.equal(posts, 2, 'async history_op_busy within window must retry with a new request_id');
+    assert.equal(ids.size, 2, 'retried async failure must allocate a fresh receipt id');
+  }
+  console.log('truncate reliability runtime: 11 scenarios passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

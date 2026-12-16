@@ -43,6 +43,27 @@ def isolated_tool_disclosure_config(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def isolated_plugin_signature_cache(monkeypatch, tmp_path):
+    """Tests must not pollute the user's live plugin-signatures.json LRU cache."""
+    app_dir = str(Path(__file__).resolve().parents[1] / "app")
+    if app_dir not in sys.path:
+        sys.path.insert(0, app_dir)
+    from plugins import security as plugin_security
+
+    cache_file = tmp_path / "plugin-signatures.json"
+    with plugin_security._SIGNATURE_CACHE_LOCK:
+        monkeypatch.setattr(plugin_security, "_signature_cache_path", lambda: cache_file)
+        plugin_security._SIGNATURE_CACHE.clear()
+        plugin_security._signature_cache_loaded = False
+    try:
+        yield
+    finally:
+        with plugin_security._SIGNATURE_CACHE_LOCK:
+            plugin_security._SIGNATURE_CACHE.clear()
+            plugin_security._signature_cache_loaded = False
+
+
+@pytest.fixture(autouse=True)
 def isolated_agent_loop_metrics(request, monkeypatch, tmp_path):
     """Fake loop managers must not leave metrics in the user's workspace."""
     if request.node.path.name not in {"test_agent_loop_runtime_v2.py", "test_queued_followup_continuation.py"}:

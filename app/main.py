@@ -63,6 +63,7 @@ if __name__ == "__main__":
     from webui import (
         _RUNTIME_V2_ORPHAN_GRACE_SEC,
         fastapi_app,
+        run_startup_step,
         schedule_runtime_auto_migration,
         start_webui_lifecycle,
         stop_webui_lifecycle,
@@ -85,14 +86,9 @@ if __name__ == "__main__":
         import cpu_pressure
 
         async def _timed_step(label, awaitable):
-            started_at = time.perf_counter()
-            result = await awaitable
-            elapsed_ms = (time.perf_counter() - started_at) * 1000
-            if elapsed_ms >= 100:
-                logging.getLogger(__name__).info(
-                    "startup_step %s ms=%d", label, int(elapsed_ms)
-                )
-            return result
+            return await run_startup_step(
+                label, awaitable, step_logger=logging.getLogger(__name__)
+            )
 
         cpu_pressure.start()
         pressure_probe_task = asyncio.create_task(cpu_pressure.event_loop_lag_probe())
@@ -231,6 +227,11 @@ if __name__ == "__main__":
             await _timed_step("webui_lifecycle", start_webui_lifecycle())
             yield
         finally:
+            history_warm_task.cancel()
+            try:
+                await history_warm_task
+            except asyncio.CancelledError:
+                pass
             cpu_pressure.stop()
             pressure_probe_task.cancel()
             try:

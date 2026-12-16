@@ -1396,6 +1396,37 @@ def test_truncate_route_reports_busy_history_lock(monkeypatch, tmp_path):
     assert payload["error"] == "history_op_busy"
 
 
+def test_truncate_route_preflights_locked_history_op_before_accepting_receipt(monkeypatch, tmp_path):
+    """历史锁已被占用时，带 request_id 的新请求应直接返回 503，而不是先回 202。"""
+    import threading
+    import webui
+    from truncate_operation_requests import TruncateOperationRequests
+
+    fake = _FakeSessionManager(tmp_path, [])
+    receipts = TruncateOperationRequests()
+    monkeypatch.setattr(webui, "session_manager", fake)
+    monkeypatch.setattr(webui, "_truncate_session_requests", receipts)
+    monkeypatch.setattr(webui, "_history_mutation_run_active", lambda _sid: False)
+
+    lock = threading.Lock()
+    lock.acquire()
+    try:
+        monkeypatch.setattr(webui, "_history_op_lock", lambda _sid: lock)
+        response = asyncio.run(webui.truncate_session_events(
+            "s1",
+            before_index=10,
+            before_seq=99,
+            backup=False,
+            request_id="req-lock-1",
+        ))
+        payload = _json_response_payload(response)
+        assert response.status_code == 503
+        assert payload["error"] == "history_op_busy"
+        assert ("s1", "req-lock-1") not in receipts.entries
+    finally:
+        lock.release()
+
+
 def test_truncate_route_resolves_runtime_alerts(monkeypatch, tmp_path):
     import runtime_observability
     import webui

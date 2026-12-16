@@ -683,3 +683,88 @@ def test_http_auto_recovery_rejects_manually_stopped_session(monkeypatch):
 
     assert response.status_code == 409
     assert payload["reason"] == "manually_stopped"
+
+
+def test_background_recovery_backoff_does_not_sleep_after_final_attempt(monkeypatch):
+    import webui
+
+    attempts = []
+    waits = []
+    real_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(coro, timeout):
+        waits.append(timeout)
+        return await real_wait_for(coro, timeout=0.001)
+
+    monkeypatch.setattr(webui, "_REACT_RECOVERY_RESERVE_BACKOFF_SEC", (1.0, 3.0))
+    monkeypatch.setattr(
+        webui, "_reserve_session_chat_start",
+        lambda sid, run_id: attempts.append((sid, run_id)) or None,
+    )
+    monkeypatch.setattr(webui, "_runtime_v2_auto_resume_pending", lambda _sid: True)
+    monkeypatch.setattr(webui.asyncio, "wait_for", spy_wait_for)
+
+    asyncio.run(webui._run_react_recovery_background("busy-session"))
+
+    # 2 个退避间隔 → 共 3 次尝试（第 3 次失败后不得再睡一次）
+    assert len(attempts) == 3
+    assert waits == [1.0, 3.0]
+
+
+def test_targeted_recovery_wakes_worker_sleeping_in_backoff(monkeypatch):
+    import time
+    import webui
+
+    calls = {"reserve": 0, "continued": 0}
+    first_attempt_done = asyncio.Event()
+
+    class FakeSessionManager:
+        @staticmethod
+        def get_session_summary(_sid):
+            return {"id": "wake-me", "archived": False}
+
+        @staticmethod
+        def can_continue_react_session(_sid):
+            return True
+
+        @staticmethod
+        def is_interrupt_requested(_sid, _rid=""):
+            return False
+
+    def fake_reserve(_sid, _run_id):
+        calls["reserve"] += 1
+        if calls["reserve"] == 1:
+            first_attempt_done.set()
+            return None
+        return "token-after-wake"
+
+    async def fake_continuation(_sid, **_kwargs):
+        calls["continued"] += 1
+        yield {"type": "status"}
+
+    monkeypatch.setattr(webui, "session_manager", FakeSessionManager())
+    monkeypatch.setattr(webui, "_REACT_RECOVERY_RESERVE_BACKOFF_SEC", (30.0,))
+    monkeypatch.setattr(webui, "_reserve_session_chat_start", fake_reserve)
+    monkeypatch.setattr(webui, "_release_session_chat_start", lambda _sid, _tok: None)
+    monkeypatch.setattr(webui, "_runtime_v2_auto_resume_pending", lambda _sid: True)
+    monkeypatch.setattr(webui, "_session_pending_human_count", lambda _sid: 0)
+    monkeypatch.setattr(webui, "_is_recoverable_react_session", lambda _sid: True)
+    monkeypatch.setattr(webui, "astream_events_continuation", fake_continuation)
+    webui._react_recovery_workers.clear()
+    webui._react_recovery_wake_events.clear()
+    webui._react_recovery_attempt_at.clear()
+
+    async def scenario():
+        started = time.monotonic()
+        assert webui._schedule_react_recovery("wake-me") is True
+        worker = webui._react_recovery_workers["wake-me"]
+        await asyncio.wait_for(first_attempt_done.wait(), timeout=2.0)
+        await asyncio.sleep(0.02)
+        # 工人正卡在 30s 退避里，此时定向恢复应立即唤醒它而不是等满 30s
+        assert await webui.recover_react_session("wake-me") is True
+        await asyncio.wait_for(worker, timeout=2.0)
+        elapsed = time.monotonic() - started
+        assert elapsed < 3.0
+        assert calls == {"reserve": 2, "continued": 1}
+
+    asyncio.run(scenario())

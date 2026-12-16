@@ -16,6 +16,7 @@ agent_harness — Agent 项目的中枢模块。
 import os
 import sys
 import json
+import math
 import re
 import uuid
 import logging
@@ -4186,7 +4187,7 @@ def _session_log_activity_timestamp(
     try:
         with open(log_path, "rb") as stream:
             position = int(size)
-            pending = b""
+            pending_chunks: List[bytes] = []
             scanned = 0
             while position > 0 and scanned < SESSION_LOG_ACTIVITY_SCAN_BYTES:
                 step = min(_SESSION_LOG_ACTIVITY_CHUNK_BYTES, position)
@@ -4194,13 +4195,16 @@ def _session_log_activity_timestamp(
                 scanned += step
                 stream.seek(position)
                 chunk = stream.read(step)
-                pending = chunk + pending
+                pending_chunks.append(chunk)
                 # A chunk without a line break only extends one partial line.
-                # Splitting it anyway made huge single-line logs quadratic.
+                # Accumulating chunks in a list avoids O(n^2) byte concatenation
+                # and split() work on huge single-line snapshots.
                 if b"\n" not in chunk:
                     continue
+                pending = b"".join(reversed(pending_chunks))
                 lines = pending.split(b"\n")
-                pending = lines.pop(0) if position > 0 else b""
+                head = lines.pop(0) if position > 0 else b""
+                pending_chunks = [head] if head else []
                 for raw in reversed(lines):
                     verdict, value = _classify_session_log_line(raw)
                     if verdict == "activity":
@@ -4217,8 +4221,10 @@ def _session_log_activity_timestamp(
                 # “未知”，让调用方保留已存的活动时间，而不是退回文件 mtime
                 # ——mtime 就是刚才追加的时刻，会把几天前的会话顶成“刚刚活跃”。
                 return None, True
-            if pending:
-                verdict, value = _classify_session_log_line(pending)
+            if pending_chunks:
+                verdict, value = _classify_session_log_line(
+                    b"".join(reversed(pending_chunks))
+                )
                 if verdict == "activity":
                     return value, True
                 if verdict == "unreadable":
@@ -4376,6 +4382,7 @@ class SessionManager:
         self.repository = SessionRepository(sessions_dir, self._resolve_session_path)
         self.event_log = SessionEventLog(self.repository)
         self._lock = threading.Lock()
+        self._activity_cache_lock = threading.Lock()
         self._control_creation_lock = threading.Lock()
         self._metadata_session_locks: Dict[str, threading.Lock] = {}
         self._metadata_session_locks_guard = threading.Lock()
@@ -4682,10 +4689,19 @@ class SessionManager:
                 by_id[sid] = entry
         except FileNotFoundError:
             pass
-        previous_activity_cache = getattr(self, "_index_activity_cache", None)
-        self._index_activity_cache = next_activity_cache
-        if next_activity_cache != previous_activity_cache:
-            self._save_activity_cache(next_activity_cache)
+        with self._get_activity_cache_lock():
+            previous_activity_cache = getattr(self, "_index_activity_cache", None)
+            baseline = (
+                previous_activity_cache
+                if previous_activity_cache is not None
+                else getattr(self, "_activity_cache_disk_snapshot", None)
+            )
+            self._index_activity_cache = next_activity_cache
+            should_persist = next_activity_cache != baseline and (
+                bool(next_activity_cache) or baseline is not None
+            )
+            if should_persist:
+                self._save_activity_cache_unlocked(next_activity_cache)
         self.index = sorted(
             by_id.values(),
             key=lambda e: self._iso_ts(e.get("updated_at") or e.get("created_at") or ""),
@@ -4708,6 +4724,13 @@ class SessionManager:
             else:
                 self.index = []
 
+    def _get_activity_cache_lock(self) -> threading.Lock:
+        lock = getattr(self, "_activity_cache_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._activity_cache_lock = lock
+        return lock
+
     def _activity_cache_path(self) -> Path:
         """Persisted view of per-session log scan results.
 
@@ -4720,37 +4743,52 @@ class SessionManager:
 
     def _load_activity_cache(self) -> Dict[str, Tuple[tuple, Optional[float]]]:
         rows: Dict[str, Tuple[tuple, Optional[float]]] = {}
-        try:
-            raw = json.loads(self._activity_cache_path().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            raw = None
-        stored = raw.get("sessions") if isinstance(raw, dict) else None
-        if isinstance(stored, dict):
-            for sid, row in stored.items():
-                if not isinstance(row, list) or len(row) != 6:
-                    continue
-                signature = tuple(row[:5])
-                value = row[5]
-                if not all(isinstance(item, int) for item in signature):
-                    continue
-                if value is not None and not isinstance(value, (int, float)):
-                    continue
-                rows[str(sid)] = (signature, None if value is None else float(value))
-        # v1 热缓存会把“尾部超长行耗尽回溯预算”的兜底值（文件 mtime）当成活动
-        # 时间存下来，且签名不变就一直命中，无法自愈。这种条目的值与 mtime_ns
-        # 完全一致（真实事件时间戳由事件自身携带，不会与写入时刻精确相同），
-        # 丢弃后由扫描按修正后的口径重算。
-        for sid in [
-            key for key, (signature, value) in rows.items()
-            if value is not None and abs(value - signature[3] / 1e9) < 1e-6
-        ]:
-            rows.pop(sid, None)
-        # An in-memory result from this process wins over the file: it may have
-        # been refreshed after the file was written.
-        rows.update(getattr(self, "_index_activity_cache", {}) or {})
-        return rows
+        disk_snapshot: Optional[Dict[str, Tuple[tuple, Optional[float]]]] = None
+        with self._get_activity_cache_lock():
+            try:
+                raw = json.loads(self._activity_cache_path().read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = None
+            stored = raw.get("sessions") if isinstance(raw, dict) else None
+            if isinstance(stored, dict):
+                disk_snapshot = {}
+                for sid, row in stored.items():
+                    if not isinstance(row, list) or len(row) != 6:
+                        continue
+                    signature = tuple(row[:5])
+                    value = row[5]
+                    if not all(
+                        isinstance(item, int) and not isinstance(item, bool)
+                        for item in signature
+                    ):
+                        continue
+                    if value is not None:
+                        if isinstance(value, bool) or not isinstance(value, (int, float)):
+                            continue
+                        value = float(value)
+                        if not math.isfinite(value):
+                            continue
+                    entry = (signature, value)
+                    rows[str(sid)] = entry
+                    disk_snapshot[str(sid)] = entry
+            self._activity_cache_disk_snapshot = disk_snapshot
+            # v1 热缓存会把“尾部超长行耗尽回溯预算”的兜底值（文件 mtime）当成活动
+            # 时间存下来，且签名不变就一直命中，无法自愈。这种条目的值与 mtime_ns
+            # 完全一致（真实事件时间戳由事件自身携带，不会与写入时刻精确相同），
+            # 丢弃后由扫描按修正后的口径重算。
+            for sid in [
+                key for key, (signature, value) in rows.items()
+                if value is not None and abs(value - signature[3] / 1e9) < 1e-6
+            ]:
+                rows.pop(sid, None)
+            # An in-memory result from this process wins over the file: it may have
+            # been refreshed after the file was written.
+            rows.update(getattr(self, "_index_activity_cache", {}) or {})
+            return rows
 
-    def _save_activity_cache(self, cache: Dict[str, Tuple[tuple, Optional[float]]]) -> None:
+    def _save_activity_cache_unlocked(
+        self, cache: Dict[str, Tuple[tuple, Optional[float]]]
+    ) -> None:
         payload = {
             "version": 1,
             "sessions": {
@@ -4759,15 +4797,26 @@ class SessionManager:
             },
         }
         path = self._activity_cache_path()
+        temporary = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
         try:
-            temporary = path.with_name(path.name + ".tmp")
             temporary.write_text(
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
                 encoding="utf-8",
             )
             os.replace(temporary, path)
+            self._activity_cache_disk_snapshot = dict(cache)
         except OSError:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
             logger.debug("Unable to persist session activity cache", exc_info=True)
+
+    def _save_activity_cache(self, cache: Dict[str, Tuple[tuple, Optional[float]]]) -> None:
+        with self._get_activity_cache_lock():
+            self._save_activity_cache_unlocked(cache)
 
     def _save_index(self):
         with self._lock:
@@ -5453,17 +5502,15 @@ class SessionManager:
 
     @pending_results_transaction
     def prepare_pending_subagent_continuation(self, session_id: str) -> List[dict]:
-        """Anchor late results to the latest final within their original user turn.
-
-        Multiple children can finish across successive automatic continuations.
-        A new user message must prevent an older result from waking that turn.
+        """Anchor late results to the latest final so completed children wake the parent.
 
         A result whose owning parent run is still alive is left to that run's
-        run-id claim. Once the run is gone (finished, cancelled, failed, or lost
-        with a process restart) the result is a late arrival and is anchored to
-        the current final; otherwise it stays pending forever — the projected
-        ``final`` event carries no run id, so a run-id comparison against the
-        projection can never make it actionable.
+        run-id claim. Once the owning run is gone (finished, cancelled, failed,
+        or lost with a process restart), any late arrival is re-anchored to the
+        current final so it is never stranded — even if a newer user turn has
+        completed since. Only anchors pointing past ``final_idx`` (meaning
+        history was truncated/rolled back) or explicitly invalid anchors are
+        skipped.
         """
         rows = self._load_pending_subagent_results(session_id)
         if not rows:
@@ -5480,10 +5527,16 @@ class SessionManager:
             if (str(row.get("delivery_state") or "pending") != "pending"
                     or not self._pending_subagent_notification_line(row)):
                 continue
-            try:
-                anchor = int(row.get("after_final_index"))
-            except (TypeError, ValueError):
+            afi = row.get("after_final_index")
+            if afi is None:
                 anchor = -1
+            else:
+                try:
+                    anchor = int(afi)
+                except (TypeError, ValueError):
+                    continue
+                if anchor < 0:
+                    continue
             same_turn = (user_idx < anchor <= final_idx and events[anchor].get("type") == "final")
             if not same_turn:
                 # 归属 run 还活着 → 交给它自己 claim；否则这是晚到结果。
@@ -7079,8 +7132,9 @@ class SessionManager:
                 max_n = max(max_n, int(m.group(1)))
         return f"({max_n + 1}){root}"
 
-    # 分支会话继承的是"会话配置"，不是源会话的运行/回收状态。带过去的 transient
-    # 字段会让新分支看起来还在跑、还带着源会话的子代理和未读结果。
+    # 分支会话继承的是"会话配置"，不是源会话的运行/回收状态、托管 worktree
+    # 归属或子代理身份。带过去的 transient/ownership 字段会让新分支看起来还在跑、
+    # 锁死切目录，甚至在清理时误删源会话仍在使用的 git worktree。
     _BRANCH_DROPPED_METADATA_KEYS = (
         "active_run_id",
         "interrupt_requested",
@@ -7089,6 +7143,9 @@ class SessionManager:
         "run_start_order",
         "run_start_order_base",
         "subagent_ids",
+        "is_subagent",
+        "parent_session_id",
+        "readonly_strict",
         "unread_result",
         "unread_result_at",
         "unread_result_status",
@@ -7106,6 +7163,7 @@ class SessionManager:
         "recovered_after_rewrite_truncation_at",
         "manual_recovery_backup",
     )
+    _BRANCH_DROPPED_METADATA_PREFIXES = ("git_worktree_", "subagent_")
 
     def _prepare_branch_metadata(
         self,
@@ -7118,8 +7176,32 @@ class SessionManager:
         meta = self._load_metadata(source_session_id)
         if not isinstance(meta, dict):
             meta = {}
+        # 先解析应继承的工作目录：托管 worktree 归源会话所有，分支继承其主仓/普通
+        # work_dir，而不是抢占源会话的临时 worktree 目录；普通子代理则把有效目录
+        # 落到分支自己的 work_dir，避免剥离 subagent_* 后丢失工作目录。
+        inherited_work_dir = session_work_dir_override(meta)
+        wt_path_raw = str(meta.get("git_worktree_path") or "").strip()
+        is_managed_worktree = bool(meta.get("git_worktree_managed")) or bool(wt_path_raw)
+        wt_path_norm = ""
+        if wt_path_raw:
+            try:
+                wt_path_norm = os.path.normcase(str(Path(wt_path_raw).expanduser().resolve()))
+            except (OSError, ValueError):
+                wt_path_norm = ""
+        if not inherited_work_dir:
+            if is_managed_worktree:
+                fallback_root = str(meta.get("git_worktree_main_root") or "").strip()
+            else:
+                fallback_root = session_work_root_raw(meta, metadata_loader=self._load_metadata)
+            if fallback_root:
+                inherited_work_dir = session_work_dir_override({"work_dir": fallback_root})
         for key in self._BRANCH_DROPPED_METADATA_KEYS:
             meta.pop(key, None)
+        for key in list(meta.keys()):
+            if any(str(key).startswith(prefix) for prefix in self._BRANCH_DROPPED_METADATA_PREFIXES):
+                meta.pop(key, None)
+        if inherited_work_dir:
+            meta["work_dir"] = inherited_work_dir
         meta["name"] = branch_name
         meta["created_at"] = now_iso
         meta["updated_at"] = now_iso
@@ -7129,13 +7211,28 @@ class SessionManager:
         meta["todo"] = False
         meta["goal_review_pending"] = False
         meta.pop("pinned_at", None)
+        resolved_root = str(session_work_root(meta))
+        resolved_root_norm = os.path.normcase(resolved_root)
         src_auth = meta.get("authorized_dirs")
-        if isinstance(src_auth, list) and src_auth:
-            meta["authorized_dirs"] = [str(x) for x in src_auth if str(x).strip()]
-        else:
-            # work_dir 已随 metadata 继承；authorized_dirs 必须覆盖它，否则
-            # 新分支会拿着"默认目录"的授权去操作继承来的工作目录。
-            meta["authorized_dirs"] = [str(session_work_root(meta))]
+        cleaned_auth: List[str] = []
+        seen_auth: set[str] = set()
+        if isinstance(src_auth, list):
+            for item in src_auth:
+                raw = str(item or "").strip()
+                if not raw:
+                    continue
+                try:
+                    norm = os.path.normcase(str(Path(raw).expanduser().resolve()))
+                except (OSError, ValueError):
+                    norm = os.path.normcase(raw)
+                if wt_path_norm and norm == wt_path_norm:
+                    continue
+                if norm not in seen_auth:
+                    cleaned_auth.append(raw)
+                    seen_auth.add(norm)
+        if resolved_root_norm not in seen_auth:
+            cleaned_auth.insert(0, resolved_root)
+        meta["authorized_dirs"] = cleaned_auth
         meta["branched_from"] = source_session_id
         meta["branch_before_index"] = before_index
         meta["ui_event_count"] = len(new_events)
@@ -8801,7 +8898,7 @@ class SessionManager:
         self._save_index()
         self._notify_session_state_changed(session_id, {"pinned", "pinned_at"})
 
-    def set_session_favorite(self, session_id: str, favorite: bool) -> None:
+    def set_session_favorite(self, session_id: str, favorite: bool) -> bool:
         """收藏 / 取消收藏会话。
 
         收藏只影响侧栏归属与自动归档：收藏的会话不会被 ``_auto_archive_stale_sessions``
@@ -8810,22 +8907,26 @@ class SessionManager:
         meta_path = self._get_metadata_path(session_id)
         if not meta_path.exists():
             self.refresh_sessions_index_from_disk()
-            return
+            return False
         with self._session_metadata_lock(session_id):
             metadata = self._load_metadata_unlocked(session_id)
             if not isinstance(metadata, dict):
                 metadata = {}
             metadata["favorite"] = bool(favorite)
             self._save_metadata_unlocked(session_id, metadata)
-        for sess in self.index:
-            if sess.get("id") == session_id:
-                sess["favorite"] = bool(favorite)
-                break
+        found = False
+        with self._lock:
+            for sess in self.index:
+                if sess.get("id") == session_id:
+                    sess["favorite"] = bool(favorite)
+                    found = True
+                    break
+        if found:
+            self._save_index()
         else:
             self.refresh_sessions_index_from_disk()
-            return
-        self._save_index()
         self._notify_session_state_changed(session_id, {"favorite"})
+        return True
 
     def set_session_todo(self, session_id: str, todo: bool) -> None:
         """切换侧栏「待办」标记。

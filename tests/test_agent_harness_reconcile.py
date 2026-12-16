@@ -527,6 +527,65 @@ def test_branch_session_inherits_work_dir_in_metadata_and_index(tmp_path):
     assert manager.get_session_summary(new_id)["work_dir"] == work_dir
 
 
+def test_branch_session_strips_managed_worktree_and_subagent_ownership(tmp_path):
+    """从托管 worktree 或子代理建分支时，必须剥离 worktree/子代理归属并保留主仓目录。"""
+    import json
+    import agent_harness
+    from runtime_v2 import RuntimeMirror
+
+    root = tmp_path
+    manager = agent_harness.SessionManager(root, root / "sessions_index.json")
+    sid = "22222222-2222-4222-8222-222222222222"
+    source_dir = root / sid
+    source_dir.mkdir()
+    main_repo = tmp_path / "main-repo"
+    main_repo.mkdir()
+    worktree_dir = tmp_path / "managed-wt"
+    worktree_dir.mkdir()
+    other_dir = tmp_path / "other-dir"
+    other_dir.mkdir()
+    (source_dir / "metadata.json").write_text(json.dumps({
+        "name": "Child Worktree",
+        "created_at": "2026-11-01T00:00:00",
+        "updated_at": "2026-11-01T00:00:00",
+        "work_dir": str(main_repo),
+        "is_subagent": True,
+        "parent_session_id": "parent-000",
+        "readonly_strict": True,
+        "subagent_work_dir": str(worktree_dir),
+        "subagent_depth": 1,
+        "subagent_type": "generalPurpose",
+        "git_worktree_managed": True,
+        "git_worktree_path": str(worktree_dir),
+        "git_worktree_branch": "agent/child-1",
+        "git_worktree_main_root": str(main_repo),
+        "git_worktree_state": "active",
+        "authorized_dirs": [str(worktree_dir), str(main_repo)],
+    }), encoding="utf-8")
+    mirror = RuntimeMirror(root)
+    mirror.mirror_ui_event(sid, {"type": "user", "content": "u1"})
+    mirror.mirror_ui_event(sid, {"type": "final", "content": "a1"})
+
+    result = manager.branch_session_at_event_index(sid, 2)
+    assert result["ok"] is True
+    new_id = result["session_id"]
+
+    meta = json.loads((root / new_id / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["work_dir"] == str(main_repo)
+    assert meta["authorized_dirs"] == [str(main_repo)]
+    for forbidden in (
+        "is_subagent", "parent_session_id", "readonly_strict",
+        "subagent_work_dir", "subagent_depth", "subagent_type",
+        "git_worktree_managed", "git_worktree_path", "git_worktree_branch",
+        "git_worktree_main_root", "git_worktree_state",
+    ):
+        assert forbidden not in meta, f"branch must not inherit {forbidden}"
+
+    # 分支不再被托管 worktree 锁住，可以正常切换工作目录
+    updated = manager.set_session_work_dir(new_id, str(other_dir))
+    assert updated["work_dir"] == str(other_dir.resolve())
+
+
 def test_delete_session_removes_subagent_descendants_and_index(tmp_path, monkeypatch):
     import json
     import agent_harness
@@ -1348,7 +1407,7 @@ def test_late_subagent_result_after_parent_run_end_becomes_actionable(tmp_path, 
     import agent_harness
     import session_lifecycle
 
-    monkeypatch.setattr(session_lifecycle, "is_run_active", lambda sid, rid="": False)
+    monkeypatch.setattr(session_lifecycle, "is_run_live", lambda sid, rid="": False)
     mgr, store = _late_result_manager(tmp_path)
 
     assert agent_harness.SessionManager.can_continue_after_subagents(mgr, "parent") is True
@@ -1366,13 +1425,53 @@ def test_live_parent_run_keeps_late_result_for_its_own_claim(tmp_path, monkeypat
     import session_lifecycle
 
     monkeypatch.setattr(
-        session_lifecycle, "is_run_active", lambda sid, rid="": rid == "run-1"
+        session_lifecycle, "is_run_live", lambda sid, rid="": rid == "run-1"
     )
     mgr, store = _late_result_manager(tmp_path)
 
     assert agent_harness.SessionManager.prepare_pending_subagent_continuation(mgr, "parent") == []
     assert agent_harness.SessionManager.count_actionable_pending_subagent_results(mgr, "parent") == 0
     assert store.list_pending_results("parent")[0].get("after_final_index") is None
+
+
+def test_notify_pending_with_delay_survives_ephemeral_caller_loop(monkeypatch):
+    """从 WebUI /chat 临时事件循环调延迟唤醒，循环退出后仍必须在常驻通知循环上触发。"""
+    import asyncio
+    import agent_subagent_notifications as notif
+
+    woke = []
+
+    class FakeRunner:
+        def wake(self):
+            woke.append(True)
+
+    async def scenario():
+        fake_mgr = object()
+        monkeypatch.setattr(notif, "_loop", asyncio.get_running_loop())
+        monkeypatch.setattr(notif, "_manager", fake_mgr)
+        monkeypatch.setattr(notif, "_runner", FakeRunner())
+        notif._pending.clear()
+        notif._scheduled_handles.clear()
+
+        def ephemeral_chat_worker():
+            async def run_and_exit():
+                notif.notify_pending(fake_mgr, "parent-ephemeral", delay=0.04)
+
+            asyncio.run(run_and_exit())
+
+        t = threading.Thread(target=ephemeral_chat_worker)
+        t.start()
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        # 临时循环已经关闭，延迟到点前不应急着触发
+        assert "parent-ephemeral" not in notif._pending
+        await asyncio.sleep(0.12)
+        assert "parent-ephemeral" in notif._pending
+        assert woke == [True]
+        notif._pending.clear()
+        notif._scheduled_handles.clear()
+
+    asyncio.run(scenario())
 
 
 def test_pending_result_claim_can_rollback_and_then_commit(tmp_path):

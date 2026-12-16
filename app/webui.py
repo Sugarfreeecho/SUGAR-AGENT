@@ -8,6 +8,7 @@ import asyncio
 import functools
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import mimetypes
@@ -243,16 +244,18 @@ _history_op_locks: dict[str, threading.Lock] = {}
 _history_op_locks_guard = threading.Lock()
 _react_recovery_scan_task: Optional[asyncio.Task] = None
 _react_recovery_workers: dict[str, asyncio.Task] = {}
+_react_recovery_wake_events: dict[str, asyncio.Event] = {}
 _react_recovery_attempt_at: dict[str, float] = {}
 _human_interaction_recovery_workers: dict[str, asyncio.Task] = {}
 _REACT_RECOVERY_RETRY_SECONDS = max(
     5.0,
     float(os.getenv("REACT_RECOVERY_RETRY_SECONDS", "30")),
 )
-# A restart makes its own lifecycle record block the session until it reaches a
-# terminal phase. The startup scan runs before mark_ready(), so the first
-# reservation attempts legitimately lose to that record. Retry on a short
-# backoff instead of dropping the recovered run and waiting for a UI visit.
+# A restart makes its own lifecycle record block the session until the external
+# supervisor transitions it to a terminal phase (mark_ready() only flips
+# ready=True, so the first reservation attempts right after startup can still
+# legitimately lose to that record). Retry on a short backoff instead of
+# dropping the recovered run and waiting for a UI visit.
 _REACT_RECOVERY_RESERVE_BACKOFF_SEC = (
     1.0, 3.0, 6.0, 10.0, 15.0, 20.0, 30.0, 30.0, 30.0, 30.0,
 )
@@ -1354,15 +1357,29 @@ async def _run_react_recovery_background(session_id: str) -> None:
     # A durable restart record and the previous run's heartbeat both outlive the
     # crash for a few seconds. Neither is a live writer, but admission cannot
     # prove that at once, so wait it out rather than abandoning the session
-    # until someone opens it in the UI.
+    # until someone opens it in the UI. Never sleep after the final failed
+    # attempt, and let a targeted UI recovery wake a sleeping backoff early.
+    wake_event = asyncio.Event()
+    _react_recovery_wake_events[sid] = wake_event
     start_token = ""
-    for wait_for in _REACT_RECOVERY_RESERVE_BACKOFF_SEC:
-        start_token = await _reserve_session_chat_start_off_loop(sid, recovery_run_id) or ""
-        if start_token:
-            break
-        if not await asyncio.to_thread(_runtime_v2_auto_resume_pending, sid):
-            break
-        await asyncio.sleep(wait_for)
+    try:
+        backoffs = tuple(_REACT_RECOVERY_RESERVE_BACKOFF_SEC)
+        for attempt in range(len(backoffs) + 1):
+            start_token = await _reserve_session_chat_start_off_loop(sid, recovery_run_id) or ""
+            if start_token:
+                break
+            if attempt >= len(backoffs):
+                break
+            if not await asyncio.to_thread(_runtime_v2_auto_resume_pending, sid):
+                break
+            wake_event.clear()
+            try:
+                await asyncio.wait_for(wake_event.wait(), timeout=backoffs[attempt])
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        if _react_recovery_wake_events.get(sid) is wake_event:
+            _react_recovery_wake_events.pop(sid, None)
     if not start_token:
         logger.info("ReAct recovery reservation unavailable: session=%s", sid)
         return
@@ -1409,6 +1426,16 @@ async def _run_react_recovery_background(session_id: str) -> None:
             sid, recovery_run_id, outcome, event_count,
             int((time.perf_counter() - started_at) * 1000),
         )
+
+
+def _wake_react_recovery_worker(session_id: str) -> bool:
+    """Wake a recovery worker that is sleeping in reservation backoff."""
+    sid = str(session_id or "").strip()
+    wake_event = _react_recovery_wake_events.get(sid) if sid else None
+    if wake_event is None:
+        return False
+    wake_event.set()
+    return True
 
 
 def _schedule_react_recovery(session_id: str) -> bool:
@@ -1498,11 +1525,14 @@ async def recover_react_session(session_id: str) -> bool:
         logger.debug("Targeted ReAct recovery failed for %s", sid, exc_info=True)
         return False
     scheduled = bool(recoverable and _schedule_react_recovery(sid))
+    woke = False
+    if recoverable and not scheduled:
+        woke = _wake_react_recovery_worker(sid)
     logger.info(
-        "Targeted ReAct recovery checked: session=%s scheduled=%s elapsed_ms=%d",
-        sid, scheduled, int((time.perf_counter() - started_at) * 1000),
+        "Targeted ReAct recovery checked: session=%s scheduled=%s woke=%s elapsed_ms=%d",
+        sid, scheduled, woke, int((time.perf_counter() - started_at) * 1000),
     )
-    return scheduled
+    return scheduled or woke
 
 
 async def recover_orphaned_sessions(candidates: list[dict]) -> list[str]:
@@ -1624,6 +1654,7 @@ async def stop_react_recovery_runner() -> None:
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
     _react_recovery_workers.clear()
+    _react_recovery_wake_events.clear()
     _human_interaction_recovery_workers.clear()
 
 
@@ -6819,6 +6850,22 @@ def _runtime_status_payload() -> dict[str, Any]:
         except Exception:
             logger.debug("runtime status read failed for session %s", sid, exc_info=True)
     active_count = len(active_session_ids)
+    background_active_count = 0
+    try:
+        from session_activity import background_work_snapshot
+
+        activity = background_work_snapshot(session_manager)
+        background_active_count = sum(
+            1
+            for counts in activity.values()
+            if isinstance(counts, dict)
+            and (
+                int(counts.get("background_jobs_running") or 0) > 0
+                or int(counts.get("subagent_running") or 0) > 0
+            )
+        )
+    except Exception:
+        logger.debug("runtime status background-work probe failed", exc_info=True)
     if active_count:
         status = "busy"
     else:
@@ -6867,6 +6914,7 @@ def _runtime_status_payload() -> dict[str, Any]:
         "ok": True,
         "status": status,
         "active_run_count": active_count,
+        "background_active_count": background_active_count,
         # This is a control-plane hint for an already-open page. In contrast
         # to the sidebar list it includes archived sessions because server-owned
         # workflows may continue while an archived session is selected.
@@ -7262,6 +7310,23 @@ async def runtime_status():
 async def request_ui_activation(request: Request):
     """Signal an existing main WebUI page before the tray opens another tab."""
 
+    # Reject browser cross-site requests (e.g. text/plain no-cors POST) so a
+    # foreign webpage cannot switch conversations or open plugin/settings pages.
+    sec_fetch_site = str(request.headers.get("sec-fetch-site") or "").strip().lower()
+    origin = str(request.headers.get("origin") or "").strip()
+    if sec_fetch_site in {"cross-site", "same-site"}:
+        return JSONResponse(content={"ok": False, "error": "cross_site_blocked"}, status_code=403)
+    if origin:
+        try:
+            from urllib.parse import urlsplit as _urlsplit
+
+            parsed_origin = _urlsplit(origin)
+            origin_host = (parsed_origin.hostname or "").lower()
+        except ValueError:
+            origin_host = ""
+        if origin_host not in {"127.0.0.1", "localhost", "::1"}:
+            return JSONResponse(content={"ok": False, "error": "cross_origin_blocked"}, status_code=403)
+
     try:
         data = await request.json()
     except Exception:
@@ -7595,10 +7660,11 @@ async def chat(
                 return stop_event.is_set() or should_stop(sid_)
 
             def put_from_worker(item) -> None:
-                # The terminal sentinel must survive a disconnected client: it is
-                # what lets the generator exit cleanly instead of idling on
-                # keepalive pings.
-                if client_disconnected and item is not None:
+                # Once the SSE client disconnects, event_generator exits
+                # immediately (all disconnect branches break/return), and
+                # worker_main's finally owns worker_done and releasing the
+                # chat-start reservation. Skip queueing into an abandoned queue.
+                if client_disconnected:
                     return
                 try:
                     main_loop.call_soon_threadsafe(event_queue.put_nowait, item)
@@ -9518,7 +9584,9 @@ async def pin_session(session_id: str, pinned: bool = Form(...)):
 
 @fastapi_app.put("/sessions/{session_id}/favorite")
 async def favorite_session(session_id: str, favorite: bool = Form(...)):
-    session_manager.set_session_favorite(session_id, favorite)
+    updated = session_manager.set_session_favorite(session_id, favorite)
+    if not updated:
+        return JSONResponse(content={"error": "session not found"}, status_code=404)
     state_revision = _invalidate_sessions_state_cache()
     return JSONResponse(content={"status": "ok", "state_revision": state_revision})
 
@@ -9567,18 +9635,30 @@ async def truncate_session_events(
 ):
     # Keep the old synchronous contract for older clients. New clients receive
     # a quick acknowledgement and poll a non-mutating receipt endpoint.
-    # 运行栅栏放在受理之前：否则 202 先回、409 只能从状态轮询里冒出来，
-    # 客户端就无法按 retry_after_ms 自动重试了。
-    if await asyncio.to_thread(_history_mutation_run_active, session_id):
-        return JSONResponse(
-            content={
-                "ok": False,
-                "error": "run_active",
-                "retry_after_ms": 1200,
-                "detail": "stop the running turn before rewriting history",
-            },
-            status_code=409,
-        )
+    # 已有收据的重复请求直接进状态查询，避免被自己持有的历史锁或后续新轮次挡回。
+    existing_receipt = bool(
+        isinstance(request_id, str)
+        and request_id
+        and (session_id, request_id) in _truncate_session_requests.entries
+    )
+    if not existing_receipt:
+        # 运行栅栏与历史锁预检放在受理之前：否则 202 先回、409/503 只能从状态
+        # 轮询里冒出来，客户端无法按 retry_after_ms 自动重试。
+        if await asyncio.to_thread(_history_mutation_run_active, session_id):
+            return JSONResponse(
+                content={
+                    "ok": False,
+                    "error": "run_active",
+                    "retry_after_ms": 1200,
+                    "detail": "stop the running turn before rewriting history",
+                },
+                status_code=409,
+            )
+        if _history_op_lock(session_id).locked():
+            return JSONResponse(
+                content={"ok": False, "error": "history_op_busy", "retry_after_ms": 2000},
+                status_code=503,
+            )
     if not isinstance(request_id, str) or not request_id:
         return await _truncate_session_events_once(session_id, before_index, before_seq, backup)
     result = _truncate_session_requests.start(
@@ -11782,21 +11862,41 @@ async def _warm_runtime_checkpoint_workers() -> None:
         logger.warning("Runtime V2 snapshot worker warmup failed", exc_info=True)
 
 
+async def run_startup_step(
+    label: str,
+    step: Any,
+    *args: Any,
+    step_logger: Optional[logging.Logger] = None,
+    threshold_ms: float = 100.0,
+    **kwargs: Any,
+) -> Any:
+    """Time one startup phase so regressions and slow failures are visible in logs."""
+    started_at = time.perf_counter()
+    failed = False
+    try:
+        result = step(*args, **kwargs) if callable(step) else step
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        elapsed_ms = (time.perf_counter() - started_at) * 1000
+        if elapsed_ms >= threshold_ms:
+            log = step_logger or logger
+            if failed:
+                log.warning("startup_step %s ms=%d status=error", label, int(elapsed_ms))
+            else:
+                log.info("startup_step %s ms=%d", label, int(elapsed_ms))
+
+
 async def start_webui_lifecycle() -> None:
     """Start Web UI services shared by the default and production lifespans."""
     from runtime_lifecycle import configure
     lifecycle = configure(session_manager)
 
-    async def _step(label, func, *args, **kwargs):
-        """Time one startup phase so a regression is visible in the log."""
-        started_at = time.perf_counter()
-        result = func(*args, **kwargs)
-        if asyncio.iscoroutine(result) or isinstance(result, asyncio.Future):
-            result = await result
-        elapsed_ms = (time.perf_counter() - started_at) * 1000
-        if elapsed_ms >= 100:
-            logger.info("startup_step %s ms=%d", label, int(elapsed_ms))
-        return result
+    _step = run_startup_step
 
     from agent_harness import schedule_log_prune
     schedule_log_prune()
