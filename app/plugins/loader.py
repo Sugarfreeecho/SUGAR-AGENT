@@ -1042,8 +1042,10 @@ def _safe_resource_files(root: Path, configured: Path, file_names: Optional[set[
         return []
     found: List[Path] = []
     # Walk once and validate links only: re-resolving every file made big skill
-    # trees cost seconds on each plugin load.
-    for candidate in iter_safe_plugin_files(configured):
+    # trees cost seconds on each plugin load. Preserve plugin.root as the
+    # containment boundary so intra-plugin links across sibling folders remain
+    # valid while escaping links are still rejected.
+    for candidate in iter_safe_plugin_files(configured, boundary_root=root):
         if file_names is not None and candidate.name not in file_names:
             continue
         found.append(candidate)

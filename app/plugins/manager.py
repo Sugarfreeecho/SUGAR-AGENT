@@ -371,7 +371,7 @@ class PluginManager:
                 configured_candidates = [configured]
             else:
                 configured_candidates = []
-                for item in iter_safe_plugin_files(configured):
+                for item in iter_safe_plugin_files(configured, boundary_root=plugin.root):
                     if item.suffix.lower() in {".md", ".json", ".txt"}:
                         configured_candidates.append(item)
                 configured_candidates.sort(key=lambda item: item.as_posix())

@@ -71,10 +71,12 @@ _READONLY_INSPECTION = re.compile(
     r"|get-content|get-childitem|get-item|test-path|dir|ls|tree)\b"
 )
 _READONLY_ESCAPE = re.compile(
-    r"(?i)(?:>>?|;|&&|\|\||\$\(|`|\brm\b|\bdel\b|\berase\b|remove-item|"
+    r"(?i)(?:>>?|;|&&|\|\||\$\(|`|[{}]|@\(|&|\brm\b|\bdel\b|\berase\b|remove-item|"
     r"set-content|add-content|out-file|copy-item|move-item|new-item|rename-item|"
     r"set-itemproperty|invoke-expression|\biex\b|\bpython\b|\bnode\b|"
-    r"\bpowershell\b|\bcmd\b|\bwsl\b|\btee\b)"
+    r"\bpowershell\b|\bcmd\b|\bwsl\b|\btee\b|"
+    r"(?:^|\s)--(?:output|ext-diff|textconv|open-files-in-pager|pre|pre-glob)(?:=|\s|$)|"
+    r"\bsort\b[^\r\n]*(?:^|\s)(?:-o|--output)(?:=|\s|$))"
 )
 # A pipe is not a write. `Get-Item app\security\policy.py | Format-Table` only
 # reads, yet the old "no pipe anywhere" test killed the exemption and the call
@@ -182,6 +184,130 @@ def _delete_label(command: str) -> str:
 # Path-ish tokens inside one statement: double-quoted, single-quoted, or bare.
 _PATH_TOKEN = re.compile(r"""(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'`;|&]+))""")
 _STATEMENT_SPLIT = re.compile(r"(?:\r?\n|;|&&|\|\||\|)")
+_KNOWN_ENV_ROOT_VARS = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+    "USERPROFILE",
+    "HOME",
+)
+_DELETE_VERB_TOKENS = frozenset({
+    "rm", "rmdir", "del", "erase", "remove-item", "git",
+    "foreach-object", "foreach", "%", "if", "test-path",
+})
+_DELETE_NON_TARGET_WORDS = frozenset({
+    "silentlycontinue", "ignore", "continue", "stop", "inquire",
+    "true", "false", "and", "or", "not", "in", "then", "fi", "do", "done",
+})
+_PIPE_ENUM_VERBS = re.compile(
+    r"(?i)^\s*(?:get-childitem|gci|dir|ls|get-item|gi|resolve-path|find)\b"
+)
+_POWERSHELL_ENV_REF = re.compile(r"(?i)\$env:([A-Za-z0-9_()]+)")
+_CMD_ENV_REF = re.compile(r"%([A-Za-z0-9_()]+)%")
+_POSIX_HOME_REF = re.compile(r"(?i)(?:\$\{?HOME\}?)(?=$|[\\/])")
+
+
+def _lookup_known_root_var(name: str) -> str | None:
+    key = str(name or "").strip().upper()
+    if key not in _KNOWN_ENV_ROOT_VARS:
+        return None
+    if key == "HOME":
+        try:
+            return str(Path.home())
+        except Exception:
+            pass
+    for env_key, env_val in os.environ.items():
+        if env_key.upper() == key and str(env_val or "").strip():
+            return str(env_val).strip()
+    if os.name == "nt":
+        defaults = {
+            "SYSTEMROOT": "C:\\Windows",
+            "WINDIR": "C:\\Windows",
+            "SYSTEMDRIVE": "C:",
+            "PROGRAMFILES": "C:\\Program Files",
+            "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
+            "PROGRAMDATA": "C:\\ProgramData",
+        }
+        return defaults.get(key)
+    return None
+
+
+def _expand_known_path_vars(token: str) -> str:
+    """Expand `~` and known OS/home root variables so protected paths are never hidden."""
+
+    text = str(token or "").strip()
+    if not text:
+        return ""
+    if text == "~" or text.startswith(("~/", "~\\")):
+        try:
+            home = str(Path.home())
+            text = home + text[1:]
+        except Exception:
+            pass
+
+    def _replace_match(match: re.Match[str]) -> str:
+        resolved = _lookup_known_root_var(match.group(1))
+        return resolved if resolved is not None else match.group(0)
+
+    text = _POWERSHELL_ENV_REF.sub(_replace_match, text)
+    text = _CMD_ENV_REF.sub(_replace_match, text)
+    if _POSIX_HOME_REF.search(text):
+        home_val = _lookup_known_root_var("HOME")
+        if home_val:
+            text = _POSIX_HOME_REF.sub(lambda _m: home_val, text)
+    return text
+
+
+def _extract_statement_path_tokens(
+    statement: str,
+    *,
+    require_path_chars: bool = False,
+) -> list[str]:
+    tokens: list[str] = []
+    # For wrapped blocks like `if (Test-Path $p) { Remove-Item -Force foo }`,
+    # start scanning from the delete verb so condition expressions are ignored.
+    match = _DELETE_COMMAND.search(statement)
+    scan_text = statement[match.start():] if match else statement
+    scan_text = scan_text.lstrip(" \t;&|{\r\n")
+    skip_next_option_value = False
+    for index, (double, single, bare) in enumerate(_PATH_TOKEN.findall(scan_text)):
+        raw = (double or single or bare).strip()
+        if not raw:
+            continue
+        is_quoted = bool(double or single)
+        cleaned = raw.strip("(){};,") if not is_quoted else raw
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if skip_next_option_value:
+            skip_next_option_value = False
+            continue
+        if not is_quoted and (cleaned.startswith("-") or (os.name == "nt" and re.fullmatch(r"/[a-zA-Z]{1,2}", cleaned))):
+            if low in {"-erroraction", "-ea", "-include", "-exclude", "-filter", "-warningaction", "-depth"}:
+                skip_next_option_value = True
+            continue
+        if not is_quoted and index <= 1 and low in _DELETE_VERB_TOKENS:
+            continue
+        if not is_quoted and low in _DELETE_NON_TARGET_WORDS:
+            continue
+        if not is_quoted and index == 0 and _PIPE_ENUM_VERBS.match(cleaned):
+            continue
+        expanded = _expand_known_path_vars(cleaned)
+        if not expanded:
+            continue
+        # Still-unresolved variables/env indirection cannot prove a path.
+        if expanded[0] in "$%" or "%" in expanded:
+            continue
+        if require_path_chars and not (
+            any(sep in expanded for sep in ("\\", "/", ":", "."))
+            or expanded.startswith("*")
+        ):
+            continue
+        tokens.append(expanded)
+    return tokens
 
 
 def _delete_targets_text(command: str) -> list[str]:
@@ -189,26 +315,92 @@ def _delete_targets_text(command: str) -> list[str]:
 
     Every outside path in a command is *not* a delete target: a command may
     ``Remove-Item`` a flag file and then start ``C:\\Windows\\System32\\OpenSSH\\
-    ssh.exe``. Only tokens inside a statement that carries a delete verb count,
-    so an unrelated executable or a ``Resolve-Path`` argument cannot turn an
-    ordinary cleanup into a red "system tree" deletion.
+    ssh.exe``. Only tokens inside a statement that carries a delete verb (or
+    an upstream pipeline enumerator feeding directly into one) count.
     """
 
+    segments = _shell_segments(str(command or ""))
+    if not segments:
+        segments = [(part, "") for part in _STATEMENT_SPLIT.split(str(command or "")) if part.strip()]
     targets: list[str] = []
-    for statement in _STATEMENT_SPLIT.split(str(command or "")):
-        if not _DELETE_COMMAND.search(statement):
+    pipe_chain: list[str] = []
+    for segment, previous_op in segments:
+        if previous_op == "|":
+            pipe_chain.append(segment)
+        else:
+            pipe_chain = [segment]
+        if not _DELETE_COMMAND.search(segment):
             continue
-        for double, single, bare in _PATH_TOKEN.findall(statement):
-            token = (double or single or bare).strip()
-            if not token or token.startswith("-"):
-                continue
-            # Variables and env indirection cannot be resolved here; they are
-            # neither proof of a system target nor of a safe one.
-            if token[0] in "$%~" or "%" in token:
-                continue
-            if any(sep in token for sep in ("\\", "/", ":", ".")) or token.startswith("*"):
-                targets.append(token)
+        local_targets = _extract_statement_path_tokens(segment, require_path_chars=False)
+        targets.extend(local_targets)
+        if previous_op == "|" and len(pipe_chain) >= 2:
+            # Pipe-fed deletion such as `Get-ChildItem C:\Windows | Remove-Item -Recurse -Force`
+            # or `Get-ChildItem C:\Windows | ForEach-Object { Remove-Item $_ }`.
+            for upstream in pipe_chain[:-1]:
+                if _PIPE_ENUM_VERBS.search(upstream):
+                    targets.extend(_extract_statement_path_tokens(upstream, require_path_chars=False))
     return targets
+
+
+def _extract_deletion_targets(
+    command: str,
+    workspace: Path,
+    workdir_base: Path | None,
+    resolve_token,
+) -> list[str]:
+    """Resolve delete targets while tracking `cd` changes (even outside workspace)."""
+
+    scan_text = command
+    segments = _shell_segments(str(scan_text or ""))
+    if not segments:
+        segments = [(part, "") for part in _STATEMENT_SPLIT.split(str(scan_text or "")) if part.strip()]
+    current_base = workdir_base if workdir_base is not None else workspace.resolve()
+    resolved_targets: list[str] = []
+    pipe_chain: list[str] = []
+
+    def _add_token(token: str) -> None:
+        stripped = str(token or "").strip()
+        if not stripped:
+            return
+        if stripped in {"/", "\\", "/*", "\\*"}:
+            resolved_targets.append("/")
+            return
+        low = stripped.lower().rstrip("/")
+        if low.startswith("/") and any(
+            low == tree or low.startswith(tree + "/")
+            for tree in ("/etc", "/usr", "/bin", "/sbin", "/lib", "/var", "/boot", "/system", "/library", "/applications")
+        ):
+            resolved_targets.append(stripped)
+            return
+        try:
+            resolved_targets.append(str(resolve_token(stripped, workspace, base=current_base)))
+        except Exception:
+            pass
+
+    for segment, previous_op in segments:
+        if previous_op == "|":
+            pipe_chain.append(segment)
+        else:
+            pipe_chain = [segment]
+        cd_raw = _extract_leading_cd_target(segment)
+        if cd_raw:
+            cd_expanded = _expand_known_path_vars(cd_raw)
+            if cd_expanded and not cd_expanded.startswith(("$", "%")):
+                try:
+                    current_base = resolve_token(cd_expanded, workspace, base=current_base)
+                except Exception:
+                    pass
+            continue
+        if not _DELETE_COMMAND.search(segment):
+            continue
+        for token in _extract_statement_path_tokens(segment, require_path_chars=False):
+            _add_token(token)
+        if previous_op == "|" and len(pipe_chain) >= 2:
+            for upstream in pipe_chain[:-1]:
+                if _PIPE_ENUM_VERBS.search(upstream):
+                    for token in _extract_statement_path_tokens(upstream, require_path_chars=False):
+                        _add_token(token)
+    return resolved_targets
 
 
 def _readonly_inspection(command: str) -> bool:
@@ -842,14 +1034,12 @@ def classify_tool(
             # temp dir"; unrelated paths elsewhere in the command are ignored.
             deletion_targets: list[str] = []
             if deletion:
-                for token in _delete_targets_text(_danger_scan_text(command)):
-                    try:
-                        deletion_targets.append(
-                            str(_resolve_shell_token_for_workspace_restrict(
-                                token, workspace, base=exec_base))
-                        )
-                    except Exception:
-                        continue
+                deletion_targets = _extract_deletion_targets(
+                    _danger_scan_text(command),
+                    workspace,
+                    workdir_base if workdir_base is not None else exec_base,
+                    _resolve_shell_token_for_workspace_restrict,
+                )
             # ``dangerous_matches`` also names *which* red-line pattern hit, so
             # the approval record can explain the block instead of only saying
             # "destructive command".
@@ -1351,6 +1541,7 @@ def authorize_request(
                 decision = rule_decision
             elif (
                 not always_ask_for(decision)
+                and not request.metadata.get("deletion")
                 and str(request.metadata.get("egress_intent") or "none")
                 not in {"upload", "unknown", "interactive"}
             ):

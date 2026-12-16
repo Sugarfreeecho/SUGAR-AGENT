@@ -1488,9 +1488,12 @@ def test_delete_of_home_or_drive_root_stays_forced(tmp_path):
 
 
 def test_delete_of_system_tree_stays_forced(tmp_path):
+    import os
+
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    target = Path(workspace.anchor or "/") / "Windows" / "System32" / "drivers"
+    sys_root = os.environ.get("SystemRoot") or str(Path(workspace.anchor or "/") / "Windows")
+    target = Path(sys_root) / "System32" / "drivers"
     request = classify_tool(
         "run_shell",
         {"command": f'Remove-Item -Recurse -Force "{target}"'},
@@ -1503,6 +1506,106 @@ def test_delete_of_system_tree_stays_forced(tmp_path):
     assert request.metadata["deletion_targets"], "系统目录必须被记为删除目标"
     assert decision.rule_id == "process.destructive"
     assert forced_approval_for(decision) is True
+
+
+@pytest.mark.parametrize(
+    ("command", "workdir"),
+    [
+        (r"Get-ChildItem C:\Windows | Remove-Item -Recurse -Force", None),
+        ("rm -rf ~", None),
+        ("Remove-Item -Recurse -Force ~", None),
+        ("Remove-Item -Recurse -Force $env:SystemRoot", None),
+        (r"cd C:\Windows; Remove-Item -Recurse -Force .", None),
+        (r"cd C:\Windows; Remove-Item -Recurse -Force System32", None),
+        ("Remove-Item -Recurse -Force System32", r"C:\Windows"),
+        ("rm -rf /", None),
+    ],
+)
+def test_protected_delete_evasions_stay_forced(command, workdir, tmp_path):
+    """管道、~、环境变量、cd/workdir+裸名、rm -rf / 均不得绕过系统/根目录红线。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    args = {"command": command}
+    if workdir:
+        args["workdir"] = workdir
+    request = classify_tool("run_shell", args, workspace)
+    for mode in (PermissionMode.ASK_FOR_APPROVAL, PermissionMode.FULL_ACCESS):
+        decision = PolicyEngine(workspace).decide(request, PERMISSION_PRESETS[mode])
+        assert decision.outcome == DecisionOutcome.ASK, (command, mode)
+        assert decision.rule_id == "process.destructive", (command, mode)
+        assert forced_approval_for(decision) is True, (command, mode)
+
+
+def test_workspace_delete_cannot_override_protected_home_red_line():
+    """即使会话工作目录就是家目录，删除家目录本身仍必须走红色强制审批。"""
+    home = Path.home().resolve()
+    request = classify_tool(
+        "run_shell", {"command": f'Remove-Item -Recurse -Force "{home}"'}, home
+    )
+    decision = PolicyEngine(home).decide(
+        request, PERMISSION_PRESETS[PermissionMode.ASK_FOR_APPROVAL]
+    )
+    assert decision.rule_id == "process.destructive"
+    assert forced_approval_for(decision) is True
+
+
+def test_deletion_compounded_with_dynamic_or_credential_read_does_not_downgrade(
+    tmp_path, monkeypatch
+):
+    """外部删除复合动态代码或凭证读取不得短路落入 delete.review 被自动放行。"""
+    from security.runtime import authorize_request
+
+    _isolated_security_store(tmp_path, monkeypatch)
+    security_runtime.security_store().set_setting("allow_external_workspace_ops", True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = (tmp_path / "outside.txt").resolve()
+
+    dyn_req = classify_tool(
+        "run_shell",
+        {"command": f'Remove-Item "{outside}"; powershell -EncodedCommand SQBFAFgA'},
+        workspace,
+    )
+    dyn_dec, _ = authorize_request(session_id="s-dyn", request=dyn_req, workspace=workspace)
+    assert dyn_dec.outcome == DecisionOutcome.ASK
+    assert dyn_dec.rule_id == "process.dynamic"
+
+    cred_req = classify_tool(
+        "run_shell",
+        {"command": f'Remove-Item "{outside}"; cat ~/.ssh/id_rsa'},
+        workspace,
+    )
+    cred_dec, _ = authorize_request(session_id="s-cred", request=cred_req, workspace=workspace)
+    assert cred_dec.outcome == DecisionOutcome.ASK
+    assert cred_dec.rule_id == "process.credential_read"
+
+
+def test_existing_allow_prefix_rule_cannot_bypass_compound_deletion(
+    tmp_path, monkeypatch
+):
+    """已有的普通前缀放行规则（如 git status:*）不得放行附带删除的复合命令。"""
+    from security import add_permission_rule
+
+    _isolated_security_store(tmp_path, monkeypatch)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = (tmp_path / "outside-dir").resolve()
+    add_permission_rule(
+        behavior="allow",
+        action="process.exec",
+        pattern="git status:*",
+        source="session",
+        session_id="s-del-rule",
+    )
+
+    _, decision, _ = authorize_tool(
+        session_id="s-del-rule",
+        tool_name="run_shell",
+        arguments={"command": f'git status && Remove-Item -Recurse -Force "{outside}"'},
+        workspace=workspace,
+    )
+    assert decision.outcome == DecisionOutcome.ASK
+    assert decision.rule_id == "delete.review"
 
 
 def test_deletion_never_suggests_a_command_prefix_rule(tmp_path):
@@ -1544,6 +1647,11 @@ def test_inspecting_policy_paths_is_not_tampering(command, tmp_path):
     "Get-Item app/security/policy.py | Out-File out.txt",
     "git status -- app/security; Remove-Item app/security/policy.py",
     "Get-Content app/security/policy.py | ForEach-Object { Set-Content app/security/x $_ }",
+    # 读命令的写/执行选项与 PowerShell 脚本块同样不能豁免。
+    "git diff --output=app/security/policy.py",
+    "Get-Item app/security/policy.py | Where-Object { $_.Delete() }",
+    "rg --pre=evil.bat permission_mode app/security",
+    "git grep --open-files-in-pager=evil permission_mode app/security",
 ])
 def test_writing_to_policy_paths_is_tampering(command, tmp_path):
     request = classify_tool("run_shell", {"command": command}, tmp_path)

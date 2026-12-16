@@ -438,7 +438,7 @@ class PluginInstaller:
         packages, requirements, python_requested = self._python_dependency_spec(plugin)
         if python_requested and plugin.runtime is None:
             # 进程内插件（trusted host）的依赖必须能被主解释器直接导入；
-            # 装进内置 site-packages 会随覆盖安装被删，因此落到机主依赖区。
+            # 装进内置 site-packages 会随主动卸载被删，因此落到机主依赖区。
             operations.extend(
                 self._install_host_python_dependencies(plugin, packages, requirements)
             )

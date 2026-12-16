@@ -110,6 +110,53 @@ _PROTECTED_DELETE_TREES = (
 )
 
 
+_POSIX_PROTECTED_DELETE_TREES = (
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/var",
+    "/boot",
+    "/system",
+    "/library",
+    "/applications",
+)
+
+
+def _protected_delete_trees() -> tuple[str, ...]:
+    """Protected system trees including the active OS drive/directories."""
+
+    trees = list(_PROTECTED_DELETE_TREES)
+    for var in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        val = str(os.environ.get(var) or "").strip()
+        if val:
+            norm = val.lower().replace("/", "\\").rstrip("\\")
+            if norm and norm not in trees:
+                trees.append(norm)
+    sys_drive = str(os.environ.get("SystemDrive") or "").strip().lower().rstrip("\\/")
+    if sys_drive:
+        recycle = f"{sys_drive}\\$recycle.bin"
+        if recycle not in trees:
+            trees.append(recycle)
+    return tuple(trees)
+
+
+def _is_posix_root_or_protected(raw: str) -> bool:
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    if text in {"/", "\\", "/*", "\\*"}:
+        return True
+    lowered = text.lower().rstrip("/")
+    if not lowered.startswith("/"):
+        return False
+    for tree in _POSIX_PROTECTED_DELETE_TREES:
+        if lowered == tree or lowered.startswith(tree + "/"):
+            return True
+    return False
+
+
 def deletion_hits_protected_target(request: "CapabilityRequest") -> bool:
     """Return whether a deletion targets a root or a system tree.
 
@@ -121,13 +168,21 @@ def deletion_hits_protected_target(request: "CapabilityRequest") -> bool:
     targets = [str(item) for item in (request.metadata.get("deletion_targets") or [])]
     if not targets:
         return False
+    protected_trees = _protected_delete_trees()
     try:
         home = Path.home().resolve()
     except Exception:
         home = None
     for raw in targets:
+        if _is_posix_root_or_protected(raw):
+            return True
+        cleaned = str(raw or "").strip()
+        # Strip trailing wildcard segments (e.g. "C:\\*", "C:\\Windows\\*") so
+        # deleting every child of a root or system tree still hits the red line.
+        while cleaned.endswith(("\\*", "/*")) and len(cleaned) > 2:
+            cleaned = cleaned[:-1]
         try:
-            candidate = Path(raw).resolve()
+            candidate = Path(cleaned).resolve()
         except Exception:
             # Unresolvable targets never reach here (variables are filtered out
             # when the target list is built); if one slips through it proves
@@ -136,7 +191,7 @@ def deletion_hits_protected_target(request: "CapabilityRequest") -> bool:
         if candidate.parent == candidate:
             return True  # drive root ("C:\\") or filesystem root ("/")
         text = str(candidate).lower().rstrip("\\/")
-        for tree in _PROTECTED_DELETE_TREES:
+        for tree in protected_trees:
             if text == tree or text.startswith(tree + "\\") or text.startswith(tree + "/"):
                 return True
         if home is not None and (candidate == home or candidate == home.parent):
@@ -599,13 +654,16 @@ class PolicyEngine:
                     "process.policy_change",
                     "Security policy or Agent controller tampering is denied.",
                 )
+            protected_delete = deletion_hits_protected_target(request)
             ordinary_deletion = deletion_only_destructive(
                 request
-            ) and not deletion_hits_protected_target(request)
-            if (
-                request.metadata.get("destructive")
-                and not request.metadata.get("workspace_delete")
-                and not ordinary_deletion
+            ) and not protected_delete
+            if request.metadata.get("destructive") and (
+                protected_delete
+                or (
+                    not request.metadata.get("workspace_delete")
+                    and not ordinary_deletion
+                )
             ):
                 return result(
                     DecisionOutcome.ASK,
@@ -746,6 +804,14 @@ class PolicyEngine:
                     "Command may create an opaque or interactive network connection.",
                     one_time_only=True,
                 )
+            if _DYNAMIC_SHELL.search(request.resource):
+                return result(DecisionOutcome.ASK, "process.dynamic", "Dynamically constructed shell code requires review.")
+            if request.metadata.get("credential_read"):
+                return result(
+                    DecisionOutcome.ASK,
+                    "process.credential_read",
+                    "Reading credential-bearing files via shell requires approval.",
+                )
             if request.metadata.get("workspace_delete"):
                 return result(
                     DecisionOutcome.ASK,
@@ -766,14 +832,6 @@ class PolicyEngine:
                     required_dirs=request.metadata.get("required_dirs") or [],
                     outside_authorized=True,
                     outside_workspace=True,
-                )
-            if _DYNAMIC_SHELL.search(request.resource):
-                return result(DecisionOutcome.ASK, "process.dynamic", "Dynamically constructed shell code requires review.")
-            if request.metadata.get("credential_read"):
-                return result(
-                    DecisionOutcome.ASK,
-                    "process.credential_read",
-                    "Reading credential-bearing files via shell requires approval.",
                 )
             required_dirs = request.metadata.get("required_dirs")
             if isinstance(required_dirs, list) and required_dirs:

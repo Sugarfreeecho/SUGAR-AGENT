@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
+import uuid
 from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
@@ -41,7 +43,8 @@ _RUNTIME_LOG = re.compile(
 # Hot-reload checks ask for a plugin signature on every discovery pass. Reading
 # every byte each time costs seconds for asset-heavy plugins (the Remotion tree
 # alone is ~126 MB), so reuse a signature while a stat-only fingerprint of the
-# tree is unchanged. Bounded and process-local: a restart re-reads once.
+# tree is unchanged. Bounded LRU persisted to per-user cache so cold starts
+# avoid re-reading unchanged plugins.
 _SIGNATURE_CACHE_LOCK = threading.Lock()
 _SIGNATURE_CACHE: "OrderedDict[str, tuple[str, str]]" = OrderedDict()
 _SIGNATURE_CACHE_LIMIT = 64
@@ -52,6 +55,70 @@ _SIGNATURE_CACHE_LIMIT = 64
 _SIGNATURE_MAX_DIGEST_BYTES = 32 * 1024 * 1024
 _SIGNATURE_CACHE_FILE = "plugin-signatures.json"
 _signature_cache_loaded = False
+
+# On Windows (Python < 3.12), NTFS directory junctions are reparse points with
+# IO_REPARSE_TAG_MOUNT_POINT; Path.is_symlink() returns False for them even
+# though they redirect traversal outside the plugin root. Check reparse tags
+# explicitly so junctions cannot bypass plugin root containment while avoiding
+# false positives on non-link reparse points (e.g., OneDrive/WOF cloud files).
+_LINK_REPARSE_TAGS = frozenset(
+    tag
+    for tag in (
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0),
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0),
+    )
+    if tag
+)
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _to_int64_bytes(value: int) -> bytes:
+    clamped = max(_INT64_MIN, min(_INT64_MAX, int(value)))
+    return clamped.to_bytes(8, "big", signed=True)
+
+
+def _is_link_stat(stat_result: os.stat_result) -> bool:
+    if stat.S_ISLNK(stat_result.st_mode):
+        return True
+    if _LINK_REPARSE_TAGS:
+        return getattr(stat_result, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+    return False
+
+
+def _is_link_entry(entry: os.DirEntry[str]) -> bool:
+    if entry.is_symlink():
+        return True
+    if not _LINK_REPARSE_TAGS:
+        return False
+    try:
+        return _is_link_stat(entry.stat(follow_symlinks=False))
+    except OSError:
+        return False
+
+
+def _is_link_path(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if not _LINK_REPARSE_TAGS:
+        return False
+    try:
+        return _is_link_stat(os.lstat(path))
+    except OSError:
+        return False
+
+
+def _is_ignored_dir_entry(entry: os.DirEntry[str], *, is_link: bool) -> bool:
+    if entry.name not in _SIGNATURE_IGNORED_DIRS:
+        return False
+    try:
+        if entry.is_dir(follow_symlinks=False):
+            return True
+        if is_link and entry.is_dir(follow_symlinks=True):
+            return True
+    except OSError:
+        return False
+    return False
 
 
 def normalize_namespace(value: object) -> str:
@@ -118,63 +185,85 @@ def safe_plugin_path(
     return resolved
 
 
-def iter_safe_plugin_files(root: Path) -> Iterator[Path]:
-    """Yield every regular plugin file without following escaping symlinks.
+def iter_safe_plugin_files(
+    root: Path, *, boundary_root: Path | None = None
+) -> Iterator[Path]:
+    """Yield every regular plugin file without following escaping symlinks/junctions.
 
-    Only links are resolved. Resolving every entry cost ~2 ms per file on
-    Windows (GetFinalPathName), which made a 1,900-file skill tree take
-    seconds on every scan.
+    Only links and Windows mount points/junctions are resolved. Resolving every
+    entry cost ~2 ms per file on Windows (GetFinalPathName), which made a
+    1,900-file skill tree take seconds on every scan.
+
+    When ``boundary_root`` is supplied, link targets may reside anywhere within
+    ``boundary_root`` (e.g. a plugin root while enumerating its ``skills/``
+    subdirectory).
     """
 
     resolved_root = root.resolve(strict=True)
-    for current, dir_names, file_names in os.walk(resolved_root, followlinks=False):
-        current_path = Path(current)
-        kept_dirs = []
-        for name in sorted(dir_names):
-            if name in _SIGNATURE_IGNORED_DIRS:
+    resolved_boundary = (
+        resolved_root if boundary_root is None else boundary_root.resolve(strict=True)
+    )
+    if not is_path_within(resolved_root, resolved_boundary):
+        raise PluginSecurityError(f"Plugin path escapes its root: {root}")
+
+    pending: list[Path] = [resolved_root]
+    while pending:
+        current_path = pending.pop()
+        try:
+            with os.scandir(current_path) as handle:
+                entries = sorted(handle, key=lambda item: item.name)
+        except OSError:
+            continue
+        sub_dirs: list[Path] = []
+        for entry in entries:
+            path = Path(entry.path)
+            is_link = _is_link_entry(entry)
+            if _is_ignored_dir_entry(entry, is_link=is_link):
                 continue
-            child = current_path / name
-            if not child.is_symlink():
-                kept_dirs.append(name)
-                continue
-            try:
-                resolved = child.resolve(strict=True)
-            except (OSError, RuntimeError) as exc:
-                raise PluginSecurityError(f"Broken plugin directory link: {child}") from exc
-            if not is_path_within(resolved, resolved_root):
-                raise PluginSecurityError(
-                    f"Plugin directory symlink escapes its root: {child}"
-                )
-            # A validated link is still not descended into, matching os.walk's
-            # followlinks=False contract.
-        dir_names[:] = kept_dirs
-        for name in sorted(file_names):
-            child = current_path / name
-            if not child.is_symlink():
+            if is_link:
                 try:
-                    if child.is_file():
-                        yield child
-                except OSError:
-                    continue
+                    resolved = path.resolve(strict=True)
+                except (OSError, RuntimeError) as exc:
+                    kind = "directory" if entry.is_dir(follow_symlinks=False) else "file"
+                    raise PluginSecurityError(
+                        f"Broken plugin {kind} link: {path}"
+                    ) from exc
+                if not is_path_within(resolved, resolved_boundary):
+                    kind = "directory" if resolved.is_dir() else "file"
+                    raise PluginSecurityError(
+                        f"Plugin {kind} symlink escapes its root: {path}"
+                    )
+                # Validated directory links/junctions are never descended into,
+                # matching followlinks=False semantics.
+                if resolved.is_file():
+                    yield path
                 continue
             try:
-                resolved = child.resolve(strict=True)
-            except (OSError, RuntimeError) as exc:
-                raise PluginSecurityError(f"Broken plugin file link: {child}") from exc
-            if not is_path_within(resolved, resolved_root):
-                raise PluginSecurityError(f"Plugin file symlink escapes its root: {child}")
-            if resolved.is_file():
-                yield child
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                sub_dirs.append(path)
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    yield path
+            except OSError:
+                continue
+        for sub_dir in reversed(sub_dirs):
+            pending.append(sub_dir)
 
 
-def _plugin_tree_fingerprint(resolved_root: Path, declared_logs: frozenset[Path] = frozenset()) -> "tuple[str, int]":
-    """Summarise file names, sizes and mtimes without reading plugin bytes.
+def _plugin_tree_fingerprint(
+    resolved_root: Path, declared_logs: frozenset[Path] = frozenset()
+) -> "tuple[str, int]":
+    """Summarise file names, sizes, mtimes and link targets without reading bytes.
 
     Returns the fingerprint plus the total regular-file bytes it covers, so
     callers can decide whether a full content digest is affordable.
     """
 
-    rows: list[tuple[str, str, int, int]] = []
+    rows: list[tuple[str, str, str, int, int]] = []
     total_bytes = 0
     pending = [resolved_root]
     while pending:
@@ -184,13 +273,14 @@ def _plugin_tree_fingerprint(resolved_root: Path, declared_logs: frozenset[Path]
                 for entry in entries:
                     path = Path(entry.path)
                     relative = path.relative_to(resolved_root).as_posix()
-                    if entry.is_dir(follow_symlinks=False):
-                        if entry.name not in _SIGNATURE_IGNORED_DIRS:
-                            pending.append(path)
+                    # Check links/junctions BEFORE is_dir(follow_symlinks=False):
+                    # on Windows Python 3.10 an NTFS junction reports is_dir=True
+                    # and is_symlink=False.
+                    is_link = _is_link_entry(entry)
+                    if _is_ignored_dir_entry(entry, is_link=is_link):
                         continue
-                    if entry.is_symlink():
+                    if is_link:
                         try:
-                            target = os.readlink(path)
                             resolved = path.resolve(strict=True)
                         except (OSError, RuntimeError) as exc:
                             raise PluginSecurityError(
@@ -200,7 +290,14 @@ def _plugin_tree_fingerprint(resolved_root: Path, declared_logs: frozenset[Path]
                             raise PluginSecurityError(
                                 f"Plugin symlink escapes its root: {path}"
                             )
-                        rows.append((relative, "L", len(target), 0))
+                        try:
+                            target = os.readlink(path)
+                        except OSError:
+                            target = resolved.relative_to(resolved_root).as_posix()
+                        rows.append((relative, "L", target, 0, 0))
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
                         continue
                     if _RUNTIME_LOG.search(entry.name) and path not in declared_logs:
                         continue
@@ -210,10 +307,10 @@ def _plugin_tree_fingerprint(resolved_root: Path, declared_logs: frozenset[Path]
                         raise PluginValidationError(
                             f"Cannot read plugin content: {path}"
                         ) from exc
-                    total_bytes += int(stat_result.st_size)
+                    size = int(stat_result.st_size)
+                    total_bytes += max(0, size)
                     rows.append(
-                        (relative, "F", int(stat_result.st_size),
-                         int(stat_result.st_mtime_ns))
+                        (relative, "F", "", size, int(stat_result.st_mtime_ns))
                     )
         except OSError as exc:
             raise PluginValidationError(
@@ -221,12 +318,18 @@ def _plugin_tree_fingerprint(resolved_root: Path, declared_logs: frozenset[Path]
             ) from exc
 
     digest = hashlib.sha256()
-    for relative, kind, size, mtime_ns in sorted(rows):
+    for relative, kind, target, size, mtime_ns in sorted(rows):
+        rel_bytes = relative.encode("utf-8")
         digest.update(kind.encode("ascii"))
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(size.to_bytes(8, "big", signed=False))
-        digest.update(mtime_ns.to_bytes(8, "big", signed=False))
+        digest.update(len(rel_bytes).to_bytes(8, "big", signed=False))
+        digest.update(rel_bytes)
+        if kind == "L":
+            target_bytes = target.encode("utf-8", errors="surrogateescape")
+            digest.update(len(target_bytes).to_bytes(8, "big", signed=False))
+            digest.update(target_bytes)
+        else:
+            digest.update(_to_int64_bytes(size))
+            digest.update(_to_int64_bytes(mtime_ns))
     return digest.hexdigest(), total_bytes
 
 
@@ -234,36 +337,43 @@ def _read_plugin_content_digest(resolved_root: Path, declared_logs: frozenset[Pa
     """Hash relative names and bytes; only runs when the tree fingerprint moved."""
 
     digest = hashlib.sha256()
-    links = []
-    for current, dir_names, file_names in os.walk(resolved_root, followlinks=False):
-        current_path = Path(current)
-        dir_names[:] = [
-            name for name in dir_names if name not in _SIGNATURE_IGNORED_DIRS
-        ]
-        for name in tuple(dir_names) + tuple(file_names):
-            child = current_path / name
-            if not child.is_symlink():
-                continue
-            try:
-                target = child.resolve(strict=True)
-            except (OSError, RuntimeError) as exc:
-                raise PluginSecurityError(f"Broken plugin symlink: {child}") from exc
-            if not is_path_within(target, resolved_root):
-                raise PluginSecurityError(f"Plugin symlink escapes its root: {child}")
-            links.append(child)
+    links: list[Path] = []
+    pending: list[Path] = [resolved_root]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    child = Path(entry.path)
+                    is_link = _is_link_entry(entry)
+                    if _is_ignored_dir_entry(entry, is_link=is_link):
+                        continue
+                    if is_link:
+                        try:
+                            target = child.resolve(strict=True)
+                        except (OSError, RuntimeError) as exc:
+                            raise PluginSecurityError(f"Broken plugin symlink: {child}") from exc
+                        if not is_path_within(target, resolved_root):
+                            raise PluginSecurityError(f"Plugin symlink escapes its root: {child}")
+                        links.append(child)
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(child)
+        except OSError as exc:
+            raise PluginValidationError(f"Cannot scan plugin content: {current}") from exc
     for path in sorted(links, key=lambda item: item.as_posix()):
         relative = path.relative_to(resolved_root).as_posix().encode("utf-8")
         try:
-            target = os.readlink(path).encode("utf-8")
+            target_bytes = os.readlink(path).encode("utf-8", errors="surrogateescape")
         except OSError as exc:
             raise PluginSecurityError(f"Cannot read plugin symlink: {path}") from exc
         digest.update(b"L")
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
-        digest.update(len(target).to_bytes(8, "big"))
-        digest.update(target)
+        digest.update(len(target_bytes).to_bytes(8, "big"))
+        digest.update(target_bytes)
     for path in sorted(iter_safe_plugin_files(resolved_root), key=lambda p: p.as_posix()):
-        if _RUNTIME_LOG.search(path.name) and path not in declared_logs and not path.is_symlink():
+        if _RUNTIME_LOG.search(path.name) and path not in declared_logs and not _is_link_path(path):
             continue
         relative = path.relative_to(resolved_root).as_posix().encode("utf-8")
         digest.update(b"F")
@@ -292,6 +402,17 @@ def _signature_cache_path() -> Path | None:
         return None
 
 
+def _evict_signature_cache_locked() -> None:
+    """Keep cache bounded; drop vanished directories first to self-heal stale paths."""
+    if len(_SIGNATURE_CACHE) <= _SIGNATURE_CACHE_LIMIT:
+        return
+    stale_keys = [key for key in list(_SIGNATURE_CACHE) if not Path(key).exists()]
+    for key in stale_keys:
+        _SIGNATURE_CACHE.pop(key, None)
+    while len(_SIGNATURE_CACHE) > _SIGNATURE_CACHE_LIMIT:
+        _SIGNATURE_CACHE.popitem(last=False)
+
+
 def _load_signature_cache() -> None:
     global _signature_cache_loaded
     if _signature_cache_loaded:
@@ -314,6 +435,7 @@ def _load_signature_cache() -> None:
         signature = row.get("signature")
         if isinstance(fingerprint, str) and isinstance(signature, str):
             _SIGNATURE_CACHE[str(key)] = (fingerprint, signature)
+    _evict_signature_cache_locked()
 
 
 def _save_signature_cache() -> None:
@@ -327,15 +449,21 @@ def _save_signature_cache() -> None:
             for key, value in _SIGNATURE_CACHE.items()
         },
     }
+    temporary = path.with_name(
+        f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
         temporary.write_text(
             json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"
         )
         os.replace(temporary, path)
     except OSError:
-        pass  # The cache only saves work; never fail a load because of it.
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        # The cache only saves work; never fail a load because of it.
 
 
 def clear_signature_cache(root: Path | None = None) -> None:
@@ -418,7 +546,6 @@ def plugin_content_signature(root: Path, *, declared_files: Iterable[Path] = ())
     with _SIGNATURE_CACHE_LOCK:
         _SIGNATURE_CACHE[cache_key] = (fingerprint, signature)
         _SIGNATURE_CACHE.move_to_end(cache_key)
-        while len(_SIGNATURE_CACHE) > _SIGNATURE_CACHE_LIMIT:
-            _SIGNATURE_CACHE.popitem(last=False)
+        _evict_signature_cache_locked()
         _save_signature_cache()
     return signature
