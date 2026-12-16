@@ -72,6 +72,28 @@ class ServiceProxy:
     def subscribe(self, sid, *, replay_recent=True):
         return self.service.subscribe(sid, replay_recent=replay_recent)
 
+    async def find_queued_send(self, principal, params, *, idempotency_key):
+        """Recover a lost transport receipt without submitting a new operation."""
+        if not self.source or not idempotency_key or params.get("mode") != "queue":
+            return None
+        caller = self.service.principal(principal)
+        op = await asyncio.to_thread(self.service.store.find_operation, caller.id, idempotency_key)
+        if not op or op["method"] not in {"session.send", "session.steer"}:
+            return None
+        # A queued message can be routed to steer while its author's run is
+        # active. The transport, conversation and original input must still match.
+        request = op["request"]
+        if (request.get("_source") or {}).get("id") != self.source["id"]:
+            return None
+        if {k: v for k, v in request.items() if k not in {"_source", "_principal"}} != params:
+            return None
+        # The stored request is evidence of admission, never authorization.
+        # Recheck the caller's current source, workspace and declared actor.
+        query = {"id": op["id"], "session_id": params["session_id"]}
+        query.update({k: params[k] for k in ("_level", "_subject") if k in params})
+        receipt, _ = await self.execute(principal, "operation.get", query)
+        return receipt
+
     async def event_page(self, principal, operation_id, *, after=0):
         await self.execute(principal, "operation.get", {"id": operation_id})
         return await asyncio.to_thread(self.service.store.operation_events, operation_id, after)

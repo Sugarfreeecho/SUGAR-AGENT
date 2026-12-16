@@ -193,6 +193,7 @@ class SessionControlService:
             await self.start()
             self._request_dispatch()
             return {"accepted": True, "operations": [self.receipt(op) for op in operations]}, False
+        auto_append = False
         if method == "session.send":
             if not isinstance(params.get("message"), str) or not params["message"].strip():
                 raise ControlError("invalid_params", "message must be non-empty text")
@@ -205,6 +206,7 @@ class SessionControlService:
             if params.get("mode", "queue") == "queue" and self._same_turn_actor(principal, params):
                 self.authorize(principal, "session.steer", params)
                 method = "session.steer"
+                auto_append = True
             if params.get("mode", "queue") != "queue":
                 self.authorize(principal, "session.steer", params)
                 if params.get("mode") == "interrupt":
@@ -239,7 +241,7 @@ class SessionControlService:
             await self._apply(operation)
         else:
             async with self.locks.setdefault(principal.id, asyncio.Lock()):
-                await self._apply(operation)
+                await self._apply(operation, auto_append=auto_append)
         return self.receipt(self.store.get_operation(operation["id"])), False
 
     @staticmethod
@@ -301,6 +303,11 @@ class SessionControlService:
         if not fields or not params.get("session_id"):
             return False
         if not self.deps.is_stream_active(params["session_id"]):
+            return False
+        # A group chat shares one subject. Its members still have distinct
+        # authenticated principals and must not steer one another's turns.
+        worker = self.workers.get(params["session_id"])
+        if not worker or worker[0].done() or worker[1]["principal"] != principal.id:
             return False
         from session_permissions import actor_key, get_turn_actor
 
@@ -569,7 +576,7 @@ class SessionControlService:
             binding["schema_digest"] = fingerprint
         return config
 
-    async def _apply(self, operation):
+    async def _apply(self, operation, *, auto_append=False):
         if not self.store.update_operation(operation["id"], expected="queued", status="applying"):
             return
         p = {k: v for k, v in operation["request"].items() if not k.startswith("_")}
@@ -577,6 +584,12 @@ class SessionControlService:
         method, sid = operation["method"], operation["session_id"]
         try:
             self.authorize(principal, method, operation["request"])
+            if auto_append:
+                # Admission and the principal lock both yield to other runs.
+                if not self._same_turn_actor(principal, operation["request"]):
+                    raise ControlError("session_not_running", "The sender's turn has ended", status=409)
+                # Preserve the queue request for replay, convert only at execution.
+                p["mode"] = "append"
             result = await self._mutate(principal, method, p, operation)
             self.store.update_operation(operation["id"], status="succeeded", delivery="committed", result=result,
                                         session_id=result.get("session_id", sid))

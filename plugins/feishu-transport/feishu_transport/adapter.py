@@ -148,8 +148,6 @@ class FeishuTransportAdapter:
             asyncio.set_event_loop(loop)
             self._event_loop = loop
             self._loop_ready.set()
-            if getattr(self.service, "durable_operations", False):
-                loop.create_task(self._delivery_loop())
             loop.run_forever()
             pending = asyncio.all_tasks(loop)
             for task in pending:
@@ -174,6 +172,11 @@ class FeishuTransportAdapter:
             self._event_loop = None
             self._event_thread = None
             raise
+
+        # Pending replies may already be due after a restart. Wait for the
+        # SDK's HTTP client before attempting the first outbox delivery.
+        if getattr(self.service, "durable_operations", False):
+            asyncio.run_coroutine_threadsafe(self._delivery_loop(), self._event_loop)
 
         def ws_main() -> None:
             try:
@@ -566,6 +569,30 @@ class FeishuTransportAdapter:
                 logger.exception("Feishu durable delivery reconciliation failed")
             await asyncio.sleep(.5)
 
+    async def _admit_delivery(self, principal, row):
+        mid = row["message_id"]
+        params = {"session_id": row["session_id"], "message": row["text"], "mode": "queue"}
+        if "level" not in row and "subject" not in row:
+            # Older outboxes persisted neither actor field. An admission may
+            # have committed just before the local receipt write was lost.
+            receipt = await self.service.find_queued_send(principal, params, idempotency_key=mid)
+            if receipt is not None:
+                return receipt
+        # Even legacy records need a scoped actor for a genuinely new run.
+        params["_level"] = row.get("level") or "group"
+        if row.get("subject"):
+            params["_subject"] = row["subject"]
+        try:
+            receipt, _ = await self.service.execute(principal, "session.send", params, idempotency_key=mid)
+        except ControlError as exc:
+            if exc.code != "idempotency_conflict":
+                raise
+            # A retry may be routed differently after a run starts or ends.
+            receipt = await self.service.find_queued_send(principal, params, idempotency_key=mid)
+            if receipt is None:
+                raise
+        return receipt
+
     async def pump_deliveries(self):
         # A normal SDK callback and the background reconciler may overlap.
         lock = getattr(self, "_delivery_lock", None)
@@ -574,20 +601,27 @@ class FeishuTransportAdapter:
         async with lock:
             for row in await asyncio.to_thread(self.state_store.pending_deliveries):
                 mid = row["message_id"]
-                principal = DevicePrincipal(**{**row["principal"], "scopes": frozenset(row["principal"]["scopes"])})
                 try:
+                    principal = DevicePrincipal(**{**row["principal"], "scopes": frozenset(row["principal"]["scopes"])})
                     if not row["operation_id"]:
-                        receipt, _ = await self.service.execute(principal, "session.send", {
-                            "session_id": row["session_id"], "message": row["text"], "mode": "queue",
-                            "_level": row.get("level") or "group",
-                            **({"_subject": row["subject"]} if row.get("subject") else {})}, idempotency_key=mid)
+                        receipt = await self._admit_delivery(principal, row)
                         row["operation_id"] = receipt["operation_id"]
                         await asyncio.to_thread(self.state_store.save_delivery, mid, row)
+                    receipt, _ = await self.service.execute(principal, "operation.get", {"id": row["operation_id"]})
+                    if receipt.get("session_id") != row["session_id"]:
+                        raise ControlError("idempotency_conflict", "Delivery belongs to another session", status=409)
+                    if receipt["status"] == "succeeded" and (receipt.get("item") or {}).get("mode") == "append":
+                        # The original run delivers the combined answer. This
+                        # operation only confirms the follow-up was appended.
+                        if not row.get("acknowledged"):
+                            await self._reply(mid, "已追加到当前对话。", purpose="accepted")
+                            row["acknowledged"] = True
+                        await asyncio.to_thread(self.state_store.save_delivery, mid, row, completed=True)
+                        continue
                     if not row.get("acknowledged"):
                         await self._reply(mid, "已收到，正在处理。", purpose="accepted")
                         row["acknowledged"] = True
                         await asyncio.to_thread(self.state_store.save_delivery, mid, row)
-                    receipt, _ = await self.service.execute(principal, "operation.get", {"id": row["operation_id"]})
                     events = await self.service.event_page(principal, row["operation_id"], after=row["cursor"])
                     for event in events:
                         if event["type"] in {"approval_requested", "tool_approval_required"}:

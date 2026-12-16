@@ -1,13 +1,8 @@
-import sys
-from pathlib import Path
-
 import pytest
 
 from session_control.errors import ControlError
 from session_control.policy import Principal, validate_policy
-
-sys.path.insert(0, str(Path(__file__).parent))
-from test_session_control import composed, run_async  # noqa: E402,F401
+from tests.test_session_control import composed, run_async  # noqa: F401
 
 
 def _plugin_principal(root):

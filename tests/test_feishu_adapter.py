@@ -266,6 +266,34 @@ def test_whoami_returns_allowlist_identifiers(tmp_path):
     assert "chat_id: oc_1" in sdk.replies[0][1]
 
 
+def test_pending_deliveries_wait_for_sdk_client(tmp_path, monkeypatch):
+    import threading
+
+    sdk, service = _FakeSDK(), _FakeService()
+    service.durable_operations = True
+    adapter = FeishuTransportAdapter(_config(tmp_path), service, FeishuStateStore(tmp_path), sdk_transport=sdk)
+    pumped = threading.Event()
+    ready = []
+
+    def build(callback):
+        # Give any prematurely scheduled outbox task a turn before SDK setup.
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), adapter._event_loop).result(timeout=3)
+        sdk.callback = callback
+
+    async def pump():
+        ready.append(sdk.callback is not None)
+        pumped.set()
+
+    monkeypatch.setattr(sdk, "build", build)
+    monkeypatch.setattr(adapter, "pump_deliveries", pump)
+    adapter.start()
+    try:
+        assert pumped.wait(3)
+        assert all(ready)
+    finally:
+        adapter.stop()
+
+
 def test_adapter_lifecycle_dispatches_sdk_callback(tmp_path):
     sdk = _FakeSDK()
     adapter = FeishuTransportAdapter(

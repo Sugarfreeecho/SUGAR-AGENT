@@ -120,6 +120,8 @@ async def test_feishu_outbox_recovers_admission_and_delivery_after_disconnect(co
     adapter = FeishuTransportAdapter(_config(c.root / "feishu"), service, store, sdk_transport=sdk)
     await adapter.pump_deliveries()
     assert len(c.calls) == 1
+    assert not failures
+    assert [r[1] for r in sdk.replies] == ["已收到，正在处理。"]
     # Restart the channel adapter, retain the same operation and pending reply.
     await asyncio.sleep(1.1)
     restored = FeishuTransportAdapter(_config(c.root / "feishu"), service, store, sdk_transport=sdk)
@@ -128,6 +130,144 @@ async def test_feishu_outbox_recovers_admission_and_delivery_after_disconnect(co
     assert not store.pending_deliveries()
     assert len(c.calls) == 1
     await c.control.close()
+
+
+@run_async
+async def test_feishu_recovery_keeps_actor_and_request_identity(composed, monkeypatch):
+    import session_control.integration as integration
+    from tests.test_feishu_adapter import _FakeSDK, _config, _event
+    from feishu_transport.adapter import FeishuTransportAdapter
+    from feishu_transport.models import parse_message_event
+    from feishu_transport.store import FeishuStateStore
+
+    c = composed
+    monkeypatch.setattr(integration, "_application", c.control)
+    await c.control.start()
+    try:
+        service = transport_service("feishu-transport")
+        store = FeishuStateStore(c.root / "feishu")
+        sdk = _FakeSDK()
+        adapter = FeishuTransportAdapter(_config(store.state_dir), service, store, sdk_transport=sdk)
+        event = _event(message_id="queued", text="你好")
+        principal = adapter._principal(parse_message_event(event))
+        await adapter.handle_event(event)
+        op = c.store.find_operation(principal.device_id, "queued")
+        assert op["request"]["_level"] == "private"
+        assert op["request"]["_subject"] == "feishu-chat:oc_1"
+        await service.execute(principal, "operation.wait", {"id": op["id"], "timeout": 5})
+        await adapter.pump_deliveries()
+        assert [reply[1] for reply in sdk.replies] == ["已收到，正在处理。", "answer:你好"]
+
+        # Simulate losing the receipt before a new run changes queue routing.
+        monkeypatch.setattr(c.service, "_same_turn_actor", lambda *_: True)
+        row = {"message_id": "queued", "session_id": op["session_id"], "text": "你好",
+               "level": "private", "subject": "feishu-chat:oc_1"}
+        original = await adapter._admit_delivery(principal, row)
+        assert original["operation_id"] == op["id"]
+        for change in ({"text": "another message"}, {"level": "group"}):
+            with pytest.raises(ControlError) as conflict:
+                await adapter._admit_delivery(principal, {**row, **change})
+            assert conflict.value.code == "idempotency_conflict"
+        assert len(c.calls) == 1
+    finally:
+        await c.control.close()
+
+
+@run_async
+async def test_feishu_group_appends_only_the_active_senders_followup(composed, monkeypatch):
+    import threading
+    import agent_loop
+    import session_control.integration as integration
+    from tests.test_feishu_adapter import _FakeSDK, _config, _event
+    from feishu_transport.adapter import FeishuTransportAdapter
+    from feishu_transport.store import FeishuStateStore
+
+    c = composed
+    monkeypatch.setattr(integration, "_application", c.control)
+    started, release = threading.Event(), threading.Event()
+    original = c.service.deps.astream_events
+    appended = []
+
+    async def stream(message, **kwargs):
+        if message == "first":
+            started.set()
+            while not release.is_set():
+                await asyncio.sleep(.01)
+        async for event in original(message, **kwargs):
+            yield event
+
+    def append(sid, text, **kwargs):
+        appended.append((sid, text, kwargs["mode"]))
+        return {"ok": True, "item": {"id": "followup", "mode": kwargs["mode"], "state": "queued"}}
+
+    monkeypatch.setattr(c.service.deps, "astream_events", stream)
+    monkeypatch.setattr(agent_loop, "enqueue_session_steer", append)
+    await c.control.start()
+    try:
+        service = transport_service("feishu-transport")
+        store = FeishuStateStore(c.root / "feishu")
+        sdk = _FakeSDK()
+        config = _config(store.state_dir, group_require_mention=False)
+        adapter = FeishuTransportAdapter(config, service, store, sdk_transport=sdk)
+        await adapter.handle_event(_event("m1", "first", chat_type="group"))
+        assert await asyncio.to_thread(started.wait, 5)
+        sid = store.get_binding("chat:oc_1")
+        await adapter.handle_event(_event("m2", "follow-up", chat_type="group"))
+        assert appended == [(sid, "follow-up", "append")]
+        assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已追加到当前对话。"]
+        other = _event("m3", "another sender", chat_type="group", open_id="ou_2")
+        other["event"]["sender"]["sender_id"]["union_id"] = "on_2"
+        await adapter.handle_event(other)
+        queued = c.store.find_operation("feishu:on_2", "m3")
+        assert queued["method"] == "session.send" and queued["status"] == "queued"
+        assert len(appended) == 1
+        release.set()
+        await c.service.execute(c.admin, "operation.wait", {"id": queued["id"], "timeout": 8})
+        await adapter.pump_deliveries()
+        assert [(mid, text) for mid, text, _ in sdk.replies if text.startswith("answer:")] == [
+            ("m1", "answer:first"), ("m3", "answer:another sender")]
+    finally:
+        release.set()
+        await c.control.close()
+
+
+@run_async
+async def test_feishu_legacy_lookup_never_grants_a_new_unscoped_send(composed, monkeypatch):
+    import session_control.integration as integration
+    from tests.test_feishu_adapter import _FakeSDK, _config, _event
+    from feishu_transport.adapter import FeishuTransportAdapter
+    from feishu_transport.models import parse_message_event
+    from feishu_transport.store import FeishuStateStore
+
+    c = composed
+    monkeypatch.setattr(integration, "_application", c.control)
+    sid = await new_session(c)
+    await c.control.start()
+    try:
+        service = transport_service("feishu-transport")
+        store = FeishuStateStore(c.root / "feishu")
+        adapter = FeishuTransportAdapter(_config(store.state_dir), service, store, sdk_transport=_FakeSDK())
+        principal = adapter._principal(parse_message_event(_event()))
+        row = {"message_id": "legacy", "session_id": sid, "text": "original"}
+        with pytest.raises(ControlError) as denied:
+            await adapter._admit_delivery(principal, row)
+        assert denied.value.code == "scope_denied"
+        assert c.store.find_operation(principal.device_id, "legacy") is None
+
+        params = {"session_id": sid, "message": "original", "mode": "queue"}
+        accepted, _ = await service.execute(principal, "session.send", params, idempotency_key="legacy")
+        await service.execute(principal, "operation.wait", {"id": accepted["operation_id"], "timeout": 5})
+        for change in ({"message": "wrong"}, {"session_id": "other"}):
+            assert await service.find_queued_send(principal, {**params, **change}, idempotency_key="legacy") is None
+        other = transport_service("other-plugin")
+        assert await other.find_queued_send(principal, params, idempotency_key="legacy") is None
+        source_state("feishu-transport", False, app=c.control)
+        with pytest.raises(ControlError) as revoked:
+            await adapter._admit_delivery(principal, row)
+        assert revoked.value.code == "source_disabled"
+        assert len(c.calls) == 1
+    finally:
+        await c.control.close()
 
 
 @run_async
