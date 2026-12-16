@@ -3,12 +3,12 @@
 # 飞书官方 SDK（长连接、消息 API）。实现已在本插件内（feishu_transport/），
 # 核心不再包含任何飞书代码，也不内置 lark-oapi。
 #
-# trusted_host 插件在应用进程内运行，请装到应用内置运行时（安装器不会为本插件
-# 创建 venv，manifest 里 dependencies.python=false）：
-#   python\python.exe -m pip install -r plugins\feishu-transport\requirements.txt
-# 华为云镜像：
-#   python\python.exe -m pip install -r plugins\feishu-transport\requirements.txt ^
-#     --index-url https://mirrors.huaweicloud.com/repository/pypi/simple
-# 华为内网：把 --index-url 换成内网 PyPI 源，或先设置 PIP_INDEX_URL。
-# 完整说明见 docs/standalone-plugin-dependencies.md
+# manifest 里 dependencies.python=false，安装器不会自动装本清单，请手动安装到
+# 桌面版机主依赖区（pip --target）：
+#   <安装目录>\resources\runtime\python\python.exe -m pip install ^
+#     --target <安装目录>\resources\runtime\.config\python-site ^
+#     --upgrade --no-warn-script-location -r plugins\feishu-transport\requirements.txt
+# 装进内置 python\Lib\site-packages 会被覆盖安装删除；源码环境可直接用
+# python\python.exe -m pip install -r plugins\feishu-transport\requirements.txt
+# 外网/华为云镜像/内网源完整说明见 docs\standalone-plugin-dependencies.md
 lark-oapi>=1.0

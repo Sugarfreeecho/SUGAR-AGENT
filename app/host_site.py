@@ -1,8 +1,8 @@
 """机主依赖区：``<root>/.config/python-site``。
 
-覆盖安装只替换安装目录里的程序文件（含 ``python\\Lib\\site-packages``），而
-``.config`` 在升级与卸载时都会保留（见 packaging/nsis/installer.nsh）。机主自己
-装的第三方包装到这里，就不会随版本更新被删掉。
+覆盖升级与主动卸载都会保留 ``.config``（见 packaging/nsis/installer.nsh），
+而安装目录内的 ``python\\Lib\\site-packages`` 在主动卸载时会被清理。机主自己
+装的第三方包装到这里，升级与卸载都不会丢。
 
 注入顺序放在 ``sys.path`` 末尾：内置依赖优先，机主安装的同名包只在内置缺失时补位。
 """

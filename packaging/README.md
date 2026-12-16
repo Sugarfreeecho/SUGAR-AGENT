@@ -242,8 +242,8 @@ resources/runtime/
 | 原生主题 | 页面浅色 / 深色 / 紫色同步到 Electron 原生主题，窗口边框和菜单随页面主题切换 |
 | 退出 | 退出时按进程树结束内置 Python（`taskkill /T /F`）；后端异常退出会弹恢复对话框 |
 | 配置目录 | 模型档案、MCP 与启停状态保存在 `resources/runtime/.config`；工作区内的附件、缓存也使用 `.config`，启动时自动迁移旧 `.sugaragent`，已有新配置优先，冲突旧文件保留；打包时排除载荷内的用户配置和工作区 |
-| 数据保留 | 覆盖安装与卸载均保留 `resources/runtime/workspace`、`resources/runtime/.config` 和尚未迁移的 `.sugaragent`；此前在“文档”下的自定义工作目录既不迁移、也不受卸载影响 |
-| 机主依赖区 | `.config/python-site`：机主用 `pip --target` 自装的插件依赖放这里，升级不删；启动时由 `app/host_site.py` 追加到 `sys.path` 末尾（内置包优先）。装进 `python/Lib/site-packages` 的包会随覆盖安装被删 |
+| 数据保留 | 覆盖安装与卸载均保留 `resources/runtime/workspace`、`resources/runtime/.config` 和尚未迁移的 `.sugaragent`；覆盖升级还保留 `python/Lib/site-packages`（用户额外 pip 安装的依赖，官方包文件原地覆盖）；此前在“文档”下的自定义工作目录既不迁移、也不受卸载影响 |
+| 机主依赖区 | `.config/python-site`：机主用 `pip --target` 自装的插件依赖放这里，升级不删；启动时由 `app/host_site.py` 追加到 `sys.path` 末尾（内置包优先）。直接装进 `python/Lib/site-packages` 的包覆盖升级时也会保留（安装器跳过该目录），但主动卸载时随安装目录删除 |
 | 卸载清理 | 用户主动卸载会一并清掉 `%APPDATA%\SugarAgent`（`deleteAppDataOnUninstall`）、`%LOCALAPPDATA%\SugarAgent`（安全库/用户插件）、`%LOCALAPPDATA%\sugaragent*-updater`、`%TEMP%\sugaragent-*`，以及 `sugaragent-desktop` 协议和通知设置注册表键；覆盖安装（安装器用 `--updated` 调用旧卸载器）只换程序文件，这些用户数据与状态全部保留 |
 | 安装器仓库 | 默认**不生成** `%LOCALAPPDATA%\sugaragent-updater\installer.exe`；electron-builder 原本会在这里复制一份 ≈250MB 的安装包，只有带更新渠道（`resources/app-update.yml`，即配置了 `publish`）时才需要它来做差分/修复。条件由 `scripts/patch-nsis.mjs` 第 5 条补丁注入，卸载/升级的回收逻辑保留 |
 | 状态文件 | `%APPDATA%\SugarAgent\desktop-status.json` 记录端口、后端 PID、窗口目标，便于排查与自动化校验 |

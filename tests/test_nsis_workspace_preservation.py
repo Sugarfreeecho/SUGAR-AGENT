@@ -80,6 +80,7 @@ def test_workspace_patch_preserves_atomic_rollback_and_is_idempotent(tmp_path, p
     assert atomic.count('\\resources\\runtime\\workspace') == 1
     assert '\\resources\\runtime\\.config' in atomic
     assert '\\resources\\runtime\\.sugaragent' in atomic
+    assert '\\resources\\runtime\\python\\Lib\\site-packages' in atomic
     assert 'workspace' not in restore and '.config' not in restore
     assert 'Call un.restoreFiles' in source
     assert 'Call un.SugarAgentRemoveFiles' in source
@@ -126,6 +127,8 @@ def test_workspace_removal_rule_preprocesses_without_building_an_installer(tmp_p
     )
     assert result.returncode == 0, result.stderr.decode('utf-8', errors='replace')
     assert b'Function un.SugarAgentRemoveFiles' in result.stdout
+    assert b'StrCmp "$sugarUpgradeMode" "true" 0 sugar_remove_not_upgrade' in result.stdout
+    assert b'"\\resources\\runtime\\python\\Lib\\site-packages" sugar_remove_next' in result.stdout
     assert b'"\\resources\\runtime\\.config" sugar_remove_next' in result.stdout
     assert b'"\\resources\\runtime\\.sugaragent" sugar_remove_next' in result.stdout
     assert b'Function un.SugarAgentRemoveTempDirs' in result.stdout
@@ -159,6 +162,8 @@ const required = [
   '\\resources\\runtime\\workspace',
   '\\resources\\runtime\\.config',
   '\\resources\\runtime\\.sugaragent',
+  '\\resources\\runtime\\python\\Lib\\site-packages',
+  'StrCmp "$sugarUpgradeMode" "true" 0 sugar_remove_not_upgrade',
 ];
 for (const needle of required) {
   assert.ok(nsh.includes(needle), 'missing in nsis/installer.nsh: ' + needle);

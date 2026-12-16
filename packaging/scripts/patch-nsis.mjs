@@ -11,7 +11,8 @@
  *
  * 另外两处与用户数据有关的补丁：
  *   · uninstaller.nsh：把 un.atomicRMDir 的跳过名单补成 workspace/.config/.sugaragent，
- *     并把最终 `RMDir /r $INSTDIR` 换成 un.SugarAgentRemoveFiles（定义见 nsis/installer.nsh）；
+ *     并在覆盖升级时保留 python\Lib\site-packages（用户额外 pip 安装的依赖），
+ *     把最终 `RMDir /r $INSTDIR` 换成 un.SugarAgentRemoveFiles（定义见 nsis/installer.nsh）；
  *   · include/installer.nsh：只在带更新渠道（resources\app-update.yml）时才把安装器自身
  *     复制到 %LOCALAPPDATA%\sugaragent-updater\installer.exe，否则不生成这个 ~250MB 的仓库副本。
  */
@@ -38,9 +39,16 @@ const PATCHES = [
   {
     // 只替换首次匹配（un.atomicRMDir），保留升级失败时的 un.restoreFiles。
     file: 'uninstaller.nsh',
-    from: 'IfFileExists "$INSTDIR$R0\\$R2\\*.*" isDir isNotDir',
-    previous: 'StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n    IfFileExists "$INSTDIR$R0\\$R2\\*.*" isDir isNotDir',
-    to: 'StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.config" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.sugaragent" continue\n    IfFileExists "$INSTDIR$R0\\$R2\\*.*" isDir isNotDir',
+    from: '    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue',
+    to: '    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.config" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.sugaragent" continue',
+    required: true,
+  },
+  {
+    // 覆盖升级时保留内置 Python 的 site-packages（用户额外 pip 安装的依赖），
+    // 由新安装包原地覆盖官方包文件；un.atomicRMDir 只在 isUpdated 分支执行。
+    file: 'uninstaller.nsh',
+    from: '    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.config" continue',
+    to: '    StrCmp "$R0\\$R2" "\\resources\\runtime\\python\\Lib\\site-packages" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.config" continue',
     required: true,
   },
   {

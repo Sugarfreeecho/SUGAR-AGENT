@@ -4,7 +4,8 @@
 ;   1) 只做“仅当前用户”安装：跳过 electron-builder 那个带未本地化英文的“为哪位用户安装”页；
 ;   2) 增加“快捷方式选项”页，让用户自己决定是否创建桌面/开始菜单快捷方式；
 ;   3) 安装后回收未勾选的快捷方式，卸载时回收 installer store 缓存（约 200MB）；
-;   4) 更新/卸载只删除应用文件，保留与 app/python 同级的 workspace、.config 和 .sugaragent；
+;   4) 更新只替换应用文件，保留 user 自装 Python 依赖（python\Lib\site-packages）；
+;      更新/卸载保留与 app/python 同级的 workspace、.config 和 .sugaragent；
 ;   5) 用户主动卸载时把本产品在本机的其余痕迹一起清掉（应用状态目录、%TEMP% 临时目录、
 ;      协议与通知注册表键、Electron userData），只留用户数据；升级只替换程序文件，
 ;      用户数据与状态一律保留。用户工作目录（含自定义到安装目录之外的目录）永远不动。
@@ -166,6 +167,11 @@ Function un.SugarAgentRemoveFiles
     StrCmp $R2 "" sugar_remove_done
     StrCmp $R2 "." sugar_remove_next
     StrCmp $R2 ".." sugar_remove_next
+    ; 覆盖升级保留内置 Python 的 site-packages：用户额外 pip 安装/升级的包
+    ; 不被清理，新包文件由安装器原地覆盖。主动卸载不跳过，仍随安装目录删除。
+    StrCmp "$sugarUpgradeMode" "true" 0 sugar_remove_not_upgrade
+    StrCmp "$R0\$R2" "\resources\runtime\python\Lib\site-packages" sugar_remove_next
+  sugar_remove_not_upgrade:
     StrCmp "$R0\$R2" "\resources\runtime\workspace" sugar_remove_next
     StrCmp "$R0\$R2" "\resources\runtime\.config" sugar_remove_next
     StrCmp "$R0\$R2" "\resources\runtime\.sugaragent" sugar_remove_next
