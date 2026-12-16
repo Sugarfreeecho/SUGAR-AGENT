@@ -193,3 +193,126 @@ def test_index_repair_error_is_reported_as_json(monkeypatch):
     assert response.status_code == 500
     assert response.json()["ok"] is False
     assert "重建会话索引失败" in response.json()["error"]
+
+
+def test_cold_start_activity_cache_hit_skips_redundant_disk_write(monkeypatch, tmp_path):
+    """A cold SessionManager whose disk activity cache is already up to date must not rewrite it."""
+    import agent_harness
+
+    monkeypatch.setattr(agent_harness.SessionManager, "_runtime_v2_primary", lambda _: True)
+    sid = str(uuid.uuid4())
+    directory = tmp_path / "sessions" / sid
+    directory.mkdir(parents=True)
+    (directory / "metadata.json").write_text(
+        json.dumps({"name": "valid", "created_at": "2025-01-01T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    (directory / "events.jsonl").write_text(
+        json.dumps({"seq": 1, "type": "message_user", "timestamp": "2026-01-01T00:00:00Z"}) + "\n",
+        encoding="utf-8",
+    )
+    index_file = tmp_path / "sessions.json"
+    # First manager builds and persists the cache.
+    agent_harness.SessionManager(directory.parent, index_file)
+    cache_file = tmp_path / "sessions_activity_cache.json"
+    assert cache_file.is_file()
+
+    # Second (cold) manager should hit the disk cache and avoid writing it again.
+    writes = []
+    real_save = agent_harness.SessionManager._save_activity_cache_unlocked
+
+    def spy_save(self, cache):
+        writes.append(True)
+        return real_save(self, cache)
+
+    monkeypatch.setattr(agent_harness.SessionManager, "_save_activity_cache_unlocked", spy_save)
+    agent_harness.SessionManager(directory.parent, index_file)
+    assert writes == [], "cold start with 100% cache hit must not rewrite sessions_activity_cache.json"
+
+
+def test_activity_cache_rejects_bool_and_non_finite_values(tmp_path):
+    import agent_harness
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    manager = agent_harness.SessionManager(sessions, tmp_path / "sessions.json")
+    valid_id = str(uuid.uuid4())
+    bool_sig_id = str(uuid.uuid4())
+    bool_val_id = str(uuid.uuid4())
+    nan_val_id = str(uuid.uuid4())
+    (tmp_path / "sessions_activity_cache.json").write_text(
+        '{"version":1,"sessions":{'
+        f'"{valid_id}":[1,2,3,1700000000000000000,4,1600000000.0],'
+        f'"{bool_sig_id}":[true,2,3,1700000000000000000,4,1600000000.0],'
+        f'"{bool_val_id}":[1,2,3,1700000000000000000,4,false],'
+        f'"{nan_val_id}":[1,2,3,1700000000000000000,4,NaN]'
+        "}}",
+        encoding="utf-8",
+    )
+    rows = manager._load_activity_cache()
+    assert list(rows.keys()) == [valid_id]
+
+
+def test_concurrent_refresh_leaves_no_tmp_files(monkeypatch, tmp_path):
+    import concurrent.futures
+    import agent_harness
+
+    monkeypatch.setattr(agent_harness.SessionManager, "_runtime_v2_primary", lambda _: True)
+    sid = str(uuid.uuid4())
+    directory = tmp_path / "sessions" / sid
+    directory.mkdir(parents=True)
+    (directory / "metadata.json").write_text(
+        json.dumps({"name": "concurrent", "created_at": "2025-01-01T00:00:00Z"}),
+        encoding="utf-8",
+    )
+    (directory / "events.jsonl").write_text(
+        json.dumps({"seq": 1, "type": "message_user", "timestamp": "2026-02-01T00:00:00Z"}) + "\n",
+        encoding="utf-8",
+    )
+    manager = agent_harness.SessionManager(directory.parent, tmp_path / "sessions.json")
+
+    def worker(idx: int) -> None:
+        manager._save_activity_cache({sid: ((1, 2, 3, 4 + idx, 5), 1700000000.0 + idx)})
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(worker, range(18)))
+
+    assert list(tmp_path.glob("sessions_activity_cache.json.*.tmp")) == []
+    assert (tmp_path / "sessions_activity_cache.json").is_file()
+
+
+def test_run_startup_step_logs_slow_errors_and_accepts_custom_awaitables(caplog):
+    import asyncio
+    import logging
+    import webui
+
+    class _CustomAwaitable:
+        def __await__(self):
+            async def _inner():
+                return "ok-awaitable"
+
+            return _inner().__await__()
+
+    test_logger = logging.getLogger("test.startup_step")
+    with caplog.at_level(logging.INFO, logger="test.startup_step"):
+        res = asyncio.run(
+            webui.run_startup_step(
+                "custom_ok", _CustomAwaitable(), step_logger=test_logger, threshold_ms=0.0
+            )
+        )
+        assert res == "ok-awaitable"
+
+        async def _boom():
+            raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            asyncio.run(
+                webui.run_startup_step(
+                    "slow_fail", _boom, step_logger=test_logger, threshold_ms=0.0
+                )
+            )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(m.startswith("startup_step custom_ok ms=") for m in messages)
+    assert any(m.startswith("startup_step slow_fail ms=") and "status=error" in m for m in messages)
+

@@ -486,6 +486,8 @@ class RuntimeUiProjection:
         recovery_runs: set[str] = set()
         log_max_seq = 0
         truncate_ops = 0
+        last_truncate_target_seq: Optional[int] = None
+        last_truncate_to_seq: Optional[int] = None
         branch_remapped = False
         legacy_branch_seen = False
         for event in self.event_log.iter_events(
@@ -510,6 +512,8 @@ class RuntimeUiProjection:
             if event.type == "runtime_snapshot_compacted":
                 baseline_ui = (event.payload or {}).get("ui_events")
                 out = [dict(item) for item in baseline_ui or [] if isinstance(item, dict)]
+                last_truncate_target_seq = None
+                last_truncate_to_seq = None
                 continue
             if event.type == "legacy_truncate_observed":
                 out = self._normalize_before_history_op(out)
@@ -521,6 +525,8 @@ class RuntimeUiProjection:
                     out = out[:max(0, int(new_count))]
                     latest_truncate_seq = int(event.seq)
                     truncate_ops += 1
+                    last_truncate_target_seq = None
+                    last_truncate_to_seq = None
                 except (TypeError, ValueError):
                     pass
                 continue
@@ -530,6 +536,8 @@ class RuntimeUiProjection:
                 out = self._apply_visible_range_to_projected_events(out, payload)
                 latest_truncate_seq = int(event.seq)
                 truncate_ops += 1
+                last_truncate_target_seq = self._int_or_none(payload.get("target_seq"))
+                last_truncate_to_seq = self._int_or_none(payload.get("to_seq"))
                 continue
             if event.type in {"message_deleted", "message_rewritten"}:
                 out = self._normalize_before_history_op(out)
@@ -562,6 +570,8 @@ class RuntimeUiProjection:
             history_state["log_max_seq"] = log_max_seq
             history_state["truncate_ops"] = truncate_ops
             history_state["has_history_ops"] = has_history_ops
+            history_state["last_truncate_target_seq"] = last_truncate_target_seq
+            history_state["last_truncate_to_seq"] = last_truncate_to_seq
         return normalized, latest_truncate_seq, has_history_ops
 
     def resolve_truncate_boundary(
@@ -603,8 +613,16 @@ class RuntimeUiProjection:
         if isinstance(history_state, dict):
             visible_max = int(history_state.get("visible_max_seq") or 0)
             log_max = int(history_state.get("log_max_seq") or 0)
+            recorded_target = self._int_or_none(history_state.get("last_truncate_target_seq"))
+            recorded_to = self._int_or_none(history_state.get("last_truncate_to_seq"))
+            # 只有最后一次裁剪明确针对同一 target_seq、且之后没有新可见事件越过
+            # 裁剪边界时，才算幂等命中；避免过时标签页改写较晚轮次时，把前文
+            # 已被另一端裁掉的历史误判成"已生效"。
             history_state["already_applied"] = bool(
                 history_state.get("truncate_ops")
+                and recorded_target is not None
+                and recorded_target == target
+                and (recorded_to is None or visible_max <= recorded_to)
                 and visible_max < target <= log_max
             )
         return None

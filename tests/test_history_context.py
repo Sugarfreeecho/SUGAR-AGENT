@@ -373,3 +373,116 @@ def test_archives_are_indexed_and_readable_through_the_same_index(tmp_path):
     assert ref == f"history:{session_id}:archive:{archive_id}:item:m000001"
     read = history_context(manager, session_id, action="read", scope="current", ref=ref)
     assert read == {"content": "用户：archived needle"}
+
+
+def test_global_search_with_indexed_archives_and_newest_first_visibility(tmp_path, monkeypatch):
+    import os
+    import history_global_index as hgi
+    import session_visibility as sv
+
+    root = tmp_path / "sessions"
+    sids = [f"22222222-2222-4222-8222-{i:012d}" for i in range(10)]
+    for i, sid in enumerate(sids):
+        sdir = root / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        if i == 0:
+            lines = "\n".join(
+                json.dumps(
+                    {"seq": k + 1, "type": "user_turn_committed", "payload": {"content": f"old_{k} global_needle"}},
+                    ensure_ascii=False,
+                )
+                for k in range(50)
+            ) + "\n"
+            (sdir / "events.jsonl").write_text(lines, encoding="utf-8")
+            os.utime(sdir / "events.jsonl", (1000, 1000))
+        elif i == 9:
+            (sdir / "events.jsonl").write_text(
+                json.dumps(
+                    {"seq": 1, "type": "user_turn_committed", "payload": {"content": "newest_hit global_needle"}},
+                    ensure_ascii=False,
+                ) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(sdir / "events.jsonl", (1900000000, 1900000000))
+        else:
+            (sdir / "events.jsonl").write_text(
+                json.dumps(
+                    {"seq": 1, "type": "user_turn_committed", "payload": {"content": f"filler {i}"}},
+                    ensure_ascii=False,
+                ) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(sdir / "events.jsonl", (2000 + i, 2000 + i))
+
+    arch_dir = root / sids[0] / "history_context_archives"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    arch_file = arch_dir / "20261111T000000000000Z-deadbeef.jsonl"
+    arch_file.write_text(
+        json.dumps({"kind": "meta", "version": 1}) + "\n"
+        + json.dumps(
+            {"kind": "message", "item_id": "m000001", "role": "user", "content": "archive_only_needle"},
+            ensure_ascii=False,
+        ) + "\n",
+        encoding="utf-8",
+    )
+
+    import history_context as hc
+    from history_context import history_context
+
+    for sid in sids:
+        hgi._build(root, root / sid / "events.jsonl", hc._render_event_row, hc._ui_row_text)
+    hgi._build(root, arch_file, hc._archive_renderer(arch_file), None)
+
+    manager = _SessionManager(root)
+    monkeypatch.setattr(sv, "visible_session_ids", lambda sm, cur, all_sids, level=None: set(all_sids))
+
+    # 1. Indexed archive hits must not crash global search and must still be returned.
+    arch_res = history_context(manager, sids[1], action="search", scope="global", query="archive_only_needle")
+    assert len(arch_res["results"]) == 1
+    assert "archive:20261111T000000000000Z-deadbeef:item:m000001" in arch_res["results"][0]["ref"]
+
+    # 2. Newest session must appear first even when an older session has 50 matching rows.
+    order_res = history_context(manager, sids[9], action="search", scope="global", query="global_needle", limit=5)
+    assert order_res["results"]
+    assert order_res["results"][0]["session_id"] == sids[9]
+
+    # 3. Invisible sessions occupying older rows must not starve visible sessions.
+    monkeypatch.setattr(
+        sv,
+        "visible_session_ids",
+        lambda sm, cur, all_sids, level=None: {s for s in all_sids if s != sids[0]},
+    )
+    vis_res = history_context(manager, sids[9], action="search", scope="global", query="global_needle", limit=5)
+    assert [r["session_id"] for r in vis_res["results"]] == [sids[9]]
+
+
+def test_raw_scan_handles_non_ascii_uppercase_and_snapshot_non_dict_ui_indices(tmp_path):
+    from history_context import history_context
+
+    sid = "33333333-3333-4333-8333-333333333333"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "seq": 7,
+                "type": "runtime_snapshot_compacted",
+                "payload": {
+                    "ui_events": [
+                        "non-dict-placeholder",
+                        {"type": "user", "content": "ПРИВЕТ ÜBER secret"},
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        ) + "\n",
+        encoding="utf-8",
+    )
+    manager = _SessionManager(tmp_path / "sessions")
+
+    res = history_context(manager, sid, action="search", scope="current", query="привет über")
+    assert len(res["results"]) == 1
+    # Original index in ui_events is 1 (not 0), matching _read_ref.
+    assert res["results"][0]["ref"] == f"history:{sid}:event:7:ui:1"
+    read = history_context(manager, sid, action="read", scope="current", ref=res["results"][0]["ref"])
+    assert "ПРИВЕТ ÜBER secret" in read["content"]

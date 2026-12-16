@@ -19,12 +19,17 @@ def text_of(value: Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        parts = [
-            _content_text(block.get("text"))
-            for block in value
-            if isinstance(block, Mapping) and block.get("type") in {"text", "input_text", "output_text"}
-        ]
-        return "\n".join(part for part in parts if part)
+        parts = []
+        for block in value:
+            if not (isinstance(block, Mapping) and block.get("type") in {"text", "input_text", "output_text"}):
+                continue
+            raw_text = block.get("text")
+            if raw_text in (None, "", {}, []):
+                continue
+            rendered = _content_text(raw_text)
+            if rendered:
+                parts.append(rendered)
+        return "\n".join(parts)
     if isinstance(value, Mapping):
         for key in ("text", "content"):
             if isinstance(value.get(key), str):
@@ -35,6 +40,8 @@ def text_of(value: Any) -> str:
 
 
 def _content_text(value: Any) -> str:
+    if value is None:
+        return ""
     if isinstance(value, str):
         return value
     try:
@@ -70,6 +77,8 @@ def ui_row_text(row: Mapping[str, Any], *, labelled: bool = True) -> str:
         body = ""
         for key in ("result", "output", "stdout", "stderr", "content", "args", "arguments"):
             candidate = row.get(key)
+            if candidate in (None, "", {}, []):
+                continue
             body = _content_text(candidate) if isinstance(candidate, (dict, list)) else text_of(candidate)
             if body.strip():
                 break

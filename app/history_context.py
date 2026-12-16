@@ -268,8 +268,8 @@ def _ui_row_text(row: Mapping[str, Any]) -> str:
     return ui_row_text(row, labelled=True)
 
 
-def _snapshot_ui_rows(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """Return retained UI rows of a compacted session snapshot."""
+def _snapshot_ui_rows(event: Mapping[str, Any]) -> list[tuple[int, Mapping[str, Any]]]:
+    """Return ``(original_index, row)`` pairs for retained UI rows of a snapshot."""
     if str(event.get("type") or "") != "runtime_snapshot_compacted":
         return []
     payload = event.get("payload")
@@ -278,7 +278,7 @@ def _snapshot_ui_rows(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     rows = payload.get("ui_events")
     if not isinstance(rows, list):
         return []
-    return [row for row in rows if isinstance(row, Mapping)]
+    return [(index, row) for index, row in enumerate(rows) if isinstance(row, Mapping)]
 
 
 def active_excerpt(archive: Mapping[str, Any], *, max_chars: int = 8_000) -> str:
@@ -447,17 +447,28 @@ def _matching_jsonl(path: Path, terms: list[str]) -> Iterable[tuple[dict[str, An
 _SCAN_CHUNK = 4 * 1024 * 1024
 
 
+def _is_caseless_utf8(term: str) -> bool:
+    """True when every non-ASCII code point is case-invariant (e.g. CJK)."""
+    return (not term.isascii()) and all(
+        ch == ch.upper() == ch.lower() == ch.casefold() for ch in term
+    )
+
+
+def _is_raw_ascii_term(term: str) -> bool:
+    """ASCII terms without JSON-escaped delimiters can match raw JSONL bytes."""
+    return term.isascii() and '"' not in term and "\\" not in term
+
+
 def _file_may_contain(path: Path, terms: list[str]) -> bool:
     """Reject a whole file without a per-line Python loop.
 
     Only presence matters here: a term missing from the entire file cannot
     match any line.  Chunk overlap keeps terms that straddle a boundary.
     """
-    lowered = [term.lower().encode("ascii") for term in terms if term.isascii()]
-    literal = [term.encode("utf-8") for term in terms
-               if not term.isascii() and term == term.casefold()]
-    if any(not term.isascii() and term != term.casefold() for term in terms):
-        return True  # Needs decoded casefolding; the line scan decides.
+    lowered = [term.lower().encode("ascii") for term in terms if _is_raw_ascii_term(term)]
+    literal = [term.encode("utf-8") for term in terms if _is_caseless_utf8(term)]
+    if any(not _is_raw_ascii_term(term) and not _is_caseless_utf8(term) for term in terms):
+        return True  # Needs decoded casefolding / JSON unescaping; the line scan decides.
     pending = set(range(len(lowered))) | set(range(len(lowered), len(lowered) + len(literal)))
     lowered_index = {index: term for index, term in enumerate(lowered)}
     literal_index = {len(lowered) + index: term for index, term in enumerate(literal)}
@@ -492,9 +503,16 @@ def _matching_events(path: Path, terms: list[str]) -> Iterable[tuple[int, Option
     """
     # Prefilter on bytes before decoding: casefold() blocks on the GIL for the
     # whole line, while bytes.lower() stays in C and skips most lines outright.
-    lowered_terms = [term.lower().encode("ascii") for term in terms if term.isascii()]
-    literal_terms = [term.encode("utf-8") for term in terms if not term.isascii() and term == term.casefold()]
-    folded_terms = [term for term in terms if not term.isascii() and term != term.casefold()]
+    lowered_terms = [term.lower().encode("ascii") for term in terms if _is_raw_ascii_term(term)]
+    literal_terms = [term.encode("utf-8") for term in terms if _is_caseless_utf8(term)]
+    folded_terms = [
+        term
+        for term in terms
+        if not _is_raw_ascii_term(term)
+        and not _is_caseless_utf8(term)
+        and '"' not in term
+        and "\\" not in term
+    ]
     try:
         if path.stat().st_size > _SCAN_CHUNK and not _file_may_contain(path, terms):
             return
@@ -520,7 +538,7 @@ def _matching_events(path: Path, terms: list[str]) -> Iterable[tuple[int, Option
                 seq = int(event.get("seq") or 0)
                 rows = _snapshot_ui_rows(event)
                 if rows:
-                    for index, row in enumerate(rows):
+                    for index, row in rows:
                         text = _ui_row_text(row)
                         if text and all(term in text.casefold() for term in terms):
                             yield seq, index, text
@@ -779,21 +797,27 @@ def _verify_spans(
     """Re-read each candidate line and re-render it before trusting a hit."""
     found: list[tuple[str, str]] = []
     parent = Path(path).parent
-    session_id = parent.parent.name if kind == "archive" else parent.name
+    is_archive_file = kind == "archive" or parent.name == ARCHIVE_DIR_NAME
+    session_id = parent.parent.name if is_archive_file else parent.name
     cache: dict[tuple[int, int], Any] = {}
     try:
         with open(path, "rb") as handle:
             for start, end, ref, stored in items:
+                ref_text = str(ref or "")
+                is_archive = is_archive_file or ref_text.startswith("archive:")
                 key = (start, end)
-                if stored is not None:
+                if stored is not None and not is_archive:
                     # Snapshot rows keep their rendered text: re-deriving it
                     # would mean re-parsing a line that can be hundreds of MB.
                     if all(term in stored.casefold() for term in terms):
-                        if ":" in ref:
-                            seq_text, ui_text = ref.split(":", 1)
-                            full_ref = f"{event_ref(session_id, int(seq_text))}:ui:{int(ui_text)}"
-                        else:
-                            full_ref = event_ref(session_id, int(ref))
+                        try:
+                            if ":" in ref_text:
+                                seq_text, ui_text = ref_text.split(":", 1)
+                                full_ref = f"{event_ref(session_id, int(seq_text))}:ui:{int(ui_text)}"
+                            else:
+                                full_ref = event_ref(session_id, int(ref_text))
+                        except (TypeError, ValueError):
+                            continue
                         found.append((full_ref, stored))
                     continue
                 if key not in cache:
@@ -808,22 +832,25 @@ def _verify_spans(
                 event = cache[key]
                 if not isinstance(event, dict):
                     continue
-                if kind == "archive":
+                if is_archive:
                     text = _clean_message_text(event) if event.get("kind") == "message" else ""
                     if text and all(term in text.casefold() for term in terms):
-                        found.append((f"history:{session_id}:{ref}", text))
+                        found.append((f"history:{session_id}:{ref_text}", text))
                     continue
-                if ":" in ref:
-                    seq_text, ui_text = ref.split(":", 1)
-                    index = int(ui_text)
-                    payload = event.get("payload")
-                    rows = payload.get("ui_events") if isinstance(payload, Mapping) else None
-                    row = rows[index] if isinstance(rows, list) and 0 <= index < len(rows) else None
-                    text = _ui_row_text(row) if isinstance(row, Mapping) else ""
-                    full_ref = f"{event_ref(session_id, int(seq_text))}:ui:{index}"
-                else:
-                    text = _clean_event_text(event)
-                    full_ref = event_ref(session_id, int(ref))
+                try:
+                    if ":" in ref_text:
+                        seq_text, ui_text = ref_text.split(":", 1)
+                        index = int(ui_text)
+                        payload = event.get("payload")
+                        rows = payload.get("ui_events") if isinstance(payload, Mapping) else None
+                        row = rows[index] if isinstance(rows, list) and 0 <= index < len(rows) else None
+                        text = _ui_row_text(row) if isinstance(row, Mapping) else ""
+                        full_ref = f"{event_ref(session_id, int(seq_text))}:ui:{index}"
+                    else:
+                        text = _clean_event_text(event)
+                        full_ref = event_ref(session_id, int(ref_text))
+                except (TypeError, ValueError):
+                    continue
                 if text and all(term in text.casefold() for term in terms):
                     found.append((full_ref, text))
     except OSError:
@@ -840,12 +867,22 @@ def _global_prefetch(
     """Index-backed candidates per source file, plus files fully covered by it."""
     from history_global_index import indexed_paths, search as index_search
 
+    allowed_paths = [str((session_dir / "events.jsonl").resolve()) for _sid, session_dir in session_dirs]
+    fetch_limit = max(200, int(limit))
     try:
-        rows = index_search(root, terms, limit=limit)
+        rows = index_search(
+            root,
+            terms,
+            limit=fetch_limit,
+            allowed_paths=allowed_paths,
+            exclude_archives=True,
+            order_by_mtime=True,
+        )
     except Exception:
         return None, set()
     if rows is None:
         return None, set()
+    truncated = len(rows) >= fetch_limit
     indexed = indexed_paths(root)
     grouped: dict[str, list] = {}
     for path, start, end, ref, _folded, stored in rows:
@@ -854,9 +891,24 @@ def _global_prefetch(
     for path, items in grouped.items():
         if path not in indexed:
             continue  # Changed since projection; the scan owns it.
-        verified = _verify_spans(path, items, terms)
+        try:
+            verified = _verify_spans(path, items, terms, kind="events")
+        except Exception:
+            continue
         if verified:
             hits[path] = verified
+    if truncated:
+        # The global SQL LIMIT cut off older rows; only sessions strictly
+        # ahead of the cutoff are known complete. Any remaining indexed session
+        # falls through to the fast per-file index lookup if still needed.
+        last_path = rows[-1][0]
+        complete: set[str] = set()
+        for p in allowed_paths:
+            if p == last_path:
+                break
+            if p in indexed:
+                complete.add(p)
+        return hits, complete
     return hits, indexed
 
 
@@ -933,10 +985,10 @@ def history_context(
     results: list[dict[str, Any]] = []
     session_dirs = _session_dirs(session_manager, current_session_id, scope_name, level=level)
     if scope_name == "global":
-        root = Path(session_manager.sessions_dir)
+        root = Path(session_manager.sessions_dir).resolve()
         _maintenance_once(root)
     if scope_name == "global" and len(session_dirs) > 8:
-        prefetched, indexed = _global_prefetch(root, session_dirs, terms, result_limit * 4)
+        prefetched, indexed = _global_prefetch(root, session_dirs, terms, result_limit * 8)
         if prefetched is None:
             results = _search_sessions_parallel(
                 session_dirs,
@@ -946,7 +998,7 @@ def history_context(
             )
         else:
             for session_id, session_dir in session_dirs:
-                path = str(session_dir / "events.jsonl")
+                path = str((session_dir / "events.jsonl").resolve())
                 results.extend(
                     _search_session(
                         session_id,

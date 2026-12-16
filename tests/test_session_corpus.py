@@ -23,3 +23,16 @@ def test_sidebar_search_uses_the_same_text_rules():
     assert _reply("answer<think>hidden</think>") == "answer"
     assert _text([{"type": "text", "text": "block"}]) == "block"
     assert _text({"unexpected": "dict"}) == ""
+
+
+def test_null_and_empty_containers_do_not_stringify_into_corpus_text():
+    assert text_of([{"type": "text", "text": None}, {"type": "text", "text": "kept"}]) == "kept"
+    assert text_of([{"type": "text"}]) == ""
+    assert (
+        ui_row_text({"type": "tool_result", "tool": "demo", "result": [], "output": "real output"})
+        == "工具结果（工具=demo）：real output"
+    )
+    assert (
+        ui_row_text({"type": "tool_result", "tool": "demo", "result": {}, "stdout": "from stdout"})
+        == "工具结果（工具=demo）：from stdout"
+    )
