@@ -112,6 +112,8 @@ def test_reconcile_orphaned_control_operations_closes_only_dead_owners(monkeypat
     class FakeStore:
         @staticmethod
         def operations(*, status=None, limit=100):
+            if status == "cancelling":
+                return []
             assert status == "running"
             now = time.time()
             return [
@@ -163,13 +165,18 @@ def test_orphan_feed_schedules_only_recoverable_sessions(monkeypatch):
 
     scheduled = []
     monkeypatch.setattr(
-        webui, "_is_recoverable_after_reconcile",
-        lambda sid: sid in {"orphan-a", "orphan-a"},
+        webui, "_evaluate_react_recovery",
+        lambda sid, *, expected_run_id: (sid, expected_run_id) == ("orphan-a", "a"),
     )
     monkeypatch.setattr(webui, "_schedule_react_recovery", lambda sid: scheduled.append(sid) or True)
 
     result = asyncio.run(
-        webui.recover_orphaned_sessions(["orphan-a", "orphan-a", "done", ""])
+        webui.recover_orphaned_sessions([
+            {"session_id": "orphan-a", "run_id": "previous"},
+            {"session_id": "orphan-a", "run_id": "a"},
+            {"session_id": "orphan-a", "run_id": "a"},
+            {"session_id": "done", "run_id": "b"}, {},
+        ])
     )
 
     assert result == ["orphan-a"]

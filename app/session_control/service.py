@@ -1003,9 +1003,15 @@ class SessionControlService:
                     self.store.update_operation(op["id"], expected=status, status="unknown",
                         error={"code": "process_interrupted", "message": "Mutation outcome is unknown; inspect its target before retrying"})
         # A process restart must reconcile started work rather than replay it.
-        for op in self.store.operations(status="running", limit=1000) + self.store.operations(status="cancelling", limit=1000):
-            if not self.deps.is_stream_active(op["session_id"]):
-                self.store.update_operation(op["id"], status="unknown", error={"code": "process_interrupted", "message": "Inspect or recover the original run"})
+        reconcile = self.callbacks.get("reconcile_operations")
+        if reconcile:
+            # The host knows about other processes' fences and startup grace.
+            await reconcile(self)
+        else:
+            for op in self.store.operations(status="running", limit=1000) + self.store.operations(status="cancelling", limit=1000):
+                if not self.deps.is_stream_active(op["session_id"]):
+                    self.store.update_operation(op["id"], expected=op["status"], status="unknown",
+                        error={"code": "process_interrupted", "message": "Inspect or recover the original run"})
         await self.monitors.start()
         if self.monitor_key not in self.monitors.sources:
             # Deadlines and domain events wake this source directly; the

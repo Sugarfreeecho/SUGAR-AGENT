@@ -566,6 +566,67 @@ class RuntimeUiProjectionTests(unittest.TestCase):
             self.assertFalse(exact["turn_aligned"])
             self.assertEqual(exact["alignment_kind"], "run")
 
+    def test_recovery_keeps_unanswered_question_across_index_updates_and_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mirror = RuntimeMirror(tmp)
+            projection = RuntimeUiProjection(tmp)
+            mirror.append("s", "message_user", {"content": "older"}, run_id="old")
+            mirror.append("s", "message_assistant_final", {"content": "answered"}, run_id="old")
+            mirror.append("s", "message_user", {"content": "resume me"}, run_id="original")
+            mirror.append("s", "ui_event", {"type": "status", "content": "working"}, run_id="original")
+            mirror.append("s", "run_interrupted", {"reason": "process_restart"}, run_id="original")
+            projection.read_ui_page("s", limit=1)
+            for run in ("one", "two"):
+                mirror.append("s", "run_started", {"continuation_source": "recovery"}, run_id=run)
+                # A checkpoint between run_started and the first visible row
+                # must retain the source, even for opaque control run IDs.
+                projection.read_ui_page("s", limit=1)
+                mirror.append("s", "ui_event", {"type": "status", "content": run}, run_id=run)
+                if run == "one":
+                    mirror.append("s", "run_interrupted", {"reason": "process_restart"}, run_id=run)
+            mirror.append("s", "message_assistant_final", {"content": "done"}, run_id="two")
+
+            def check_page(**kwargs):
+                page = projection.read_ui_page("s", limit=1, align_to_turn=True, **kwargs)
+                self.assertEqual(page["range_start"], 2)
+                self.assertEqual(page["alignment_kind"], "user")
+                self.assertEqual(page["events"][0]["content"], "resume me")
+                self.assertEqual(page["events"][-1]["content"], "done")
+
+            diagnostics = {}
+            check_page(diagnostics=diagnostics)
+            self.assertEqual(diagnostics["index"], "extended")
+            check_page(legacy_loader=lambda: [])
+            mirror.append("s", "legacy_truncate_observed", {"new_event_count": 7})
+            check_page()
+            projection.invalidate_cache("s")
+            check_page()
+            # A compacted baseline no longer has run_started facts.
+            baseline = projection.read_ui_events("s")
+            mirror.append("s", "runtime_snapshot_compacted", {"ui_events": baseline})
+            check_page()
+
+    def test_recovery_boundaries_respect_answers_workflows_and_older_cursors(self):
+        page = RuntimeUiProjection._page_events
+        events = [
+            {"type": "user", "run_id": "original"},
+            {"type": "status", "run_id": "original"},
+            *[{"type": "status", "run_id": "react-recovery-old"} for _ in range(201)],
+            {"type": "user", "run_id": "new"},
+        ]
+        for limit in (200, 201):
+            older = page(events, before_index=203, limit=limit, align_to_turn=True)
+            self.assertEqual((older["range_start"], older["range_end"]), (0, 203))
+            self.assertEqual(older["alignment_kind"], "user")
+        self.assertEqual(page(events, limit=200, align_to_turn=True)["range_start"], 203)
+        self.assertEqual(page(events, before_index=203, limit=200)["range_start"], 3)
+        for boundary in ({"type": "final", "run_id": "original"},
+                         {"type": "status", "run_id": "goal", "continuation_source": "agent-goal"}):
+            events[1] = boundary
+            older = page(events, before_index=203, limit=200, align_to_turn=True)
+            self.assertEqual(older["range_start"], 2)
+            self.assertEqual(older["alignment_kind"], "run")
+
     def test_pages_by_turns_backfill_when_runtime_projection_is_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             projection = RuntimeUiProjection(tmp)

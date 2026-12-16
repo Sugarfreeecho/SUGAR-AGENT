@@ -142,27 +142,24 @@ if __name__ == "__main__":
         async def reconcile_observability_in_background() -> None:
             started_at = time.perf_counter()
             try:
+                interrupted = []
                 orphaned = await asyncio.to_thread(
                     runtime_observability.reconcile_orphaned_runs,
                     live_checker=runtime_run_is_locally_active,
                     owner_checker=runtime_run_has_foreign_owner,
                     grace_seconds=_RUNTIME_V2_ORPHAN_GRACE_SEC,
+                    interrupted=interrupted,
                 )
                 logging.getLogger(__name__).info(
                     "Startup observability reconciliation completed: orphaned=%s elapsed_ms=%d",
                     len(orphaned), int((time.perf_counter() - started_at) * 1000),
                 )
-                # A graceful shutdown clears the run fence, so the fence scan
-                # cannot see those interrupted runs. The reconciler can, and
-                # it already paid the only full sweep of the session library.
-                if orphaned:
+                # Also cover graceful restarts from versions without a marker.
+                if orphaned or interrupted:
                     try:
                         from webui import recover_orphaned_sessions
 
-                        await recover_orphaned_sessions(
-                            {str(item.get("session_id") or "") for item in orphaned
-                             if isinstance(item, dict)}
-                        )
+                        await recover_orphaned_sessions(orphaned + interrupted)
                     except Exception:
                         logging.getLogger(__name__).warning(
                             "Orphan-fed ReAct recovery failed", exc_info=True
@@ -232,16 +229,6 @@ if __name__ == "__main__":
         await _timed_step("auto_scheduler", start_auto_scheduler())
         try:
             await _timed_step("webui_lifecycle", start_webui_lifecycle())
-            try:
-                from webui import reconcile_orphaned_control_operations
-
-                await _timed_step(
-                    "control_operations", reconcile_orphaned_control_operations()
-                )
-            except Exception:
-                logging.getLogger(__name__).warning(
-                    "Control operation reconciliation failed", exc_info=True
-                )
             yield
         finally:
             cpu_pressure.stop()

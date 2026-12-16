@@ -6,6 +6,7 @@ import logging
 import threading
 import uuid
 import time
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -235,22 +236,33 @@ class RuntimeUiProjection:
         return events
 
     @staticmethod
-    def _active_run_after_event(event: RuntimeEvent, active_run_id: str) -> str:
+    def _active_run_after_event(event: RuntimeEvent, active_run_id: str,
+                                recovery_runs: Optional[set[str]] = None) -> str:
         if event.type == "run_started":
-            return str(event.run_id or "")
+            run_id = str(event.run_id or "")
+            if (recovery_runs is not None and run_id
+                    and (event.payload or {}).get("continuation_source") == "recovery"):
+                recovery_runs.add(run_id)
+            return run_id
         if event.type in {"run_finished", "run_interrupted", "run_failed"}:
             if str(event.run_id or "") == active_run_id:
                 return ""
         return active_run_id
 
     @staticmethod
-    def _with_run_id(ui: Optional[dict], event: RuntimeEvent, active_run_id: str) -> Optional[dict]:
+    def _with_run_id(ui: Optional[dict], event: RuntimeEvent, active_run_id: str,
+                     recovery_runs: Optional[set[str]] = None) -> Optional[dict]:
         if ui is None:
             return None
         run_id = str(ui.get("run_id") or event.run_id or active_run_id or "")
-        if run_id and not ui.get("run_id"):
+        recovery = recovery_runs is not None and run_id in recovery_runs
+        if run_id and (not ui.get("run_id") or recovery):
             ui = dict(ui)
             ui["run_id"] = run_id
+            if recovery:
+                # Keep the boundary through compaction, which retains UI rows
+                # but may discard the original run_started fact.
+                ui["continuation_source"] = "recovery"
         return ui
 
     @classmethod
@@ -471,6 +483,7 @@ class RuntimeUiProjection:
         latest_truncate_seq = 0
         has_history_ops = False
         active_run_id = ""
+        recovery_runs: set[str] = set()
         log_max_seq = 0
         truncate_ops = 0
         branch_remapped = False
@@ -480,7 +493,7 @@ class RuntimeUiProjection:
             _skip_attachment_types=frozenset({"execution_recorded"}),
         ):
             log_max_seq = max(log_max_seq, int(event.seq))
-            active_run_id = self._active_run_after_event(event, active_run_id)
+            active_run_id = self._active_run_after_event(event, active_run_id, recovery_runs)
             if read_metadata is not None:
                 read_metadata.update(last_runtime_seq=int(event.seq), last_run_id=active_run_id)
             if event.type == "history_branch_created":
@@ -531,9 +544,11 @@ class RuntimeUiProjection:
                     ui = dict(ui)
                     ui["runtime_seq"] = int(event.seq)
                     ui["runtime_event_type"] = event.type
-            ui = self._with_run_id(ui, event, active_run_id)
+            ui = self._with_run_id(ui, event, active_run_id, recovery_runs)
             if ui is not None:
                 out.append(ui)
+        if read_metadata is not None:
+            read_metadata["recovery_run_ids"] = recovery_runs
         normalized = self._normalize_branch_process_groups(
             self._normalize_react_process_order(out),
             branch_remapped=branch_remapped,
@@ -867,9 +882,15 @@ class RuntimeUiProjection:
         timings = read_metadata.get("_build_timings")
         started = time.perf_counter()
         entries: List[tuple[int, str, str]] = []
+        recovery_runs = set(read_metadata.get("recovery_run_ids") or ())
+        final_indices = []
         react_order_tail: Optional[List[int]] = None
         for ui in projected:
             typ = str(ui.get("type") or "")
+            if typ == "final":
+                final_indices.append(len(entries))
+            if ui.get("continuation_source") == "recovery" and ui.get("run_id"):
+                recovery_runs.add(str(ui["run_id"]))
             if self._is_react_order_boundary(ui):
                 react_order_tail = None
             process_key = self._react_process_sort_key(ui, len(entries))
@@ -894,6 +915,8 @@ class RuntimeUiProjection:
             "has_history_ops": has_history_ops,
             "runtime_seqs": [int(seq) for seq, _typ, _preview in entries],
             "run_ids": [str(ui.get("run_id") or "") for ui in projected],
+            "recovery_run_ids": sorted(recovery_runs),
+            "final_indices": final_indices,
             "last_run_id": read_metadata["last_run_id"],
             "react_order_tail": react_order_tail,
             "user_indices": user_indices,
@@ -970,6 +993,8 @@ class RuntimeUiProjection:
                 return self._reproject_ui_tail(session_id, data, signature, events, read_metadata)
             return None
         extended = dict(data)
+        recovery_runs = set(data.get("recovery_run_ids") or ())
+        final_indices = list(data.get("final_indices") or ())
         user_indices = [int(value) for value in extended.get("user_indices") or []]
         user_turns = [dict(row) for row in extended.get("user_turns") or [] if isinstance(row, dict)]
         total = int(extended.get("total") or 0)
@@ -987,10 +1012,14 @@ class RuntimeUiProjection:
             return None
         added_rows = []
         for event in events:
-            active_run_id = self._active_run_after_event(event, active_run_id)
-            ui = self._with_run_id(self.event_to_ui(event), event, active_run_id)
+            active_run_id = self._active_run_after_event(event, active_run_id, recovery_runs)
+            ui = self._with_run_id(self.event_to_ui(event), event, active_run_id, recovery_runs)
             if ui is None:
                 continue
+            if ui.get("type") == "final":
+                final_indices.append(total)
+            if ui.get("continuation_source") == "recovery" and ui.get("run_id"):
+                recovery_runs.add(str(ui["run_id"]))
             if self._is_react_order_boundary(ui):
                 react_order_tail = None
             process_key = self._react_process_sort_key(ui, total)
@@ -1022,6 +1051,8 @@ class RuntimeUiProjection:
             "user_turns": user_turns,
             "runtime_seqs": runtime_seqs,
             "run_ids": run_ids,
+            "recovery_run_ids": sorted(recovery_runs),
+            "final_indices": final_indices,
             "last_run_id": active_run_id,
             "react_order_tail": list(react_order_tail) if react_order_tail is not None else None,
         })
@@ -1102,10 +1133,11 @@ class RuntimeUiProjection:
         store = UiRowStore(self._ui_index_path(session_id).parent)
         out = store.read(data["row_files"], data["row_locations"])
         active_run_id = str(data.get("last_run_id") or "")
+        recovery_runs = set(data.get("recovery_run_ids") or ())
         latest_truncate_seq = int(data.get("latest_truncate_seq") or 0)
         has_history_ops = bool(data.get("has_history_ops"))
         for event in events:
-            active_run_id = self._active_run_after_event(event, active_run_id)
+            active_run_id = self._active_run_after_event(event, active_run_id, recovery_runs)
             payload = event.payload or {}
             if event.type == "runtime_snapshot_compacted":
                 out = [dict(row) for row in payload.get("ui_events") or [] if isinstance(row, dict)]
@@ -1126,10 +1158,11 @@ class RuntimeUiProjection:
                 out = self._apply_history_op_to_projected_events(self._normalize_before_history_op(out), event)
                 has_history_ops = True
             else:
-                ui = self._with_run_id(self.event_to_ui(event), event, active_run_id)
+                ui = self._with_run_id(self.event_to_ui(event), event, active_run_id, recovery_runs)
                 if ui is not None:
                     out.append({**ui, "runtime_seq": int(event.seq), "runtime_event_type": event.type})
-        metadata = {**read_metadata, "last_runtime_seq": int(events[-1].seq), "last_run_id": active_run_id}
+        metadata = {**read_metadata, "last_runtime_seq": int(events[-1].seq), "last_run_id": active_run_id,
+                    "recovery_run_ids": recovery_runs}
         return self._publish_ui_rows(session_id, self._normalize_react_process_order(out), signature,
                                      metadata, latest_truncate_seq, has_history_ops)
 
@@ -1244,6 +1277,9 @@ class RuntimeUiProjection:
         users = index.get("user_indices") or []
         if not users:
             return False
+        if "final_indices" in index:
+            finals = index["final_indices"]
+            return not finals or int(finals[-1]) < int(users[-1])
         locations = index.get("row_locations")
         if locations is not None:
             store = UiRowStore(self._ui_index_path(session_id).parent)
@@ -1335,17 +1371,17 @@ class RuntimeUiProjection:
         if not index:
             return None
         total = int(index.get("total") or 0)
-        seqs = [int(seq) for seq in index.get("runtime_seqs") or []]
-        run_ids = list(index.get("run_ids") or [])
+        seqs = index.get("runtime_seqs") or []
+        run_ids = index.get("run_ids") or []
         if (len(seqs) != total or len(run_ids) != total
                 or (index.get("row_locations") is None and any(seq <= 0 for seq in seqs))):
             return None
-        users = set(index.get("user_indices") or [])
-        # Reuse the exact paging contract on metadata, never on full payloads.
-        page = self._page_events(
-            [{"type": "user" if pos in users else "", "run_id": run_ids[pos]}
-             for pos in range(total)],
-            **options,
+        # Select the window directly on the immutable index. Constructing a
+        # temporary dict per historical row was costly even for a tiny page.
+        recovery_runs = set(index.get("recovery_run_ids") or ())
+        page = self._page_range(
+            run_ids, index.get("user_indices") or [], index.get("final_indices") or [],
+            recovery_runs, **options,
         )
         if diagnostics is not None and page.get("turn_aligned"):
             diagnostics.update(turn_aligned=True,
@@ -1403,7 +1439,7 @@ class RuntimeUiProjection:
                     return None
                 return self._read_indexed_ui_page(session_id, diagnostics=diagnostics,
                     include_user_turns=include_user_turns, _rebuilt=True, **options)
-            ui = self._with_run_id(self._event_to_ui(session_id, event), event, run_ids[pos])
+            ui = self._with_run_id(self._event_to_ui(session_id, event), event, run_ids[pos], recovery_runs)
             if ui is None:
                 return None
             selected.append(ui)
@@ -1494,12 +1530,12 @@ class RuntimeUiProjection:
         budget = max(1, int(event_budget))
         if int(end) - start <= budget:
             return start
-        candidates = [int(index) for index in user_indices if start <= int(index) < int(end)]
-        for candidate in candidates:
-            if int(end) - candidate <= budget:
-                return candidate
-        if candidates:
-            return candidates[-1]
+        stop = bisect_left(user_indices, end)
+        candidate = bisect_left(user_indices, end - budget, hi=stop)
+        if candidate < stop:
+            return user_indices[candidate]
+        if stop and user_indices[stop - 1] >= start:
+            return user_indices[stop - 1]
         return max(start, int(end) - budget)
 
     def _read_recent_turns_from_tail(
@@ -1709,10 +1745,11 @@ class RuntimeUiProjection:
     def events_to_ui(cls, events: Iterable[RuntimeEvent]) -> List[dict]:
         out: List[dict] = []
         active_run_id = ""
+        recovery_runs: set[str] = set()
         branch_remapped = False
         legacy_branch_seen = False
         for event in events:
-            active_run_id = cls._active_run_after_event(event, active_run_id)
+            active_run_id = cls._active_run_after_event(event, active_run_id, recovery_runs)
             if event.type == "history_branch_created":
                 if (event.payload or {}).get("process_groups_remapped"):
                     branch_remapped = True
@@ -1748,7 +1785,7 @@ class RuntimeUiProjection:
                 ui = dict(ui)
                 ui["runtime_seq"] = int(event.seq)
                 ui["runtime_event_type"] = event.type
-                out.append(cls._with_run_id(ui, event, active_run_id))
+                out.append(cls._with_run_id(ui, event, active_run_id, recovery_runs))
         return cls._normalize_branch_process_groups(
             cls._normalize_react_process_order(out),
             branch_remapped=branch_remapped,
@@ -1758,10 +1795,11 @@ class RuntimeUiProjection:
     def _events_to_ui(self, session_id: str, events: Iterable[RuntimeEvent]) -> List[dict]:
         out: List[dict] = []
         active_run_id = ""
+        recovery_runs: set[str] = set()
         branch_remapped = False
         legacy_branch_seen = False
         for event in events:
-            active_run_id = self._active_run_after_event(event, active_run_id)
+            active_run_id = self._active_run_after_event(event, active_run_id, recovery_runs)
             if event.type == "history_branch_created":
                 if (event.payload or {}).get("process_groups_remapped"):
                     branch_remapped = True
@@ -1792,7 +1830,7 @@ class RuntimeUiProjection:
                 out = self._normalize_before_history_op(out)
                 out = self._apply_history_op_to_projected_events(out, event)
                 continue
-            ui = self._with_run_id(self._event_to_ui(session_id, event), event, active_run_id)
+            ui = self._with_run_id(self._event_to_ui(session_id, event), event, active_run_id, recovery_runs)
             if ui is not None:
                 out.append(ui)
         return self._normalize_branch_process_groups(
@@ -1970,8 +2008,29 @@ class RuntimeUiProjection:
         return None
 
     @staticmethod
-    def _page_events(
-        events: List[dict],
+    def _page_events(events: List[dict], **options) -> dict:
+        run_ids, users, finals = [], [], []
+        recovery_runs: set[str] = set()
+        for i, event in enumerate(events):
+            row = event if isinstance(event, dict) else {}
+            run_id = str(row.get("run_id") or "")
+            run_ids.append(run_id)
+            if row.get("type") == "user":
+                users.append(i)
+            elif row.get("type") == "final":
+                finals.append(i)
+            if run_id and row.get("continuation_source") == "recovery":
+                recovery_runs.add(run_id)
+        page = RuntimeUiProjection._page_range(run_ids, users, finals, recovery_runs, **options)
+        page["events"] = events[page["range_start"]:page["range_end"]]
+        return page
+
+    @staticmethod
+    def _page_range(
+        run_ids: List[str],
+        user_indices: List[int],
+        final_indices: List[int],
+        recovery_run_ids: set[str],
         *,
         limit: int = 200,
         before_index: Optional[int] = None,
@@ -1981,22 +2040,13 @@ class RuntimeUiProjection:
         event_budget: Optional[int] = None,
         align_to_turn: bool = False,
     ) -> dict:
-        total = len(events)
-        user_indices = [
-            i for i, ev in enumerate(events)
-            if isinstance(ev, dict) and ev.get("type") == "user"
-        ]
-        run_ids = [
-            str(ev.get("run_id") or "") if isinstance(ev, dict) else ""
-            for ev in events
-        ]
+        total = len(run_ids)
         lim = max(1, min(int(limit), 500))
 
         if after_index is not None:
             start = max(0, min(int(after_index) + 1, total))
             end = min(total, start + lim)
             return {
-                "events": events[start:end],
                 "total": total,
                 "range_start": start,
                 "range_end": end,
@@ -2007,12 +2057,7 @@ class RuntimeUiProjection:
         if target_index is not None:
             target = max(0, min(int(target_index), max(0, total - 1)))
             turn_count = max(1, min(int(turns) if turns is not None else 50, 50))
-            target_user_pos = -1
-            for pos, idx in enumerate(user_indices):
-                if idx <= target:
-                    target_user_pos = pos
-                else:
-                    break
+            target_user_pos = bisect_right(user_indices, target) - 1
             if target_user_pos < 0:
                 start = max(0, target - (lim // 3))
                 end = min(total, start + lim)
@@ -2025,7 +2070,6 @@ class RuntimeUiProjection:
             if end <= start:
                 end = min(total, start + 1)
             return {
-                "events": events[start:end],
                 "total": total,
                 "range_start": start,
                 "range_end": end,
@@ -2034,29 +2078,18 @@ class RuntimeUiProjection:
                 "target_index": target,
             }
 
-        def turn_start(end_exclusive: int, turn_count: int) -> int:
-            end_exclusive = max(0, min(int(end_exclusive), total))
-            turn_count = max(1, min(int(turn_count), 50))
-            before_users = [i for i in user_indices if i < end_exclusive]
-            if not before_users:
-                return 0
-            if len(before_users) <= turn_count:
-                return 0
-            return before_users[len(before_users) - turn_count]
-
         if turns is not None:
             turn_count = max(1, min(int(turns), 50))
             end = total if before_index is None else max(0, min(int(before_index), total))
-            start = turn_start(end, turn_count)
-            requested_start = start
+            pos = bisect_left(user_indices, end) - turn_count
+            requested_start = user_indices[pos] if pos > 0 else 0
             start = RuntimeUiProjection._budgeted_turn_start(
                 user_indices,
-                requested_start=start,
+                requested_start=requested_start,
                 end=end,
                 event_budget=event_budget,
             )
             return {
-                "events": events[start:end],
                 "total": total,
                 "range_start": start,
                 "range_end": end,
@@ -2069,7 +2102,9 @@ class RuntimeUiProjection:
         end = total if before_index is None else max(0, min(int(before_index), total))
         requested_start = max(0, end - lim)
         start = requested_start
-        if align_to_turn and start > 0 and start not in user_indices:
+        pos = bisect_left(user_indices, start)
+        next_user = user_indices[pos] if pos < len(user_indices) else total
+        if align_to_turn and start > 0 and next_user != start:
             # The initial screen is a bounded tail window. When the cut lands
             # inside a turn, the owning user bubble sits just before the
             # window while its final/process rows remain visible, so the
@@ -2078,44 +2113,38 @@ class RuntimeUiProjection:
             # whole earlier session); otherwise move back to the owning user
             # row and keep that whole turn even when it exceeds the event cap.
             # Callers that do not request alignment keep the exact cursor.
-            run_start = None
-            run_id = run_ids[start] if start < len(run_ids) else ""
+            run_id = run_ids[start]
+            run_start = start
             if run_id:
-                run_start = start
                 while run_start > 0 and run_ids[run_start - 1] == run_id:
                     run_start -= 1
-            if run_start is not None:
-                users_in_run = [
-                    index for index in user_indices
-                    if run_start <= index < start
-                ]
-                if not users_in_run:
-                    # Goal continuations start a new run without a user row.
-                    # Keep that run's first row instead of walking back to
-                    # the original goal prompt (or the whole goal history).
-                    start = run_start
-                else:
-                    next_users = [index for index in user_indices if start < index < end]
-                    if next_users:
-                        start = next_users[0]
-                    else:
-                        start = users_in_run[-1]
-            else:
-                next_users = [index for index in user_indices if start < index < end]
-                if next_users:
-                    start = next_users[0]
-                else:
-                    before_users = [index for index in user_indices if index < start]
-                    if before_users:
-                        start = before_users[-1]
+            previous_user = user_indices[pos - 1] if pos else None
+            owns_user = previous_user is not None and (not run_id or previous_user >= run_start)
+            if not owns_user and previous_user is not None:
+                # Recovery resumes the unanswered turn, possibly across several
+                # restarts. Never cross a final answer or a userless workflow run.
+                answered = bisect_left(final_indices, run_start) > bisect_right(final_indices, previous_user)
+                if not answered:
+                    owns_user = all(
+                        run_ids[i] in recovery_run_ids
+                        or run_ids[i].startswith(("react-recovery-", "interaction-recovery-"))
+                        for i in range(run_start, previous_user, -1)
+                        if run_ids[i] != run_ids[i - 1]
+                    )
+            if run_id and not owns_user:
+                # A standalone Goal continuation has no owning question here.
+                start = run_start
+            elif next_user < end:
+                start = next_user
+            elif previous_user is not None:
+                start = previous_user
         alignment_kind = "none"
         if start < total:
-            if isinstance(events[start], dict) and events[start].get("type") == "user":
+            if start == next_user or (pos and start == user_indices[pos - 1]):
                 alignment_kind = "user"
             elif run_ids[start] and (start == 0 or run_ids[start - 1] != run_ids[start]):
                 alignment_kind = "run"
         return {
-            "events": events[start:end],
             "total": total,
             "range_start": start,
             "range_end": end,

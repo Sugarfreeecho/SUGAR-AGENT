@@ -53,9 +53,8 @@ _SWEEP_SLICES = max(1, int(os.getenv("RUNTIME_OBSERVABILITY_SWEEP_SLICES", "4"))
 _SWEEP_MIN_BATCH = 20
 _sweep_paths: list[Path] = []
 _sweep_cursor = 0
-# Walking the session tree dominated some sweeps (seconds under disk load).
-# The tree only changes when a session or subagent directory is added, so the
-# listing is reused until the root mtime moves or the TTL expires.
+# Only the direct child directories share the root's mtime. Discover new
+# observability files and nested children when processing each slice.
 _PATH_CACHE_TTL_SEC = max(
     0.0,
     float(os.getenv("RUNTIME_OBSERVABILITY_PATH_CACHE_SECONDS", "600")),
@@ -403,7 +402,17 @@ def _parse_time(value: Any) -> Optional[datetime]:
         return None
 
 
-def _observability_paths(root: Optional[Path]) -> list[Path]:
+def _session_directories(container: Path) -> list[Path]:
+    try:
+        with os.scandir(container) as entries:
+            return [Path(entry.path) for entry in entries
+                    if entry.is_dir(follow_symlinks=False)
+                    and not (getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)]
+    except OSError:
+        return []
+
+
+def _observability_paths(root: Optional[Path], *, sessions=None) -> list[Path]:
     """Walk session containers and their subagents, excluding task file trees.
 
     Runtime V2 stores child sessions only under ``subagents/<id>``. Recursing
@@ -413,16 +422,8 @@ def _observability_paths(root: Optional[Path]) -> list[Path]:
     if root is None:
         return []
 
-    def children(container):
-        try:
-            with os.scandir(container) as entries:
-                return [Path(entry.path) for entry in entries
-                        if entry.is_dir(follow_symlinks=False)
-                        and not (getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)]
-        except OSError:
-            return []
-
-    pending, paths = children(root), []
+    pending = _session_directories(root) if sessions is None else list(sessions)
+    paths = []
     while pending:
         session = pending.pop()
         path = session / "runtime_observability.json"
@@ -434,7 +435,7 @@ def _observability_paths(root: Optional[Path]) -> list[Path]:
             linked = container.is_symlink() or bool(
                 getattr(container.lstat(), "st_file_attributes", 0) & 0x400)
             if not linked:
-                pending.extend(children(container))
+                pending.extend(_session_directories(container))
         except OSError:
             pass
     return paths
@@ -465,6 +466,9 @@ def _stale_scan_paths() -> list[Path]:
     now = time.monotonic()
     with _lock:
         root = _sessions_root
+        epoch = _configuration_epoch
+        if root is None:
+            return []
         active = tuple(_active_runs)
         sweep_done = _sweep_cursor >= len(_sweep_paths)
         due = (
@@ -475,35 +479,37 @@ def _stale_scan_paths() -> list[Path]:
     if start_sweep:
         key = _session_tree_signature(root)
         with _lock:
-            cache_fresh = bool(_path_cache) and key == _path_cache_key and (
-                _PATH_CACHE_TTL_SEC <= 0 or now - _path_cache_at < _PATH_CACHE_TTL_SEC
-            )
+            cache_fresh = (bool(_path_cache) and key == _path_cache_key
+                           and 0 <= now - _path_cache_at < _PATH_CACHE_TTL_SEC)
             cached = list(_path_cache)
         if cache_fresh:
             fresh = cached
         else:
             # Enumeration walks the session tree; never do it while holding the
             # lock that live heartbeats need.
-            fresh = _observability_paths(root)
+            fresh = _session_directories(root)
             with _lock:
+                if epoch != _configuration_epoch:
+                    return []
                 _path_cache = fresh
                 _path_cache_key = key
                 _path_cache_at = now
         with _lock:
+            if epoch != _configuration_epoch:
+                return []
             _sweep_paths = fresh
             _sweep_cursor = 0
             _last_full_scan_monotonic = now
-    paths: list[Path] = []
-    seen: set[Path] = set()
+    directories = []
     with _lock:
+        if epoch != _configuration_epoch:
+            return []
         if _sweep_paths and _sweep_cursor < len(_sweep_paths):
             batch = max(_SWEEP_MIN_BATCH, -(-len(_sweep_paths) // _SWEEP_SLICES))
-            slice_paths = _sweep_paths[_sweep_cursor:_sweep_cursor + batch]
-            _sweep_cursor += len(slice_paths)
-            for path in slice_paths:
-                if path not in seen:
-                    seen.add(path)
-                    paths.append(path)
+            directories = _sweep_paths[_sweep_cursor:_sweep_cursor + batch]
+            _sweep_cursor += len(directories)
+    paths = _observability_paths(root, sessions=directories) if directories else []
+    seen = set(paths)
     for session_id, _ in active:
         path = _path(session_id)
         if path not in seen and path.exists():
@@ -638,8 +644,10 @@ def reconcile_orphaned_runs(
     live_checker: Optional[Callable[[str, str], bool]] = None,
     owner_checker: Optional[Callable[[str, str], bool]] = None,
     grace_seconds: float = 0,
+    interrupted: Optional[list[dict]] = None,
 ) -> list[dict]:
     """Mark orphaned rows, preserving externally owned and recent runs."""
+    from session_lifecycle import AUTO_RESUME_INTERRUPT_REASONS
     if _sessions_root is None or not _sessions_root.exists():
         return []
     orphaned: list[dict] = []
@@ -693,6 +701,15 @@ def reconcile_orphaned_runs(
             if _publish_scan_state(sid, data, version, epoch, changed=changed,
                                    active=active, inactive=inactive):
                 orphaned.extend(found)
+                # Recover older installations' graceful shutdowns without
+                # opening a second set of files or reviving an earlier run.
+                rows = data.get("runs") or []
+                last = rows[-1] if rows and isinstance(rows[-1], dict) else {}
+                if (interrupted is not None and last.get("status") == "interrupted"
+                        and str(last.get("terminal_reason") or "").strip() in AUTO_RESUME_INTERRUPT_REASONS
+                        and last.get("kind") != "subagent" and last.get("run_id")):
+                    interrupted.append({"session_id": sid, "run_id": last["run_id"],
+                                        "kind": last.get("kind")})
             else:
                 skipped += 1
     finally:

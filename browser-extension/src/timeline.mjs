@@ -70,11 +70,47 @@ export function mergeSteerSnapshot(state, items) {
 export function stageUserMessage(state, clientId, content) {
   return { ...state, turns: [...state.turns, { id: clientId, clientId, runId: '', user: content, process: [], body: '', final: '', status: 'sending', pending: true }] };
 }
+// A run may contain several queued user messages. The operation identifies
+// the exact exchange. Only use the reserved run when there is no conflict.
+function matchesAdmission(staged, runId, operationId) {
+  if (staged.runId && runId && staged.runId !== runId) return false;
+  if (staged.operationId && operationId) return staged.operationId === operationId;
+  return !!(staged.runId && staged.runId === runId);
+}
+function admittedTurn(turns, staged) {
+  const matches = turns.filter(turn => !turn.pending &&
+    matchesAdmission(staged, turn.runId, turn.operationId));
+  return matches.find(turn => staged.operationId && turn.operationId === staged.operationId)
+    || matches.find(turn => !turn.queuedFollowup);
+}
 export function acknowledgeUserMessage(state, clientId, receipt) {
-  // The scheduler reserves run_id at admission, so binding it now lets the
-  // staged turn be recognised by run_started/user events and by a later
-  // re-hydration instead of being rendered twice.
-  return { ...state, turns: state.turns.map(turn => turn.clientId === clientId ? { ...turn, operationId: receipt.operation_id || turn.operationId, runId: receipt.run_id || turn.runId, status: turn.pending ? 'queued' : turn.status } : turn) };
+  const original = state.turns.find(turn => turn.clientId === clientId && turn.pending);
+  if (!original) return state;
+  const staged = { ...original, operationId: receipt.operation_id || original.operationId,
+    runId: receipt.run_id || original.runId, status: 'queued' };
+  let existing = admittedTurn(state.turns, staged);
+  if (!existing && !staged.runId) {
+    // Legacy servers can omit both the receipt run and the user operation.
+    // Only a single new, unidentified user fact can resolve that ambiguity.
+    const legacy = state.turns.slice(state.turns.indexOf(original) + 1).filter(turn =>
+      turn.hasUserMessage && !turn.operationId && !turn.queuedFollowup && turn.user === staged.user);
+    if (legacy.length === 1) existing = legacy[0];
+  }
+  if (existing) {
+    // History or a live event won the race. Preserve its process, images,
+    // terminal state and render identity, even if replay is already deduped.
+    const turns = state.turns.filter(turn => turn !== original);
+    turns[turns.indexOf(existing)] = {
+      ...existing, pending: false, operationId: existing.operationId || staged.operationId,
+      user: existing.hasUserMessage ? existing.user : existing.user || staged.user,
+    };
+    return { ...state, turns };
+  }
+  // Another client may have started a run while this send was in flight.
+  const turns = state.turns.filter(turn => turn !== original);
+  const at = Math.max(state.turns.indexOf(original), turns.findLastIndex(turn => !turn.pending) + 1);
+  turns.splice(at, 0, staged);
+  return { ...state, turns };
 }
 export function rejectUserMessage(state, clientId) {
   return { ...state, turns: state.turns.filter(turn => turn.clientId !== clientId || !turn.pending) };
@@ -185,7 +221,16 @@ export function applyTimeline(state, event, identity, timing = {}) {
   }
   const run = String(event.run_id || event.turn_id || '');
   let newQueuedTurn=false;
-  let turn = run ? eventTurn(turns,event,run) : turns.at(-1);
+  const admission = ['user', 'run_started', 'run_attached'].includes(type);
+  const operationOnly = admission && !run && event.operation_id;
+  let turn = run ? eventTurn(turns,event,run) : operationOnly
+    ? turns.find(item => item.operationId === event.operation_id) : turns.at(-1);
+  const staged = admission && turns.find(item => item.pending &&
+    matchesAdmission(item, run, event.operation_id) &&
+    (!event.queued_followup || item.operationId && item.operationId === event.operation_id));
+  if (admission && turn?.pending && turn !== staged) turn = undefined;
+  if (staged && turn && turn !== staged) turns.splice(turns.indexOf(staged), 1);
+  if (staged && !turn) turn = staged;
   if(type!=='user' && turn && event.process_group_id?.startsWith('turn:') && event.process_group_id!==turn.processGroupId
     && (Number(event.process_group_id.slice(5))>Number(turn.userSeq ?? turn.processGroupId?.slice(5))
       || !turn.processGroupId && ['succeeded','failed','interrupted'].includes(turn.status))){
@@ -204,17 +249,11 @@ export function applyTimeline(state, event, identity, timing = {}) {
     turn.process.push({id:'steer-'+(fact.steerId || fact.operationId || turn.process.length),kind:'steer',...fact});
     return {...state,turns,seen,pendingSteers};
   }
-  if (['user', 'run_started', 'run_attached'].includes(type)) {
-    // A staged turn must be claimed here or it stays as a second bubble that
-    // never leaves "等待执行". Match the receipt identity first, then the
-    // reserved run id, and only then fall back to the visible text.
-    const staged = turns.find(item => item.pending && event.operation_id && item.operationId === event.operation_id)
-      || (turn?.pending && turn.runId && turn.runId === run ? turn : undefined)
-      || turns.find(item => item.pending && (!item.runId || item.runId === run) && (type !== 'user' || item.user === plain(event.content)));
-    if (staged) {
-      if (!turn || turn === staged) { turn = editTurn(staged); turn.runId = run || turn.runId; turn.pending = false; }
-      else { const at = turns.indexOf(staged); if (at >= 0) turns.splice(at, 1); }
-    }
+  if (staged || (turn?.pending && run && run === turn.runId &&
+      ['final', 'run_finished', 'run_failed', 'run_interrupted'].includes(type))) {
+    turn.runId = run || turn.runId;
+    turn.pending = false;
+    if (['sending', 'queued'].includes(turn.status)) turn.status = 'history';
   }
   if (turn && ['succeeded', 'failed', 'interrupted', 'unknown'].includes(turn.status)
       && (['llm_response_delta', 'llm_reasoning_delta', 'tool_call_delta', 'tool_command_delta', 'run_started', 'run_attached'].includes(type)
@@ -224,7 +263,7 @@ export function applyTimeline(state, event, identity, timing = {}) {
   if (type === 'user') {
     const known=turn && (matchesUser(turn,event) || !turn.userIdentity && !event.queued_followup && turn.user===plain(event.content)),identified=!!userIdentity(event);
     const nextUser=turn?.hasUserMessage && !known && (identified || event.queued_followup || turn.user!==plain(event.content));
-    if (!turn || nextUser || (!run && turn.user && !turn.pending)) {
+    if (!turn || nextUser || (!run && !operationOnly && turn.user && !turn.pending && !staged)) {
       if(turn && nextUser){
         turn.status='succeeded';
         for(const block of turn.process){
@@ -240,6 +279,8 @@ export function applyTimeline(state, event, identity, timing = {}) {
     turn.images = [...images(event.content),...(event.attachments || []).map(row=>row.attachmentId).filter(Boolean)];
     turn.imageMeta = {...imageMeta(event.content),...Object.fromEntries((event.attachments || []).filter(row=>row?.attachmentId).map(row=>[row.attachmentId,row]))};
     turn.hasUserMessage=true;
+    if (event.operation_id) turn.operationId = event.operation_id;
+    if (event.queued_followup) turn.queuedFollowup = true;
     turn.pendingUser=false;
     turn.userIdentity=userIdentity(event) || turn.userIdentity;
     turn.userTurnId=event.turn_id || turn.userTurnId;
@@ -274,7 +315,11 @@ export function applyTimeline(state, event, identity, timing = {}) {
       block.active = false;updateProcessTiming(block,{},false,timing);
     }
   }
-  if (type === 'run_started' || type === 'run_attached') { turn.status = 'running'; running = true; }
+  if (type === 'run_started' || type === 'run_attached') {
+    if (event.operation_id && !turn.operationId && !turn.queuedFollowup) turn.operationId = event.operation_id;
+    turn.status = 'running';
+    running = true;
+  }
   if (type === 'llm_response_delta') { updateResponse(turn,event,delta,false,reveal);turn.status = 'running'; if(turn===turns.at(-1))running = true; }
   if (type === 'llm_reasoning_delta' || type === 'llm_reasoning') {
     const phase=phaseOf(event);
@@ -374,14 +419,8 @@ export function mergeLiveTurns(next, previous) {
   if(next.sessionId && previous.sessionId && next.sessionId!==previous.sessionId)return next;
   const replacements = new Map(), extra = [];
   for (const turn of previous.turns) {
-    if (!turn.runId) {
-      // Keep an unclaimed staged turn, but never re-append one the snapshot
-      // already contains: that is the second bubble stuck at "等待执行".
-      const claimed = turn.pending && turn.operationId && next.turns.some(item => item.runId && item.operationId === turn.operationId);
-      if (turn.pending && !claimed) extra.push(turn);
-      continue;
-    }
-    const existing = findConversationTurn(next.turns,turn);
+    if (!turn.runId && !turn.pending) continue;
+    const existing = turn.pending ? admittedTurn(next.turns, turn) : findConversationTurn(next.turns,turn);
     if (!existing) {
       // A run that started while history was being read may not be in the
       // snapshot yet. Keep its live turn instead of dropping the whole exchange.

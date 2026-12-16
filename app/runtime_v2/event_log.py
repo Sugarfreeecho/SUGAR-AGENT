@@ -25,6 +25,7 @@ from .read_probe import open_probe_reader, probe_owner
 from .write_probe import open_append_writer
 
 _owned_transactions = ContextVar("runtime_owned_transactions", default=None)
+REACT_RECOVERY_MARKER = "react_recovery.pending"
 
 
 _SEQ_OFFSET_STRIDE = 32
@@ -300,9 +301,29 @@ class SessionEventLog:
             return event
 
     def _checkpoint_recovery_on_finish(self, session_id: str, events: Iterable[RuntimeEvent]) -> None:
-        if not any(event.type in {"assistant_final_committed", "message_assistant_final",
-                                  "run_finished", "run_failed", "run_interrupted"} for event in events):
+        terminal = None
+        checkpoint = False
+        for event in events:
+            if event.type in {"run_finished", "run_failed", "run_interrupted"}:
+                terminal = event
+            elif event.type in {"assistant_final_committed", "message_assistant_final"}:
+                checkpoint = True
+        if terminal is None and not checkpoint:
             return
+        if terminal is not None:
+            # A graceful restart releases the writer fence. Keep a discovery
+            # hint under the same fact lock until a later terminal replaces it.
+            # Admission always rechecks the authoritative run and user intent.
+            try:
+                from session_lifecycle import AUTO_RESUME_INTERRUPT_REASONS
+                marker = self.session_dir(session_id) / REACT_RECOVERY_MARKER
+                if (terminal.type == "run_interrupted"
+                        and str((terminal.payload or {}).get("reason") or "").strip() in AUTO_RESUME_INTERRUPT_REASONS):
+                    marker.touch()
+                else:
+                    marker.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("recovery marker update failed session=%s", session_id, exc_info=True)
         try:
             from .execution_journal import ExecutionJournal
             ExecutionJournal.checkpoint_cached(self, session_id, events)

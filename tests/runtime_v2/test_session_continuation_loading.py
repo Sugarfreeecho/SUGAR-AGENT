@@ -21,7 +21,7 @@ def test_continuation_uses_visible_rows_without_blobs_or_fact_replay(tmp_path, m
     assert projection.has_unanswered_user('s') is True
 
 
-def test_completed_turn_check_reads_only_a_small_tail(tmp_path, monkeypatch):
+def test_completed_turn_check_needs_no_row_reads(tmp_path, monkeypatch):
     projection = RuntimeUiProjection(tmp_path)
     events = [{'type': 'user', 'content': 'long turn'}]
     events += [{'type': 'status', 'content': str(i)} for i in range(2000)]
@@ -37,7 +37,7 @@ def test_completed_turn_check_reads_only_a_small_tail(tmp_path, monkeypatch):
         return original(store, files, locations)
     monkeypatch.setattr(UiRowStore, 'read', read)
     assert projection.has_unanswered_user('s') is False
-    assert sizes == [64], 'the final near the tail avoids reading thousands of earlier rows'
+    assert sizes == [], 'the index already contains the visible answer boundary'
 
 
 def test_no_user_is_not_continuable(tmp_path):

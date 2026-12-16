@@ -1217,7 +1217,7 @@ def _session_is_archived(sid: str) -> bool:
     return bool(isinstance(summary, dict) and summary.get("archived"))
 
 
-def _evaluate_react_recovery(sid: str) -> bool:
+def _evaluate_react_recovery(sid: str, *, expected_run_id: str = "") -> bool:
     """Decide one session with at most one Runtime snapshot hydration.
 
     ``can_continue`` used to be asked twice and the snapshot was parsed three
@@ -1245,10 +1245,21 @@ def _evaluate_react_recovery(sid: str) -> bool:
     # new input queues behind it, and the UI keeps showing a running turn. Close
     # it before asking who owns the resume decision -- a workflow scheduler may
     # own continuation without owning the crash reconciliation.
-    snapshot: dict = {}
+    def matches_observation(snapshot):
+        if not expected_run_id:
+            return True
+        # Startup reconciliation may have observed an older run. Never
+        # transfer its interruption evidence to a newer run in this session.
+        runs = snapshot.get("runs") or {}
+        latest = max(runs.values(), key=lambda row: int(row.get("started_seq") or 0), default={})
+        return latest.get("run_id") == expected_run_id
+
+    snapshot = None
     reconciled = 0
     if owner.status == "dead":
         snapshot = _runtime_v2_snapshot(sid)
+        if not matches_observation(snapshot):
+            return False
         reconciled = _cleanup_orphan_runtime_v2_active_runs(
             sid,
             reason="no_local_activity",
@@ -1265,8 +1276,10 @@ def _evaluate_react_recovery(sid: str) -> bool:
     can_continue = getattr(session_manager, "can_continue_react_session", None)
     if callable(can_continue) and not can_continue(sid):
         return False
-    if not snapshot:
+    if snapshot is None:
         snapshot = _runtime_v2_snapshot(sid)
+        if not matches_observation(snapshot):
+            return False
     # A verified dead owner needs no 30-second heartbeat grace. Legacy fences
     # retain the old grace behavior; unverifiable new fences fail closed above.
     if owner.status != "dead" and (
@@ -1298,25 +1311,24 @@ def _is_recoverable_react_session(sid: str) -> bool:
 
 
 def _iter_fenced_recovery_candidates():
-    """Yield sessions whose run fence outlived its owner.
+    """Find hard kills and cleanly checkpointed interruptions without hydrating history."""
+    from runtime_v2.event_log import REACT_RECOVERY_MARKER
 
-    A clean finish deletes ``active_run_fence.json``; a hard kill leaves it
-    behind. That makes the fence the exact set of interrupted sessions, so
-    discovery costs one directory listing plus a few stat calls instead of
-    hydrating every conversation in the library.
-    """
     root = getattr(session_manager, "sessions_dir", None)
     if not root:
         return
     base = Path(root)
     try:
         with os.scandir(base) as entries:
-            names = [entry.name for entry in entries if entry.is_dir()]
+            names = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)
+                     and not (getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)]
     except OSError:
         return
     for name in names:
         try:
-            if (base / name / "active_run_fence.json").is_file():
+            directory = base / name
+            if ((directory / "active_run_fence.json").is_file()
+                    or (directory / REACT_RECOVERY_MARKER).is_file()):
                 yield name
         except OSError:
             continue
@@ -1493,127 +1505,72 @@ async def recover_react_session(session_id: str) -> bool:
     return scheduled
 
 
-def _is_recoverable_after_reconcile(sid: str) -> bool:
-    """Resume decision for a run the startup reconciliation already orphaned.
-
-    Reconciliation proved that no live or foreign owner holds the run, so this
-    path skips the fence/grace gate and only asks whether the turn still needs
-    to finish. It keeps at most one Runtime snapshot hydration.
-    """
-    from workflow_extensions import session_workflows
-
-    sid = str(sid or "").strip()
-    if (
-        not sid
-        or _has_local_worker_activity(sid)
-        or int(_active_chat_by_session.get(sid, 0) or 0) > 0
-        or session_workflows.continuation_source(sid)
-        or _session_is_archived(sid)
-    ):
-        return False
-    can_continue = getattr(session_manager, "can_continue_react_session", None)
-    if callable(can_continue) and not can_continue(sid):
-        return False
-    if _session_pending_human_count(sid) != 0:
-        return False
-    snapshot = _runtime_v2_snapshot(sid)
-    if _cleanup_orphan_runtime_v2_active_runs(
-        sid, reason="orphaned", respect_grace=False, snapshot=snapshot,
-    ):
-        return not _session_was_manually_stopped(sid)
-    return bool(_runtime_v2_auto_resume_pending(sid, snapshot=snapshot))
-
-
-async def recover_orphaned_sessions(session_ids) -> list[str]:
-    """Schedule recovery for sessions the startup reconciliation orphaned.
-
-    A fence is deleted on a clean finish, so a run that lost its owner during a
-    graceful shutdown leaves no fence behind. The startup reconciliation still
-    sees its ``running`` row and marks it orphaned; feeding those ids here keeps
-    that path recoverable without re-sweeping the whole library.
-    """
-    scheduled: list[str] = []
-    seen: set[str] = set()
-    for raw in session_ids or ():
-        sid = str(raw or "").strip()
-        if not sid or sid in seen:
+async def recover_orphaned_sessions(candidates: list[dict]) -> list[str]:
+    """Feed startup observations through the same ownership checks as a patrol."""
+    scheduled = []
+    seen = set()
+    for candidate in candidates or ():
+        if not isinstance(candidate, dict):
             continue
-        seen.add(sid)
+        sid = str(candidate.get("session_id") or "").strip()
+        rid = str(candidate.get("run_id") or "").strip()
+        if not sid or not rid or (sid, rid) in seen or candidate.get("kind") == "subagent":
+            continue
+        seen.add((sid, rid))
         try:
-            recoverable = await asyncio.to_thread(_is_recoverable_after_reconcile, sid)
+            recoverable = await asyncio.to_thread(_evaluate_react_recovery, sid, expected_run_id=rid)
         except Exception:
             logger.debug("Orphan-fed ReAct recovery failed for %s", sid, exc_info=True)
             continue
         if recoverable and _schedule_react_recovery(sid):
             scheduled.append(sid)
     if seen:
-        logger.info(
-            "Orphan-fed ReAct recovery: candidates=%d scheduled=%d",
-            len(seen), len(scheduled),
-        )
+        logger.info("Orphan-fed ReAct recovery: candidates=%d scheduled=%d", len(seen), len(scheduled))
     return scheduled
 
 
-async def reconcile_orphaned_control_operations() -> int:
-    """Close control operations whose worker died with a previous process.
+async def reconcile_orphaned_control_operations(service=None) -> int:
+    """Release abandoned operations before retries can coalesce with a dead worker."""
+    from session_control.public import control_application
 
-    A ``running`` row is only ever produced by an in-process worker. After a
-    restart that worker is gone, yet the row still counts as in flight, so a
-    coalesced workflow retry attaches to it and never starts -- the session
-    looks permanently "queued". Only rows whose run fence proves no live owner
-    are closed, and only after the orphan grace window so a second instance
-    that is just starting a run is never cut off.
-    """
-    try:
-        from session_control.public import control_application
+    def reconcile():
+        target = service if service is not None else control_application().service
+        store = target.store
+        count = 0
+        for status in ("running", "cancelling"):
+            for op in store.operations(status=status, limit=1000):
+                sid = str(op.get("session_id") or "").strip()
+                rid = str(op.get("run_id") or "").strip()
+                if not sid or _has_local_run_activity(sid) or _has_running_subagent_activity(sid):
+                    continue
+                worker = getattr(target, "workers", {}).get(sid)
+                if worker and not worker[0].done():
+                    continue
+                owner = _react_run_fence_owner(sid)
+                if owner.status in {"live", "unknown"}:
+                    continue
+                if owner.run_id and rid and owner.run_id != rid:
+                    continue
+                # Only a verified death of this exact run overrides startup grace.
+                exact_dead = owner.status == "dead" and rid and owner.run_id == rid
+                updated = op.get("updated")
+                if not exact_dead and time.time() - float(updated or 0) < _RUNTIME_V2_ORPHAN_GRACE_SEC:
+                    continue
+                if store.update_operation(
+                    op["id"], expected=status, expected_updated=updated, status="interrupted",
+                    error={"code": "orphaned_operation",
+                           "message": "Previous process stopped before this operation finished"},
+                ):
+                    count += 1
+                    logger.info("Reconciled orphaned control operation: session=%s run=%s method=%s",
+                                sid, rid, op.get("method"))
+        return count
 
-        store = control_application().service.store
-    except Exception:
-        return 0
     try:
-        rows = await asyncio.to_thread(store.operations, status="running", limit=1000)
+        return await asyncio.to_thread(reconcile)
     except Exception:
-        logger.warning("Control operation reconciliation could not list rows", exc_info=True)
+        logger.warning("Control operation reconciliation failed", exc_info=True)
         return 0
-    reconciled = 0
-    for op in rows or ():
-        sid = str((op or {}).get("session_id") or "").strip()
-        run_id = str((op or {}).get("run_id") or "").strip()
-        if not sid or _has_local_run_activity(sid) or _has_running_subagent_activity(sid):
-            continue
-        age = time.time() - float((op or {}).get("updated") or 0.0)
-        if age < _RUNTIME_V2_ORPHAN_GRACE_SEC:
-            continue
-        owner = _react_run_fence_owner(sid)
-        if owner.status in {"live", "unknown"}:
-            continue
-        if owner.status == "dead" and owner.run_id and run_id and owner.run_id != run_id:
-            continue  # The fence names a different run; leave this row alone.
-        try:
-            changed = await asyncio.to_thread(
-                store.update_operation,
-                op["id"],
-                expected="running",
-                status="interrupted",
-                error={
-                    "code": "orphaned_operation",
-                    "message": "Previous process stopped before this operation finished",
-                },
-            )
-        except Exception:
-            logger.debug(
-                "Control operation reconciliation failed for %s", op.get("id"), exc_info=True
-            )
-            continue
-        if changed:
-            reconciled += 1
-            logger.info(
-                "Reconciled orphaned control operation: session=%s run=%s method=%s",
-                sid, run_id, op.get("method"),
-            )
-    if reconciled:
-        logger.info("Control operation reconciliation completed: interrupted=%d", reconciled)
-    return reconciled
 
 
 async def _run_startup_recovery_passes() -> None:
@@ -1625,6 +1582,7 @@ async def _run_startup_recovery_passes() -> None:
         remaining = _RUNTIME_V2_ORPHAN_GRACE_SEC + 1 - (time.monotonic() - started_at)
         if remaining > 0:
             await asyncio.sleep(remaining)
+        await reconcile_orphaned_control_operations()
         await recover_interrupted_react_sessions()
     # Both passes can still lose the reservation to a slow restart record or a
     # long tool that only just released its session. Keep a slow safety net so
@@ -1632,6 +1590,7 @@ async def _run_startup_recovery_passes() -> None:
     while _REACT_RECOVERY_PATROL_SECONDS > 0:
         await asyncio.sleep(_REACT_RECOVERY_PATROL_SECONDS)
         try:
+            await reconcile_orphaned_control_operations()
             await recover_interrupted_react_sessions()
         except asyncio.CancelledError:
             raise
@@ -1855,6 +1814,8 @@ def _cleanup_orphan_runtime_v2_active_runs(
     respect_grace: bool = True,
     snapshot: Optional[dict] = None,
 ) -> int:
+    if isinstance(snapshot, dict) and snapshot.get("active_runs") == []:
+        return 0
     try:
         from runtime_v2 import runtime_v2_primary
 
@@ -1887,43 +1848,35 @@ def _cleanup_orphan_runtime_v2_active_runs_locked(
     if owner.status in {"live", "unknown"}:
         logger.debug("Skip orphan cleanup for unresolved owner: session=%s pid=%s", sid, owner.pid)
         return 0
-    # The caller may already hold a snapshot for this decision. The owner was
-    # re-checked above under the same transaction, so a stale view cannot
-    # interrupt a run that another process has since claimed.
-    if not isinstance(snapshot, dict) or "active_runs" not in snapshot:
-        snapshot = _runtime_v2_snapshot(sid)
-    active_runs = snapshot.get("active_runs") if isinstance(snapshot, dict) else None
-    if not isinstance(active_runs, list) or not active_runs:
-        return 0
-    if respect_grace and owner.status != "dead" and (
-        _runtime_v2_active_runs_are_recent(snapshot)
-        or _runtime_observability_active_runs_are_recent(sid, snapshot)
-    ):
-        logger.debug(
-            "Skip orphan Runtime V2 cleanup for recent active run(s): session=%s grace=%ss",
-            sid,
-            _RUNTIME_V2_ORPHAN_GRACE_SEC,
-        )
-        return 0
+    from runtime_v2.mirror import RuntimeMirror
+
+    mirror = RuntimeMirror(session_manager.sessions_dir, path_resolver=session_manager._resolve_session_path)
     cleaned = 0
     try:
-        from runtime_v2.mirror import RuntimeMirror
-
-        mirror = RuntimeMirror(
-            session_manager.sessions_dir,
-            path_resolver=session_manager._resolve_session_path,
-        )
-        for run in active_runs:
-            if not isinstance(run, dict):
-                continue
-            rid = str(run.get("run_id") or "").strip()
-            if not rid:
-                continue
-            if mirror.mirror_run_interrupted(sid, rid, {"reason": reason}) is not None:
-                cleaned += 1
-    except Exception as e:
-        logger.debug("cleanup orphan runtime v2 active runs failed for %s: %s", sid, e)
-        return 0
+        # The steer lock serializes ownership changes. Only the event lock
+        # serializes terminal writes, including a finish after fence release.
+        with mirror.event_log.session_transaction(sid):
+            if snapshot is None:
+                snapshot = _runtime_v2_snapshot(sid)
+            elif snapshot.get("last_seq") != mirror.event_log.next_seq(sid) - 1:
+                # Evidence predates a new commit. Leave it to a fresh pass.
+                return 0
+            active_runs = snapshot.get("active_runs")
+            if not isinstance(active_runs, list) or not active_runs:
+                return 0
+            if respect_grace and owner.status != "dead" and (
+                _runtime_v2_active_runs_are_recent(snapshot)
+                or _runtime_observability_active_runs_are_recent(sid, snapshot)
+            ):
+                return 0
+            for run in active_runs:
+                rid = str(run.get("run_id") or "").strip() if isinstance(run, dict) else ""
+                if not rid or (owner.run_id and owner.run_id != rid):
+                    continue
+                if mirror.mirror_run_interrupted(sid, rid, {"reason": reason}) is not None:
+                    cleaned += 1
+    except Exception:
+        logger.warning("Orphan Runtime V2 cleanup failed for %s", sid, exc_info=True)
     if cleaned:
         logger.info("Cleaned %s orphan Runtime V2 active run(s) for session %s", cleaned, sid)
     return cleaned
@@ -11538,6 +11491,7 @@ _session_control_application = _install_session_control(
      "pending_human": _session_pending_human_count,
      "followup_state": _queued_followup_start_state, "manually_stopped": _session_was_manually_stopped,
      "has_local_activity": _has_local_worker_activity,
+     "reconcile_operations": reconcile_orphaned_control_operations,
      "interrupt_session": _interrupt_session_runtime,
      "notify_automation": _control_notify_automation,
      "notification_ready": lambda: bool(notification_provider_ids()),

@@ -187,10 +187,10 @@ def test_reconciliation_io_never_blocks_live_heartbeat(tmp_path, monkeypatch, op
         entered.set()
         assert release.wait(3), "test did not release scanner"
 
-    def paths(root):
+    def paths(root, **kwargs):
         if root == tmp_path and blocked_phase == "enumeration":
             block()
-        return original_paths(root)
+        return original_paths(root, **kwargs)
 
     def read(self, *args, **kwargs):
         value = original_read(self, *args, **kwargs)
