@@ -397,13 +397,21 @@ function dockPluginPageBody(tab) {
     return dockRightPageHost.seat(tab, () => new DockPluginPage(tab, definition, binding));
 }
 
+const DOCK_ACTIVATION_PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
+const DOCK_ACTIVATION_SETTINGS_SECTION = /^(?:general|models|skills|plugins|hooks|mcp|usage|security|schedules|env|paths|plugin:[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9][a-z0-9._-]{0,127})$/;
+
 let dockPluginUiReady = false;
 let dockActivationListeners = false;
 let dockPendingActivation = null;
 
+function dockIsPluginUiReady() {
+    return dockPluginUiReady || globalThis.__myAgentPluginUiReady === true;
+}
+
 function dockEnsureActivationListeners() {
     if (dockActivationListeners) return;
     dockActivationListeners = true;
+    if (globalThis.__myAgentPluginUiReady === true) dockPluginUiReady = true;
     document.addEventListener('myagent:session-change', function () {
         dockFlushActivationTarget();
     });
@@ -416,21 +424,20 @@ function dockEnsureActivationListeners() {
 /** Open the plugin page or settings tab carried by a notification click. */
 function applyUiActivationTarget(target, options = {}) {
     if (!target || (target.kind !== 'plugin' && target.kind !== 'settings')) return false;
-    const sessionId = String(options.sessionId
-        || (typeof initialDeepLinkSession === 'string' ? initialDeepLinkSession : '')
-        || '');
+    const sessionId = String(options.sessionId || '');
     let normalized;
     if (target.kind === 'settings') {
-        normalized = { kind: 'settings', section: String(target.section || '') };
-        if (!normalized.section) return false;
+        const section = String(target.section || '').trim();
+        if (!DOCK_ACTIVATION_SETTINGS_SECTION.test(section)) return false;
+        normalized = { kind: 'settings', section };
     } else {
         normalized = {
             kind: 'plugin',
-            plugin_id: String(target.plugin_id || ''),
-            page_id: String(target.page_id || ''),
+            plugin_id: String(target.plugin_id || '').trim(),
+            page_id: String(target.page_id || '').trim(),
         };
-        if (!/^[a-z0-9][a-z0-9._-]{0,127}$/.test(normalized.plugin_id)) return false;
-        if (normalized.page_id && !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(normalized.page_id)) return false;
+        if (!DOCK_ACTIVATION_PLUGIN_ID.test(normalized.plugin_id)) return false;
+        if (normalized.page_id && !DOCK_ACTIVATION_PLUGIN_ID.test(normalized.page_id)) return false;
     }
     dockEnsureActivationListeners();
     dockPendingActivation = { target: normalized, sessionId };
@@ -446,20 +453,30 @@ function applyUiActivationTarget(target, options = {}) {
 function dockFlushActivationTarget() {
     const pending = dockPendingActivation;
     if (!pending) return false;
-    if (pending.target.kind === 'plugin' && pending.sessionId && typeof currentSessionId === 'string'
+    if (pending.sessionId && typeof currentSessionId === 'string'
         && currentSessionId !== pending.sessionId) return false;
+    const ready = dockIsPluginUiReady();
     if (pending.target.kind === 'settings') {
         if (typeof openSettingsCenter !== 'function') return false;
+        if (pending.target.section.startsWith('plugin:')) {
+            const declared = globalThis.__myAgentPluginSettingsSections;
+            const hasDeclaredSet = !!(declared && typeof declared.has === 'function');
+            if (!ready && !(hasDeclaredSet && declared.size > 0)) return false;
+            if (hasDeclaredSet && !declared.has(pending.target.section)) {
+                if (ready) dockPendingActivation = null;
+                return false;
+            }
+        }
         if (openSettingsCenter(pending.target.section, { preserveUnsaved: true }) === false) return false;
         dockPendingActivation = null;
         return true;
     }
-    if (!dockPluginUiReady && !dockPluginPages.size) return false;
+    if (!ready && !dockPluginPages.size) return false;
     const opened = dockRightOpenPluginPage(pending.target.plugin_id, {
         pageId: pending.target.page_id,
         sessionId: pending.sessionId,
     });
-    if (opened || dockPluginUiReady) dockPendingActivation = null;
+    if (opened || ready) dockPendingActivation = null;
     return !!opened;
 }
 
@@ -468,6 +485,10 @@ function dockConsumeActivationQuery() {
     const pluginId = deepLink.searchParams.get('open_plugin') || '';
     const pageId = deepLink.searchParams.get('open_page') || '';
     const section = deepLink.searchParams.get('open_settings') || '';
+    const querySessionId = typeof initialDeepLinkSession === 'string' ? initialDeepLinkSession : '';
+    if (typeof initialDeepLinkSession === 'string' && initialDeepLinkSession) {
+        initialDeepLinkSession = '';
+    }
     if (!pluginId && !section) return;
     const target = section
         ? { kind: 'settings', section }
@@ -478,13 +499,12 @@ function dockConsumeActivationQuery() {
     deepLink.searchParams.delete('open_page');
     deepLink.searchParams.delete('open_settings');
     try { history.replaceState(history.state, '', deepLink); } catch (error) { /* optional */ }
-    applyUiActivationTarget(target, {
-        sessionId: typeof initialDeepLinkSession === 'string' ? initialDeepLinkSession : '',
-    });
+    applyUiActivationTarget(target, { sessionId: querySessionId });
 }
 
 /** Main document owns navigation; settings and plugin frames use checked messages. */
 function dockInitPageNavigation() {
+    dockEnsureActivationListeners();
     document.addEventListener('click', event => {
         if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         const link = event.target.closest?.('a[href]');

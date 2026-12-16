@@ -4,6 +4,7 @@
   "name": "ChatGPT Subscription",
   "version": "1.1.1",
   "description": "Sign in with ChatGPT and use an eligible plan through a local Responses adapter.",
+  "dependencies": {"python": true},
   "capabilities": {
     "trusted_host": {"entry": "host.py"},
     "web": {"entry": "web/index.html", "assets": "web/assets"},

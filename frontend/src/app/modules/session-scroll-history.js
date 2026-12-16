@@ -218,8 +218,18 @@ async function refreshContextTokensFromServer(sid, seq, force) {
         if (sid === currentSessionId) setContextTokenLabel(cached.estimated, cached.threshold, cached.breakdown);
         return;
     }
-    if (contextTokenInFlightBySession[sid]) return;
-    contextTokenInFlightBySession[sid] = true;
+    const existingInFlight = contextTokenInFlightBySession[sid];
+    if (existingInFlight) {
+        // 同会话背靠背排期（如 updateSessionTitle 与 switchSession 紧接调用）
+        // 合并到同一笔在途请求时，同步最新 seq，避免较早发起的请求返回后误判为
+        // 过时 seq 而只写缓存不刷新标题栏。
+        if (seq != null && (existingInFlight.seq == null || seq > existingInFlight.seq)) {
+            existingInFlight.seq = seq;
+        }
+        return;
+    }
+    const inFlight = { seq: seq };
+    contextTokenInFlightBySession[sid] = inFlight;
     const tokenVersion = typeof getContextTokenVersion === 'function' ? getContextTokenVersion(sid) : null;
     // 补取机会在这里消费：只有真的发出去了才算用过，被在途请求挡下的那次不算。
     if (force) contextBreakdownRefetchTried[sid] = true;
@@ -232,10 +242,11 @@ async function refreshContextTokensFromServer(sid, seq, force) {
             // the three lanes is what schedules the one-shot lane refetch, and an
             // in-flight mark that is still set would make that refetch look
             // redundant — it would never happen, leaving the legend empty.
-            delete contextTokenInFlightBySession[sid];
+            if (contextTokenInFlightBySession[sid] === inFlight) delete contextTokenInFlightBySession[sid];
+            const effectiveSeq = inFlight.seq != null ? inFlight.seq : seq;
             // A session switch invalidates the paint, not the session's data.
             // Keep successful refetches so returning within the cache TTL has lanes.
-            if (sid !== currentSessionId || (seq != null && seq !== contextTokenRequestSeq)) {
+            if (sid !== currentSessionId || (effectiveSeq != null && effectiveSeq !== contextTokenRequestSeq)) {
                 setContextTokensForSession(sid, j.estimated, j.threshold, j.breakdown,
                     { stale: !!(j.stale || j.pending_recalculation) });
                 if (contextBreakdownOrNull(j.breakdown)) delete contextBreakdownRefetchTried[sid];
@@ -247,7 +258,7 @@ async function refreshContextTokensFromServer(sid, seq, force) {
         }
     } catch (e) { /* ignore */ }
     finally {
-        delete contextTokenInFlightBySession[sid];
+        if (contextTokenInFlightBySession[sid] === inFlight) delete contextTokenInFlightBySession[sid];
     }
     applyContextTokenLabelForCurrentSession();
 }

@@ -40,6 +40,10 @@ class BrowserRuntime:
             if not node:
                 raise RuntimeError("Node.js 22.18+ is required for the Playwright runtime")
             self.directory.mkdir(parents=True, exist_ok=True)
+            # Keep Playwright MCP's cwd-owned .playwright-mcp/ output outside
+            # the plugin source tree (which may be read-only in installed builds).
+            cache_dir = self.directory.parent.parent / "cache" / self.browser_id
+            cache_dir.mkdir(parents=True, exist_ok=True)
             allowed = {"PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
                        "TEMP", "TMP", "TMPDIR", "HOME", "LANG", "LC_ALL", "PATHEXT", "COMSPEC", "NODE_EXTRA_CA_CERTS"}
             env = {**{key: value for key, value in os.environ.items() if key.upper() in allowed}, "SUGAR_BROWSER_RELAY_TOKEN": self.token,
@@ -47,7 +51,7 @@ class BrowserRuntime:
                    "SUGAR_BROWSER_OUTPUT_DIR": str(self.directory)}
             env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
             self.ready = asyncio.get_running_loop().create_future()
-            self.process = await asyncio.create_subprocess_exec(node, str(entry), cwd=str(entry.parent), env=env,
+            self.process = await asyncio.create_subprocess_exec(node, str(entry), cwd=str(cache_dir), env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 limit=32 * 1024 * 1024,
                 **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))

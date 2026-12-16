@@ -1343,6 +1343,18 @@ export async function initPluginUiSlots(options = {}) {
         const payload = response ? await response.json() : await globalThis.MyAgentResourceCache.get('/api/extensions');
         if (generation !== pluginUiInitialization) return;
         const contributions = payload && payload.ui_contributions;
+        const declaredSettings = new Set();
+        if (Array.isArray(contributions)) {
+            for (const row of contributions) {
+                if (!row || typeof row !== 'object' || row.slot !== 'settings.section') continue;
+                const pid = String(row.plugin_id || '').trim();
+                const sid = String(row.id || '').trim();
+                if (PLUGIN_ID_PATTERN.test(pid) && PLUGIN_ID_PATTERN.test(sid)) {
+                    declaredSettings.add(`plugin:${pid}:${sid}`);
+                }
+            }
+        }
+        globalThis.__myAgentPluginSettingsSections = declaredSettings;
         installPluginUiContributions(contributions);
         renderPluginSettingsSections(document.getElementById('plugin-settings-sections'), contributions);
         renderPluginComposerActions(document.getElementById('plugin-composer-actions'), contributions);
@@ -1352,12 +1364,14 @@ export async function initPluginUiSlots(options = {}) {
         initPluginSessionUi();
     } catch (error) {
         if (generation !== pluginUiInitialization) return;
+        globalThis.__myAgentPluginSettingsSections = new Set();
         installPluginUiContributions([]);
         renderPluginSettingsSections(document.getElementById('plugin-settings-sections'), []);
         renderPluginComposerActions(document.getElementById('plugin-composer-actions'), []);
         await loadPluginChatExtensions([]);
         console.warn('Plugin UI discovery failed', error);
     } finally {
+        globalThis.__myAgentPluginUiReady = true;
         document.dispatchEvent(new CustomEvent('myagent:plugin-ui-ready'));
     }
 }

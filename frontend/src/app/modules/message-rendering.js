@@ -77,73 +77,90 @@ async function truncateSessionOnServer(beforeIndex, options) {
     // Retain inconclusive receipts so another click queries the SAME operation
     // instead of submitting another destructive request against shifted indexes.
     const key = sid + ':' + String(options.beforeSeq || '') + ':' + String(beforeIndex) + ':' + !!options.backup;
+    function makeReceiptId() {
+        return (window.crypto && window.crypto.randomUUID)
+            ? window.crypto.randomUUID()
+            : ('truncate-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+    }
     var receipt = truncateRequestReceipts.get(key);
     if (!receipt) {
         receipt = {
-            id: (window.crypto && window.crypto.randomUUID)
-                ? window.crypto.randomUUID()
-                : ('truncate-' + Date.now() + '-' + Math.random().toString(36).slice(2)),
+            id: makeReceiptId(),
             started: false,
             pending: null
         };
         truncateRequestReceipts.set(key, receipt);
     }
     if (receipt.pending) return receipt.pending;
-    const requestUrl = url + '&request_id=' + encodeURIComponent(receipt.id);
-    const statusUrl = '/sessions/' + encodeURIComponent(sid) + '/truncate/status?request_id=' + encodeURIComponent(receipt.id);
     receipt.pending = (async function () {
         const deadline = Date.now() + (Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 180000);
+        var preflightDeadline = Math.min(deadline, Date.now() + 20000);
         var res;
-        if (!receipt.started) {
-            // 服务端会拒绝"还有 run 在跑"的历史改写。停止是异步的，所以先按
-            // retry_after_ms 有界重试，避免用户点一次发送就弹一次错误。
-            var preflightDeadline = Date.now() + 20000;
-            while (!receipt.started) {
-                receipt.started = true;
-                res = await historyOperationJson(requestUrl, { method: 'POST' }, 10000);
-                // The synchronous response also supports a server during rolling
-                // upgrades. Transport errors are NOT evidence of a failed edit.
-                if (res.ok && !res.status) {
+        while (true) {
+            var requestUrl = url + '&request_id=' + encodeURIComponent(receipt.id);
+            var statusUrl = '/sessions/' + encodeURIComponent(sid) + '/truncate/status?request_id=' + encodeURIComponent(receipt.id);
+            if (!receipt.started) {
+                // 服务端会拒绝"还有 run 在跑"或"历史锁正忙"的历史改写。停止是异步的，
+                // 先按 retry_after_ms 有界重试，避免用户点一次发送就弹一次错误。
+                while (!receipt.started) {
+                    receipt.started = true;
+                    res = await historyOperationJson(requestUrl, { method: 'POST' }, 10000);
+                    // The synchronous response also supports a server during rolling
+                    // upgrades. Transport errors are NOT evidence of a failed edit.
+                    if (res.ok && !res.status) {
+                        truncateRequestReceipts.delete(key);
+                        return res;
+                    }
+                    var retryable = !res.ok && (res.error === 'run_active' || res.error === 'history_op_busy');
+                    if (retryable && Date.now() < preflightDeadline) {
+                        receipt.started = false;
+                        var waitMs = Math.max(300, Math.min(Number(res.retry_after_ms) || 1200, 3000));
+                        await new Promise(function (resolve) { setTimeout(resolve, waitMs); });
+                        continue;
+                    }
+                    break;
+                }
+                if (!res.ok && res.error && (res.error === 'truncation failed'
+                    || res.error === 'invalid before_index'
+                    || res.error.indexOf('truncate_request') === 0
+                    || res.error === 'truncate_session_busy'
+                    || res.error === 'run_active'
+                    || res.error === 'history_op_busy'
+                    || res.error.indexOf('pending human interaction') === 0)) {
                     truncateRequestReceipts.delete(key);
                     return res;
                 }
-                var retryable = !res.ok && (res.error === 'run_active' || res.error === 'history_op_busy');
-                if (retryable && Date.now() < preflightDeadline) {
-                    receipt.started = false;
-                    var waitMs = Math.max(300, Math.min(Number(res.retry_after_ms) || 1200, 3000));
-                    await new Promise(function (resolve) { setTimeout(resolve, waitMs); });
-                    continue;
+            }
+            while (true) {
+                if (res && res.status === 'completed') {
+                    var asyncRetryable = !res.ok && (res.error === 'run_active' || res.error === 'history_op_busy');
+                    if (asyncRetryable && Date.now() < preflightDeadline) {
+                        // 202 受理后在后台内层竞态命中的 run_active/history_op_busy：
+                        // 旧 request_id 已落为终态失败，换新收据在窗口内重提。
+                        var asyncWaitMs = Math.max(300, Math.min(Number(res.retry_after_ms) || 1200, 3000));
+                        receipt.id = makeReceiptId();
+                        receipt.started = false;
+                        res = null;
+                        await new Promise(function (resolve) { setTimeout(resolve, asyncWaitMs); });
+                        break;
+                    }
+                    if (res.error !== 'truncate_result_unknown') truncateRequestReceipts.delete(key);
+                    return res;
                 }
-                break;
-            }
-            if (!res.ok && res.error && (res.error === 'truncation failed'
-                || res.error === 'invalid before_index'
-                || res.error.indexOf('truncate_request') === 0
-                || res.error === 'truncate_session_busy'
-                || res.error === 'run_active'
-                || res.error === 'history_op_busy'
-                || res.error.indexOf('pending human interaction') === 0)) {
-                truncateRequestReceipts.delete(key);
-                return res;
+                if (res && res.status === 'unknown') {
+                    return { ok: false, error: 'truncate_result_unknown' };
+                }
+                if (Date.now() >= deadline) {
+                    return { ok: false, error: res && res.status === 'pending' ? 'truncate_result_pending' : 'truncate_result_unknown' };
+                }
+                res = await historyOperationJson(statusUrl, { method: 'GET', cache: 'no-store' }, Math.min(10000, Math.max(1, deadline - Date.now())));
+                if (res.error === 'http_404' || res.error === 'http_405') {
+                    return { ok: false, error: 'truncate_result_unknown' };
+                }
+                if (res.status === 'completed' || res.status === 'unknown') continue;
+                await new Promise(function (resolve) { setTimeout(resolve, 1000); });
             }
         }
-        while (true) {
-            if (res && res.status === 'completed') {
-                if (res.error !== 'truncate_result_unknown') truncateRequestReceipts.delete(key);
-                return res;
-            }
-            if (res && res.status === 'unknown') {
-                return { ok: false, error: 'truncate_result_unknown' };
-            }
-            if (Date.now() >= deadline) break;
-            res = await historyOperationJson(statusUrl, { method: 'GET', cache: 'no-store' }, Math.min(10000, Math.max(1, deadline - Date.now())));
-            if (res.error === 'http_404' || res.error === 'http_405') {
-                return { ok: false, error: 'truncate_result_unknown' };
-            }
-            if (res.status === 'completed' || res.status === 'unknown') continue;
-            await new Promise(function (resolve) { setTimeout(resolve, 1000); });
-        }
-        return { ok: false, error: res && res.status === 'pending' ? 'truncate_result_pending' : 'truncate_result_unknown' };
     })();
     try {
         return await receipt.pending;
@@ -167,7 +184,6 @@ function describeServerSyncFailure(res, fallback) {
     else if (err === 'truncation failed') friendly = '服务端裁剪历史失败，可能是历史索引已变化或会话文件暂时不一致。';
     else if (err === 'truncate_session_busy' || err === 'truncate_requests_busy') friendly = '历史裁剪任务仍在处理中，请稍后核对会话状态。';
     else if (err === 'truncate_request_conflict') friendly = '历史操作请求与原任务不一致，请刷新会话核对。';
-    else if (err === 'history_op_busy') friendly = '另一个历史操作仍在进行，请稍后重试。';
     return base + '\n原因：' + friendly;
 }
 
@@ -534,17 +550,47 @@ function imageExportCanvasToBlob(canvas) {
 var EXPORT_COLOR_CANVAS = null;
 var EXPORT_COLOR_SENTINEL = '#010203';
 var EXPORT_BORDER_SIDES = [['top', 'Top'], ['right', 'Right'], ['bottom', 'Bottom'], ['left', 'Left']];
+var EXPORT_IGNORED_SELECTOR = 'button, .mermaid-download-btn, .mermaid-zoom-btn';
+var EXPORT_SANITIZED_MEDIA_SELECTOR = 'img, svg, video, iframe, object, embed, canvas';
+var EXPORT_SVG_NS = 'http://www.w3.org/2000/svg';
+/* html2canvas@1.4.1 只支持传统逗号分隔的 rgb()/rgba()；CSS Color 4 的空格+斜杠
+   语法（如 rgb(255 255 255 / 0.8)）会被它解析成 5 个 token 退回透明黑，必须走 canvas 归一化。 */
+var EXPORT_LEGACY_RGB_RE = /^rgba?\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?(?:\s*,\s*[\d.]+)?\s*\)$/i;
+
+function isImageExportIgnoredElement(node) {
+    return !!(node && node.matches && node.matches(EXPORT_IGNORED_SELECTOR));
+}
+
+function isImageExportFallbackIgnoredElement(node) {
+    return isImageExportIgnoredElement(node)
+        || !!(node && node.matches && node.matches(EXPORT_SANITIZED_MEDIA_SELECTOR));
+}
+
+/* 与 html2canvas@1.4.1 DocumentCloner.prototype.appendChildNode 的跳过规则对齐，
+   防止 source.children 与 clone.children 下标错位导致兄弟节点串色或漏冻结媒体。 */
+function isImageExportSkippedByCloner(node, ignoreFn) {
+    if (!node || node.nodeType !== 1) return false;
+    var tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'SCRIPT') return true;
+    if (node.hasAttribute && node.hasAttribute('data-html2canvas-ignore')) return true;
+    return typeof ignoreFn === 'function' ? !!ignoreFn(node) : isImageExportIgnoredElement(node);
+}
 
 function resolveImageExportColor(value) {
     var raw = String(value == null ? '' : value).trim();
     if (!raw || raw === 'transparent' || raw === 'none' || raw === 'currentcolor') return '';
-    if (/^rgba?\(/i.test(raw)) return raw;
+    if (EXPORT_LEGACY_RGB_RE.test(raw)) {
+        var alphaMatch = raw.match(/,\s*([\d.]+)\s*\)$/);
+        if (alphaMatch && parseFloat(alphaMatch[1]) <= 0) return '';
+        return raw;
+    }
     try {
-        if (!EXPORT_COLOR_CANVAS) EXPORT_COLOR_CANVAS = document.createElement('canvas');
-        var canvas = EXPORT_COLOR_CANVAS;
-        canvas.width = 1;
-        canvas.height = 1;
-        var ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!EXPORT_COLOR_CANVAS) {
+            EXPORT_COLOR_CANVAS = document.createElement('canvas');
+            EXPORT_COLOR_CANVAS.width = 1;
+            EXPORT_COLOR_CANVAS.height = 1;
+        }
+        var ctx = EXPORT_COLOR_CANVAS.getContext('2d', { willReadFrequently: true });
         if (!ctx) return '';
         ctx.clearRect(0, 0, 1, 1);
         ctx.fillStyle = EXPORT_COLOR_SENTINEL;
@@ -576,6 +622,10 @@ function freezeImageExportMediaSize(source, node) {
         node.style.setProperty('max-height', 'none', 'important');
         node.style.setProperty('aspect-ratio', 'auto', 'important');
         node.style.setProperty('box-sizing', 'border-box', 'important');
+        if (String(source.tagName || '').toLowerCase() === 'svg') {
+            node.setAttribute('width', String(width));
+            node.setAttribute('height', String(height));
+        }
     }
     var style = null;
     try {
@@ -586,7 +636,28 @@ function freezeImageExportMediaSize(source, node) {
     if (style && style.objectFit) node.style.setProperty('object-fit', style.objectFit, 'important');
 }
 
-function bakeImageExportSubtree(source, node) {
+function bakeImageExportSvgChildStyle(style, node) {
+    var color = resolveImageExportColor(style.color);
+    if (color) node.style.setProperty('color', color, 'important');
+    if (style.fill === 'none') {
+        node.style.setProperty('fill', 'none', 'important');
+    } else if (style.fill && style.fill.indexOf('url(') !== 0) {
+        var fillColor = resolveImageExportColor(style.fill);
+        if (fillColor) node.style.setProperty('fill', fillColor, 'important');
+    }
+    if (style.stroke === 'none') {
+        node.style.setProperty('stroke', 'none', 'important');
+    } else if (style.stroke && style.stroke.indexOf('url(') !== 0) {
+        var strokeColor = resolveImageExportColor(style.stroke);
+        if (strokeColor) node.style.setProperty('stroke', strokeColor, 'important');
+    }
+    if (style.fontFamily) node.style.setProperty('font-family', style.fontFamily, 'important');
+    if (style.fontSize) node.style.setProperty('font-size', style.fontSize, 'important');
+    if (style.fontWeight) node.style.setProperty('font-weight', style.fontWeight, 'important');
+    if (style.fontStyle) node.style.setProperty('font-style', style.fontStyle, 'important');
+}
+
+function bakeImageExportSubtree(source, node, ignoreFn, isRoot) {
     if (!source || !node || source.nodeType !== 1 || node.nodeType !== 1) return;
     var style = null;
     try {
@@ -594,59 +665,90 @@ function bakeImageExportSubtree(source, node) {
     } catch (e) {
         style = null;
     }
+    var isSvgChild = source.namespaceURI === EXPORT_SVG_NS
+        && String(source.tagName || '').toLowerCase() !== 'svg';
     if (style) {
-        var color = resolveImageExportColor(style.color);
-        if (color) node.style.setProperty('color', color, 'important');
-        var background = resolveImageExportColor(style.backgroundColor);
-        if (background) node.style.setProperty('background-color', background, 'important');
-        /* 字体也一起固化：克隆文档拿不到作者样式时，html2canvas 会退回 UA 默认字体，
-           导出的字重/字号/行高就和卡片对不上。 */
-        if (style.fontFamily) node.style.setProperty('font-family', style.fontFamily, 'important');
-        if (style.fontSize) node.style.setProperty('font-size', style.fontSize, 'important');
-        if (style.fontWeight) node.style.setProperty('font-weight', style.fontWeight, 'important');
-        if (style.fontStyle) node.style.setProperty('font-style', style.fontStyle, 'important');
-        if (style.lineHeight && style.lineHeight !== 'normal') {
-            node.style.setProperty('line-height', style.lineHeight, 'important');
-        }
-        /* 盒模型也固化：克隆文档丢了作者样式时，内边距/外边距/边框仍然和卡片一致。 */
-        ['padding', 'margin'].forEach(function (name) {
-            if (style[name]) node.style.setProperty(name, style[name], 'important');
-        });
-        if (style.borderRadius && style.borderRadius !== '0px') {
-            node.style.setProperty('border-radius', style.borderRadius, 'important');
-        }
-        if (style.boxSizing) node.style.setProperty('box-sizing', style.boxSizing, 'important');
-        if (style.letterSpacing && style.letterSpacing !== 'normal') {
-            node.style.setProperty('letter-spacing', style.letterSpacing, 'important');
-        }
-        if (style.textDecorationLine && style.textDecorationLine !== 'none') {
-            var decoration = resolveImageExportColor(style.textDecorationColor);
-            if (decoration) node.style.setProperty('text-decoration-color', decoration, 'important');
-        }
-        EXPORT_BORDER_SIDES.forEach(function (side) {
-            var width = parseFloat(style['border' + side[1] + 'Width']) || 0;
-            if (!width) return;
-            node.style.setProperty('border-' + side[0] + '-width', width + 'px', 'important');
-            node.style.setProperty('border-' + side[0] + '-style', style['border' + side[1] + 'Style'], 'important');
-            var borderColor = resolveImageExportColor(style['border' + side[1] + 'Color']);
-            if (borderColor) node.style.setProperty('border-' + side[0] + '-color', borderColor, 'important');
-        });
-        if (source.matches && source.matches('img, video, canvas, svg')) {
-            freezeImageExportMediaSize(source, node);
+        if (isSvgChild) {
+            bakeImageExportSvgChildStyle(style, node);
+        } else {
+            var color = resolveImageExportColor(style.color);
+            if (color) node.style.setProperty('color', color, 'important');
+            var background = resolveImageExportColor(style.backgroundColor);
+            if (background) node.style.setProperty('background-color', background, 'important');
+            /* 字体也一起固化：克隆文档拿不到作者样式时，html2canvas 会退回 UA 默认字体，
+               导出的字重/字号/行高就和卡片对不上。 */
+            if (style.fontFamily) node.style.setProperty('font-family', style.fontFamily, 'important');
+            if (style.fontSize) node.style.setProperty('font-size', style.fontSize, 'important');
+            if (style.fontWeight) node.style.setProperty('font-weight', style.fontWeight, 'important');
+            if (style.fontStyle) node.style.setProperty('font-style', style.fontStyle, 'important');
+            if (style.lineHeight && style.lineHeight !== 'normal') {
+                node.style.setProperty('line-height', style.lineHeight, 'important');
+            }
+            /* 盒模型也固化：克隆文档丢了作者样式时，内边距/外边距/边框仍然和卡片一致。
+               根节点保留由外层写死的 border-box 与零外边距，避免画布偏移或宽度失配。 */
+            if (style.padding) node.style.setProperty('padding', style.padding, 'important');
+            if (!isRoot && style.margin) node.style.setProperty('margin', style.margin, 'important');
+            if (style.borderRadius && style.borderRadius !== '0px') {
+                node.style.setProperty('border-radius', style.borderRadius, 'important');
+            }
+            if (!isRoot && style.boxSizing) node.style.setProperty('box-sizing', style.boxSizing, 'important');
+            if (style.letterSpacing && style.letterSpacing !== 'normal') {
+                node.style.setProperty('letter-spacing', style.letterSpacing, 'important');
+            }
+            if (style.textDecorationLine && style.textDecorationLine !== 'none') {
+                var decoration = resolveImageExportColor(style.textDecorationColor);
+                if (decoration) node.style.setProperty('text-decoration-color', decoration, 'important');
+            }
+            EXPORT_BORDER_SIDES.forEach(function (side) {
+                var width = parseFloat(style['border' + side[1] + 'Width']) || 0;
+                if (!width) return;
+                node.style.setProperty('border-' + side[0] + '-width', width + 'px', 'important');
+                node.style.setProperty('border-' + side[0] + '-style', style['border' + side[1] + 'Style'], 'important');
+                var borderColor = resolveImageExportColor(style['border' + side[1] + 'Color']);
+                if (borderColor) node.style.setProperty('border-' + side[0] + '-color', borderColor, 'important');
+            });
+            if (source.matches && source.matches('img, video, canvas, svg')) {
+                freezeImageExportMediaSize(source, node);
+            }
         }
     }
     var sourceChildren = source.children;
     var nodeChildren = node.children;
-    var count = Math.min(sourceChildren ? sourceChildren.length : 0, nodeChildren ? nodeChildren.length : 0);
-    for (var i = 0; i < count; i += 1) bakeImageExportSubtree(sourceChildren[i], nodeChildren[i]);
+    if (!sourceChildren || !nodeChildren || !nodeChildren.length) return;
+    var dstIndex = 0;
+    for (var srcIndex = 0; srcIndex < sourceChildren.length && dstIndex < nodeChildren.length; srcIndex += 1) {
+        var srcChild = sourceChildren[srcIndex];
+        if (isImageExportSkippedByCloner(srcChild, ignoreFn)) continue;
+        var dstChild = nodeChildren[dstIndex];
+        var srcTag = String(srcChild.tagName || '').toUpperCase();
+        var dstTag = String(dstChild.tagName || '').toUpperCase();
+        if (srcTag && dstTag && srcTag !== dstTag) {
+            /* 若遇到未知跳过项，向前小幅对齐，避免整段兄弟子树级联错位。 */
+            var matched = false;
+            for (var probe = srcIndex + 1; probe < sourceChildren.length; probe += 1) {
+                var probeChild = sourceChildren[probe];
+                if (isImageExportSkippedByCloner(probeChild, ignoreFn)) continue;
+                if (String(probeChild.tagName || '').toUpperCase() === dstTag) {
+                    srcIndex = probe;
+                    srcChild = probeChild;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+        }
+        bakeImageExportSubtree(srcChild, dstChild, ignoreFn, false);
+        dstIndex += 1;
+    }
 }
 
-function bakeImageExportDocument(clonedDocument, exportId, original) {
+function bakeImageExportDocument(clonedDocument, exportId, original, ignoreFn) {
     if (!original) return;
     var clone = clonedDocument.querySelector('[data-image-export-id="' + exportId + '"]');
     if (!clone) return;
-    /* 克隆文档里的编辑器宽度/字号可能不同，卡片宽度先按屏幕上量到的值写死，
-       否则同样一句话在导出图里的换行会和卡片不一致。 */
+    bakeImageExportSubtree(original, clone, ignoreFn, true);
+    /* 克隆文档里的容器宽度/字号可能不同，卡片宽度最后按屏幕上量到的 border-box 写死
+       并清除外边距，否则同样一句话在导出图里的换行或位置会和卡片不一致。 */
     var box = original.getBoundingClientRect();
     if (box.width > 0) {
         clone.style.setProperty('width', Math.ceil(box.width) + 'px', 'important');
@@ -654,13 +756,13 @@ function bakeImageExportDocument(clonedDocument, exportId, original) {
         clone.style.setProperty('max-width', 'none', 'important');
         clone.style.setProperty('box-sizing', 'border-box', 'important');
     }
-    bakeImageExportSubtree(original, clone);
+    clone.style.setProperty('margin', '0', 'important');
 }
 
 function sanitizeImageExportDocument(clonedDocument, exportId) {
     var clone = clonedDocument.querySelector('[data-image-export-id="' + exportId + '"]');
     if (!clone) return;
-    clone.querySelectorAll('img, svg, video, iframe, object, embed, canvas').forEach(function (node) {
+    clone.querySelectorAll(EXPORT_SANITIZED_MEDIA_SELECTOR).forEach(function (node) {
         node.remove();
     });
     [clone].concat(Array.prototype.slice.call(clone.querySelectorAll('*'))).forEach(function (node) {
@@ -715,11 +817,9 @@ async function saveMessageAsImage(wrap) {
         logging: false,
         removeContainer: true,
         onclone: function (clonedDocument) {
-            bakeImageExportDocument(clonedDocument, exportId, target);
+            bakeImageExportDocument(clonedDocument, exportId, target, isImageExportIgnoredElement);
         },
-        ignoreElements: function (node) {
-            return !!(node.matches && node.matches('button, .mermaid-download-btn, .mermaid-zoom-btn'));
-        }
+        ignoreElements: isImageExportIgnoredElement
     };
     var png;
     try {
@@ -730,11 +830,19 @@ async function saveMessageAsImage(wrap) {
             var fallbackOptions = Object.assign({}, baseOptions, {
                 useCORS: false,
                 imageTimeout: 0,
+                ignoreElements: isImageExportFallbackIgnoredElement,
                 onclone: function (clonedDocument) {
-                    bakeImageExportDocument(clonedDocument, exportId, target);
+                    bakeImageExportDocument(
+                        clonedDocument,
+                        exportId,
+                        target,
+                        isImageExportFallbackIgnoredElement
+                    );
                     sanitizeImageExportDocument(clonedDocument, exportId);
                 }
             });
+            /* 降级分支已剥离媒体节点，不沿用删图前高度，交由 html2canvas 按克隆后实际高度重算。 */
+            delete fallbackOptions.height;
             canvas = await html2canvas(target, fallbackOptions);
             png = await imageExportCanvasToBlob(canvas);
         }

@@ -591,13 +591,13 @@ def _image_meta(path: Path) -> tuple[int, int]:
 
 
 def ffmpeg_path() -> str:
-    """和 asr.py 同一套查找顺序：环境变量 → 宿主自带 → PATH。"""
-    root = Path(__file__).resolve().parents[2]
-    for candidate in (
-        os.environ.get("BILI_FFMPEG") or "",
-        str(root / "tools" / "ffmpeg-8.1-essentials_build" / "bin" / "ffmpeg.exe"),
-        str(root / "tools" / "ffmpeg-8.1-essentials_build" / "bin" / "ffmpeg"),
-    ):
+    """和 asr.py 同一套查找顺序：环境变量 → 开发环境 tools/ffmpeg* → PATH。"""
+    candidates = [os.environ.get("BILI_FFMPEG") or "", os.environ.get("FFMPEG_PATH") or ""]
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    if tools.is_dir():
+        for pattern in ("ffmpeg*/bin/ffmpeg.exe", "ffmpeg*/bin/ffmpeg"):
+            candidates.extend(str(item) for item in sorted(tools.glob(pattern), reverse=True))
+    for candidate in candidates:
         if candidate and Path(candidate).is_file():
             return candidate
     return shutil.which("ffmpeg") or ""
@@ -718,7 +718,7 @@ async def _stream_frames(data_dir: Path, bvid: str, times: list[int], width: int
     """DASH 视频流 + ffmpeg 抽原画帧。吃带宽，但清晰度是原画。"""
     binary = ffmpeg_path()
     if not binary:
-        raise RuntimeError("找不到 ffmpeg（tools/ffmpeg-8.1-essentials_build 或 PATH）")
+        raise RuntimeError("找不到 ffmpeg（设置 BILI_FFMPEG/FFMPEG_PATH、tools/ffmpeg*/bin 或 PATH）")
     cred = get_cred(data_dir)
     handle = video.Video(bvid=bvid, credential=cred)
     info = await handle.get_info()

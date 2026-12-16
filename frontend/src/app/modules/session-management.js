@@ -498,7 +498,12 @@ function syncSessionMenuLabels(wrap, sess) {
     var pin = wrap.querySelector('.session-menu-pin');
     var todo = wrap.querySelector('.session-menu-todo');
     var archive = wrap.querySelector('.session-menu-archive');
-    if (favorite) favorite.textContent = sess.favorite ? '取消收藏' : '收藏会话';
+    if (favorite) {
+        // 已归档会话不在一级「收藏夹」中展示；隐藏「收藏会话」避免点击后无反馈，
+        // 但已带收藏标记的归档会话仍允许「取消收藏」清理标记。
+        favorite.hidden = !!(sess.archived && !sess.favorite);
+        favorite.textContent = sess.favorite ? '取消收藏' : '收藏会话';
+    }
     if (pin) pin.textContent = sess.pinned ? '取消置顶' : '置顶会话';
     if (todo) todo.textContent = sess.todo ? '取消待办' : '设为待办';
     if (archive) archive.textContent = sess.archived ? '取消归档' : '归档会话';
@@ -570,10 +575,25 @@ async function toggleSessionFavoritedFromMenu(sess) {
     const hadAnyFavorite = sessionStore.list().some(function (item) {
         return item && item.favorite && !item.archived;
     });
+    const nextFavorite = !sess.favorite;
+    const shouldAutoExpand = nextFavorite && !hadAnyFavorite && !sess.archived;
+    const prevFavoritesExpanded = sessionSectionExpanded('favorites');
     try {
         const formData = new FormData();
-        const nextFavorite = !sess.favorite;
+        // 第一次收藏时在乐观渲染之前就展开收藏夹，确保 DOM 立即以展开态呈现，
+        // 否则会话从原分组移出后若此前折叠过收藏夹，用户会看不到它去了哪里。
+        if (shouldAutoExpand) {
+            persistSessionSectionExpanded('favorites', true);
+        }
         previous = applyOptimisticSessionUpdate(sess.id, { favorite: nextFavorite });
+        if (shouldAutoExpand && sessionsList) {
+            const favSec = sessionsList.querySelector('.session-section[data-section="favorites"]');
+            if (favSec) {
+                favSec.classList.remove('is-collapsed');
+                const favToggle = favSec.querySelector('.session-section-toggle');
+                if (favToggle) favToggle.setAttribute('aria-expanded', 'true');
+            }
+        }
         formData.append('favorite', nextFavorite ? 'true' : 'false');
         const response = await fetchWithTimeout(
             '/sessions/' + encodeURIComponent(sess.id) + '/favorite',
@@ -586,14 +606,13 @@ async function toggleSessionFavoritedFromMenu(sess) {
         const responsePayload = await response.json().catch(function () { return null; });
         commitSidebarMetadataMutation(mutationToken, responsePayload);
         mutationCommitted = true;
-        // 第一次收藏时自动展开收藏夹，否则会话会从原分组消失、用户看不到它去了哪里。
-        if (nextFavorite && !hadAnyFavorite && !sess.archived) {
-            persistSessionSectionExpanded('favorites', true);
-        }
         await refreshSingleSessionRow(sess.id);
     } catch (err) {
         if (!mutationCommitted) {
             cancelSidebarMetadataMutation(mutationToken);
+            if (shouldAutoExpand && !prevFavoritesExpanded) {
+                persistSessionSectionExpanded('favorites', false);
+            }
             if (previous) applyOptimisticSessionUpdate(sess.id, previous);
         }
         console.error('收藏失败', err);
@@ -703,9 +722,10 @@ async function renameSessionFromMenu(sess) {
     if (!newName || newName === String(sess.name || '')) return;
     const mutationToken = beginSidebarMetadataMutation();
     let mutationCommitted = false;
-    const previous = applyOptimisticSessionUpdate(sess.id, { name: newName });
-    if (currentSessionId === sess.id) updateSessionTitle();
+    let previous = null;
     try {
+        previous = applyOptimisticSessionUpdate(sess.id, { name: newName });
+        if (currentSessionId === sess.id) updateSessionTitle();
         const formData = new FormData();
         formData.append('name', newName);
         const response = await fetchWithTimeout(
@@ -1874,11 +1894,28 @@ async function refreshRuntimeStatus() {
     }
 }
 
+var lastFocusRuntimeStatusAt = 0;
+function triggerFocusRuntimeStatusRefresh() {
+    if (document.visibilityState === 'hidden') return;
+    var now = Date.now();
+    if (now - lastFocusRuntimeStatusAt < 300) return;
+    lastFocusRuntimeStatusAt = now;
+    void refreshRuntimeStatus();
+}
+
 function startRuntimeStatusHeartbeat() {
     // 统一节拍：5 秒任务；窗口隐藏时仍需运行（要支持「服务端拉起窗口 / 自动接管」能力）。
     registerSidebarRefreshTask('runtime-status', 5000, function () {
         void refreshRuntimeStatus();
     }, { runWhenHidden: true });
+    // 窗口被系统通知置前时立即检查激活目标，避免干等下一次 5 秒轮询。
+    if (!window.__myAgentFocusRuntimeStatusBound) {
+        window.__myAgentFocusRuntimeStatusBound = true;
+        window.addEventListener('focus', triggerFocusRuntimeStatusRefresh);
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) triggerFocusRuntimeStatusRefresh();
+        });
+    }
 }
 
 async function fetchWithTimeout(url, options, timeoutMs, consume) {
@@ -2241,6 +2278,14 @@ async function loadSessionsInner(opts) {
             if ((known || diagnosePrompt) && queryTarget !== currentSessionId && typeof switchSession === 'function') {
                 void Promise.resolve(switchSession(queryTarget)).then(function () {
                     maybeAutoSendPluginDiagnose(queryTarget);
+                }).catch(function (err) { /* ignore */ });
+            } else if (!known && !diagnosePrompt && sessionStore.archivedCount > 0
+                    && queryTarget !== currentSessionId && typeof switchSession === 'function') {
+                // 冷启动深链可能指向已归档会话：先查单条摘要确认存在后再切换，避免误切空壳会话。
+                void Promise.resolve(refreshSingleSessionRow(queryTarget)).then(function (found) {
+                    if (found && found.id && queryTarget !== currentSessionId) {
+                        return switchSession(queryTarget);
+                    }
                 }).catch(function (err) { /* ignore */ });
             } else if (queryTarget === currentSessionId) {
                 maybeAutoSendPluginDiagnose(queryTarget);
@@ -3062,7 +3107,7 @@ async function switchSession(sessionId, opts) {
                 scrollCurrentRunningProcessToBottom(sessionId);
             }
         }
-        if (switchToken !== switchSessionEpoch || sessionId !== currentSessionId) return;
+        if (switchToken !== switchSessionEpoch || sessionId !== currentSessionId) return false;
         document.dispatchEvent(new CustomEvent('myagent:extension-state-changed', {
             detail: { sessionId: sessionId, phase: 'loaded' },
         }));
@@ -3825,7 +3870,7 @@ function applySessionListSearch(value) {
     if (typeof renderSessionListIfChanged === 'function') renderSessionListIfChanged(true);
 }
 
-/** 收起/展开「会话（工作区）」区段；标题在侧栏静态头里，被折叠的区段体仍在列表内。 */
+/** 收起/展开当前一级目录区段（会话 / 收藏夹 / 归档目录）。 */
 function toggleSessionListHeadCollapse() {
     const activeKey = (typeof activeSessionDirectoryKey === 'string' && activeSessionDirectoryKey)
         ? activeSessionDirectoryKey
@@ -3838,7 +3883,8 @@ function toggleSessionListHeadCollapse() {
         const activeToggle = activeSection ? activeSection.querySelector('.session-section-toggle') : null;
         if (activeToggle) {
             activeToggle.click();
-            if (typeof updateSessionDirectorySpy === 'function') updateSessionDirectorySpy();
+            // 折叠可能引起滚动高度收缩和 scrollTop 回弹，等布局稳定后再同步静态头。
+            if (typeof scheduleSessionDirectorySpy === 'function') scheduleSessionDirectorySpy();
             return;
         }
     }
@@ -3852,6 +3898,28 @@ function toggleSessionListHeadCollapse() {
 /** 当前滚动到列表顶部的一级目录（normal / favorites / archived）。 */
 var activeSessionDirectoryKey = 'normal';
 var sessionDirectorySpyQueued = false;
+
+function localizeSidebarDirectoryText(source) {
+    var text = String(source == null ? '' : source);
+    if (typeof uiLanguage !== 'undefined' && uiLanguage === 'en' && typeof translateUiString === 'function') {
+        return translateUiString(text);
+    }
+    return text;
+}
+
+function setSidebarHeadLabelText(el, source) {
+    if (!el) return;
+    if (typeof setUiRuntimeText === 'function') {
+        setUiRuntimeText(el, source);
+    } else {
+        el.textContent = localizeSidebarDirectoryText(source);
+    }
+}
+
+function setSidebarHeadAttr(el, attr, source) {
+    if (!el) return;
+    el.setAttribute(attr, localizeSidebarDirectoryText(source));
+}
 
 function sessionDirectoryInfo(key) {
     if (key === 'normal') {
@@ -3885,13 +3953,26 @@ function updateSessionDirectorySpy() {
     if (!sessionsList) return;
     const listTop = sessionsList.getBoundingClientRect().top;
     const threshold = listTop + 4;
+    const hasNormalSection = !!sessionsList.querySelector('.session-section[data-section="normal"]');
+    const scrolled = sessionsList.scrollTop > 2;
     let active = 'normal';
+    let mergedFirst = false;
     ['favorites', 'archived'].forEach(function (key) {
         const sec = sessionsList.querySelector('.session-section[data-section="' + key + '"]');
         if (!sec) return;
         const toggle = sec.querySelector('.session-section-toggle');
         if (!toggle) return;
-        const under = toggle.getBoundingClientRect().top <= threshold;
+        // 常规会话区未渲染（如仅看归档、搜索只命中收藏夹）时，首个可见一级分区直接由
+        // 顶部静态头接管并完全收起原分区头，避免顶部留出一整行透明占位空洞。
+        if (!hasNormalSection && !mergedFirst) {
+            mergedFirst = true;
+            toggle.classList.add('is-head-merged');
+            toggle.classList.remove('is-scrolled-under');
+            active = key;
+            return;
+        }
+        toggle.classList.remove('is-head-merged');
+        const under = scrolled && toggle.getBoundingClientRect().top <= threshold;
         toggle.classList.toggle('is-scrolled-under', under);
         if (under) active = key;
     });
@@ -3904,28 +3985,28 @@ function updateSessionDirectorySpy() {
         // 常规列表的标题/计数由 syncSessionListHead 维护；滚动时只恢复缓存值，
         // 避免每帧重算 selectSessionSections（138 个会话时会拖慢滚动）。
         if (head) {
-            if (labelEl && head.dataset.normalLabel) labelEl.textContent = head.dataset.normalLabel;
+            if (labelEl && head.dataset.normalLabel) setSidebarHeadLabelText(labelEl, head.dataset.normalLabel);
             if (countEl && head.dataset.normalCount) countEl.textContent = head.dataset.normalCount;
         }
         const expanded = sessionSectionExpanded('normal');
         if (toggle) {
             toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
             toggle.classList.toggle('is-collapsed', !expanded);
-            toggle.setAttribute('aria-label', '会话列表');
-            toggle.setAttribute('data-ui-tip', '折叠或展开列表');
+            setSidebarHeadAttr(toggle, 'aria-label', '会话列表');
+            setSidebarHeadAttr(toggle, 'data-ui-tip', '折叠或展开列表');
         }
         return;
     }
     const info = sessionDirectoryInfo(active);
     if (!info) return;
-    if (labelEl) labelEl.textContent = info.title;
+    if (labelEl) setSidebarHeadLabelText(labelEl, info.title);
     if (countEl) countEl.textContent = info.count;
     if (toggle) {
         toggle.setAttribute('aria-expanded', info.collapsed ? 'false' : 'true');
         toggle.classList.toggle('is-collapsed', info.collapsed);
         const fullTitle = info.fullTitle || info.title;
-        toggle.setAttribute('aria-label', fullTitle + '列表');
-        toggle.setAttribute('data-ui-tip', (info.collapsed ? '展开' : '折叠') + fullTitle);
+        setSidebarHeadAttr(toggle, 'aria-label', fullTitle + '列表');
+        setSidebarHeadAttr(toggle, 'data-ui-tip', (info.collapsed ? '展开' : '折叠') + fullTitle);
     }
 }
 
@@ -3944,6 +4025,8 @@ function scheduleSessionDirectorySpy() {
     if (!sessionsList || window.__myAgentSessionDirectorySpy) return;
     window.__myAgentSessionDirectorySpy = true;
     sessionsList.addEventListener('scroll', scheduleSessionDirectorySpy, { passive: true });
+    window.addEventListener('resize', scheduleSessionDirectorySpy, { passive: true });
+    document.addEventListener('myagent:language-change', updateSessionDirectorySpy);
 })();
 
 /** 每次列表重绘后同步静态头：标题（会话 / 工作区）、计数、折叠态、视图选项对勾。 */
@@ -3952,17 +4035,16 @@ function syncSessionListHead(sections, opts) {
     if (!head) return;
     const options = opts || {};
     const labelEl = document.getElementById('session-head-label');
-    if (labelEl) {
-        const workDirGrouping = (typeof getSessionGroupBy === 'function') && getSessionGroupBy() === 'workdir';
-        labelEl.textContent = workDirGrouping ? '工作区' : '会话';
-    }
+    const workDirGrouping = (typeof getSessionGroupBy === 'function') && getSessionGroupBy() === 'workdir';
+    const normalLabel = workDirGrouping ? '工作区' : '会话';
+    if (labelEl) setSidebarHeadLabelText(labelEl, normalLabel);
     const countEl = document.getElementById('session-head-count');
     if (countEl && sections) {
         countEl.textContent = String(sections.normalCount != null
             ? sections.normalCount
             : (sections.normal || []).length);
     }
-    if (labelEl && labelEl.textContent) head.dataset.normalLabel = labelEl.textContent;
+    head.dataset.normalLabel = normalLabel;
     if (countEl && sections && countEl.textContent) head.dataset.normalCount = countEl.textContent;
     if (options.searching !== undefined) {
         const head2 = document.getElementById('session-list-head');

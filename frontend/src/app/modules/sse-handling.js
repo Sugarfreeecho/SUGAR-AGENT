@@ -3092,13 +3092,17 @@ function recoverFollowupQueueDrainsFromSessionSnapshot(previousActiveIds, curren
         if (current.has(sid)
             || (typeof isSessionStreamStopSuppressed === 'function' && isSessionStreamStopSuppressed(sid))) return;
         var q = getFollowupQueue(sid);
+        var hasDeferred = q.some(function (item) {
+            return item && (item.deferUntilRunEnd || item.deferForHumanQuestion);
+        });
         var waiting = q.some(function (item) {
             return item && !item.status && item.awaitingRunEnd !== false;
         });
-        if (!waiting) return;
+        if (!waiting && !hasDeferred) return;
         void Promise.resolve(syncFollowupQueueFromServer(sid)).then(function () {
             if (!isSessionRunning(sid) && !isServerStreamActive(sid)) {
-                scheduleFollowupQueueDrain(sid, 0);
+                releaseFollowupRunEndDeferral(sid);
+                if (waiting) scheduleFollowupQueueDrain(sid, 0);
             }
         }).catch(function (error) {
             console.warn('background follow-up reconciliation failed', error);

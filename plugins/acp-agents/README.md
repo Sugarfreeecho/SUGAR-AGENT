@@ -30,13 +30,13 @@ Windows 可使用仓库 `python/python.exe`；Linux/macOS 使用项目虚拟环�
 {
   "dsh": {
     "command": "node",
-    "args": ["D:/path/to/deepseek-harness/apps/cli/lib/bin.js", "--profile", "acp"],
+    "args": ["<deepseek-harness>/apps/cli/lib/bin.js", "--profile", "acp"],
     "env_refs": ["DEEPSEEK_API_KEY"],
     "permission": "reject",
     "timeout": 600
   },
   "hermes": {
-    "command": "D:/path/to/hermes-venv/Scripts/python.exe",
+    "command": "<hermes-venv>/Scripts/python.exe",
     "args": ["-m", "acp_adapter"],
     "env_refs": [],
     "permission": "reject",

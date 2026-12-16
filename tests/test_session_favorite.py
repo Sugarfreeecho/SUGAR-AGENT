@@ -119,3 +119,20 @@ def test_favorite_endpoint_updates_sessions_state(monkeypatch):
         assert response.status_code == 200
         rows = client.get("/sessions/state").json()["sessions"]
         assert next(row for row in rows if row["id"] == session_id)["favorite"] is False
+
+        missing = client.put("/sessions/00000000-0000-4000-8000-000000000000/favorite", data={"favorite": "true"})
+        assert missing.status_code == 404
+
+
+def test_favorite_notifies_listeners_even_when_session_missing_from_memory_index():
+    with _manager_fixture() as (manager, _sessions_dir, _index_file):
+        changes = []
+        manager.add_session_state_listener(
+            lambda session_id, fields: changes.append((session_id, fields))
+        )
+        # Simulate a session present on disk but not yet loaded in memory index.
+        manager.index = [row for row in manager.index if row["id"] != FAVORITE_ID]
+
+        assert manager.set_session_favorite(FAVORITE_ID, True) is True
+        assert changes == [(FAVORITE_ID, frozenset({"favorite"}))]
+        assert manager.get_session_summary(FAVORITE_ID)["favorite"] is True

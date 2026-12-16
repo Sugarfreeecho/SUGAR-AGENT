@@ -33,6 +33,7 @@ const sessionStore = {
     lastAppliedStateRevision: 0,
     committedSnapshotRequestFloor: 0,
     committedStateRevisionFloor: 0,
+    committedStateRevisionFloorSetAt: 0,
     metadataMutationSeq: 0,
     pendingMetadataMutations: new Set(),
     metadataMutationStartedAt: new Map(),
@@ -64,6 +65,7 @@ const sessionStore = {
                 this.committedStateRevisionFloor,
                 revision
             );
+            this.committedStateRevisionFloorSetAt = Date.now();
         }
     },
 
@@ -78,7 +80,7 @@ const sessionStore = {
         let expired = 0;
         this.pendingMetadataMutations.forEach((token) => {
             const startedAt = Number(this.metadataMutationStartedAt.get(token) || 0);
-            if (!startedAt || now - startedAt < METADATA_MUTATION_TTL_MS) return;
+            if (startedAt > 0 && now - startedAt < METADATA_MUTATION_TTL_MS) return;
             this.pendingMetadataMutations.delete(token);
             this.metadataMutationStartedAt.delete(token);
             expired += 1;
@@ -94,11 +96,22 @@ const sessionStore = {
         const requestSeq = Number((snapshot || {}).client_request_seq || 0);
         if (requestSeq > 0 && requestSeq <= this.committedSnapshotRequestFloor) return false;
         const revision = Number((snapshot || {}).state_revision || 0);
-        if (
-            this.committedStateRevisionFloor > 0
-            && revision > 0
-            && revision < this.committedStateRevisionFloor
-        ) return false;
+        if (this.committedStateRevisionFloor > 0 && revision > 0) {
+            const floorAge = this.committedStateRevisionFloorSetAt > 0
+                ? Date.now() - this.committedStateRevisionFloorSetAt
+                : 0;
+            if (floorAge >= METADATA_MUTATION_TTL_MS) {
+                // Backend restarts reset the in-memory state_revision counter;
+                // expire the temporary commit fence instead of freezing polling.
+                this.committedStateRevisionFloor = 0;
+                this.committedStateRevisionFloorSetAt = 0;
+            } else if (revision < this.committedStateRevisionFloor) {
+                return false;
+            } else {
+                this.committedStateRevisionFloor = 0;
+                this.committedStateRevisionFloorSetAt = 0;
+            }
+        }
         return true;
     },
 
@@ -110,15 +123,22 @@ const sessionStore = {
         return cleared;
     },
 
-    inheritUnreadResult(session, previous) {
+    inheritUnreadResult(session, previous, options) {
         const reconciled = Object.assign({}, session);
-        // A failure must be re-asserted by an explicit failed snapshot or a
-        // failed terminal. When the merge cannot prove which run wins, keep the
-        // server row's non-failure state instead of resurrecting the old dot:
-        // that is how a resolved failure used to stay red across snapshots.
+        const preserveFailed = !(options && options.preserveFailed === false);
+        // When a merge cannot prove ordering on legacy versionless rows, do not
+        // resurrect a local failure that the server snapshot no longer asserts;
+        // preserve the incoming row's own non-failure state instead. Proven-stale
+        // snapshots keep preserveFailed=true so an older HTTP response can never
+        // erase a newer confirmed failure.
         const incomingFailed = !!(session && session.unread_result_status === 'failed');
         const inheritedFailed = !!(previous && previous.unread_result_status === 'failed');
-        if (inheritedFailed && !incomingFailed) {
+        if (!preserveFailed && inheritedFailed && !incomingFailed) {
+            if (session && session.unread_result) {
+                reconciled.unread_result = true;
+                reconciled.unread_result_status = session.unread_result_status || 'success';
+                return reconciled;
+            }
             reconciled.unread_result = false;
             delete reconciled.unread_result_at;
             delete reconciled.unread_result_status;
@@ -133,6 +153,21 @@ const sessionStore = {
             else delete reconciled[field];
         });
         return reconciled;
+    },
+
+    isProvenStaleSessionResult(sessionId, runId, runOrder) {
+        const sid = String(sessionId || '');
+        const rid = String(runId || '').trim();
+        if (!sid) return false;
+        const history = this.confirmedResultsBySession.get(sid);
+        const latest = history && history[history.length - 1];
+        const order = Number(runOrder) || 0;
+        if (latest && latest.runOrder > 0) {
+            if (!order) return true;
+            if (order < latest.runOrder) return true;
+            if (order === latest.runOrder && rid && rid !== latest.runId) return true;
+        }
+        return !!(rid && this.resultIsSuperseded(sid, rid));
     },
 
     resultIsSuperseded(sessionId, runId) {
@@ -196,7 +231,10 @@ const sessionStore = {
         if (!sid || !runId) return session;
         const resolved = this.resolveSessionResult(sid, runId, session.unread_result_status,
             session.unread_result_run_order, true);
-        if (resolved === null) return this.inheritUnreadResult(session, previous);
+        if (resolved === null) {
+            const provenStale = this.isProvenStaleSessionResult(sid, runId, session.unread_result_run_order);
+            return this.inheritUnreadResult(session, previous, { preserveFailed: provenStale });
+        }
         const status = resolved === 'failed' ? 'failed' : 'success';
         if (status === 'failed' && (!session.unread_result || session.unread_result_status !== status)) {
             return Object.assign({}, session, { unread_result: true, unread_result_status: status });

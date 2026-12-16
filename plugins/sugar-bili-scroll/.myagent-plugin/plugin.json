@@ -295,12 +295,6 @@
     "skills"
   ],
   "dependencies": {
-    "python": {
-      "packages": [
-        "mcp==1.28.1",
-        "bilibili-api-python==17.4.2",
-        "qrcode"
-      ]
-    }
+    "python": true
   }
 }

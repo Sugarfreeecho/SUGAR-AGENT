@@ -19,14 +19,43 @@ import uuid
 
 def default_directory() -> Path:
     if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "SugarAgent/plugins/chatgpt-subscription"
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "SugarAgent/security/chatgpt-subscription"
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "sugaragent/plugins/chatgpt-subscription"
+
+
+def legacy_directory() -> Path | None:
+    """Windows 旧版把凭据放在用户插件安装根下，更新插件时会被一起移走。"""
+
+    if os.name != "nt":
+        return None
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "SugarAgent/plugins/chatgpt-subscription"
+
+
+def _migrate_legacy(directory: Path) -> None:
+    legacy = legacy_directory()
+    if not legacy or legacy == directory:
+        return
+    source = legacy / "credentials.json"
+    target = directory / "credentials.json"
+    if not source.is_file() or target.exists():
+        return
+    try:
+        os.replace(source, target)
+        lock_source = legacy / "credentials.lock"
+        if lock_source.is_file() and not (directory / "credentials.lock").exists():
+            os.replace(lock_source, directory / "credentials.lock")
+    except OSError:
+        # 保留旧文件，下次启动再试；绝不因为迁移失败而阻止插件启动。
+        pass
 
 
 class Vault:
     def __init__(self, directory: Path | None = None):
+        explicit = directory is not None
         self.directory = Path(directory or default_directory())
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not explicit:
+            _migrate_legacy(self.directory)
         if os.name != "nt":
             self.directory.chmod(0o700)
         self.path = self.directory / "credentials.json"

@@ -110,6 +110,7 @@ def collect(sessions_dir: Path, since: str, until: str = "") -> list[dict]:
             # question is "would this still be a forced red approval today",
             # and only the engine knows which rule ids are forced.
             rule_id = ""
+            outcome = ""
             forced = False
             if request is not None:
                 try:
@@ -118,12 +119,14 @@ def collect(sessions_dir: Path, since: str, until: str = "") -> list[dict]:
                         PERMISSION_PRESETS[PermissionMode.ASK_FOR_APPROVAL],
                     )
                     rule_id = str(decision.rule_id or "")
+                    outcome = str(decision.outcome.value)
                     forced = forced_approval_for(decision)
                 except Exception:  # noqa: BLE001
-                    rule_id, forced = "", False
+                    rule_id, outcome, forced = "", "", False
             rows.append({
                 "session": label[:8], "timestamp": ts, "approval_id": aid,
-                "command": command, "meta": meta, "rule_id": rule_id, "forced": forced,
+                "command": command, "meta": meta, "rule_id": rule_id,
+                "outcome": outcome, "forced": forced,
             })
     return rows
 
@@ -143,8 +146,9 @@ def main() -> int:
 
     unparsed = [r for r in rows if not r["meta"]]
     still_red = [r for r in rows if r["meta"] and r["forced"]]
-    downgraded = [r for r in rows if r["meta"] and not r["forced"] and r["rule_id"]]
-    false_positive = [r for r in rows if r["meta"] and not r["rule_id"]]
+    downgraded = [r for r in rows if r["meta"] and not r["forced"] and r["outcome"] == "ask"]
+    denied = [r for r in rows if r["meta"] and r["outcome"] == "deny"]
+    false_positive = [r for r in rows if r["meta"] and r["outcome"] == "allow"]
 
     window = f"since {args.since}" + (f" until {args.until}" if args.until else "")
     print(f"{window} | sessions {sessions_dir}")
@@ -152,6 +156,7 @@ def main() -> int:
     print()
     print(f"  仍为红色（系统级 / 根目录）        : {len(still_red)}")
     print(f"  降级为普通审批（黄色）              : {len(downgraded)}")
+    print(f"  直接拒绝（策略/凭证边界 DENY）      : {len(denied)}")
     print(f"  不再需要审批（误报 / 已放行）      : {len(false_positive)}")
     print(f"  命令无法解析（卡片文本被截断）      : {len(unparsed)}")
     print()

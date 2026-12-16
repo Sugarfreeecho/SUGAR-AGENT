@@ -63,16 +63,17 @@ FFMPEG_HINT = "torch"
 
 
 def ffmpeg_path() -> str:
-    """ffmpeg 可执行文件。优先用宿主自带的那份，其次 PATH。
+    """ffmpeg 可执行文件。优先用环境变量提供的（BILI_FFMPEG / FFMPEG_PATH），
+    其次开发环境 tools/ 下的 ffmpeg*，最后 PATH。
 
     ⭐ 为什么要它：宿主语音输入收的是**16kHz 单声道 PCM WAV、≤120 秒**，
        B站 给的是 m4s（AAC）。不转码 + 不切片，那套接口收不了长视频。
     """
-    candidates = [
-        os.environ.get("BILI_FFMPEG") or "",
-        str(Path(__file__).resolve().parents[2] / "tools" / "ffmpeg-8.1-essentials_build" / "bin" / "ffmpeg.exe"),
-        str(Path(__file__).resolve().parents[2] / "tools" / "ffmpeg-8.1-essentials_build" / "bin" / "ffmpeg"),
-    ]
+    candidates = [os.environ.get("BILI_FFMPEG") or "", os.environ.get("FFMPEG_PATH") or ""]
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    if tools.is_dir():
+        for pattern in ("ffmpeg*/bin/ffmpeg.exe", "ffmpeg*/bin/ffmpeg"):
+            candidates.extend(str(item) for item in sorted(tools.glob(pattern), reverse=True))
     for item in candidates:
         if item and Path(item).is_file():
             return item
@@ -89,7 +90,7 @@ def ready(engine: str = "local") -> dict:
     if str(engine or "").lower() == "host":
         # 走宿主语音输入那条路：只要 ffmpeg 在就行（模型/服务由语音输入插件负责）
         if not ffmpeg_path():
-            return {"ready": False, "reason": "找不到 ffmpeg（tools/ffmpeg-8.1-essentials_build 或 PATH）"}
+            return {"ready": False, "reason": "找不到 ffmpeg（设置 BILI_FFMPEG/FFMPEG_PATH、tools/ffmpeg*/bin 或 PATH）"}
         return {"ready": True, "reason": ""}
     for module, hint in (("faster_whisper", "pip install faster-whisper"), ("av", "pip install av")):
         try:
@@ -296,7 +297,7 @@ def _split_audio(source: Path, work: Path, seconds: int = SPEECH_CHUNK_SECONDS) 
     """
     binary = ffmpeg_path()
     if not binary:
-        raise RuntimeError("找不到 ffmpeg（tools/ffmpeg-8.1-essentials_build 或 PATH）")
+        raise RuntimeError("找不到 ffmpeg（设置 BILI_FFMPEG/FFMPEG_PATH、tools/ffmpeg*/bin 或 PATH）")
     for old in work.glob("part_*.wav"):
         old.unlink(missing_ok=True)
     command = [

@@ -188,11 +188,12 @@ function markSessionResultComplete(sessionId, status, runId, runOrder) {
     if (typeof sessionStore !== 'undefined') {
         var sess = sessionStore.get(sid);
         if (sess) {
-            // Only a success terminal for the very run that failed may keep the
-            // failure (its own duplicate / replay). A newer run's success, or a
-            // versionless one, has to be able to clear the red dot.
+            // Only a success terminal for the very run that failed (or a
+            // runless success competing against an identified failure) keeps
+            // the failure. A newer run's success, or any success over a legacy
+            // runless failure, clears the red dot.
             if (normalizedStatus === 'success' && sess.unread_result_status === 'failed'
-                && resultRunId && sess.unread_result_run_id === resultRunId) {
+                && (resultRunId ? sess.unread_result_run_id === resultRunId : !!sess.unread_result_run_id)) {
                 normalizedStatus = 'failed';
                 if (resultRunId && typeof sessionStore.recordConfirmedResult === 'function') {
                     sessionStore.recordConfirmedResult(sid, resultRunId, 'failed', runOrder);

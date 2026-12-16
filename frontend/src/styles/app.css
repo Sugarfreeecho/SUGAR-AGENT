@@ -44,8 +44,6 @@
     --space-bg2: #181825;
     /* 玻璃表层：主区较亮；侧栏/标题/输入区略深；控件再略提亮 */
     --surface-glass: rgba(22, 22, 36, 0.96);
-
-
     --surface-glass2: rgba(40, 40, 60, 0.94);
     --surface-glass3: rgba(62, 63, 86, 0.78);
     /* 边框 */
@@ -155,8 +153,6 @@
     --space-bg: #e4e9f2;
     --space-bg2: #dce1ec;
     --surface-glass: rgba(255, 255, 255, 0.93);
-
-
     --surface-glass2: rgba(255, 255, 255, 0.98);
     --surface-glass3: rgba(242, 245, 250, 0.98);
     --border-glass: rgba(0, 0, 0, 0.09);
@@ -215,8 +211,6 @@
     --space-bg: #151517;
     --space-bg2: #0f1115;
     --surface-glass: rgba(27, 27, 28, 0.97);
-
-
     --surface-glass2: rgba(44, 44, 46, 0.98);
     --surface-glass3: rgba(53, 54, 56, 0.96);
     --border-glass: rgba(255, 255, 255, 0.06);
@@ -1087,9 +1081,8 @@ button, input, select, textarea { font-family: var(--sans);
    二级目录（今天 / 近7天 / 工作目录名）继续用 .session-time-group-title 的小字号。 */
 .session-section-toggle {
     /* 左/右内缩与列表头对齐（列表本身已有 ~7px 内边距，这里补齐到 ≈16px 起点）；
-       计数与箭头紧跟标题（与列表头"会话 [4] ⌄"同构），不再用 space-between 推到最右。 */
-    /* 顶部不留外边距：吸顶时不再先上移 0.28rem 才停住；分区之间的间距改由
-       .session-section 的 margin-bottom 承担（0.35 + 0.28 = 0.63rem）。 */
+       计数与箭头紧跟标题（与列表头"会话 [4] ⌄"同构），不再用 space-between 推到最右。
+       分区之间的间距统一由 .session-section 的 margin-bottom 承担（0.63rem）。 */
     width: calc(100% - 0.4rem); margin: 0 0.2rem 0.12rem;
     padding: 0.1rem 0.2rem 0.1rem 0.05rem;
     display: flex; align-items: center; justify-content: flex-start; gap: 0.4rem;
@@ -1110,6 +1103,11 @@ button, input, select, textarea { font-family: var(--sans);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
+}
+/* 常规会话区未渲染（如仅看归档 / 搜索只命中收藏夹）时，首个一级目录直接由静态头接管，
+   完全收起原分区头，避免在静态头下方留出一整行透明占位空洞。 */
+.session-section-toggle.is-head-merged {
+    display: none;
 }
 /* flex: 0 1 auto —— 与列表头同构：标题只占自身宽度，计数/箭头紧随其后
    （若是 flex:1，标题会撑满整行把胶囊推到行尾） */

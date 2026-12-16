@@ -27,7 +27,7 @@
 }
 .change-review-path {
     min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    /* 窄栏里路径前缀同质（D:\AI\AI Agent\...），省略前面、保留文件名段 */
+    /* 窄栏里路径前缀同质，省略前面、保留文件名段 */
     direction: rtl; text-align: left;
     font: 600 .65rem/1.35 var(--mono);
 }

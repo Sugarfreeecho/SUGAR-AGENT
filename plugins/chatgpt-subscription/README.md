@@ -86,8 +86,10 @@ SugarAgent ReAct / 标题 / 摘要 / Judge
 
 ## 凭据存放与退出
 
-- Windows：`%LOCALAPPDATA%/SugarAgent/plugins/chatgpt-subscription/credentials.json`，
-  整份记录使用当前 Windows 用户的 **DPAPI** 加密。
+- Windows：`%LOCALAPPDATA%/SugarAgent/security/chatgpt-subscription/credentials.json`，
+  整份记录使用当前 Windows 用户的 **DPAPI** 加密。旧版位于
+  `%LOCALAPPDATA%/SugarAgent/plugins/chatgpt-subscription/credentials.json`，
+  启动时会自动迁移到新目录，避免随用户插件更新被移走。
 - Linux/macOS：`${XDG_CONFIG_HOME:-~/.config}/sugaragent/plugins/chatgpt-subscription/credentials.json`，
   目录权限 `0700`、文件权限 `0600`。这两个平台使用文件权限保护，未实现系统钥匙串加密。
 

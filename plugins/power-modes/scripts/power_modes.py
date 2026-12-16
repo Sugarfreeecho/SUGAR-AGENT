@@ -1,9 +1,9 @@
 """三种电源模式的守护进程（供 power-modes 插件使用）。
 
 模式（互斥）：
-    shield     护屏：铺满全屏的纯黑遮罩，系统保持唤醒与联网
+    shield     护屏：铺满全屏的纯黑遮罩，挂住唤醒锁保持系统唤醒与联网
     awake      常亮：挂住显示器与系统唤醒锁，屏幕不熄灭、不进待机
-    autosleep  任务完成后睡眠：等 Agent 全部任务结束后关屏并进入睡眠，不关机
+    autosleep  任务完成后睡眠：等 Agent 全部任务（含后台任务/子代理）结束后关屏并进入睡眠，不关机
     none       关闭所有模式
 
 设计要点：
@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import subprocess
@@ -53,6 +54,21 @@ ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 ES_DISPLAY_REQUIRED = 0x00000002
 
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+_kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+
+_powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+_powrprof.SetSuspendState.argtypes = [wintypes.BOOLEAN, wintypes.BOOLEAN, wintypes.BOOLEAN]
+_powrprof.SetSuspendState.restype = wintypes.BOOLEAN
+
+# Localhost health checks must never route through an HTTP_PROXY / system proxy.
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def state_dir() -> Path:
     base = os.getenv("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -83,7 +99,7 @@ def log(message: str) -> None:
 _state_cache: dict = {"mtime": None, "data": {}}
 
 
-def read_state() -> dict:
+def read_state(*, force: bool = False) -> dict:
     """Cached read: the daemon may call this tens of times per second."""
 
     try:
@@ -92,8 +108,8 @@ def read_state() -> dict:
         _state_cache["mtime"] = None
         _state_cache["data"] = {}
         return {}
-    if _state_cache["mtime"] == stat.st_mtime_ns:
-        return _state_cache["data"]
+    if not force and _state_cache["mtime"] == stat.st_mtime_ns:
+        return dict(_state_cache["data"])
     try:
         data = json.loads(state_path().read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, UnicodeError):
@@ -102,22 +118,42 @@ def read_state() -> dict:
         data = {}
     _state_cache["mtime"] = stat.st_mtime_ns
     _state_cache["data"] = data
-    return data
+    return dict(data)
 
 
-def write_state(**updates) -> dict:
-    data = read_state()
+def write_state(*, only_if_mode: Optional[str] = None, **updates) -> dict:
+    data = read_state(force=True)
+    if only_if_mode is not None:
+        existing_mode = str(data.get("mode") or MODE_NONE).strip().lower()
+        if existing_mode != only_if_mode:
+            return data
     data.update(updates)
     data["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    target = state_path()
     try:
         state_dir().mkdir(parents=True, exist_ok=True)
-        target = state_path()
-        temp = target.with_suffix(".tmp")
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, target)
-        _state_cache["mtime"] = None  # force a reload on next read
+    except OSError as exc:
+        log(f"state dir failed: {exc}")
+        return data
+    temp = target.with_name(f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        temp.write_text(payload, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(temp, target)
+                _state_cache["mtime"] = None  # force a reload on next read
+                return data
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02)
     except OSError as exc:
         log(f"state write failed: {exc}")
+        try:
+            temp.unlink()
+        except OSError:
+            pass
     return data
 
 
@@ -136,7 +172,7 @@ def idle_seconds_setting() -> int:
 
 def _set_thread_state(flags: int) -> bool:
     try:
-        return bool(ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags)))
+        return bool(_kernel32.SetThreadExecutionState(wintypes.DWORD(flags)))
     except Exception as exc:  # pragma: no cover - platform guard
         log(f"SetThreadExecutionState failed: {exc}")
         return False
@@ -151,14 +187,16 @@ def backend_busy() -> Optional[bool]:
         port = 8192
     url = f"http://127.0.0.1:{port}/api/runtime-status"
     try:
-        with urllib.request.urlopen(url, timeout=3) as response:
+        with _DIRECT_OPENER.open(url, timeout=3) as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
     except Exception:
         return None
     if not isinstance(payload, dict) or not payload.get("ok"):
         return None
     try:
-        return int(payload.get("active_run_count") or 0) > 0
+        active_runs = int(payload.get("active_run_count") or 0)
+        background_active = int(payload.get("background_active_count") or 0)
+        return (active_runs + background_active) > 0
     except (TypeError, ValueError):
         return None
 
@@ -167,7 +205,7 @@ def sleep_now() -> bool:
     """Suspend the machine (screen off, session preserved, no shutdown)."""
 
     try:
-        ok = bool(ctypes.windll.powrprof.SetSuspendState(False, False, False))
+        ok = bool(_powrprof.SetSuspendState(False, False, False))
         log(f"SetSuspendState -> {ok}")
         return ok
     except Exception as exc:  # pragma: no cover - platform guard
@@ -176,10 +214,19 @@ def sleep_now() -> bool:
 
 
 def _mutex_handle():
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, True, MUTEX_NAME)
-    already = kernel32.GetLastError() == ERROR_ALREADY_EXISTS
+    ctypes.set_last_error(0)
+    handle = _kernel32.CreateMutexW(None, True, MUTEX_NAME)
+    already = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
     return handle, already
+
+
+def _close_handle(handle) -> None:
+    if not handle:
+        return
+    try:
+        _kernel32.CloseHandle(handle)
+    except Exception:
+        pass
 
 
 def _run_shield(shield: ShieldWindow) -> str:
@@ -190,7 +237,7 @@ def _run_shield(shield: ShieldWindow) -> str:
     except Exception as exc:
         log(f"shield show failed: {exc}")
         return "failed"
-    write_state(shield_pid=os.getpid())
+    write_state(only_if_mode=MODE_SHIELD, shield_pid=os.getpid())
     log("shield shown")
     while current_mode() == MODE_SHIELD:
         if not shield.pump(0.03):
@@ -202,6 +249,7 @@ def _run_shield(shield: ShieldWindow) -> str:
 def run_daemon() -> int:
     handle, already = _mutex_handle()
     if already:
+        _close_handle(handle)
         log("daemon already running; exit")
         return 0
     log(f"daemon start pid={os.getpid()}")
@@ -221,13 +269,20 @@ def run_daemon() -> int:
                 _set_thread_state(ES_CONTINUOUS)
                 break
             if mode == MODE_SHIELD:
-                _set_thread_state(ES_CONTINUOUS)
+                # Hold both system and display wake locks so Windows does not
+                # enter Modern Standby (which drops Wi-Fi and pauses tasks)
+                # while the pure-black overlay is shielding the screen.
+                _set_thread_state(
+                    ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                )
                 outcome = _run_shield(shield)
                 shield.close()
                 if outcome in {"dismissed", "failed"}:
-                    # Keep the tray checkmark honest: the overlay is gone.
-                    write_state(mode=MODE_NONE)
-                    break
+                    # Keep the tray checkmark honest without clobbering a
+                    # concurrent switch to another mode.
+                    write_state(only_if_mode=MODE_SHIELD, mode=MODE_NONE)
+                    if current_mode() == MODE_NONE:
+                        break
                 continue
             if mode == MODE_AWAKE:
                 shield.close()
@@ -255,7 +310,11 @@ def run_daemon() -> int:
                     waited = now - idle_started
                     if waited >= idle_seconds_setting():
                         log(f"idle {waited:.0f}s >= threshold; sleeping")
-                        write_state(mode=MODE_NONE, last_sleep_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+                        write_state(
+                            only_if_mode=MODE_AUTOSLEEP,
+                            mode=MODE_NONE,
+                            last_sleep_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                        )
                         if sleep_now():
                             break
                         idle_started = now
@@ -264,19 +323,13 @@ def run_daemon() -> int:
         shield.close()
         _set_thread_state(ES_CONTINUOUS)
         log("daemon exit")
-        try:
-            ctypes.windll.kernel32.CloseHandle(handle)
-        except Exception:
-            pass
+        _close_handle(handle)
     return 0
 
 
 def ensure_daemon() -> None:
     handle, already = _mutex_handle()
-    try:
-        ctypes.windll.kernel32.CloseHandle(handle)
-    except Exception:
-        pass
+    _close_handle(handle)
     if already:
         return
     pythonw = Path(sys.executable)
