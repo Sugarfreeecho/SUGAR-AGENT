@@ -78,3 +78,23 @@ def test_navigation_target_reaches_only_providers_that_accept_it():
         ("modern", "SugarAgent", "Completed", "session-1", target),
         ("flexible", {"target": target}),
     ]
+
+
+def test_desktop_notifications_plugin_accepts_no_arg_closed_ui_notice(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    import desktop_notify
+
+    host_path = Path(__file__).resolve().parents[1] / "plugins" / "desktop-notifications" / "host.py"
+    spec = importlib.util.spec_from_file_location("desktop_notifications_host_test", host_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    calls = []
+    monkeypatch.setattr(desktop_notify, "show_desktop_notification", lambda *args, **kwargs: calls.append((args, kwargs)))
+    notification_providers.register_notification_provider("desktop-notifications", module._notify, replace=True)
+
+    failures = asyncio.run(notification_providers.notify_user())
+
+    assert failures == []
+    assert calls == [((), {})]

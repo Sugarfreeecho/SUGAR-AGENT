@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -161,7 +162,11 @@ def run(root: Path) -> int:
     # never stop the menu bar from appearing.
     plugin_actions = []
     try:
-        entries = tray_module.discover_tray_menu(root) if tray_module is not None else []
+        entries = (
+            tray_module.discover_tray_menu(root, python_exe=sys.executable)
+            if tray_module is not None
+            else []
+        )
         if entries:
             menu.addItem_(NSMenuItem.separatorItem())
         for entry in entries:
@@ -174,6 +179,8 @@ def run(root: Path) -> int:
                 )
                 item.setTarget_(delegate)
                 item.setTag_(index)
+                if getattr(entry, "checked", False):
+                    item.setState_(1)
                 menu.addItem_(item)
                 continue
             parent_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -188,6 +195,8 @@ def run(root: Path) -> int:
                 )
                 child_item.setTarget_(delegate)
                 child_item.setTag_(index)
+                if getattr(child, "checked", False):
+                    child_item.setState_(1)
                 submenu.addItem_(child_item)
             parent_item.setSubmenu_(submenu)
             menu.addItem_(parent_item)

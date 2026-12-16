@@ -3,11 +3,21 @@
 import asyncio
 
 
-async def _notify(title, message, session_id="", target=None):
+async def _notify(title=None, message=None, session_id="", target=None):
     from desktop_notify import show_desktop_notification
 
     # Native notification helpers wait for delivery. Keep the ASGI event loop
     # available for focus updates, streaming, and other session completions.
+    if title is None and message is None:
+        if session_id or target:
+            await asyncio.to_thread(
+                show_desktop_notification,
+                session_id=session_id,
+                target=target,
+            )
+        else:
+            await asyncio.to_thread(show_desktop_notification)
+        return
     if target:
         await asyncio.to_thread(show_desktop_notification, title, message, session_id, target)
     else:

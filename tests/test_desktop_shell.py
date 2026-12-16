@@ -115,6 +115,9 @@ def test_toast_selects_matching_application_protocol(tmp_path, desktop, session)
          "&plugin=demo&page=console"),
         ({"SUGARAGENT_NOTIFY_SECTION": "plugin:demo:accounts"},
          "&section=plugin%3Ademo%3Aaccounts"),
+        # Uppercase IDs must be rejected consistently with ui_activation.py and Electron.
+        ({"SUGARAGENT_NOTIFY_PLUGIN": "BadPlugin"},
+         ""),
     ],
 )
 def test_toast_carries_validated_navigation_target(tmp_path, target_env, suffix):

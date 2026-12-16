@@ -44,12 +44,12 @@ $NotifyPlugin = if ($env:SUGARAGENT_NOTIFY_PLUGIN) { $env:SUGARAGENT_NOTIFY_PLUG
 $NotifyPage = if ($env:SUGARAGENT_NOTIFY_PAGE) { $env:SUGARAGENT_NOTIFY_PAGE } else { "" }
 $NotifySection = if ($env:SUGARAGENT_NOTIFY_SECTION) { $env:SUGARAGENT_NOTIFY_SECTION } else { "" }
 $TargetQuery = ""
-if ($NotifyPlugin -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
+if ($NotifyPlugin -cmatch '^[a-z0-9][a-z0-9._-]{0,127}$') {
     $TargetQuery = "plugin=" + [System.Uri]::EscapeDataString($NotifyPlugin)
-    if ($NotifyPage -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
+    if ($NotifyPage -cmatch '^[a-z0-9][a-z0-9._-]{0,127}$') {
         $TargetQuery += "&page=" + [System.Uri]::EscapeDataString($NotifyPage)
     }
-} elseif ($NotifySection -match '^(general|models|skills|plugins|hooks|mcp|usage|security|schedules|env|paths|plugin:[A-Za-z0-9][A-Za-z0-9._-]{0,127}:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$') {
+} elseif ($NotifySection -cmatch '^(general|models|skills|plugins|hooks|mcp|usage|security|schedules|env|paths|plugin:[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9][a-z0-9._-]{0,127})$') {
     $TargetQuery = "section=" + [System.Uri]::EscapeDataString($NotifySection)
 }
 if ($NotifySession -match '^[A-Za-z0-9][A-Za-z0-9\-]{0,63}$') {

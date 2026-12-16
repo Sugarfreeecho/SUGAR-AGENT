@@ -57,6 +57,8 @@ _FALSE_VALUES = {"0", "false", "no", "off", "disabled"}
 _PATH_SUFFIXES = (
     ".py", ".pyw", ".ps1", ".exe", ".bat", ".cmd", ".vbs", ".js", ".cjs", ".mjs",
 )
+_INTERPRETER_PLACEHOLDERS = ("{python}", "{pythonw}", "{powershell}")
+_CONTAINED_PLACEHOLDERS = ("plugin", "state", "root")
 
 
 @dataclass(frozen=True)
@@ -178,25 +180,56 @@ def _looks_like_path(token: str) -> bool:
     return ("/" in token) or ("\\" in token) or token.lower().endswith(_PATH_SUFFIXES)
 
 
+def _contain_under(candidate: Path, root: Path, *, raw: str) -> str:
+    resolved_root = root.resolve()
+    resolved = candidate.resolve()
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise ValueError(f"path escapes allowed root: {raw}")
+    return str(resolved)
+
+
 def _resolve_token(token: str, plugin_root: Path) -> str:
     """Resolve a plugin-relative path and refuse anything outside the plugin."""
 
     candidate = Path(token).expanduser()
     if candidate.is_absolute():
-        resolved = candidate.resolve()
-    else:
-        resolved = (plugin_root / candidate).resolve()
-    if resolved != plugin_root and plugin_root not in resolved.parents:
-        raise ValueError(f"path escapes plugin root: {token}")
-    return str(resolved)
+        return _contain_under(candidate, plugin_root, raw=token)
+    return _contain_under(plugin_root / candidate, plugin_root, raw=token)
 
 
-def _expand_token(token: str, context: Mapping[str, str], plugin_root: Path) -> str:
+def _expand_token(
+    token: str,
+    context: Mapping[str, str],
+    plugin_root: Path,
+    *,
+    allow_interpreters: bool = True,
+    allowed_roots: Sequence[str] = _CONTAINED_PLACEHOLDERS,
+) -> str:
+    stripped = token.strip()
+    if allow_interpreters and stripped in _INTERPRETER_PLACEHOLDERS:
+        value = str(context.get(stripped[1:-1]) or "")
+        if not value:
+            raise ValueError(f"interpreter placeholder is empty: {stripped}")
+        return str(Path(value))
+
+    for name in _CONTAINED_PLACEHOLDERS:
+        prefix = "{" + name + "}"
+        if stripped == prefix or stripped.startswith(prefix + "/") or stripped.startswith(prefix + "\\"):
+            if name not in allowed_roots:
+                raise ValueError(f"placeholder not allowed here: {prefix}")
+            base = str(context.get(name) or "")
+            if not base:
+                raise ValueError(f"placeholder root is empty: {prefix}")
+            rel = stripped[len(prefix):].lstrip("/\\")
+            base_path = Path(base)
+            candidate = base_path / rel if rel else base_path
+            return _contain_under(candidate, base_path, raw=token)
+
     expanded = token
     for name, value in context.items():
         expanded = expanded.replace("{" + name + "}", value)
     if Path(expanded).is_absolute():
-        return expanded
+        return _contain_under(Path(expanded), plugin_root, raw=token)
     if _looks_like_path(expanded):
         return _resolve_token(expanded, plugin_root)
     return expanded
@@ -221,11 +254,18 @@ def _checked(spec: Any, plugin_root: Path, context: Mapping[str, str]) -> bool:
     if not isinstance(raw_file, str) or not raw_file.strip():
         return False
     try:
-        path = Path(_expand_token(raw_file.strip(), context, plugin_root))
+        expanded = _expand_token(
+            raw_file.strip(),
+            context,
+            plugin_root,
+            allow_interpreters=False,
+            allowed_roots=("plugin", "state"),
+        )
+        path = Path(expanded)
+        if not path.is_absolute():
+            path = Path(_contain_under(plugin_root / path, plugin_root, raw=raw_file))
     except (OSError, ValueError):
         return False
-    if not path.is_absolute():
-        path = (plugin_root / path).resolve()
     data = _load_json(path)
     if not isinstance(data, Mapping):
         return False
@@ -248,8 +288,15 @@ def _build_action(
     label = str(row.get("label") or "").strip()
     argv: List[str] = []
     try:
-        for raw_token in row.get("command") or ():
-            argv.append(_expand_token(str(raw_token), context, plugin_root))
+        for index, raw_token in enumerate(row.get("command") or ()):
+            argv.append(
+                _expand_token(
+                    str(raw_token),
+                    context,
+                    plugin_root,
+                    allow_interpreters=(index == 0),
+                )
+            )
     except (OSError, ValueError):
         return None
     if not argv or not Path(argv[0]).is_absolute():

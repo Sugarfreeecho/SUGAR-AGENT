@@ -98,3 +98,26 @@ def test_ui_activation_endpoint_stores_only_a_validated_target(catalog, monkeypa
     assert response.status_code == 200
     assert response.json()["activation_target"] is None
     assert webui._ui_activation_target is None
+
+
+def test_ui_activation_endpoint_blocks_cross_site_requests(catalog, monkeypatch):
+    import webui
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(webui, "_ui_presence_prune", lambda now: None)
+    monkeypatch.setattr(webui, "_ui_presence_has_reusable", lambda now: True)
+    client = TestClient(webui.fastapi_app)
+
+    cross_site = client.post(
+        "/api/ui-activation",
+        json={"session": "s1", "target": {"kind": "settings", "section": "security"}},
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert cross_site.status_code == 403
+
+    foreign_origin = client.post(
+        "/api/ui-activation",
+        json={"session": "s1", "target": {"kind": "settings", "section": "security"}},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert foreign_origin.status_code == 403

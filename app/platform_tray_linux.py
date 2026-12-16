@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from pathlib import Path
 
@@ -116,7 +117,9 @@ def run(root: Path) -> int:
     plugin_entries = []
     if tray_module is not None:
         try:
-            plugin_entries = tray_module.discover_tray_menu(root)
+            plugin_entries = tray_module.discover_tray_menu(
+                root, python_exe=sys.executable
+            )
         except Exception:
             plugin_entries = []
     if plugin_entries:
@@ -124,17 +127,33 @@ def run(root: Path) -> int:
         for entry in plugin_entries:
             children = getattr(entry, "children", None)
             if children is None:
-                add(
-                    entry.label,
-                    lambda _item, action=entry: background(
-                        lambda: tray_module.launch(action)
-                    ),
-                )
+                if getattr(entry, "checked", False) and hasattr(Gtk, "CheckMenuItem"):
+                    item = Gtk.CheckMenuItem(label=entry.label)
+                    item.set_active(True)
+                    item.connect(
+                        "activate",
+                        lambda _item, action=entry: background(
+                            lambda: tray_module.launch(action)
+                        ),
+                    )
+                    item.show()
+                    menu.append(item)
+                else:
+                    add(
+                        entry.label,
+                        lambda _item, action=entry: background(
+                            lambda: tray_module.launch(action)
+                        ),
+                    )
                 continue
             group_item = Gtk.MenuItem(label=entry.label)
             submenu = Gtk.Menu()
             for child in children:
-                child_item = Gtk.MenuItem(label=child.label)
+                if getattr(child, "checked", False) and hasattr(Gtk, "CheckMenuItem"):
+                    child_item = Gtk.CheckMenuItem(label=child.label)
+                    child_item.set_active(True)
+                else:
+                    child_item = Gtk.MenuItem(label=child.label)
                 child_item.connect(
                     "activate",
                     lambda _item, action=child: background(

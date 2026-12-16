@@ -494,11 +494,11 @@ def _activate_webui_from_external(session: str = "", target: dict | None = None)
     # heartbeat contract before falling back to the default browser handler.
     # Focus must verify success: a reused page inside an unfocusable host
     # (embedded automation browser) falls through to a real browser window.
-    _request_webui_activation_with_retry("/", session=session, target=target)
-    if _focus_existing_webui_tab():
+    reused = _request_webui_activation_with_retry("/", session=session, target=target)
+    if (reused or (not session and not target)) and _focus_existing_webui_tab():
         return True
     _append_log(
-        f"UI activation: no keyword-matched, focusable browser tab; "
+        f"UI activation: no keyword-matched, focusable browser tab (reused={reused}); "
         f"opening a browser page (session={session or '-'})"
     )
     _open_url_in_browser(
@@ -1033,17 +1033,27 @@ class TrayLauncher:
 
         mapping = {}
         next_command = MENU_PLUGIN_BASE
+        command_cap = MENU_PLUGIN_BASE + MENU_PLUGIN_LIMIT
         for entry in entries:
+            if next_command >= command_cap:
+                break
             if isinstance(entry, tray_plugins.TrayGroup):
                 submenu = win32gui.CreatePopupMenu()
+                added = 0
                 for child in entry.children:
+                    if next_command >= command_cap:
+                        break
                     flags = win32con.MF_STRING
                     if child.checked:
                         flags |= win32con.MF_CHECKED
                     win32gui.AppendMenu(submenu, flags, next_command, child.label)
                     mapping[next_command] = child
                     next_command += 1
-                win32gui.AppendMenu(menu, win32con.MF_POPUP, int(submenu), entry.label)
+                    added += 1
+                if added:
+                    win32gui.AppendMenu(menu, win32con.MF_POPUP, int(submenu), entry.label)
+                else:
+                    win32gui.DestroyMenu(submenu)
                 continue
             flags = win32con.MF_STRING
             if entry.checked:
