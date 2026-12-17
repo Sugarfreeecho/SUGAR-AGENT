@@ -2033,6 +2033,13 @@ async def _execute_subagent_run(
     from attachments import get_attachment_store
     from attachments.admission import AdmissionContext, admit_content_async
     from attachments.request_budget import walk_images
+    from session_control import configuration as _sc_config
+    from session_permissions import clear_turn_actor, get_turn_actor, set_turn_actor
+
+    # 在父轮次仍活跃时捕获身份与控制面上下文，确保前台/后台子代理都严格继承父级权限，不静默提权到 owner。
+    parent_actor = dict(get_turn_actor(parent_session_id))
+    parent_control_active = _sc_config._active.get()
+    parent_principal = _sc_config._principal_context.get()
     subagent_run_id = pre_reserved_run_id or uuid.uuid4().hex
     acquired = (
         subagent_registry.owns(child_id, subagent_run_id)
@@ -2487,6 +2494,13 @@ async def _execute_subagent_run(
     async def _run_owned(*, background: bool, emit_start: bool) -> str:
         nonlocal run_outcome
         import execution_metrics
+        set_turn_actor(
+            child_id,
+            level=parent_actor.get("level") or "owner",
+            subject=str(parent_actor.get("subject") or ""),
+            channel=str(parent_actor.get("channel") or ""),
+            label=str(parent_actor.get("label") or ""),
+        )
         try:
             state["_run_start_perf"] = time.perf_counter()
             try:
@@ -2494,6 +2508,14 @@ async def _execute_subagent_run(
                                             "subagent", user_text)
             except Exception:
                 logger.warning("subagent metrics startup failed: %s", child_id, exc_info=True)
+            if parent_principal is not None and not parent_principal.admin:
+                child_cfg = (
+                    dict(parent_control_active[1])
+                    if parent_control_active
+                    else _sc_config.validate_config({})
+                )
+                with _sc_config.runtime_scope(child_id, child_cfg, None, parent_principal):
+                    return await _run_core(background=background, emit_start=emit_start)
             return await _run_core(background=background, emit_start=emit_start)
         except BaseException as exc:
             run_outcome = "interrupted" if isinstance(exc, asyncio.CancelledError) else "failed"
@@ -2505,6 +2527,7 @@ async def _execute_subagent_run(
             logger.exception("subagent run failed outside react_node: %s", child_id)
             return await _fail_before_execution(str(exc))
         finally:
+            clear_turn_actor(child_id)
             try:
                 await _finish_subagent_metrics(
                     state=state, session_id=child_id, run_id=subagent_run_id,

@@ -57,11 +57,6 @@ class SessionControlService:
         self.resources = ControlResources(on_complete=self._runtime_ready)
         self.monitor_enabled = lambda namespace: namespace.startswith("@") or self.callbacks.get("source_enabled", lambda _: True)(namespace)
         self.monitors = SharedMonitorHub(self.resources, enabled=self.monitor_enabled)
-        from remote_control.service import SessionControlService as Legacy
-        self.legacy = Legacy(dependencies, identities.remote)
-
-    def required_scope(self, method):
-        return self.legacy.required_scope(method)
 
     def _session_summary(self, sid):
         summary = self.manager.get_session_summary(sid)
@@ -86,8 +81,12 @@ class SessionControlService:
         self.identities.ensure_live(principal)
         if not principal.permits(method):
             raise ControlError("forbidden", "Capability is not granted: " + method, status=403)
+        self._enforce_actor_control(principal, method, params)
         sid = params.get("session_id")
-        needs_session = method.startswith("session.") and method not in {"session.list", "session.search", "session.create", "session.import", "session.send_batch"}
+        needs_session = (
+            method.startswith("session.")
+            and method not in {"session.list", "session.search", "session.create", "session.import", "session.send_batch"}
+        ) or method == "approval.resolve"
         if needs_session and not sid:
             raise ControlError("invalid_params", "session_id is required")
         if sid:
@@ -136,31 +135,20 @@ class SessionControlService:
         if p.permits("write"):
             # 插件需要 session.update 才能改标题/模型/目录、给群会话打共享标记
             caps += ["session.create", "session.send", "session.steer", "session.interrupt", "session.update"]
-            # 窄接口：仅插件可改自己归属会话的 system_prompt，不给 device/远程配对等身份
+            # 窄接口与定时任务仅放给可信进程内插件（不给远程配对设备 device）；
+            # 插件入站用户的身份分级（private/whitelist 可建、group/stranger 禁建，
+            # private 仅限自身工作目录）由 _enforce_actor_control 与 _turn_principal 共同守卫。
             if getattr(p, "credential_kind", "") == "plugin":
-                caps.append("session.prompt.set")
+                caps += [
+                    "session.prompt.set",
+                    "automation.create", "automation.update", "automation.pause",
+                    "automation.resume", "automation.run", "automation.delete",
+                ]
         if p.permits("approvals"):
             caps += ["approval.list", "approval.resolve"]
         return Principal(p.device_id, p.name, p.permits("admin"), {"scope": "all", "capabilities": caps}, p.credential_kind)
 
     async def execute(self, principal, method, params, *, idempotency_key=""):
-        if method in {"approval.list", "approval.resolve", "device.list", "device.revoke", "audit.list"}:
-            normalized = self.principal(principal)
-            self.authorize(normalized, method, params)
-            from remote_control.store import DevicePrincipal
-            legacy_principal = DevicePrincipal(normalized.id, normalized.name,
-                frozenset({self.legacy.required_scope(method)}), normalized.credential_kind)
-            result, replayed = await self.legacy.execute(legacy_principal, method, params, idempotency_key=idempotency_key)
-            if method == "approval.list":
-                visible = []
-                for row in result.get("approvals", []):
-                    try:
-                        check_session(normalized, row["session_id"], self.manager)
-                    except ControlError:
-                        continue
-                    visible.append(row)
-                result = {**result, "approvals": visible}
-            return result, replayed
         principal = self.principal(principal)
         if not isinstance(params, dict):
             raise ControlError("invalid_params", "params must be an object")
@@ -172,6 +160,29 @@ class SessionControlService:
             await asyncio.to_thread(self.authorize, principal, method, params)
         else:
             self.authorize(principal, method, params)
+        # 审批列表与设备/审计读取不放入通用 READ 集合（避免仅持 "read" scope 的主体越权读取），
+        # 在此处经由统一的 authorize() 放行后直接处理。
+        if method == "approval.list":
+            from security.approvals import list_pending_approvals
+
+            sid_filter = str(params.get("session_id") or "").strip() or None
+            rows = await asyncio.to_thread(list_pending_approvals, sid_filter)
+            visible = []
+            for row in rows:
+                target_sid = str(row.get("session_id") or "")
+                try:
+                    if target_sid:
+                        check_session(principal, target_sid, self.manager)
+                        self._enforce_actor_scope(principal, params, target_sid)
+                except ControlError:
+                    continue
+                visible.append(row)
+            return {"approvals": visible}, False
+        if method == "device.list":
+            return {"devices": await asyncio.to_thread(self.identities.remote.list_devices)}, False
+        if method == "audit.list":
+            limit = max(1, min(int(params.get("limit", 100)), 1000))
+            return {"entries": await asyncio.to_thread(self.identities.remote.list_audit, limit=limit)}, False
         if method == "session.send_batch":
             rows = params.get("requests")
             if not isinstance(rows, list) or not 1 <= len(rows) <= 8:
@@ -253,33 +264,101 @@ class SessionControlService:
                 "session_id": operation["session_id"] or (operation.get("result") or {}).get("session_id", ""), "run_id": (operation.get("result") or {}).get("run_id", operation["run_id"]),
                 "error": operation.get("error")}
 
-    def _actor_fields(self, principal, params):
-        """当轮身份。只有显式声明 `_level` 的来源才建身份，缺省保持既有本机行为。"""
-        from session_permissions import normalize_level
+    @staticmethod
+    def _compose_origin(source_id: str, sub_channel: str = "") -> str:
+        """把可信插件来源与具体应用子通道拼为 `<source_id>:<channel>`（如 `sugar-assistant:feishu`）。"""
+        src = str(source_id or "").strip()
+        raw_sub = str(sub_channel or "").strip().lower()
+        # 仅保留合法子通道字符，防止伪造其它插件前缀。
+        if src and raw_sub.startswith(src + ":"):
+            raw_sub = raw_sub[len(src) + 1:]
+        sub = "".join(ch for ch in raw_sub if ch.isalnum() or ch in {"-", "_"})
+        if not src:
+            return sub
+        if not sub or sub == src:
+            return src
+        return f"{src}:{sub}"
 
-        raw = str((params or {}).get("_level") or "").strip()
-        if not raw:
+    def _actor_fields(self, principal, params):
+        """当轮身份。显式声明 `_level` 或由 Principal 继承的 `actor` 才建身份，缺省保持既有本机行为。"""
+        from session_permissions import level_rank, normalize_level
+
+        inherited = getattr(principal, "actor", None) or {}
+        raw_param = str((params or {}).get("_level") or "").strip()
+        raw_inherited = str(inherited.get("level") or "").strip()
+        if not raw_param and not raw_inherited:
             return None
-        level = normalize_level(raw, default="stranger")
+        level = normalize_level(raw_param or raw_inherited, default="stranger")
+        if raw_param and raw_inherited:
+            inh_level = normalize_level(raw_inherited, default="stranger")
+            if level_rank(inh_level) < level_rank(level):
+                level = inh_level
         # 插件与自动化不能自称机主：只有管理员身份能拿到 owner。
         if level == "owner" and not principal.admin:
             level = "stranger"
         source = (params or {}).get("_source") or {}
-        subject = str((params or {}).get("_subject") or principal.id or "")
-        return {"level": level, "subject": subject,
-                "channel": str(source.get("id") or ""), "label": str(principal.name or "")}
+        source_id = str(source.get("id") or "")
+        sub_channel = str((params or {}).get("_channel") or "").strip().lower()
+        if source_id and sub_channel:
+            channel = self._compose_origin(source_id, sub_channel)
+        elif source_id:
+            inh_channel = str(inherited.get("channel") or "")
+            channel = inh_channel if inh_channel.startswith(source_id + ":") else source_id
+        else:
+            channel = str(inherited.get("channel") or sub_channel or "")
+        subject = str((params or {}).get("_subject") or inherited.get("subject") or principal.id or "")
+        label = str(inherited.get("label") or principal.name or "")
+        return {"level": level, "subject": subject, "channel": channel, "label": label}
+
+    def _enforce_actor_control(self, principal, method, params):
+        """控制面能力与身份控制轴取交集：声明了 `_level` 的非管理员必须同时满足 `control_allowed`。"""
+        fields = self._actor_fields(principal, params)
+        if not fields or principal.admin:
+            return
+        from session_permissions import control_allowed
+
+        level = fields["level"]
+        # 宿主内建 HostSessionClient 在已绑定会话上代投零工具文本回复（如 B站陌生人评论）：
+        # 仅放行单次文本投递与查询，仍由执行层按 stranger 锁死零工具与作用域 1。
+        if (
+            principal.credential_kind == "host"
+            and level == "stranger"
+            and method in {"session.send", "operation.get", "operation.wait", "operation.cancel"}
+            and principal.policy.get("scope") == "sessions"
+        ):
+            return
+        if not control_allowed(level, method):
+            raise ControlError(
+                "forbidden",
+                f"Identity level '{level}' is not permitted to invoke {method}",
+                status=403,
+            )
 
     def _enforce_actor_scope(self, principal, params, sid):
-        """作用域 1/2：只能碰自己或自己创建的会话。未声明身份的调用保持旧行为。"""
+        """作用域 1/2/3 运行时判定。未声明身份的调用保持旧行为。"""
         fields = self._actor_fields(principal, params)
         if not fields or principal.admin:
             return
         from session_permissions import axes_for
 
         axis = axes_for(fields["level"]).scope
-        if axis >= 3:
+        if axis >= 4:
             return
         meta = self.manager._load_metadata(sid) or {}
+        if axis == 3:
+            source = str(fields.get("channel") or "").strip()
+            if source:
+                meta_origin = str(meta.get("origin") or "").strip()
+                base = source.split(":", 1)[0]
+                # 严格隔离其他插件、本机与同插件下其他应用子通道；仅兼容迁移前同插件裸 origin 的既有会话。
+                legacy_same_plugin = (
+                    ":" in source
+                    and meta_origin == base
+                    and str(meta.get("created_by") or "") == fields["subject"]
+                )
+                if meta_origin != source and not legacy_same_plugin:
+                    raise ControlError("scope_denied", "Session belongs to another identity", status=403)
+            return
         # 判据与内置读工具（history_context / ls / read_file / grep）共用同一个函数，
         # 避免两套规则再次漂移：档 2 认本人 + shared + 同来源群，档 1 额外只认当前会话。
         from session_visibility import can_see_session
@@ -292,7 +371,7 @@ class SessionControlService:
             sid,
             level=fields["level"],
             subject=fields["subject"],
-            channel=str((params.get("_source") or {}).get("id") or ""),
+            channel=fields["channel"],
             meta=meta,
         )
         if not allowed:
@@ -328,6 +407,30 @@ class SessionControlService:
             "label": str(principal.name or ""),
         }
         return set_turn_actor(sid, **fields)
+
+    def _turn_principal(self, principal, params, sid):
+        """把当轮身份与目录边界收束到执行上下文 Principal，供工具、子代理、定时任务与 CLI 令牌继承。"""
+        fields = self._actor_fields(principal, params)
+        if not fields or principal.admin:
+            return principal
+        from session_permissions import axes_for
+
+        axes = axes_for(fields["level"])
+        policy = copy.deepcopy(principal.policy)
+        if axes.control < 3 and "capabilities" in policy:
+            blocked = {
+                "automation.create", "automation.update", "automation.pause",
+                "automation.resume", "automation.run", "automation.delete",
+            }
+            policy["capabilities"] = [cap for cap in policy["capabilities"] if cap not in blocked]
+        if axes.scope <= 2 and policy.get("scope") in {"all", "workspaces"}:
+            from agent_harness import session_work_root
+
+            meta = self.manager._load_metadata(sid) or {}
+            policy["scope"] = "workspace"
+            policy["workspace"] = workspace_key(session_work_root(meta))
+            policy["workspaces"] = []
+        return dataclasses.replace(principal, policy=policy, actor=fields)
 
     async def _read(self, principal, method, p):
         sid = p.get("session_id", "")
@@ -439,10 +542,19 @@ class SessionControlService:
         if family:
             if method.endswith("list"):
                 rows = self.store.list(family)
-                return {"items": [self.public_document(r, family) for r in rows if not r.get("deleted")
-                    and (principal.admin or r.get("owner") == principal.id)
-                    and (family != "automations" or not p.get("kind_filter") or
-                         (r["trigger"]["kind"] == "event") == (p["kind_filter"] == "event"))]}
+                items = []
+                for r in rows:
+                    if r.get("deleted") or not (principal.admin or r.get("owner") == principal.id):
+                        continue
+                    if family == "automations":
+                        if p.get("kind_filter") and (r["trigger"]["kind"] == "event") != (p["kind_filter"] == "event"):
+                            continue
+                        try:
+                            self._check_automation_scope(principal, r)
+                        except ControlError:
+                            continue
+                    items.append(self.public_document(r, family))
+                return {"items": items}
             row = self.require_document(family, p.get("id"), principal)
             if method == "automation.test":
                 from .scheduling import match_condition
@@ -468,12 +580,30 @@ class SessionControlService:
             value["endpoint"] = "/api/automation/v1/hooks/" + row["id"]
         return value
 
+    def _check_automation_scope(self, principal, row):
+        if principal.admin:
+            return
+        for delegated in principal.delegated_policies:
+            self._check_automation_scope(Principal("delegation", policy=delegated), row)
+        scope = principal.policy.get("scope", "workspace")
+        target = row.get("target") or {}
+        if scope in {"workspace", "workspaces"}:
+            if row.get("workspace"):
+                self.check_workspace(principal, row["workspace"])
+        elif scope in {"self", "tree", "sessions"}:
+            if target.get("mode") == "existing" and target.get("session_id"):
+                check_session(principal, target["session_id"], self.manager)
+            elif row.get("workspace"):
+                self.check_workspace(principal, row["workspace"])
+
     def require_document(self, family, identity, principal):
         row = self.store.get(family, identity)
         if row is None:
             raise ControlError("not_found", "Object not found", status=404)
         if not principal.admin and row.get("owner") != principal.id:
             raise ControlError("forbidden", "Object belongs to another caller", status=403)
+        if family == "automations":
+            self._check_automation_scope(principal, row)
         return row
 
     async def catalog(self, sid, config=None, *, unfiltered=False):
@@ -639,10 +769,17 @@ class SessionControlService:
             if not self.manager.get_session_summary(target):
                 if hasattr(self.manager, "create_session_with_id"):
                     raw_request = operation.get("request") or {}
-                    origin = self._trusted_source_id(principal, raw_request) or "control"
+                    inherited_actor = getattr(principal, "actor", None) or {}
+                    base_origin = self._trusted_source_id(principal, raw_request)
+                    sub_channel = str(raw_request.get("_channel") or "").strip().lower()
+                    if base_origin:
+                        origin = self._compose_origin(base_origin, sub_channel)
+                    else:
+                        origin = str(inherited_actor.get("channel") or sub_channel or "control")
+                    created_by = str(raw_request.get("_subject") or inherited_actor.get("subject") or principal.id or "")
                     await asyncio.to_thread(self.manager.create_session_with_id, target, work_dir=workspace,
                                             model_profile_id=p.get("model_profile_id", ""),
-                                            created_by=str(raw_request.get("_subject") or principal.id or ""), origin=origin)
+                                            created_by=created_by, origin=origin)
                 else:
                     raise ControlError("unsupported_backend", "Backend lacks deterministic session creation", status=409)
             if p.get("name"):
@@ -687,7 +824,7 @@ class SessionControlService:
             meta = self.manager._load_metadata(sid) or {}
             meta_origin = str(meta.get("origin") or "").strip()
             if meta_origin and meta_origin != "control":
-                if meta_origin != source_id:
+                if meta_origin != source_id and not meta_origin.startswith(source_id + ":"):
                     raise ControlError(
                         "forbidden",
                         "Session belongs to another source; cannot update system_prompt",
@@ -785,6 +922,61 @@ class SessionControlService:
                                                     "operation_id": operation["id"]})
                     self.store.receipt(sid, operation["id"], {"seq": event.seq})
             return {"session_id": sid, "notice_written": True}
+        if method == "approval.resolve":
+            approval_id = str(p.get("approval_id") or "").strip()
+            if not approval_id:
+                raise ControlError("invalid_params", "approval_id is required")
+            from human_interaction import (
+                HumanInteractionConflict,
+                HumanInteractionNotFound,
+                HumanInteractionValidationError,
+            )
+            from security.approvals import resolve_approval
+
+            try:
+                outcome = await resolve_approval(
+                    sid,
+                    approval_id,
+                    decision=p.get("decision", ""),
+                    approve=p.get("approve"),
+                    always=bool(p.get("always")),
+                    scope=str(p.get("scope") or ""),
+                    resolver={
+                        "channel": "session_control",
+                        "principal_id": principal.id,
+                        "principal_name": principal.name,
+                        "credential_kind": principal.credential_kind,
+                    },
+                    rejection_reason=str(p.get("rejection_reason") or ""),
+                    expected_request_digest=str(p.get("request_digest") or ""),
+                )
+            except HumanInteractionNotFound as exc:
+                raise ControlError("approval_not_pending", str(exc), status=404) from exc
+            except HumanInteractionConflict as exc:
+                raise ControlError("approval_conflict", str(exc), status=409) from exc
+            except (HumanInteractionValidationError, ValueError) as exc:
+                raise ControlError("invalid_params", str(exc), status=422) from exc
+            if not outcome.ok:
+                raise ControlError(
+                    "approval_not_pending",
+                    outcome.error or "approval is no longer pending",
+                    status=outcome.status_code,
+                    details={"approval": outcome.approval},
+                )
+            return {
+                "ok": True,
+                "session_id": sid,
+                "approval_id": approval_id,
+                "approval": outcome.approval,
+                "recovered": outcome.recovered,
+                "recovery_scheduled": outcome.recovery_scheduled,
+            }
+        if method == "device.revoke":
+            device_id = str(p.get("device_id") or "").strip()
+            if not device_id:
+                raise ControlError("invalid_params", "device_id is required")
+            revoked = await asyncio.to_thread(self.identities.remote.revoke_device, device_id)
+            return {"ok": bool(revoked), "device_id": device_id}
         if method in {"session.export", "session.import"}:
             if not principal.admin:
                 raise ControlError("forbidden", "Import/export requires an administrative identity", status=403)
@@ -1369,7 +1561,8 @@ class SessionControlService:
                 self.authorize(principal, op["method"], p)
             with preparation.step('clear_interrupt'):
                 self.manager.clear_interrupt(sid, op["run_id"])
-            with runtime_scope(sid, cfg, authority, principal):
+            turn_principal = self._turn_principal(principal, p, sid)
+            with runtime_scope(sid, cfg, authority, turn_principal):
                 from contextlib import ExitStack
                 with ExitStack() as scopes:
                     if p.get("_run_scope_context"):

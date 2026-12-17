@@ -1,8 +1,9 @@
 """
-Web UI 对中央策略判定为需要审批的工具请求提供兼容等待闸门。
+Web UI 与控制面对中央策略判定为需要审批的工具请求提供等待闸门。
 
-/chat SSE 在服务侧 await 此处，直到浏览器 POST /sessions/{id}/tool-approval，
-或会话 interrupt、超时。
+/chat SSE 在服务侧 await 此处，直到审批经由统一的 security.approvals.resolve_approval
+（HTTP POST /sessions/{id}/approvals/{approval_id}/resolve 或控制面 approval.resolve）
+裁决释放，或会话 interrupt、超时。
 """
 
 from __future__ import annotations
@@ -139,7 +140,7 @@ def resolve_tool_approval(
     approved: bool,
     rejection_reason: str = "",
 ) -> bool:
-    """由 HTTP 路由调用：释放等待中的 Future。"""
+    """释放等待中的 Future（纯内存等待闸门；持久化与安全授权由 security.approvals.resolve_approval 负责）。"""
     sid = str(session_id or "").strip()
     aid = str(approval_id or "").strip()
     if not sid or not aid:
@@ -153,22 +154,6 @@ def resolve_tool_approval(
         # operation. Never turn such a stale approval into a claim that the
         # operation was allowed or executed.
         return False
-    durable_matched = False
-    try:
-        from human_interaction import HumanInteractionNotFound, get_human_interaction_service
-
-        get_human_interaction_service().resolve_approval(
-            sid,
-            aid,
-            "allow_once" if approved else "deny",
-            resolver={"channel": "legacy_api"},
-            rejection_reason=str(rejection_reason or "") if not approved else "",
-        )
-        durable_matched = True
-    except HumanInteractionNotFound:
-        pass
-    except Exception:
-        pass
     with _PENDING_LOCK:
         _PENDING_RESOLUTION[key] = {
             "approved": bool(approved),
@@ -179,7 +164,7 @@ def resolve_tool_approval(
         fut.get_loop().call_soon_threadsafe(fut.set_result, bool(approved))
     except RuntimeError:
         live_matched = False
-    return durable_matched or live_matched
+    return live_matched
 
 
 def resolve_tool_approval_decision(

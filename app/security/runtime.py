@@ -1625,9 +1625,27 @@ def authorize_tool(
     )
     # 身份档位只做"降级"：正常策略已经拒绝的保持原判，避免掩盖真实原因。
     if decision.outcome is not DecisionOutcome.DENY:
-        decision = _identity_tool_decision(
+        downgraded = _identity_tool_decision(
             session_id, tool_name, decision, request, workspace=workspace
         )
+        if downgraded is not decision and downgraded.outcome is DecisionOutcome.DENY:
+            try:
+                denied_info = downgraded.constraints.get("identity_denial") or {}
+                security_store().audit(
+                    session_id=session_id,
+                    event_type="identity_denial",
+                    request_digest=downgraded.request_digest,
+                    outcome=downgraded.outcome.value,
+                    payload={
+                        **_audit_resource(request),
+                        "tool": str(tool_name or ""),
+                        "rule": downgraded.rule_id,
+                        "denied_by": str(denied_info.get("denied_by") or ""),
+                    },
+                )
+            except Exception:
+                pass
+        decision = downgraded
     return request, decision, context
 
 

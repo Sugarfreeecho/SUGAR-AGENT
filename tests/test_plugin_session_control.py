@@ -209,9 +209,23 @@ async def test_feishu_group_appends_only_the_active_senders_followup(composed, m
         sdk = _FakeSDK()
         config = _config(store.state_dir, group_require_mention=False)
         adapter = FeishuTransportAdapter(config, service, store, sdk_transport=sdk)
+        # 未绑定的大群里普通群成员不能新建会话；由白名单或管理员先触发创建后，群成员才能继续发言。
+        await adapter.handle_event(_event("m0", "unauthorized create", chat_type="group"))
+        assert not store.get_binding("chat:oc_1")
+        assert any("不可新建会话" in r[1] for r in sdk.replies if r[0] == "m0")
+
+        # 由管理员预先为该群绑定共享会话，之后群内普通成员（group 档）可以在该会话里正常发言。
+        created, _ = await c.service.execute(
+            c.admin,
+            "session.create",
+            {"name": "群共享会话", "shared": True, "_subject": "feishu-chat:oc_1"},
+            idempotency_key="admin-create-group-oc1",
+        )
+        store.bind("chat:oc_1", created["session_id"], chat_id="oc_1", sender_open_id="admin")
         await adapter.handle_event(_event("m1", "first", chat_type="group"))
         assert await asyncio.to_thread(started.wait, 5)
         sid = store.get_binding("chat:oc_1")
+        assert sid == created["session_id"]
         await adapter.handle_event(_event("m2", "follow-up", chat_type="group"))
         assert appended == [(sid, "follow-up", "append")]
         assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已追加到当前对话。"]

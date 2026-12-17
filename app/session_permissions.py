@@ -41,7 +41,7 @@ class Axes:
 MATRIX: dict[str, Axes] = {
     OWNER: Axes(4, 4, 4, 4),
     WHITELIST: Axes(3, 3, 3, 3),
-    PRIVATE: Axes(2, 3, 2, 2),
+    PRIVATE: Axes(3, 3, 2, 2),
     GROUP: Axes(2, 2, 2, 2),
     STRANGER: Axes(1, 1, 1, 1),
 }
@@ -58,9 +58,11 @@ READ_TOOLS = frozenset({
 LEVEL_RANK: dict[str, int] = {name: len(LEVELS) - index for index, name in enumerate(LEVELS)}
 
 # 信任面工具：private 及以下（private/group/stranger）不可用，仅机主与白名单可调。
-# 它们改的是宿主级状态：定时任务、会话工作目录、重启后端、重载插件代码。
+# 它们改的是宿主全局/进程级状态：会话工作目录、重启后端、重载插件代码。
+# 定时任务（manage_scheduled_task）按工具轴 3 档 + 控制轴 3 档放行到 private 及以上，
+# 其中 private 仅能看见与修改自己工作目录下的定时任务。
 TRUSTED_ONLY_TOOLS = frozenset({
-    "manage_scheduled_task", "switch_work_dir", "request_restart", "reload_plugin",
+    "switch_work_dir", "request_restart", "reload_plugin",
 })
 TRUSTED_MIN_RANK = LEVEL_RANK[WHITELIST]
 
@@ -75,12 +77,15 @@ CONTROL_LEVELS: dict[str, int] = {
     "session.attach": 1, "session.detach": 1, "session.config.get": 1,
     "session.config.preview": 1, "system.health": 1, "auth.status": 1,
     "tool_catalog.list": 1, "tool_catalog.describe": 1, "operation.get": 1,
+    "automation.list": 1, "automation.get": 1, "automation.history": 1, "automation.test": 1,
     "session.send": 2, "session.send_batch": 2, "session.steer": 2,
     "session.steer.cancel": 2, "session.interrupt": 2, "session.notice": 2,
     "session.archive": 2, "operation.cancel": 2,
     "session.create": 3, "session.fork": 3, "session.update": 3, "session.delete": 3,
     "session.prompt.set": 3,
     "session.export": 3, "session.import": 3, "session.continue": 3, "session.recover": 3,
+    "automation.create": 3, "automation.update": 3, "automation.pause": 3,
+    "automation.resume": 3, "automation.run": 3, "automation.delete": 3,
     "session.config.update": 4, "approval.resolve": 4, "approval.list": 4,
     "device.list": 4, "device.revoke": 4, "audit.list": 4, "operation.wait": 1,
 }

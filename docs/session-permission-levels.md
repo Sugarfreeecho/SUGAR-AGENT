@@ -18,7 +18,7 @@
 | 本机浏览器扩展 | 配对记录 + 本机令牌 | 机主 |
 | WebUI 里的子代理 / 定时任务 | 父会话或任务 owner | 同发起者 |
 | 插件（无外来触发：goal、acp-agents 回送） | 插件来源 + 原会话 owner | 同发起者 |
-| 远程配对设备 | 设备令牌 | 机主 |
+| 远程配对设备 | 设备令牌 | 控制面受限（无配置与自动化管理权，不等同机主 4 档） |
 | ACP 入站客户端 | Bearer（个人 or 宿主令牌） | 同令牌来源 |
 | 飞书私聊 | `open_id` 查白名单 | 白名单 / 私聊用户 / 陌生 |
 | 飞书群（群 ID 在白名单） | 群 ID 查白名单 | 白名单群 |
@@ -64,7 +64,9 @@
 | 3 | 白/黑名单 | `tools.mode=custom` + `allow/deny/bindings`（可锁参数、限根目录、限 host）；**未配置任何名单时等同 4 档** |
 | 4 | 全部 | `tools.mode=inherit`，读写工具均可 |
 
-> **信任面工具（按身份判，不看工具轴）**：`manage_scheduled_task`、`switch_work_dir`、`request_restart`、`reload_plugin` 改的是宿主级状态（定时任务、会话工作目录、后端重启、插件代码重载），**private 及以下（private / group / stranger）不可用**，仅机主与白名单可调；即使配置了 `allow` 名单也不能把它们放回 private，拒绝规则为 `identity.tool_denied.trusted_only`。判定用身份序（`owner 5 > whitelist 4 > private 3 > group 2 > stranger 1`）：白名单与私聊的工具轴同为 3 档，轴比较分不开这两者。
+> **信任面工具（按身份判，不看工具轴）**：`switch_work_dir`、`request_restart`、`reload_plugin` 改的是宿主全局/进程级状态（会话工作目录、后端重启、插件代码重载），**private 及以下（private / group / stranger）不可用**，仅机主与白名单可调；即使配置了 `allow` 名单也不能把它们放回 private，拒绝规则为 `identity.tool_denied.trusted_only`。判定用身份序（`owner 5 > whitelist 4 > private 3 > group 2 > stranger 1`）：白名单与私聊的工具轴同为 3 档，轴比较分不开这两者。
+>
+> **定时任务工具（`manage_scheduled_task` / `automation.*`）**：按控制轴 3 档 + 工具轴 3 档放行到 `private` 及以上（`group` / `stranger` 不可建改）；其中 `private` 被收束到 `scope=workspace`（仅能看见、创建、修改与删除自己当前工作目录下的定时任务），且定时任务到期触发时继承发起者身份档位（不提权到 `owner`）。
 
 ### 2.3 作用域
 
@@ -72,8 +74,8 @@
 |---|---|---|
 | 1 | 仅自己 | `scope=self`（`current_session`） |
 | 2 | 自己及自己创建 | 新增 `created_by` 过滤；`scope=tree` 保留给子代理父子树 |
-| 3 | 同工作目录 | `scope=workspace` |
-| 4 | 全部 | `scope=all` |
+| 3 | 同应用通道全会话 | 按具体系统应用通道匹配（`origin == "<plugin>:<app>"`，如 `sugar-assistant:feishu`），跨该通道下全部对话目录可见，与其它应用/本机/其它插件隔离 |
+| 4 | 全部 | 全机会话（`scope=all`） |
 
 ### 2.4 访问目录
 
@@ -81,15 +83,15 @@
 |---|---|---|
 | 1 | 会话目录只读 | 复用 legacy `SandboxProfile.READ_ONLY` 语义：区内只读、区外拒绝 |
 | 2 | 会话目录可读写 | `app_restricted` + 把「区外写」从 ask 改 deny |
-| 3 | 区内读写、区外只读 | 现成 `app_restricted`：读任意，区外写/删需审批 |
-| 4 | 与 WebUI 一致 | 由全局权限模式决定，`full_access` 时 `no_restriction` |
+| 3 | 区内读写、区外只读/受全局模式管 | 不施加目录硬拒；区外写/删是否走审批完全由全局三档权限模式决定（与身份轴彻底正交） |
+| 4 | 与 WebUI 一致 | 由全局三档权限模式决定 |
 
 ## 3. 定档矩阵（默认值）
 
 | 用户身份 | 控制 | 工具 | 作用域 | 目录 |
 |---|---|---|---|---|
 | 机主本人 | 4 全部 | 4 全部 | 4 全部 | 4 与 WebUI 一致 |
-| 白名单 | 3 不可逆 | 3 白/黑名单（未配置则全部） | 3 同工作目录 | 3 区内读写、区外只读 |
+| 白名单 | 3 不可逆 | 3 白/黑名单（未配置则全部） | 3 同应用通道全会话 | 3 不设目录硬拒（审批随全局模式） |
 | 私聊 / 小群 / 白名单群 | 3 不可逆 | 3 白/黑名单 | 2 自己及自己创建 | 2 会话目录可读写 |
 | 群聊用户 | 2 可逆 | 2 只读工具 | 2 自己及自己创建 | 2 会话目录可读写 |
 | 陌生 | 1 不可操作 | 1 无工具 | 1 仅自己 | 1 只读 |
@@ -171,7 +173,7 @@
 已定：
 
 - 控制档为「1 不可操作 / 2 可逆 / 3 不可逆 / 4 全部」；限制类操作（`read_only`/预算/工具集/权限模式）只在 4 档，只给机主。
-- 白名单 = 3；群聊用户 = 2/2/2/2；远程配对设备 = 机主；新增「私聊 / 小群 / 白名单群」= 3/3/2/2，白名单群**整群提权**。
+- 白名单 = 3；群聊用户 = 2/2/2/2；远程配对设备控制面不含配置与自动化管理；「私聊 / 小群 / 白名单群」= 3/3/2/2，白名单群**整群提权**。
 - 删除限本人（或本群）创建，导出允许覆盖作用域内全部。
 - 权限只绑身份不绑会话；工具定义不变，越档在执行层拒绝并回报可用工具清单。
 - 同一人连续提问合并进当前轮，不同身份一律排队。
@@ -195,15 +197,17 @@
 | 删除限本人（非机主删他人会话 403） | `service._mutate` 的 `session.delete` 分支 |
 | 目录档 1/2（档 2 拒区外写/删，档 1 拒一切写与进程） | `security/runtime.py::_directory_denial` |
 | 飞书入站档位：允许名单 → 白名单，私聊 → private，群 → group（`FEISHU_INBOUND_LEVEL`） | `plugins/feishu-transport/feishu_transport/{config,adapter}.py` |
-| 本机访问令牌：`/sessions*` 写操作拦跨站；`MYAGENT_LOCAL_TOKEN_STRICT=1` 时要求 `X-MyAgent-Local-Token` 或 cookie | `app/local_access.py`、`webui.py` 中间件 |
-| 审批卡片带 `turn_actor`（等级/主体/渠道） | `app/tool_approval_gate.py::approval_turn_actor` |
-| 轮次身份不残留：每轮派发覆盖写入，运行结束即清除 | `service._apply_turn_actor`、`service._run` 的 finally |
+| 本机访问令牌：统一守卫 `/sessions*`、`/api/security/*`、`/api/plugins/*` 等敏感写路由（直连 loopback + 反代头拒绝 + 跨站拒绝），本机直连 UI 自动签发 `HttpOnly` Cookie `myagent_local`；`MYAGENT_LOCAL_TOKEN_STRICT=1` 时要求令牌 | `app/local_access.py`、`webui.py` 中间件 |
+| 审批卡片带 `turn_actor`（等级/主体/渠道），唯一规范审批服务（先落盘 grant 再唤醒等待者） | `app/security/approvals.py`、`app/tool_approval_gate.py` |
+| 轮次身份不残留、子代理与定时任务继承发起者身份（前台/后台均不提权到 `owner`） | `service._apply_turn_actor`、`agent_subagent.py`、`automation.py` |
+| 身份越档拒绝写入安全审计时间轴 + 连续越档拒绝熔断（`MYAGENT_IDENTITY_DENIAL_LIMIT`，默认 3 次） | `security/runtime.py::authorize_tool`、`agent_loop.py` |
+| 作用域 3 档按具体应用通道（`origin` 如 `sugar-assistant:feishu`）隔离，跨该通道下全部对话目录可见；大群共享会话内白名单收束为作用域 2；三档权限模式与身份四轴彻底正交 | `app/session_visibility.py`、`app/session_control/service.py`、`app/security/runtime.py` |
 | 拒绝记录不污染上下文：模型侧文本中性化（只说"本轮未执行、工具未禁用"），真实原因只留在 UI/审计 | `agent_loop._blocked_tool_result` |
 | `tool_status` 工具：模型随时查询本轮身份、四轴档位与可用工具；拒绝文案改为指向它 | `agent_tools.py`、`builtin_host_tools.py` |
-| 信任面工具身份门槛：`manage_scheduled_task`/`switch_work_dir`/`request_restart`/`reload_plugin` 在 private 及以下拒绝，仅机主与白名单可用 | `session_permissions.TRUSTED_ONLY_TOOLS`、`level_rank` |
+| 信任面工具身份门槛：`switch_work_dir`/`request_restart`/`reload_plugin` 在 private 及以下拒绝，仅机主与白名单可用；`manage_scheduled_task` 放行至 `private` 及以上且 `private` 限自身工作目录、触发时继承发起者身份 | `session_permissions.py`、`session_control/{service,model_tools,automation,policy}.py` |
 
 待落地：
 
-- 前端在严格模式下自动携带令牌（现在浏览器同源请求默认放行）。
-- 微信 / QQ 渠道：仓库内暂无对应插件，接入时套用飞书的 `level_for` + `_subject` 模式即可。
-- B站/飞书之外的插件（acp-agents、agent-goal）尚未声明档位，保持旧行为。
+- 外来文本污点追踪（网页/评论/外部 Agent 文本触发写盘/外发强制人工确认）。
+- 按身份分级审批人（陌生触发必机主、白名单可自动复核）。
+- Hook / MCP Server 进程级凭据与白名单写隔离。

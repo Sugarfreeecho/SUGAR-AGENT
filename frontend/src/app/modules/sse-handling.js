@@ -881,13 +881,13 @@ async function consumeAgentSseResponseInner(response, runCtx, runSessionId, stre
                             allowApr = false;
                         }
                         try {
-                            await fetch('/sessions/' + encodeURIComponent(runSessionId) + '/tool-approval', {
+                            await fetch('/sessions/' + encodeURIComponent(runSessionId) + '/approvals/' + encodeURIComponent(aidApr) + '/resolve', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ approval_id: aidApr, approve: allowApr }),
+                                body: JSON.stringify({ decision: allowApr ? 'allow_once' : 'deny' }),
                             });
                         } catch (errApr) {
-                            console.error('tool-approval POST failed:', errApr);
+                            console.error('approval resolve POST failed:', errApr);
                         }
                         continue;
                     }

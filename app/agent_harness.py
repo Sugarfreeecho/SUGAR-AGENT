@@ -8348,6 +8348,8 @@ class SessionManager:
             "draft": bool(metadata.get("draft", False)),
         }
         index_entry["work_dir"] = metadata.get("work_dir") or None
+        if metadata.get("origin"):
+            index_entry["origin"] = metadata["origin"]
         # create_session now runs outside the asyncio event loop. Protect
         # append + persistence as one operation so simultaneous tabs cannot
         # overwrite each other's newly-created index row.

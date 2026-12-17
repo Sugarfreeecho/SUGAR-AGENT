@@ -5635,25 +5635,6 @@ async def _emit_tool_approval_required_sse(
 
 
 
-def _tool_ui_approval_spec(tool_name: str, tool_args: Any) -> Optional[Dict[str, str]]:
-    if tool_name == "web_download":
-        url = redact_sensitive_tool_text(str(tool_args.get("url") or "").strip())
-        fp = str(
-            tool_args.get("path")
-            or tool_args.get("target_directory")
-            or tool_args.get("file_path")
-            or ""
-        ).strip()
-        fp = redact_sensitive_tool_text(fp)
-        return {
-            "title": "确认网络下载",
-            "subtitle": "将把远程文件写入工作区指定路径。",
-            "message": "URL：\n" + url + "\n\n保存为（工作区内）：\n" + (fp or "（未指定）"),
-            "brief": "web_download → " + url[:120],
-        }
-    return None
-
-
 _DANGER_APPROVAL_CONSEQUENCES = {
     "process.destructive": (
         "后果：这是破坏性命令（如强制删除、格式化、磁盘写入、关机/重启等），"
@@ -5708,6 +5689,20 @@ def _security_approval_spec(
         approval_title = "切换会话工作目录"
         preview = (f"当前目录：{metadata.get('previous_root', workspace)}\n"
                    f"目标目录：{request.resource}\n原因：{tool_args.get('reason', '')}")
+    elif tool_name == "web_download":
+        url = redact_sensitive_tool_text(str(tool_args.get("url") or "").strip())
+        fp = redact_sensitive_tool_text(
+            str(
+                tool_args.get("path")
+                or tool_args.get("target_directory")
+                or tool_args.get("file_path")
+                or ""
+            ).strip()
+        )
+        approval_title = "确认网络下载"
+        preview = "URL：\n" + url + "\n\n保存为（工作区内）：\n" + (fp or "（未指定）")
+    elif danger:
+        approval_title = "危险命令，需要确认"
     elif egress_intent == "upload":
         approval_title = "数据发送需要确认"
     elif egress_intent == "read":
@@ -5715,7 +5710,7 @@ def _security_approval_spec(
     elif egress_intent in {"unknown", "interactive"}:
         approval_title = "未知网络操作需要确认"
     else:
-        approval_title = "危险命令，需要确认" if danger else "安全权限请求"
+        approval_title = "安全权限请求"
     try:
         from security import sandbox_health
 
@@ -7515,6 +7510,8 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     state["last_tool_calls_signature"] = None
                     reminder_inserted = False
                     state["reminder_inserted"] = False
+                    state["_identity_denial_streak"] = 0
+                    state.pop("_identity_denial_tripped", None)
                     max_react_iter = max(max_react_iter, iter_count + 1)
                     continue
 
@@ -7584,10 +7581,25 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 if sec_context.mode == PermissionMode.FULL_ACCESS:
                     hook_approval_spec = None
                 if sec_decision.outcome == DecisionOutcome.DENY:
+                    id_denial = dict(sec_decision.constraints.get("identity_denial") or {}) or None
+                    if id_denial:
+                        streak = int(state.get("_identity_denial_streak") or 0) + 1
+                        state["_identity_denial_streak"] = streak
+                        try:
+                            max_streak = int(os.getenv("MYAGENT_IDENTITY_DENIAL_LIMIT", "3") or 3)
+                        except ValueError:
+                            max_streak = 3
+                        if max_streak > 0 and streak >= max_streak:
+                            denied_level = str(id_denial.get("denied_by") or "")
+                            state["_identity_denial_tripped"] = (
+                                f"本轮连续 {streak} 次工具调用均超出当前身份（{denied_level}）权限，已停止继续重试；"
+                                "如需执行受限操作，请让机主授权或改用本机入口。"
+                            )
                     return _blocked_tool_result(
                         tool_name, tool_args, tool_id, sec_decision.reason,
-                        identity_denial=dict(sec_decision.constraints.get("identity_denial") or {}) or None,
+                        identity_denial=id_denial,
                     )
+                state["_identity_denial_streak"] = 0
                 # Reconstruct/freeze the conversation only for an actual
                 # approval. Allowed tools have no consumer for this disk read.
                 tool_review_context = (
@@ -7615,7 +7627,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
 
                 if sec_decision.outcome == DecisionOutcome.ASK or hook_approval_spec:
                     spec = (
-                        hook_approval_spec or _tool_ui_approval_spec(tool_name, tool_args)
+                        hook_approval_spec
                         or _security_approval_spec(
                             tool_name, tool_args, sec_decision, sec_request,
                             security_workspace,
@@ -11480,6 +11492,8 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     state["last_tool_calls_signature"] = None
                     reminder_inserted = False
                     state["reminder_inserted"] = False
+                    state["_identity_denial_streak"] = 0
+                    state.pop("_identity_denial_tripped", None)
                     # A steer consumed on the configured final iteration must
                     # still receive the promised next model request.
                     max_react_iter = max(max_react_iter, iter_count + 1)
@@ -11572,6 +11586,17 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
             if hook_pause_reason:
                 state["_queue_continuation_blocked"] = True
                 final_content = f"执行已由 Hook 暂停：{hook_pause_reason}"
+                await _push_stream_event(
+                    state,
+                    {"type": "status", "content": final_content},
+                    emit=emit,
+                )
+                break
+
+            identity_tripped = str(state.pop("_identity_denial_tripped", "") or "").strip()
+            if identity_tripped:
+                state["_queue_continuation_blocked"] = True
+                final_content = identity_tripped
                 await _push_stream_event(
                     state,
                     {"type": "status", "content": final_content},

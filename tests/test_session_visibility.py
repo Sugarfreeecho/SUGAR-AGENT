@@ -86,7 +86,8 @@ def test_visible_sessions_per_level(manager):
         return visible_session_ids(manager, A, list(SPECS))
 
     assert visible("owner") == every
-    assert visible("whitelist") == every
+    # Tier 3: current conversation + every session created by the same app/channel origin ("plugin-x").
+    assert visible("whitelist") == {A, D}
     # Tier 2: own + explicitly shared, and (group only) same-origin sessions.
     assert visible("private") == {A, B, C}
     assert visible("group") == {A, B, C, D}
@@ -188,3 +189,52 @@ def test_directory_axis_leaves_normal_reads_alone(fake_sessions_dir):
     assert _directory_denial(2, decision, _request(other, "read_file")) == ""
     # Listing the parent still works; only recursive reads are pinned down.
     assert _directory_denial(2, decision, _request(fake_sessions_dir.parent, "ls")) == ""
+
+
+def test_whitelist_scope_is_app_channel_only_and_capped_in_shared_group(root):
+    sessions = root / "sessions"
+    sessions.mkdir()
+    ws1 = root / "ws1"
+    ws2 = root / "ws2"
+    ws1.mkdir()
+    ws2.mkdir()
+    s_feishu_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    s_feishu_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    s_wechat = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    s_webui = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    s_feishu_shared = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+    s_feishu_other_priv = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+    specs = {
+        s_feishu_a: {"created_by": "alice", "origin": "sugar-assistant:feishu", "work_dir": str(ws1)},
+        s_feishu_b: {"created_by": "bob", "origin": "sugar-assistant:feishu", "work_dir": str(ws2)},
+        s_wechat: {"created_by": "alice", "origin": "sugar-assistant:wechat", "work_dir": str(ws1)},
+        s_webui: {"created_by": "owner", "work_dir": str(ws1)},
+        s_feishu_shared: {"created_by": "bob", "origin": "sugar-assistant:feishu", "shared": True, "work_dir": str(ws1)},
+        s_feishu_other_priv: {"created_by": "bob", "origin": "sugar-assistant:feishu", "work_dir": str(ws1)},
+    }
+    for sid, meta in specs.items():
+        d = sessions / sid
+        d.mkdir()
+        (d / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    mgr = _Manager(sessions)
+    try:
+        # 1. 白名单（作用域 3）：可见同一应用通道（sugar-assistant:feishu）下所有会话目录的会话，
+        #    跨对话目录（ws1/ws2）可见，但看不到微信（sugar-assistant:wechat）和本机 WebUI 会话；
+        #    机主（作用域 4）全可见。
+        set_turn_actor(s_feishu_a, level="whitelist", subject="alice", channel="sugar-assistant:feishu")
+        assert visible_session_ids(mgr, s_feishu_a, list(specs)) == {
+            s_feishu_a, s_feishu_b, s_feishu_shared, s_feishu_other_priv,
+        }
+        assert can_see_session(mgr, s_feishu_a, s_feishu_b) is True
+        assert can_see_session(mgr, s_feishu_a, s_wechat) is False
+        assert can_see_session(mgr, s_feishu_a, s_webui) is False
+        assert can_see_session(mgr, s_feishu_a, s_wechat, level="owner") is True
+        assert can_see_session(mgr, s_feishu_a, s_webui, level="owner") is True
+
+        # 2. 大群共享会话里的白名单用户作用域收束为 2：看不到他人在飞书里的私聊会话
+        set_turn_actor(s_feishu_shared, level="whitelist", subject="alice", channel="sugar-assistant:feishu")
+        assert can_see_session(mgr, s_feishu_shared, s_feishu_other_priv) is False
+        assert can_see_session(mgr, s_feishu_shared, s_feishu_a) is True  # 本人创建的仍可见
+    finally:
+        for sid in specs:
+            clear_turn_actor(sid)

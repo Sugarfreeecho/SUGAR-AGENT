@@ -8,7 +8,10 @@ predicate, so the two rule sets cannot drift apart again.
 
 Scope axis (``session_permissions.MATRIX``):
 
-* ``4`` / ``3`` — every session
+* ``4`` — every session on the machine
+* ``3`` — all sessions created by the same system/app channel (``metadata.origin``),
+  across all of that channel's session directories; capped to tier 2 inside a
+  shared group session
 * ``2`` — own sessions, sessions flagged ``shared``, and (for ``group``)
   sessions created by the same channel (``metadata.origin``)
 * ``1`` — the current session only
@@ -82,13 +85,24 @@ def can_see_session(
         return True
     actor = turn_actor(current, level)
     axis = axes_for(actor["level"]).scope
-    if axis >= 3:
+    if axis >= 4:
         return True
+    data = meta if isinstance(meta, dict) else session_meta(session_manager, sid)
+    if axis == 3:
+        current_meta = session_meta(session_manager, current) if current else {}
+        if bool(current_meta.get("shared")):
+            # 大群共享会话里的白名单用户作用域按 2 档收束，避免把私聊历史带进公共群。
+            axis = 2
+        else:
+            source = str(channel if channel is not None else actor.get("channel") or current_meta.get("origin") or "").strip()
+            target_origin = str(data.get("origin") or "").strip()
+            if source:
+                return bool(target_origin) and target_origin == source
+            return not target_origin
     if axis <= 1:
         # Strangers only ever see the conversation they are already inside;
         # no shared/own-session lookups leak the owner's other histories.
         return False
-    data = meta if isinstance(meta, dict) else session_meta(session_manager, sid)
     owner = str(data.get("created_by") or "")
     who = str(subject if subject is not None else actor.get("subject") or "")
     source = str(channel if channel is not None else actor.get("channel") or "")
@@ -123,7 +137,7 @@ def visible_session_ids(
     wanted = {str(sid) for sid in session_ids if str(sid or "")}
     wanted.add(current)
     actor = turn_actor(current, level)
-    if axes_for(actor["level"]).scope >= 3:
+    if axes_for(actor["level"]).scope >= 4:
         return wanted
     return {
         sid

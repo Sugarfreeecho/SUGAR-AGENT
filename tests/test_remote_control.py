@@ -21,8 +21,12 @@ from remote_control.gateway import (
     register_remote_control,
 )
 from remote_control.protocol import ProtocolError, parse_request
-from remote_control.service import ControlDependencies, RemoteControlError, SessionControlService
+from remote_control.service import ControlDependencies, RemoteControlError
 from remote_control.store import DevicePrincipal, IdempotencyConflict, PairingCodeError, RemoteControlStore
+from session_control.errors import ControlError
+from session_control.policy import IdentityService
+from session_control.service import SessionControlService
+from session_control.store import ControlStore
 
 
 class _SessionManager:
@@ -59,6 +63,21 @@ class _SessionManager:
         metadata = {"name": "New session", "created_at": "2026-01-01T00:00:00"}
         self.sessions[sid] = {"id": sid, **metadata, "archived": False}
         return sid, [], [], [], "", metadata
+
+    def create_session_with_id(self, sid, *, work_dir="", model_profile_id="", created_by="", origin=""):
+        self.sessions[sid] = {
+            "id": sid,
+            "name": "New session",
+            "created_at": "2026-01-01T00:00:00",
+            "archived": False,
+            "work_dir": str(work_dir or ""),
+            "created_by": created_by,
+            "origin": origin,
+        }
+        return sid
+
+    def _load_metadata(self, session_id):
+        return dict(self.sessions.get(session_id) or {})
 
     def set_session_name(self, session_id, name):
         self.sessions[session_id]["name"] = name
@@ -145,7 +164,13 @@ def test_protocol_rejects_invalid_frames():
 
 def test_service_enforces_scope_and_replays_idempotent_result(tmp_path):
     manager = _SessionManager()
-    service = SessionControlService(_dependencies(manager), RemoteControlStore(tmp_path))
+    remote_store = RemoteControlStore(tmp_path / "remote")
+    control_store = ControlStore(tmp_path / "control.sqlite3")
+    service = SessionControlService(
+        _dependencies(manager),
+        control_store,
+        IdentityService(control_store, remote_store),
+    )
     principal = DevicePrincipal("device-1", "Phone", frozenset({"read", "write"}))
 
     async def scenario():
@@ -153,12 +178,17 @@ def test_service_enforces_scope_and_replays_idempotent_result(tmp_path):
             principal, "session.create", {"name": "Created remotely"}, idempotency_key="create-1"
         )
         second, replayed_second = await service.execute(
-            principal, "session.create", {"name": "Ignored retry"}, idempotency_key="create-1"
+            principal, "session.create", {"name": "Created remotely"}, idempotency_key="create-1"
         )
         assert replayed_first is False
         assert replayed_second is True
-        assert first == second
-        with pytest.raises(RemoteControlError, match="approvals"):
+        assert first["session_id"] == second["session_id"]
+        with pytest.raises(ControlError) as conflict:
+            await service.execute(
+                principal, "session.create", {"name": "Different args"}, idempotency_key="create-1"
+            )
+        assert conflict.value.code == "idempotency_conflict"
+        with pytest.raises(ControlError, match="approval.list"):
             await service.execute(principal, "approval.list", {})
 
     asyncio.run(scenario())

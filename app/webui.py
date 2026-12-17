@@ -5896,43 +5896,6 @@ async def interrupt_session(session_id: str, request: Request):
     return JSONResponse(content={"status": "ok"})
 
 
-@fastapi_app.post("/sessions/{session_id}/tool-approval")
-async def post_tool_approval(session_id: str, request: Request):
-    """浏览器对「工作区放宽 Shell / web_download」的确认回调，解锁 agent_loop 中的等待。"""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse(content={"ok": False, "error": "invalid json"}, status_code=400)
-    aid = str((body or {}).get("approval_id") or "").strip()
-    approve = bool((body or {}).get("approve"))
-    rejection_reason = str((body or {}).get("rejection_reason") or "").strip()
-
-    from tool_approval_gate import resolve_tool_approval
-
-    # Persist the digest-bound grant before waking the execution waiter. Otherwise
-    # the tool can race ahead, re-authorize, and fail even though the user approved.
-    try:
-        from human_interaction import get_human_interaction_service
-        from security import add_approval_grant
-
-        record = get_human_interaction_service().get(session_id, aid, kind="approval")
-        if approve and record.get("security_request_digest"):
-            add_approval_grant(
-                session_id,
-                str(record.get("security_request_digest")),
-                "allow_once",
-            )
-    except Exception:
-        record = {}
-    matched = resolve_tool_approval(session_id, aid, approve, rejection_reason)
-    if matched and record:
-        try:
-            await publish_session_event(session_id, {"type": "approval_resolved", **record})
-        except Exception:
-            pass
-    return JSONResponse(content={"ok": matched})
-
-
 def _interaction_resolver_metadata(request: Request) -> dict:
     return {
         "channel": "webui",
@@ -6200,153 +6163,18 @@ async def analyze_session_approval(session_id: str, approval_id: str):
 async def resolve_session_approval(session_id: str, approval_id: str, request: Request):
     try:
         body = await request.json()
-        decision = str((body or {}).get("decision") or "")
-        rejection_reason = str((body or {}).get("rejection_reason") or "").strip()
-        from human_interaction import get_human_interaction_service
-        from tool_approval_gate import has_live_approval_waiter
+        from security.approvals import resolve_approval
 
-        service = get_human_interaction_service()
-        live_waiter = has_live_approval_waiter(session_id, approval_id)
-        recovered_execution = None
-        original_record = None
-        if not live_waiter:
-            from human_interaction.service import HumanInteractionConflict
-            from runtime_v2.execution_journal import ExecutionJournal
-
-            if _has_local_worker_activity(session_id):
-                raise HumanInteractionConflict("会话正在执行，请等待当前执行结束后恢复审批。")
-            foreign_owner = await asyncio.to_thread(_foreign_live_run_owner, session_id)
-            if foreign_owner is not None:
-                raise HumanInteractionConflict(_foreign_owner_conflict_message(foreign_owner))
-            original_record = await asyncio.to_thread(service.verified_approval_request, session_id, approval_id)
-            recovery = await asyncio.to_thread(ExecutionJournal(service.mirror.event_log.root,
-                service.mirror.event_log._path_resolver).read, session_id)
-            recovered_execution = next((row for row in recovery["execution_records"]
-                if row.get("execution_id") == original_record.get("execution_id")), None)
-            if recovered_execution and (recovered_execution.get("executed")
-                    or recovered_execution.get("status") not in {"waiting_approval", "waiting_execution", "interrupted"}
-                    or not isinstance(recovered_execution.get("args"), dict)):
-                raise HumanInteractionConflict("原操作已执行或执行状态无法确认，不能自动重复执行。")
-            if recovered_execution and original_record.get("status") != "pending":
-                if original_record.get("status") != "resolved":
-                    raise HumanInteractionConflict("该审批已经取消或过期，请重新发起操作。")
-                appended = await asyncio.to_thread(_append_recovered_approval_result, original_record, recovered_execution)
-                scheduled = _schedule_human_interaction_recovery(session_id) if appended else False
-                return JSONResponse(content={"ok": True, "approval": original_record,
-                    "recovered": True, "recovery_scheduled": scheduled})
-        if not live_waiter and recovered_execution is None:
-            record = await asyncio.to_thread(
-                service.cancel,
-                session_id,
-                approval_id,
-                kind="approval",
-                reason="原执行已结束，审批未执行；请让 Agent 重新发起该操作。",
-            )
-            await publish_session_event(session_id, {"type": "approval_cancelled", **record})
-            return JSONResponse(
-                content={
-                    "ok": False,
-                    "error": "原执行已结束，不能继续执行旧审批；请让 Agent 重新发起。",
-                    "approval": record,
-                },
-                status_code=409,
-            )
-        resolve_kwargs = {"resolver": _interaction_resolver_metadata(request)}
-        if original_record is not None:
-            resolve_kwargs["expected_request_digest"] = original_record["request_digest"]
-        if decision.strip().lower().replace("-", "_") == "deny":
-            resolve_kwargs["rejection_reason"] = rejection_reason
-        record = await asyncio.to_thread(
-            service.resolve_approval,
+        outcome = await resolve_approval(
             session_id,
             approval_id,
-            decision,
-            **resolve_kwargs,
+            decision=(body or {}).get("decision", ""),
+            approve=(body or {}).get("approve"),
+            resolver=_interaction_resolver_metadata(request),
+            rejection_reason=str((body or {}).get("rejection_reason") or "").strip(),
+            expected_request_digest=str((body or {}).get("request_digest") or "").strip(),
         )
-        decision_value = str(record.get("decision") or "")
-        security_digest = str(record.get("security_request_digest") or "").strip()
-        if not security_digest:
-            raise ValueError("approval is not bound to a security request")
-        if decision_value in {
-            "allow_external_workspace",
-            "allow_external_workspace_once",
-        }:
-            from tool_approval_gate import resolve_tool_approval_decision
-            try:
-                from human_interaction.service import get_human_interaction_service
-                svc = get_human_interaction_service()
-                try:
-                    pending = svc.get(session_id, approval_id, kind="approval")
-                    req_dirs = list(pending.get("required_dirs") or [])
-                    if not req_dirs:
-                        req_dirs = list(record.get("required_dirs") or [])
-                except Exception:
-                    req_dirs = list(record.get("required_dirs") or [])
-                if req_dirs and decision_value == "allow_external_workspace":
-                    from session_authorized_dirs import add_authorized_dir
-                    for rd in req_dirs:
-                        try:
-                            add_authorized_dir(session_id, rd)
-                        except Exception:
-                            pass
-                elif decision_value == "allow_external_workspace":
-                    from security import update_security_settings
-                    update_security_settings(allow_external_workspace_ops=True)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning("directory grant failed: %s", e)
-            resolve_tool_approval_decision(
-                session_id, approval_id, decision_value
-            )
-        else:
-            from security import add_approval_grant, add_permission_rule
-            from tool_approval_gate import resolve_tool_approval
-
-            if decision_value in {"allow_once", "allow_session", "allow_always"}:
-                rule_action = str(record.get("rule_action") or "").strip()
-                rule_pattern = str(record.get("rule_pattern") or "").strip()
-                if (
-                    decision_value == "allow_always"
-                    and rule_action
-                    and rule_pattern
-                ):
-                    # "始终允许同类操作" writes a durable pattern rule (like
-                    # Claude Code's Bash(git push:*) / Read(src/**)), so changing
-                    # arguments no longer triggers a fresh approval.
-                    add_permission_rule(
-                        behavior="allow",
-                        action=rule_action,
-                        pattern=rule_pattern,
-                        source="user",
-                        session_id=session_id,
-                    )
-                else:
-                    grant_digest = (
-                        str(record.get("security_grant_digest") or "").strip()
-                        if decision_value == "allow_session"
-                        else ""
-                    ) or security_digest
-                    add_approval_grant(
-                        session_id,
-                        grant_digest,
-                        decision_value,
-                    )
-                resolve_tool_approval(session_id, approval_id, True)
-            else:
-                resolve_tool_approval(
-                    session_id,
-                    approval_id,
-                    False,
-                    str(record.get("rejection_reason") or ""),
-                )
-        await publish_session_event(session_id, {"type": "approval_resolved", **record})
-        recovery_scheduled = False
-        if recovered_execution is not None:
-            appended = await asyncio.to_thread(_append_recovered_approval_result, record, recovered_execution)
-            if appended:
-                recovery_scheduled = _schedule_human_interaction_recovery(session_id)
-        return JSONResponse(content={"ok": True, "approval": record,
-            "recovered": recovered_execution is not None, "recovery_scheduled": recovery_scheduled})
+        return JSONResponse(content=outcome.as_http_payload(), status_code=outcome.status_code)
     except Exception as exc:
         return _human_interaction_error_response(exc)
 
@@ -11612,9 +11440,21 @@ from fastapi.responses import RedirectResponse as _RedirectResponse
 @fastapi_app.middleware("http")
 async def _config_check(req: _Request, call_next):
     p = req.url.path
-    from local_access import check_request as _check_local_access
+    from local_access import (
+        attach_local_token_cookie as _attach_local_token_cookie,
+        check_request as _check_local_access,
+    )
 
-    denial = _check_local_access(req.method, p, req.headers, getattr(req, "cookies", None))
+    client_host = req.client.host if req.client else None
+    denial = _check_local_access(
+        req.method,
+        p,
+        req.headers,
+        getattr(req, "cookies", None),
+        client_host=client_host,
+        scheme=req.url.scheme,
+        host=str(req.headers.get("host") or req.url.netloc),
+    )
     if denial:
         return JSONResponse(
             {"ok": False, "error": denial,
@@ -11662,10 +11502,14 @@ async def _config_check(req: _Request, call_next):
         "/api/workspace-files",
         "/api/workspace-info",
     ) or p.startswith("/static/") or p.startswith("/assets/") or p.startswith("/api/model_profiles/") or p.startswith("/api/model_providers/") or p.startswith("/api/plugins/") or p.startswith("/api/extensions/") or p.startswith("/api/skills/") or p.startswith("/api/security/") or p.startswith("/api/mcp/tools/") or p.startswith("/api/mcp/servers/") or p.startswith("/api/features/") or p.startswith("/api/remote/v1/"):
-        return await call_next(req)
+        resp = await call_next(req)
+        _attach_local_token_cookie(resp, req)
+        return resp
     if not _setup_deferred(req) and not await asyncio.to_thread(_is_configured):
         return _RedirectResponse(url="/setup")
-    return await call_next(req)
+    resp = await call_next(req)
+    _attach_local_token_cookie(resp, req)
+    return resp
 
 
 from ui_loading_diagnostics import register_loading_diagnostics, mark_phase as _mark_loading_phase

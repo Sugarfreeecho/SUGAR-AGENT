@@ -55,7 +55,7 @@ class FeishuConfig:
         if people & set(self.allowed_open_ids):
             return "whitelist"
         if str(chat_id or "").strip() and str(chat_id).strip() in self.allowed_chat_ids:
-            return "whitelist"
+            return "private"
         if not is_group:
             return "private"
         return self.inbound_level or "group"

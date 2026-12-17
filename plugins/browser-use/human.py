@@ -79,13 +79,24 @@ def install_human_routes(router, authenticate, authorize_session, control):
             record = await asyncio.to_thread(service().get, sid, identity, kind=kind)
             if not data.get("request_digest") or data["request_digest"] != record.get("request_digest"):
                 raise HTTPException(409, "请求内容已变化，请刷新卡片后重试")
-            if kind == "approval" and record.get("status") == "pending" and data.get("decision") not in approval_decisions(record):
-                raise HTTPException(422, "此审批不支持所选授权范围")
-            # The existing handlers own waiter wakeup, grants, durable terminal
-            # facts and recovery after a backend restart. Do not duplicate them.
-            from webui import resolve_session_interaction, cancel_session_interaction, resolve_session_approval
-            handler = resolve_session_approval if kind == "approval" else cancel_session_interaction if operation == "cancel" else resolve_session_interaction
-            payload = {"decision": data.get("decision"), "rejection_reason": data.get("rejection_reason", "")} if kind == "approval" else {"reason": "user_cancelled"} if operation == "cancel" else {"answers": data.get("answers")}
+            if kind == "approval":
+                if record.get("status") == "pending" and data.get("decision") not in approval_decisions(record):
+                    raise HTTPException(422, "此审批不支持所选授权范围")
+                from fastapi.responses import JSONResponse
+                from security.approvals import resolve_approval
+
+                outcome = await resolve_approval(
+                    sid,
+                    identity,
+                    decision=data.get("decision", ""),
+                    resolver={"channel": "browser-use", "client": "browser-use:" + principal.id},
+                    rejection_reason=str(data.get("rejection_reason") or "").strip(),
+                    expected_request_digest=str(data.get("request_digest") or "").strip(),
+                )
+                return JSONResponse(content=outcome.as_http_payload(), status_code=outcome.status_code)
+            from webui import resolve_session_interaction, cancel_session_interaction
+            handler = cancel_session_interaction if operation == "cancel" else resolve_session_interaction
+            payload = {"reason": "user_cancelled"} if operation == "cancel" else {"answers": data.get("answers")}
             encoded = json.dumps(payload, ensure_ascii=False).encode()
             scope = dict(request.scope)
             scope["headers"] = [(key, value) for key, value in request.scope.get("headers", []) if key not in {b"content-length", b"x-client-id"}]

@@ -37,6 +37,7 @@ class Principal:
     parent_credential: str = ""
     delegated_policies: list = field(default_factory=list)
     source_ancestors: list = field(default_factory=list)
+    actor: dict | None = None
 
     @property
     def device_id(self):
@@ -110,7 +111,7 @@ class IdentityService:
                         "admin": principal.admin, "parent_id": principal.parent_id,
                         "parent_credential": principal.parent_credential,
                         "delegated_policies": principal.delegated_policies, "source_ancestors": principal.source_ancestors,
-                        "runtime_ceiling": principal.runtime_ceiling}), encoded(principal.policy), time.time() + ttl))
+                        "runtime_ceiling": principal.runtime_ceiling, "actor": principal.actor}), encoded(principal.policy), time.time() + ttl))
         return token
 
     def authenticate(self, token):

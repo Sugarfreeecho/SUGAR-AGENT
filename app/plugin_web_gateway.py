@@ -53,22 +53,23 @@ def validate_plugin_write_origin(
     fetch_site: str = "",
     require_origin: bool = False,
 ) -> None:
-    if str(method or "GET").upper() in {"GET", "HEAD", "OPTIONS"}:
-        return
-    site = str(fetch_site or "").strip().lower()
-    if site and site not in {"same-origin", "none"}:
-        raise PluginWebError(403, "cross_origin_denied", "Cross-origin plugin write denied")
-    raw_origin = str(origin or "").strip()
-    if not raw_origin:
-        if require_origin:
-            raise PluginWebError(
-                403,
-                "origin_required",
-                "A same-origin browser request is required",
-            )
-        return
-    parsed = urlsplit(raw_origin)
-    if parsed.scheme.lower() != str(scheme or "").lower() or parsed.netloc.lower() != str(host or "").lower():
+    from local_access import check_write_origin
+
+    denial = check_write_origin(
+        method,
+        origin=origin,
+        scheme=scheme,
+        host=host,
+        fetch_site=fetch_site,
+        require_origin=require_origin,
+    )
+    if denial == "local_origin_required":
+        raise PluginWebError(
+            403,
+            "origin_required",
+            "A same-origin browser request is required",
+        )
+    if denial:
         raise PluginWebError(403, "cross_origin_denied", "Cross-origin plugin write denied")
 
 

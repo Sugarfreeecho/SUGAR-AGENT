@@ -269,7 +269,8 @@ class AutomationService:
         principal = Principal(task["owner"], "Automation: " + task["name"], False, task["policy"], "automation",
             parent_credential=origin.get("parent_credential") or origin.get("credential_id", ""),
             parent_id=origin.get("parent_id", ""), runtime_ceiling=origin.get("runtime_ceiling"),
-            delegated_policies=origin.get("delegated_policies", []), source_ancestors=origin.get("source_ancestors", []))
+            delegated_policies=origin.get("delegated_policies", []), source_ancestors=origin.get("source_ancestors", []),
+            actor=origin.get("actor"))
         trigger_key = f"{task['id']}:{task['revision']}:{key}"
         admission_key = "auto:" + hashlib.sha256(trigger_key.encode()).hexdigest()
         previous = self.store.find_operation(principal.id, admission_key)

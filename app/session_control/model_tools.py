@@ -94,7 +94,19 @@ def _actor(context, app, parent):
     if not meta:
         raise ControlError("session_not_found", "Current session is unavailable", status=404)
     workspace = str(session_work_root(meta))
+    actor_info = copy.deepcopy(parent.actor) if (parent and getattr(parent, "actor", None)) else None
+    if actor_info is None and (parent is None or not parent.admin):
+        from session_permissions import get_turn_actor
+
+        current_actor = get_turn_actor(context.session_id)
+        if current_actor.get("level") and current_actor["level"] != "owner":
+            actor_info = dict(current_actor)
     policy = copy.deepcopy(parent.policy) if parent and not parent.admin else validate_policy({}, workspace=workspace, current_session=context.session_id)
+    if actor_info is not None:
+        from session_permissions import axes_for
+
+        if axes_for(actor_info.get("level")).scope <= 2 and policy.get("scope") in {"all", "workspaces"}:
+            policy = {**policy, "scope": "workspace", "workspace": workspace, "workspaces": []}
     policy = validate_policy(policy, workspace=workspace, current_session=context.session_id)
     policy["capabilities"] = [method for method in CAPABILITIES if parent is None or parent.permits(method)]
     current = config.active_config(context.session_id, meta)
@@ -105,7 +117,8 @@ def _actor(context, app, parent):
         policy, "host", parent_id=(parent.parent_id or parent.id) if parent else "",
         parent_credential=(parent.parent_credential or parent.credential_id) if parent else "",
         delegated_policies=([parent.policy] if parent and not parent.admin else []) + (parent.delegated_policies if parent else []),
-        source_ancestors=copy.deepcopy(parent.source_ancestors) if parent else [], runtime_ceiling=ceiling)
+        source_ancestors=copy.deepcopy(parent.source_ancestors) if parent else [], runtime_ceiling=ceiling,
+        actor=actor_info)
     check_session(actor, context.session_id, manager)
     return actor, workspace, current
 

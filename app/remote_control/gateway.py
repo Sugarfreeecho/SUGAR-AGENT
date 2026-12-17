@@ -16,34 +16,23 @@ from session_control.errors import ControlError
 
 from .config import RemoteControlConfig
 from .protocol import ProtocolError, event_frame, parse_request, response_error, response_ok
-from .service import ControlDependencies, RemoteControlError, SessionControlService
+from .service import ControlDependencies, RemoteControlError
 from .store import DevicePrincipal, PairingCodeError, RemoteControlStore
 
 _DEVICE_COOKIE = "sugaragent_remote_token"
 
 
 def _is_loopback(host: str) -> bool:
-    try:
-        return ipaddress.ip_address(str(host or "").split("%", 1)[0]).is_loopback
-    except ValueError:
-        return str(host or "").lower() in {"localhost"}
+    from local_access import is_loopback_host
+
+    return is_loopback_host(host)
 
 
 def _is_direct_loopback_request(request: Request) -> bool:
     """Reject loopback-looking requests that actually arrived through a proxy."""
-    if not _is_loopback(request.client.host if request.client else ""):
-        return False
-    forwarded_headers = {
-        "forwarded",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-real-ip",
-        "tailscale-user-login",
-        "tailscale-user-name",
-        "tailscale-user-profile-pic",
-    }
-    return not any(str(request.headers.get(name) or "").strip() for name in forwarded_headers)
+    from local_access import is_direct_loopback_request
+
+    return is_direct_loopback_request(request)
 
 
 def _origin_allowed(websocket: WebSocket, configured: tuple[str, ...]) -> bool:
@@ -93,19 +82,21 @@ class RemoteControlGateway:
         self.config = config
         # Disabled means no listener capability and no runtime files created.
         self.store = RemoteControlStore(config.state_dir) if config.enabled else None
-        self.service = (
-            service
-            if service is not None
-            else (
-                SessionControlService(
-                    dependencies,
-                    self.store,
-                    idempotency_ttl_seconds=config.idempotency_ttl_seconds,
-                )
-                if self.store is not None
-                else None
+        if service is not None:
+            self.service = service
+        elif self.store is not None:
+            from session_control.policy import IdentityService
+            from session_control.service import SessionControlService
+            from session_control.store import ControlStore
+
+            control_store = ControlStore(config.state_dir / "control.sqlite3")
+            self.service = SessionControlService(
+                dependencies,
+                control_store,
+                IdentityService(control_store, self.store),
             )
-        )
+        else:
+            self.service = None
         self.router = APIRouter(prefix="/api/remote/v1", tags=["remote-control"])
         self.router.add_api_route("/status", self.status, methods=["GET"])
         self.router.add_api_route("/pairings", self.create_pairing, methods=["POST"])

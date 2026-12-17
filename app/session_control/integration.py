@@ -124,7 +124,8 @@ def child_environment(env):
                           parent_credential=(parent.parent_credential or parent.credential_id) if parent else "",
                           delegated_policies=parent.delegated_policies if parent else [],
                           source_ancestors=parent.source_ancestors if parent else [],
-                          runtime_ceiling={k: v for k, v in config.active_config(sid).items() if k in {"tools", "limits", "read_only"}})
+                          runtime_ceiling={k: v for k, v in config.active_config(sid).items() if k in {"tools", "limits", "read_only"}},
+                          actor=dict(parent.actor) if (parent and parent.actor) else None)
     value["MYAGENT_CONTROL_TOKEN"] = _application.identities.issue(principal, ttl=3600)
     return value
 

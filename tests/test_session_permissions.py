@@ -10,7 +10,7 @@ from security.models import DecisionOutcome, SecurityDecision
 def test_matrix_matches_agreed_levels():
     assert sp.axes_for("owner").as_dict() == {"control": 4, "tools": 4, "scope": 4, "directory": 4}
     assert sp.axes_for("whitelist").as_dict() == {"control": 3, "tools": 3, "scope": 3, "directory": 3}
-    assert sp.axes_for("private").as_dict() == {"control": 2, "tools": 3, "scope": 2, "directory": 2}
+    assert sp.axes_for("private").as_dict() == {"control": 3, "tools": 3, "scope": 2, "directory": 2}
     assert sp.axes_for("group").as_dict() == {"control": 2, "tools": 2, "scope": 2, "directory": 2}
     assert sp.axes_for("stranger").as_dict() == {"control": 1, "tools": 1, "scope": 1, "directory": 1}
 
@@ -54,7 +54,7 @@ def test_denylist_blocks_even_owner():
 
 
 @pytest.mark.parametrize("tool", [
-    "manage_scheduled_task", "switch_work_dir", "request_restart", "reload_plugin",
+    "switch_work_dir", "request_restart", "reload_plugin",
 ])
 @pytest.mark.parametrize("level", ["private", "group", "stranger"])
 def test_trusted_tools_denied_from_private_and_below(tool, level):
@@ -65,12 +65,22 @@ def test_trusted_tools_denied_from_private_and_below(tool, level):
 
 
 @pytest.mark.parametrize("tool", [
-    "manage_scheduled_task", "switch_work_dir", "request_restart", "reload_plugin",
+    "switch_work_dir", "request_restart", "reload_plugin",
 ])
 @pytest.mark.parametrize("level", ["owner", "whitelist"])
 def test_trusted_tools_stay_available_to_owner_and_whitelist(tool, level):
     ok, rule, _ = sp.tool_decision(tool, level)
     assert ok is True and rule == ""
+
+
+def test_manage_scheduled_task_allowed_for_private_and_above_but_denied_for_group_and_stranger():
+    for level in ("owner", "whitelist", "private"):
+        ok, rule, _ = sp.tool_decision("manage_scheduled_task", level)
+        assert ok is True and rule == ""
+    ok, rule, _ = sp.tool_decision("manage_scheduled_task", "group")
+    assert ok is False and rule == "identity.tool_denied.readonly"
+    ok, rule, _ = sp.tool_decision("manage_scheduled_task", "stranger")
+    assert ok is False and rule == "identity.tool_denied.none"
 
 
 def test_trusted_allowlist_cannot_reopen_tools_for_private():
@@ -92,10 +102,18 @@ def test_allowlist_limits_custom_tools():
 def test_control_levels_gate_destructive_methods():
     assert sp.control_allowed("whitelist", "session.create") is True
     assert sp.control_allowed("private", "session.send") is True
-    assert sp.control_allowed("private", "session.create") is False
+    assert sp.control_allowed("private", "session.create") is True
+    assert sp.control_allowed("private", "automation.create") is True
+    assert sp.control_allowed("whitelist", "automation.create") is True
     assert sp.control_allowed("group", "session.create") is False
+    assert sp.control_allowed("group", "automation.create") is False
+    assert sp.control_allowed("stranger", "automation.create") is False
+    assert sp.control_allowed("group", "automation.list") is True
     assert sp.control_allowed("owner", "session.config.update") is True
     assert sp.control_allowed("whitelist", "session.config.update") is False
+    assert sp.control_allowed("whitelist", "approval.resolve") is False
+    assert sp.control_allowed("private", "approval.resolve") is False
+    assert sp.control_allowed("owner", "approval.resolve") is True
     assert sp.control_allowed("stranger", "session.list") is True
 
 
@@ -315,7 +333,7 @@ def test_tool_status_reports_level_and_scope():
         outcome = asyncio.run(_invoke_tool_status(Context(), {}))
         payload = json.loads(outcome.content)
         assert payload["level"] == "private"
-        assert payload["axes"] == {"control": 2, "tools": 3, "scope": 2, "directory": 2}
+        assert payload["axes"] == {"control": 3, "tools": 3, "scope": 2, "directory": 2}
         assert payload["available_tools"] == ["*"]
         assert payload["unrestricted"] is True
         assert payload["restricted_tools"] == sorted(sp.TRUSTED_ONLY_TOOLS)

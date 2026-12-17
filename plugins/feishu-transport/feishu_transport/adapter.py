@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from remote_control.service import RemoteControlError, SessionControlService
+from remote_control.service import RemoteControlError
 from session_control.errors import ControlError
 from session_control.service import TERMINAL
 from remote_control.store import DevicePrincipal
@@ -234,10 +234,11 @@ class FeishuTransportAdapter:
 
     def _principal(self, message: FeishuInboundMessage) -> DevicePrincipal:
         identity = message.sender_union_id or message.sender_open_id
+        # 飞书入站不开放审批放行权（approval.resolve 严格限定本机/管理员机主）。
         return DevicePrincipal(
             device_id=f"feishu:{identity}",
             name=f"Feishu user {identity}",
-            scopes=frozenset({"read", "write", "approvals"}),
+            scopes=frozenset({"read", "write"}),
             credential_kind="feishu",
         )
 
@@ -292,9 +293,15 @@ class FeishuTransportAdapter:
         key = message.conversation_key(self.config.session_scope)
         sid = await asyncio.to_thread(self.state_store.get_binding, key)
         stale_sid = ""
+        actor_level = self._inbound_level(message)
+        actor_subject = self._chat_subject(message)
         if sid:
             try:
-                await self.service.execute(principal, "session.get", {"session_id": sid})
+                await self.service.execute(
+                    principal,
+                    "session.get",
+                    {"session_id": sid, "_level": actor_level, "_subject": actor_subject},
+                )
                 return sid
             except (RemoteControlError, ControlError) as exc:
                 if exc.code != "session_not_found":
@@ -302,10 +309,17 @@ class FeishuTransportAdapter:
                 stale_sid = sid
         if not create:
             return ""
+        create_params = {
+            "name": f"飞书会话 {message.chat_id[-8:]}",
+            "_level": actor_level,
+            "_subject": actor_subject,
+        }
+        if message.is_group:
+            create_params["shared"] = True
         result, _ = await self.service.execute(
             principal,
             "session.create",
-            {"name": f"飞书会话 {message.chat_id[-8:]}", "_subject": self._chat_subject(message)},
+            create_params,
             idempotency_key=(
                 f"feishu-rebind:{key}:{stale_sid}"
                 if stale_sid
@@ -325,10 +339,17 @@ class FeishuTransportAdapter:
     async def _new_session(
         self, message: FeishuInboundMessage, principal: DevicePrincipal, name: str
     ) -> str:
+        create_params = {
+            "name": name or f"飞书会话 {message.chat_id[-8:]}",
+            "_level": self._inbound_level(message),
+            "_subject": self._chat_subject(message),
+        }
+        if message.is_group:
+            create_params["shared"] = True
         result, _ = await self.service.execute(
             principal,
             "session.create",
-            {"name": name or f"飞书会话 {message.chat_id[-8:]}", "_subject": self._chat_subject(message)},
+            create_params,
             idempotency_key=f"{message.message_id}:new",
         )
         sid = str(result.get("session_id") or "")
@@ -378,10 +399,10 @@ class FeishuTransportAdapter:
                         await reply_ready.wait()
                         await self._reply(
                             message.message_id,
-                            "需要工具审批：\n"
+                            "需要工具审批（请在本机界面或管理员端确认）：\n"
                             f"{event.get('title') or event.get('tool') or '工具调用'}\n"
                             f"{event.get('message') or ''}\n"
-                            f"允许：/approve {approval_id}\n拒绝：/reject {approval_id}",
+                            f"审批ID：{approval_id}",
                             purpose=f"approval:{approval_id}",
                         )
                 elif event_type == "final":
@@ -444,7 +465,17 @@ class FeishuTransportAdapter:
             await self._reply(message.message_id, self.HELP_TEXT, purpose="help")
             return
         if command_lower in {"/new", "新会话"}:
-            sid = await self._new_session(message, principal, argument.strip())
+            try:
+                sid = await self._new_session(message, principal, argument.strip())
+            except (RemoteControlError, ControlError) as exc:
+                if exc.code == "forbidden":
+                    await self._reply(
+                        message.message_id,
+                        "当前身份无权新建会话：大群普通成员不可新建会话，请由白名单成员或管理员触发新建。",
+                        purpose="new-denied",
+                    )
+                    return
+                raise
             await self._reply(
                 message.message_id, f"已新建并绑定会话：{sid}", purpose="new"
             )
@@ -453,7 +484,7 @@ class FeishuTransportAdapter:
             sid = await self._current_session(message, principal, create=False)
             await self._reply(
                 message.message_id,
-                f"当前会话：{sid}" if sid else "当前尚未绑定会话，发送消息后会自动创建。",
+                f"当前会话：{sid}" if sid else "当前尚未绑定会话（私聊发送消息会自动创建；大群需由白名单或管理员触发新建）。",
                 purpose="session",
             )
             return
@@ -474,7 +505,12 @@ class FeishuTransportAdapter:
             await self.service.execute(
                 principal,
                 "session.interrupt",
-                {"session_id": sid, "reason": "feishu_user"},
+                {
+                    "session_id": sid,
+                    "reason": "feishu_user",
+                    "_level": self._inbound_level(message),
+                    "_subject": self._chat_subject(message),
+                },
                 idempotency_key=f"{message.message_id}:stop",
             )
             await self._reply(message.message_id, "已请求停止当前运行。", purpose="stop")
@@ -489,16 +525,28 @@ class FeishuTransportAdapter:
                     purpose="approval-format",
                 )
                 return
-            await self.service.execute(
-                principal,
-                "approval.resolve",
-                {
-                    "session_id": sid,
-                    "approval_id": approval_id,
-                    "approve": command_lower == "/approve",
-                },
-                idempotency_key=f"{message.message_id}:approval",
-            )
+            try:
+                await self.service.execute(
+                    principal,
+                    "approval.resolve",
+                    {
+                        "session_id": sid,
+                        "approval_id": approval_id,
+                        "approve": command_lower == "/approve",
+                        "_level": self._inbound_level(message),
+                        "_subject": self._chat_subject(message),
+                    },
+                    idempotency_key=f"{message.message_id}:approval",
+                )
+            except (RemoteControlError, ControlError) as exc:
+                if exc.code == "forbidden":
+                    await self._reply(
+                        message.message_id,
+                        "飞书渠道不开放审批放行权，请在本机界面或已配对的管理员端处理工具审批。",
+                        purpose="approval-denied",
+                    )
+                    return
+                raise
             await self._reply(
                 message.message_id,
                 "已允许该工具执行。" if command_lower == "/approve" else "已拒绝该工具执行。",
@@ -506,7 +554,17 @@ class FeishuTransportAdapter:
             )
             return
 
-        sid = await self._current_session(message, principal, create=True)
+        try:
+            sid = await self._current_session(message, principal, create=True)
+        except (RemoteControlError, ControlError) as exc:
+            if exc.code == "forbidden":
+                await self._reply(
+                    message.message_id,
+                    "当前群聊尚未绑定会话；大群普通成员不可新建会话，请由白名单成员或管理员在群内触发新建。",
+                    purpose="create-denied",
+                )
+                return
+            raise
         if getattr(self.service, "durable_operations", False):
             row = {"session_id": sid, "text": text, "operation_id": "", "cursor": 0,
                 "level": self._inbound_level(message), "subject": self._chat_subject(message),
@@ -627,7 +685,7 @@ class FeishuTransportAdapter:
                         if event["type"] in {"approval_requested", "tool_approval_required"}:
                             approval_id = str(event.get("approval_id") or "")
                             if approval_id:
-                                await self._reply(mid, f"需要工具审批：{event.get('title') or event.get('tool') or '工具调用'}\n允许：/approve {approval_id}\n拒绝：/reject {approval_id}", purpose="approval:" + approval_id)
+                                await self._reply(mid, f"需要工具审批（请在本机界面或管理员端确认）：{event.get('title') or event.get('tool') or '工具调用'}\n审批ID：{approval_id}", purpose="approval:" + approval_id)
                         row["cursor"] = event["cursor"]
                     if events:
                         await asyncio.to_thread(self.state_store.save_delivery, mid, row)
