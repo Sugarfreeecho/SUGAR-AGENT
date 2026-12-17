@@ -20,6 +20,8 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 _TEST_TMP_ROOT = tempfile.TemporaryDirectory(prefix="sugaragent-test-")
+# app/.env 会在导入 agent_harness 时覆盖 WORK_DIR；测试显式隔离时必须关掉它。
+os.environ["MYAGENT_DOTENV_OVERRIDE"] = "0"
 os.environ["WORK_DIR"] = str(Path(_TEST_TMP_ROOT.name) / "workspace")
 os.environ["LOG_DIR"] = str(Path(_TEST_TMP_ROOT.name) / "logs")
 os.environ["OPEN_BROWSER"] = "0"
@@ -113,6 +115,8 @@ class SupervisorWatchdogTests(unittest.TestCase):
 class InteractionWaitAndRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        import agent as agent_module  # noqa: E402
+        import agent_harness  # noqa: E402
         import agent_loop  # noqa: E402
         import human_interaction.service as hi_service  # noqa: E402
         import webui  # noqa: E402
@@ -120,6 +124,33 @@ class InteractionWaitAndRecoveryTests(unittest.TestCase):
         cls.agent_loop = agent_loop
         cls.hi_service = hi_service
         cls.webui = webui
+
+        # 整套 pytest 可能先导入 agent_harness，把全局 manager 绑到真实工作区；
+        # 这里显式改用临时目录中的 manager，避免测试会话落进用户会话列表。
+        from agent_harness import SessionManager
+
+        isolated_sessions = Path(_TEST_TMP_ROOT.name) / "workspace" / "sessions"
+        isolated_sessions.mkdir(parents=True, exist_ok=True)
+        isolated_manager = SessionManager(
+            isolated_sessions, isolated_sessions / "sessions.json"
+        )
+        cls._session_manager_patches = []
+        for module in (webui, agent_module, agent_harness, agent_loop, hi_service):
+            if hasattr(module, "session_manager"):
+                cls._session_manager_patches.append(
+                    (module, module.session_manager)
+                )
+                module.session_manager = isolated_manager
+        cls._saved_shared_hi_service = hi_service._shared_human_interaction_service
+        hi_service._shared_human_interaction_service = None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        for module, original in cls._session_manager_patches:
+            module.session_manager = original
+        cls.hi_service._shared_human_interaction_service = (
+            cls._saved_shared_hi_service
+        )
 
     def _create_session_with_pending_question(self) -> tuple[str, str, str, Path]:
         sm = self.webui.session_manager

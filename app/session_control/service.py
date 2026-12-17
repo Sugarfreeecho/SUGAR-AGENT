@@ -402,8 +402,9 @@ class SessionControlService:
         """
         from session_permissions import set_turn_actor
 
+        default_channel = "remote" if getattr(principal, "credential_kind", "") == "device" else ""
         fields = self._actor_fields(principal, params) or {
-            "level": "owner", "subject": str(principal.id or ""), "channel": "",
+            "level": "owner", "subject": str(principal.id or ""), "channel": default_channel,
             "label": str(principal.name or ""),
         }
         return set_turn_actor(sid, **fields)

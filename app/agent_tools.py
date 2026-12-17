@@ -565,10 +565,24 @@ DELETION_DANGEROUS_SPECS = (
     ),
 )
 
+# ``format`` must start a statement (or shell -c/-Command / subexpression) and
+# take an actual argument rather than ``=`` (URL query ``&format=json`` or
+# variable assignment), ``(`` (function call), ``:``/``}``/``,`` (object literal
+# or destructuring), or ``-`` (PowerShell Format-Table/List/Custom). PowerShell
+# ``Format-Volume`` is the destructive disk-formatting cmdlet and is matched
+# explicitly.
+_DISK_FORMAT_PATTERN = (
+    r"(?:^|(?:[;&|\n{`]|\$\()\s*|(?:-command|/c)\s+['\"]?\s*|-c\s+['\"]\s*)"
+    r"(?:"
+    r"(?:(?:[a-z]:\\[^\s;&|\n{}'\"]*\\)?format(?:\.(?:exe|com))?"
+    r"|['\"](?:[a-z]:\\[^\s;&|\n{}'\"]*\\)?format\.(?:exe|com)['\"])"
+    r"[ \t]+(?![=:,)}\](;&|!])\S"
+    r"|format-volume\b"
+    r")"
+)
+
 NON_DELETE_DANGEROUS_SPECS = (
-    # ``format`` must start a statement; PowerShell Format-List/Table/Custom
-    # start with a dash and are excluded.
-    ("disk.format", "格式化磁盘 format", r"(?:^|[;&|\n{]\s*)format(?:\.exe)?\b(?![-])"),
+    ("disk.format", "格式化磁盘 format", _DISK_FORMAT_PATTERN),
     ("disk.partition", "分区/磁盘操作 mkfs 或 diskpart", r"\b(mkfs|diskpart)\b"),
     ("disk.dd", "裸写磁盘 dd", r"\bdd\s+if="),
     ("disk.raw_device_write", "写入磁盘设备", r">\s*/dev/sd"),
@@ -602,14 +616,32 @@ _SEARCH_ARGUMENT_RE = re.compile(
 )
 _HERESTRING_RE = re.compile(r"(?s)@(['\"])(.*?)\1@")
 _INNER_STRING_RE = re.compile(r"(['\"])(?:\\.|(?!\1).)*\1")
+# Quoted URL literals (e.g. ``-Uri "https://...&format=json"``) are data, not
+# shell statements: query keys like ``&format=json``/``&del=0`` or doc paths
+# like ``/shutdown``/``/Diskpart`` must not trip red-line rules. Never strip
+# when the command invokes a shell/eval wrapper, and reject URLs containing
+# expansion/escape characters (``$``, `` ` ``, ``\``, whitespace) so
+# ``bash -c "https://x/?a=1&reboot"`` and ``curl "https://x/$(rm -rf /)"``
+# stay fully scanned.
+_QUOTED_URL_RE = re.compile(
+    r"(['\"])(?:https?|ftp|ftps)://[^\s'\"`$\\{}<>]+\1",
+    re.IGNORECASE,
+)
+_URL_STRIP_EXEC_GUARD_RE = re.compile(
+    r"(?i)(?:\b(?:bash|sh|zsh|dash|ksh|fish|cmd|powershell|pwsh|wsl)(?:\.exe)?\b"
+    r"|\b(?:eval|exec|iex|invoke-expression|invoke-command|icm|source|xargs)\b"
+    r"|\b(?:os\.system|os\.popen|subprocess|child_process|execsync|spawnsync)\b"
+    r"|\b(?:system|popen)\s*\()"
+)
 
 
 def _danger_scan_text(command: str) -> str:
     """Return the text to match red-line patterns against.
 
     Only provably-data regions are removed, so this can never hide a command
-    that would actually run: search-pattern arguments and the quoted literals
-    nested inside a here-string body (the body itself is preserved).
+    that would actually run: search-pattern arguments, quoted literals nested
+    inside a here-string body (the body itself is preserved), and quoted URL
+    literals in commands that do not invoke a shell/eval wrapper.
     """
     text = str(command or "")
     if not text:
@@ -621,7 +653,11 @@ def _danger_scan_text(command: str) -> str:
         quote, body = match.group(1), match.group(2)
         return f"@{quote}{_INNER_STRING_RE.sub('', body)}{quote}@"
 
-    return _HERESTRING_RE.sub(_strip_inner, text)
+    text = _HERESTRING_RE.sub(_strip_inner, text)
+    url_stripped = _QUOTED_URL_RE.sub(r"\1\1", text)
+    if not _URL_STRIP_EXEC_GUARD_RE.search(url_stripped):
+        text = url_stripped
+    return text
 
 
 def dangerous_matches(command: str) -> list[dict]:
@@ -663,7 +699,7 @@ def _safe_process_termination_guidance() -> str:
 
 
 def _dangerous_command_guidance(command: str) -> str:
-    lower = str(command or "").lower()
+    lower = _danger_scan_text(command).lower()
     if any(
         token in lower
         for token in (
@@ -697,7 +733,7 @@ def _dangerous_command_guidance(command: str) -> str:
             "请改用 delete_file 对明确文件执行可恢复删除（移入 `.trash`）；"
             "如必须递归清理，请缩小到明确临时目录并由用户在 Agent 外部确认执行。"
         )
-    if any(token in lower for token in ("mkfs", "diskpart", "dd if=", "/dev/sd")) or re.search(r"(?:^|[;&|]\s*)format(?:\.exe)?\b(?![-])", lower):
+    if any(token in lower for token in ("mkfs", "diskpart", "dd if=", "/dev/sd")) or re.search(_DISK_FORMAT_PATTERN, lower):
         return "该操作涉及磁盘或分区，请备份后在 Agent 外部的管理员终端中手动执行。"
     return "请将命令改写为范围明确、可恢复且不会影响 Agent控制进程的操作。"
 
@@ -874,6 +910,96 @@ def _windows_skip_posix_path_false_positive(path: str) -> bool:
 
 
 _SHELL_CHAIN_OPS = frozenset({"|", "&&", "||", ";", "&"})
+_PS_ENV_VAR_RE = re.compile(r"\$\{?env:([A-Za-z_][A-Za-z0-9_]*)\}?", re.IGNORECASE)
+_SHELL_HOME_VAR_RE = re.compile(r"\$\{?HOME\}?(?=$|[\\/])")
+_HOME_ENV_NAMES = frozenset({"USERPROFILE", "HOME"})
+
+
+def _lookup_env_case_insensitive(name: str) -> Optional[str]:
+    if name in os.environ:
+        return os.environ[name]
+    target = name.lower()
+    for k, v in os.environ.items():
+        if k.lower() == target:
+            return v
+    if name.upper() in _HOME_ENV_NAMES:
+        return os.path.expanduser("~")
+    return None
+
+
+def _expand_shell_env_vars(raw: str) -> Optional[str]:
+    """Expand PowerShell `$env:VAR` / `${env:VAR}` and `$HOME` / `${HOME}` path references.
+
+    Returns None when expansion yields a multi-value path list (e.g. `$env:PATH` containing `;`),
+    so non-path env lists do not trigger false positives.
+    """
+    s = raw
+    if not s or "$" not in s:
+        return s
+    multi_value = False
+
+    def _sub_env(m: re.Match) -> str:
+        nonlocal multi_value
+        val = _lookup_env_case_insensitive(m.group(1))
+        if val is None:
+            return m.group(0)
+        if os.pathsep in val:
+            multi_value = True
+            return m.group(0)
+        return val
+
+    s = _PS_ENV_VAR_RE.sub(_sub_env, s)
+    if multi_value:
+        return None
+    if _SHELL_HOME_VAR_RE.search(s):
+        s = _SHELL_HOME_VAR_RE.sub(lambda _m: os.path.expanduser("~"), s)
+    return s
+
+
+def _separate_unquoted_statements(command: str) -> str:
+    """Pad unquoted `;` and newlines with spaces so Windows `shlex(posix=False)` isolates statements.
+
+    Returns `command` unchanged when quotes are unbalanced so the unbalanced fallback still runs.
+    """
+    if not command or (";" not in command and "\n" not in command and "\r" not in command):
+        return command
+    out: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if in_double:
+            if ch == "\\" and i + 1 < n and command[i + 1] in ('"', "\\"):
+                out.append(command[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            out.append(ch)
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+        elif ch == "'":
+            in_single = True
+            out.append(ch)
+        elif ch in (";", "\n", "\r"):
+            out.append(" ; ")
+        else:
+            out.append(ch)
+        i += 1
+    if in_single or in_double:
+        return command
+    return "".join(out)
 
 
 def _dedupe_path_strings(paths: List[str]) -> List[str]:
@@ -887,8 +1013,14 @@ def _dedupe_path_strings(paths: List[str]) -> List[str]:
 
 
 def _token_is_abs_path_candidate(tok: str) -> bool:
-    """True if token might denote an absolute / UNC / home path worth workspace checks."""
+    """True if token might denote an absolute / UNC / home / env-expanded path worth workspace checks."""
     s = (tok or "").strip()
+    if not s or "|" in s:
+        return False
+    expanded = _expand_shell_env_vars(s)
+    if expanded is None:
+        return False
+    s = expanded.strip()
     if not s:
         return False
     if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
@@ -1153,7 +1285,164 @@ _RUN_SHELL_PATH_EXTRACTORS: Dict[str, Callable[[List[str]], List[str]]] = _run_s
 
 
 def _paths_unknown_command_tokens(args: List[str]) -> List[str]:
-    return [t for t in args if _token_is_abs_path_candidate(t)]
+    out: List[str] = []
+    skip_next = False
+    for t in args:
+        low = str(t or "").strip().lower()
+        if skip_next:
+            skip_next = False
+            continue
+        if low in _PATTERN_VALUE_FLAGS or low.startswith(_PATTERN_FLAG_PREFIXES):
+            if low in _PATTERN_VALUE_FLAGS:
+                skip_next = True
+            continue
+        if _token_is_abs_path_candidate(t):
+            out.append(t)
+    return out
+
+
+_INTERPRETER_INLINE_FLAGS: Dict[str, frozenset[str]] = {
+    "python": frozenset({"-c"}),
+    "python2": frozenset({"-c"}),
+    "python3": frozenset({"-c"}),
+    "pythonw": frozenset({"-c"}),
+    "py": frozenset({"-c"}),
+    "node": frozenset({"-e", "--eval", "-p", "--print"}),
+    "nodejs": frozenset({"-e", "--eval", "-p", "--print"}),
+    "bun": frozenset({"-e", "--eval", "-p", "--print"}),
+    "deno": frozenset({"eval"}),
+    "ruby": frozenset({"-e"}),
+    "php": frozenset({"-r"}),
+    "perl": frozenset({"-e", "-E"}),
+    "powershell": frozenset({"-c", "-command", "-encodedcommand", "-enc", "-e"}),
+    "pwsh": frozenset({"-c", "-command", "-encodedcommand", "-enc", "-e"}),
+}
+
+_CODE_HOME_API_RE = re.compile(r"\b(?:Path\.home|expanduser|homedir)\s*\(")
+_CODE_SENSITIVE_ENV_RE = re.compile(
+    r"\bos\.(?:environ(?:\.get)?|getenv)\s*[\[(]\s*['\"](USERPROFILE|HOME|APPDATA|LOCALAPPDATA)['\"]",
+    re.IGNORECASE,
+)
+_CODE_UNQUOTED_DRIVE_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^\s\"'`<>|;,)\]}]+)")
+_CODE_UNQUOTED_UNC_RE = re.compile(r"(?<![A-Za-z0-9_])(\\\\[A-Za-z0-9._$?-]+\\[^\s\"'`<>|;,)\]}]+)")
+_CODE_UNQUOTED_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(~[\\/][^\s\"'`<>|;,)\]}]+)")
+_CODE_UNQUOTED_ENV_RE = re.compile(
+    r"(?<![A-Za-z0-9_])((?:\$\{?env:[A-Za-z_][A-Za-z0-9_]*\}?|\$\{?HOME\}?|%[A-Za-z_][A-Za-z0-9_]*%)[\\/][^\s\"'`<>|;,)\]}]+)",
+    re.IGNORECASE,
+)
+_CODE_CLEAN_TRAVERSAL_RE = re.compile(r"^\.\.(?:[\\/][^\s\"'<>|;,()\[\]{}]+)+$")
+
+
+def _collapse_code_backslashes(s: str) -> str:
+    """Collapse Python/JS escaped `\\\\` in drive/UNC path literals inside code strings."""
+    if re.match(r"^[A-Za-z]:\\\\", s):
+        return re.sub(r"\\{2,}", r"\\", s)
+    if s.startswith("\\\\\\\\"):
+        return "\\\\" + re.sub(r"\\{2,}", r"\\", s[4:])
+    return s
+
+
+def _extract_paths_from_code_string(code: str, *, include_relative_traversal: bool = False) -> List[str]:
+    """Extract absolute, UNC, home, env-var (and optionally relative `..`) paths from inline interpreter code."""
+    text = str(code or "")
+    if not text.strip():
+        return []
+    found: List[str] = []
+
+    # 1. Quoted string literals inside inline code (preserves paths with spaces like `C:\Users\My Name\.sugar\...`)
+    for pat in (r'"([^"\r\n]*)"', r"'([^'\r\n]*)'"):
+        for m in re.finditer(pat, text):
+            inner = (m.group(1) or "").strip()
+            if not inner or "|" in inner or _looks_like_fake_path_span(inner):
+                continue
+            cand = _collapse_code_backslashes(inner)
+            if cand.lower().startswith("file://"):
+                local = _file_url_to_local_path(cand)
+                if local:
+                    found.append(local)
+                continue
+            if "$" in cand:
+                exp = _expand_shell_env_vars(cand)
+                if exp is None:
+                    continue
+                cand = exp
+            if "%" in cand:
+                cand = os.path.expandvars(cand)
+            if (
+                re.match(r"^[A-Za-z]:[\\/]", cand)
+                or re.match(r"^\\\\[A-Za-z0-9._$?-]+\\", cand)
+                or cand == "~"
+                or cand.startswith(("~/", "~\\"))
+            ):
+                found.append(cand)
+            elif include_relative_traversal and _CODE_CLEAN_TRAVERSAL_RE.match(cand):
+                found.append(cand)
+
+    # 2. Unquoted path/env/home literals (e.g. `powershell -Command Get-Content C:\Users\...\secret.txt`)
+    for regex in (_CODE_UNQUOTED_DRIVE_RE, _CODE_UNQUOTED_UNC_RE, _CODE_UNQUOTED_HOME_RE, _CODE_UNQUOTED_ENV_RE):
+        for m in regex.finditer(text):
+            cand = _collapse_code_backslashes(m.group(1).strip())
+            if "$" in cand:
+                exp = _expand_shell_env_vars(cand)
+                if exp is None:
+                    continue
+                cand = exp
+            if "%" in cand:
+                cand = os.path.expandvars(cand)
+            if cand:
+                found.append(cand)
+
+    # 3. Direct home-directory API calls (`Path.home()`, `os.path.expanduser(...)`, `os.homedir()`, `os.environ['USERPROFILE']`)
+    if _CODE_HOME_API_RE.search(text):
+        found.append(os.path.expanduser("~"))
+    for m in _CODE_SENSITIVE_ENV_RE.finditer(text):
+        val = _lookup_env_case_insensitive(m.group(1))
+        if val and os.pathsep not in val:
+            found.append(val)
+
+    return _dedupe_path_strings(found)
+
+
+def _decode_encoded_powershell(blob: str) -> str:
+    try:
+        import base64
+
+        raw = base64.b64decode(blob.strip(), validate=False)
+        return raw.decode("utf-16-le", errors="ignore")
+    except Exception:
+        return ""
+
+
+def _paths_from_interpreter_args(base: str, args: List[str], *, include_relative_traversal: bool = False) -> List[str]:
+    """Extract paths from interpreter inline code (`-c`/`-e`/`-Command`) and ordinary script/path args."""
+    inline_flags = _INTERPRETER_INLINE_FLAGS.get(base, frozenset())
+    is_ps = base in {"powershell", "pwsh"}
+    out: List[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        low = arg.lower()
+        if inline_flags and low in inline_flags:
+            if i + 1 < n:
+                payload = args[i + 1]
+                if is_ps and low in {"-encodedcommand", "-enc", "-e"}:
+                    decoded = _decode_encoded_powershell(payload)
+                    if decoded:
+                        out.extend(_extract_paths_from_code_string(decoded, include_relative_traversal=include_relative_traversal))
+                elif is_ps and low in {"-c", "-command"}:
+                    # PowerShell `-Command` consumes all remaining tokens as code
+                    code_joined = " ".join(args[i + 1 :])
+                    out.extend(_extract_paths_from_code_string(code_joined, include_relative_traversal=include_relative_traversal))
+                    break
+                else:
+                    out.extend(_extract_paths_from_code_string(payload, include_relative_traversal=include_relative_traversal))
+                i += 2
+                continue
+        if _token_is_abs_path_candidate(arg):
+            out.append(arg)
+        i += 1
+    return out
 
 
 def _paths_from_command_segments(tokens: List[str]) -> List[str]:
@@ -1164,8 +1453,11 @@ def _paths_from_command_segments(tokens: List[str]) -> List[str]:
             continue
         cmd_token = seg[0]
         base = Path(cmd_token).name.lower()
+        if base.endswith(".exe"):
+            base = base[:-4]
         args = seg[1:]
         if base in _RUN_SHELL_PATH_PASSTHROUGH_BASE:
+            out.extend(_paths_from_interpreter_args(base, args))
             continue
         extractor = _RUN_SHELL_PATH_EXTRACTORS.get(base)
         if extractor is not None:
@@ -1357,12 +1649,13 @@ def _shell_lex_split_for_workspace_path_scan(command: str) -> List[str]:
     ``posix=False`` and unwrap quoted tokens so behavior stays close to Bash
     for typical agent commands.
     """
+    prepared = _separate_unquoted_statements(command)
     if platform.system() == "Windows":
         raw = _coalesce_windows_assignment_quotes(
-            shlex.split(command, posix=False, comments=False)
+            shlex.split(prepared, posix=False, comments=False)
         )
         return [_unwrap_outer_shell_quotes(t) for t in raw]
-    return shlex.split(command, posix=True, comments=False)
+    return shlex.split(prepared, posix=True, comments=False)
 
 
 def _extract_absolute_paths(command: str) -> list[str]:
@@ -1616,7 +1909,12 @@ def _resolve_shell_token_for_workspace_restrict(
     ``_resolve_shell_working_dir`` 保持一致，避免「工作区子目录 workdir +
     ``..`` 回到工作区其他目录」被误判为逃逸到工作区外。
     """
-    s = os.path.expandvars((raw or "").strip())
+    s = (raw or "").strip()
+    if "$" in s:
+        expanded = _expand_shell_env_vars(s)
+        if expanded is not None:
+            s = expanded
+    s = os.path.expandvars(s)
     if not s:
         return (base or workspace).resolve()
     # Windows “D:\\...”
@@ -1783,6 +2081,14 @@ def _normalize_path_scan_token(raw: str) -> Optional[str]:
             s = s[1:-1].strip()
     if not s:
         return None
+    # 展开 PowerShell `$env:VAR` / `${env:VAR}` 与 `$HOME` / `${HOME}` 变量引用
+    if "$" in s:
+        expanded = _expand_shell_env_vars(s)
+        if expanded is None:
+            return None
+        s = expanded.strip()
+        if not s:
+            return None
     # file:// URL → 本地路径
     if s.lower().startswith("file://"):
         return _file_url_to_local_path(s)
@@ -1805,6 +2111,53 @@ def _normalize_path_scan_token(raw: str) -> Optional[str]:
     return s
 
 
+_PATTERN_VALUE_FLAGS = frozenset({
+    "-pattern", "-match", "-notmatch", "-cmatch", "-imatch", "-cnotmatch", "-inotmatch",
+    "-like", "-notlike", "-clike", "-ilike", "-cnotlike", "-inotlike",
+    "-replace", "-creplace", "-ireplace", "-split", "-csplit", "-isplit",
+    "-filter", "-include", "-exclude", "--regexp", "--glob",
+})
+_PATTERN_FLAG_PREFIXES = ("--regexp=", "--pattern=", "-pattern:", "--glob=")
+_REGEX_E_VERBS = frozenset({"grep", "egrep", "fgrep", "rg", "sed"})
+_CD_VERBS = frozenset({"cd", "chdir", "set-location", "sl"})
+_CD_FLAGS = frozenset({"/d", "-literalpath", "-path", "--"})
+_REGEX_META_RE = re.compile(r"[+*?^$()\[\]{}]")
+
+
+def _looks_like_regex_or_escape_token(raw: str) -> bool:
+    """True for regex/escape literals (not drive/UNC/traversal paths) that contain `\\` or `|`."""
+    if not raw or _PARENT_TRAVERSAL_RE.search(raw):
+        return False
+    # Windows filenames never contain `|`; an argument containing `|` (outside unquoted pipe ops) is a regex alternation.
+    if "|" in raw:
+        return True
+    if re.match(r"^[A-Za-z]:[\\/]", raw) or re.match(r"^\\\\[A-Za-z0-9._$?-]+\\", raw):
+        return False
+    # Leading-backslash regex escape like `\s+`, `\d+`, `\.bak`, `\[OK\]`, `\n`
+    if raw.startswith("\\") and not raw.startswith("\\\\"):
+        if _REGEX_META_RE.search(raw) or re.fullmatch(r"\\[nrtbfavdsSwWbB0.]", raw):
+            return True
+    return False
+
+
+def _segment_cd_target(seg: List[str]) -> Optional[str]:
+    """Return the directory argument when `seg` is a `cd`/`chdir`/`Set-Location`/`sl` statement."""
+    if not seg:
+        return None
+    verb = Path(seg[0]).name.lower()
+    if verb not in _CD_VERBS:
+        return None
+    i = 1
+    while i < len(seg) and seg[i].lower() in _CD_FLAGS:
+        i += 1
+    if i >= len(seg):
+        return None
+    target = _unwrap_outer_shell_quotes(str(seg[i] or "").strip())
+    if not target or target.startswith(("-", "$", "%")) or _looks_like_fake_path_span(target):
+        return None
+    return target
+
+
 def _outside_workspace_tokens(cmd: str, workspace: Path, base: Optional[Path] = None) -> list:
     """Return the raw path tokens in ``cmd`` that resolve outside ``workspace``.
 
@@ -1814,11 +2167,14 @@ def _outside_workspace_tokens(cmd: str, workspace: Path, base: Optional[Path] = 
     pointing at a repository outside the workspace).
 
     Relative tokens resolve against ``base`` (the effective command working
-    directory) when provided; callers without a working directory keep the
-    legacy behavior of resolving against the workspace root.
+    directory) when provided, advancing per statement across in-workspace ``cd``
+    statements so mid-command ``cd`` updates subsequent relative paths without
+    hiding pre-``cd`` escapes.
     """
     wroot = workspace.resolve()
-    resolve_base = base if base is not None else wroot
+    initial_base = base if base is not None else wroot
+    cur_base = initial_base
+    cd_shifted = False
     outside = []
     seen = set()
 
@@ -1834,11 +2190,20 @@ def _outside_workspace_tokens(cmd: str, workspace: Path, base: Optional[Path] = 
             return True
         return bool(_PARENT_TRAVERSAL_RE.search(raw))
 
-    def _check_candidate(raw: str) -> None:
+    def _is_abs_literal(raw: str) -> bool:
+        return bool(
+            re.match(r"^[A-Za-z]:", raw)
+            or raw.startswith("\\\\")
+            or raw.startswith("~")
+            or (platform.system() != "Windows" and raw.startswith("/"))
+        )
+
+    def _check_candidate(raw: str, *, active_base: Optional[Path] = None, pin_resolved: bool = False) -> None:
         if not raw or _is_posix_special_path_skip_workspace_check(raw):
             return
+        use_base = active_base if active_base is not None else cur_base
         try:
-            candidate = _resolve_shell_token_for_workspace_restrict(raw, wroot, base=resolve_base)
+            candidate = _resolve_shell_token_for_workspace_restrict(raw, wroot, base=use_base)
         except Exception:
             # 解析不了的 token 不能把整条命令判成越权；
             # 只要它看起来像绝对路径 / 家目录 / 父目录穿越，仍按越界记录。
@@ -1849,42 +2214,107 @@ def _outside_workspace_tokens(cmd: str, workspace: Path, base: Optional[Path] = 
             return
         if _is_allowed_windows_program_executable(cmd, raw, candidate):
             return
-        _remember(raw)
+        # When `cd` changed working directories across statements, emit the resolved
+        # absolute path for relative escapes so downstream re-resolution against the
+        # final `exec_base` cannot accidentally pull a pre-`cd` escape back inside.
+        _remember(str(candidate) if (pin_resolved and not _is_abs_literal(raw)) else raw)
 
     for raw_path in _extract_absolute_paths(cmd):
         normalized = _normalize_path_scan_token(raw_path)
         if normalized is not None:
-            _check_candidate(normalized)
+            _check_candidate(normalized, active_base=initial_base)
 
     try:
         tokens = _shell_lex_split_for_workspace_path_scan(cmd)
+        segments = _shell_chain_segments(tokens)
     except ValueError:
-        tokens = _fallback_tokens_for_unbalanced_shell(cmd)
+        segments = [_fallback_tokens_for_unbalanced_shell(cmd)]
 
-    for token in tokens:
-        raw = _unwrap_outer_shell_quotes(str(token or "").strip())
-        if not raw or raw in {"|", "||", "&&", ";", ">", ">>", "<"}:
+    has_mid_cd = any(_segment_cd_target(_strip_leading_assignments(s)) is not None for s in segments[1:])
+
+    for seg in segments:
+        seg_body = _strip_leading_assignments(seg)
+        verb = Path(seg_body[0]).name.lower() if seg_body else ""
+        if verb.endswith(".exe"):
+            verb = verb[:-4]
+
+        # Handle `cd` / `Set-Location` target against the current working directory first;
+        # adopt it for subsequent statements ONLY when it stays inside workspace.
+        cd_target = _segment_cd_target(seg_body)
+        if cd_target is not None:
+            norm_cd = _normalize_path_scan_token(cd_target)
+            if norm_cd is not None:
+                _check_candidate(norm_cd, active_base=cur_base, pin_resolved=has_mid_cd or cd_shifted)
+                try:
+                    next_base = _resolve_shell_token_for_workspace_restrict(norm_cd, wroot, base=cur_base)
+                    if _is_path_under(next_base, wroot):
+                        cur_base = next_base
+                        cd_shifted = True
+                except Exception:
+                    pass
             continue
-        redirect = re.match(r"^\d*(?:>{1,2}|<)(.+)$", raw)
-        if redirect:
-            raw = redirect.group(1).strip().strip("\"'")
-        if not raw or raw in {"&1", "&2", "&-"}:
-            continue
-        raw = _normalize_path_scan_token(raw)
-        if raw is None:
-            continue
-        if raw.startswith("-") and not raw.startswith(("-./", "-..\\")):
-            continue
-        path_like = (
-            raw.startswith((".", "~"))
-            or "/" in raw
-            or "\\" in raw
-        )
-        if not path_like:
-            continue
-        # Drive/UNC/POSIX absolute paths were already checked above. Checking
-        # them again is harmless and ensures relative symlinks are resolved.
-        _check_candidate(raw)
+
+        inline_flags = _INTERPRETER_INLINE_FLAGS.get(verb, frozenset()) if verb in _RUN_SHELL_PATH_PASSTHROUGH_BASE else frozenset()
+        is_ps = verb in {"powershell", "pwsh"}
+        skip_next_pattern = False
+        i = 0
+        n = len(seg)
+        while i < n:
+            token = seg[i]
+            raw_tok = _unwrap_outer_shell_quotes(str(token or "").strip())
+            i += 1
+            if not raw_tok or raw_tok in {"|", "||", "&&", ";", ">", ">>", "<"}:
+                skip_next_pattern = False
+                continue
+            low_tok = raw_tok.lower()
+            if skip_next_pattern:
+                skip_next_pattern = False
+                continue
+            # Interpreter inline code flags (`python -c`, `node -e`, `powershell -Command`):
+            # scan embedded path literals inside the code string rather than treating the code blob as one path.
+            if inline_flags and low_tok in inline_flags and i < n:
+                if is_ps and low_tok in {"-encodedcommand", "-enc", "-e"}:
+                    code_str = _decode_encoded_powershell(str(seg[i] or ""))
+                    i += 1
+                elif is_ps and low_tok in {"-c", "-command"}:
+                    code_str = " ".join(str(x or "") for x in seg[i:])
+                    i = n
+                else:
+                    code_str = _unwrap_outer_shell_quotes(str(seg[i] or ""))
+                    i += 1
+                for code_path in _extract_paths_from_code_string(code_str, include_relative_traversal=True):
+                    norm_cp = _normalize_path_scan_token(code_path)
+                    if norm_cp is not None:
+                        _check_candidate(norm_cp, active_base=cur_base, pin_resolved=has_mid_cd or cd_shifted)
+                continue
+            if low_tok in _PATTERN_VALUE_FLAGS or (low_tok == "-e" and verb in _REGEX_E_VERBS):
+                skip_next_pattern = True
+                continue
+            if low_tok.startswith(_PATTERN_FLAG_PREFIXES):
+                continue
+            raw = raw_tok
+            redirect = re.match(r"^\d*(?:>{1,2}|<)(.+)$", raw)
+            if redirect:
+                raw = redirect.group(1).strip().strip("\"'")
+            if not raw or raw in {"&1", "&2", "&-"}:
+                continue
+            raw = _normalize_path_scan_token(raw)
+            if raw is None:
+                continue
+            if raw.startswith("-") and not raw.startswith(("-./", "-..\\")):
+                continue
+            if _looks_like_regex_or_escape_token(raw):
+                continue
+            path_like = (
+                raw.startswith((".", "~"))
+                or "/" in raw
+                or "\\" in raw
+            )
+            if not path_like:
+                continue
+            # Drive/UNC/POSIX absolute paths were already checked above. Checking
+            # them again is harmless and ensures relative symlinks are resolved.
+            _check_candidate(raw, active_base=cur_base, pin_resolved=has_mid_cd or cd_shifted)
     return outside
 
 

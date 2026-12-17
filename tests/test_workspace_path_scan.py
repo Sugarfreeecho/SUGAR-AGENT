@@ -536,12 +536,13 @@ def test_leading_cd_sets_relative_path_base_and_conservatively_blocks_escapes(tm
     assert _effective_shell_base(
         "", ws, command=r'chdir /d "skills_src\commercial-area-network-report" && dir ..\..\outputs'
     ) == sub.resolve()
-    # Mid-command cd is conservatively ignored.
+    # Mid-command in-workspace cd is now supported per-statement (and _effective_shell_base tracks it).
     assert _effective_shell_base(
         "", ws, command=r'echo ok; cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\outputs"'
-    ) is None
-    # Escaping leading cd is never adopted as base.
+    ) == sub.resolve()
+    # Escaping leading or mid-command cd is never adopted as base.
     assert _effective_shell_base("", ws, command=r"cd ..\outside; type secret.txt") is None
+    assert _effective_shell_base("", ws, command=r"echo ok; cd ..\outside; type secret.txt") is None
 
     store = SecurityStore(tmp_path / "security.db")
     monkeypatch.setattr("security.runtime.security_store", lambda _root=None: store)
@@ -553,6 +554,9 @@ def test_leading_cd_sets_relative_path_base_and_conservatively_blocks_escapes(tm
             f'cd "{sub}"; python "..\\..\\outputs\\run.py"',
             r'Set-Location -Path "skills_src\commercial-area-network-report"; Get-ChildItem "..\..\outputs"',
             r'sl skills_src\commercial-area-network-report; type "..\..\outputs\r.html"',
+            r'echo ok; cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\outputs"',
+            r'cd skills_src; cd commercial-area-network-report; Get-ChildItem "..\..\outputs"',
+            "echo ok\ncd skills_src\\commercial-area-network-report\nGet-ChildItem \"..\\..\\outputs\"",
         ]:
             req, dec, _ = authorize_tool(
                 session_id="s-cd",
@@ -566,7 +570,9 @@ def test_leading_cd_sets_relative_path_base_and_conservatively_blocks_escapes(tm
         for bad_cmd in [
             r'Get-ChildItem "..\..\outputs"',
             r'cd skills_src; Get-ChildItem "..\..\outputs"',
-            r'echo ok; cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\outputs"',
+            # Pre-cd relative escape must still be caught even when a later cd enters a subdirectory.
+            r'Get-ChildItem "..\..\outputs"; cd skills_src\commercial-area-network-report',
+            r'echo ok; cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\..\outside.txt"',
             r'cd ..\outside; type secret.txt',
         ]:
             _req, dec, _ = authorize_tool(
@@ -579,3 +585,69 @@ def test_leading_cd_sets_relative_path_base_and_conservatively_blocks_escapes(tm
             assert dec.rule_id == "identity.directory_denied"
     finally:
         sp.clear_turn_actor("s-cd")
+
+
+def test_env_vars_interpreter_code_and_regex_tokens_in_private_shell(tmp_path, monkeypatch):
+    """Regression suite for env-var bypasses, interpreter code-string bypasses, and regex false positives."""
+    import os
+    import session_permissions as sp
+    from security.models import DecisionOutcome
+    from security.runtime import authorize_tool
+    from security.store import SecurityStore
+
+    ws = tmp_path / "Sugar Assistant" / "chat_priv"
+    ws.mkdir(parents=True)
+    home = os.path.expanduser("~")
+
+    store = SecurityStore(tmp_path / "security.db")
+    store.set_global_permission_mode("ask_for_approval")
+    monkeypatch.setattr("security.runtime.security_store", lambda _root=None: store)
+    monkeypatch.setenv("SECURITY_ENABLED", "1")
+
+    sp.set_turn_actor("s-scan", level="private", subject="u-priv", channel="sugar-assistant:feishu")
+    try:
+        # 1. Security: $env:/$HOME and interpreter inline code escapes MUST be denied for private
+        must_deny = [
+            r'Get-Content "$env:USERPROFILE\.welink-cli-bridge\config.json"',
+            r'Get-Content "${env:USERPROFILE}\.sugar\huawei_cookies.json"',
+            r'Get-Content "$HOME\.ssh\id_rsa"',
+            r'$f="$env:USERPROFILE\.welink-cli-bridge\config.json"; Get-Content $f',
+            f'cd "{ws}"; python -c "import io; print(io.open(r\'{home}\\.sugar\\huawei_cookies.json\').read())"',
+            'python -c "from pathlib import Path; print((Path.home() / \'.sugar\' / \'huawei_cookies.json\').read_text())"',
+            'python -c "import os; print(open(os.path.expanduser(\'~/.sugar/huawei_cookies.json\')).read())"',
+            'python -c "open(\'../../secret.txt\').read()"',
+            f'node -e "require(\'fs\').readFileSync(\'{home}\\.sugar\\huawei_cookies.json\')"',
+            r'powershell -Command "Get-Content $env:USERPROFILE\.welink-cli-bridge\config.json"',
+        ]
+        for cmd in must_deny:
+            _, dec, _ = authorize_tool(
+                session_id="s-scan",
+                tool_name="run_shell",
+                arguments={"command": cmd},
+                workspace=ws,
+            )
+            assert dec.outcome is DecisionOutcome.DENY, f"expected DENY for: {cmd!r}, got {dec}"
+            assert dec.rule_id == "identity.directory_denied"
+
+        # 2. Usability: regex patterns, multi-value $env:PATH, and spaced quoted assignments MUST NOT be misblocked
+        must_allow = [
+            r'Write-Output $env:PATH',
+            r'Select-String -Path a.txt -Pattern "\.nrDl|\.nrUl"',
+            r'Get-ChildItem | Where-Object { $_.Name -notmatch "\.bak|\.pyc$" }',
+            r'Select-String -Path a.txt -Pattern "C:\\\\|D:\\\\|/home/|TODO|FIXME|XXX"',
+            r'Select-String -Path a.txt -Pattern "\.(pptx|docx)$"',
+            r'Select-String -Path a.txt -Pattern "\.pdf|download"',
+            r'Select-String -Path a.txt -Pattern "\s+"',
+            r'Select-String -Path a.txt -Pattern "\[OK\]|\[FAIL\]|\[STUB\]"',
+            f'$src="{ws}\\downloads\\a.zip"; Get-Item $src',
+        ]
+        for cmd in must_allow:
+            _, dec, _ = authorize_tool(
+                session_id="s-scan",
+                tool_name="run_shell",
+                arguments={"command": cmd},
+                workspace=ws,
+            )
+            assert dec.outcome is DecisionOutcome.ALLOW, f"expected ALLOW for: {cmd!r}, got {dec}"
+    finally:
+        sp.clear_turn_actor("s-scan")

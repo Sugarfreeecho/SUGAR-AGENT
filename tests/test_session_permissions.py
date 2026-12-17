@@ -476,6 +476,16 @@ def test_show_user_stays_available_on_local_ui():
     sp.clear_turn_actor("s-show-local")
     assert _identity_tool_decision("s-show-local", "show_user", allow) is allow
 
+    # 任何非机主远端身份（即使未填 channel）或远端配对设备（channel="remote"）均不可调 show_user
+    sp.set_turn_actor("s-show-priv-noch", level="private", subject="u1", channel="")
+    sp.set_turn_actor("s-show-remote-dev", level="owner", subject="dev1", channel="remote")
+    try:
+        assert _identity_tool_decision("s-show-priv-noch", "show_user", allow).rule_id == "identity.channel_unsupported"
+        assert _identity_tool_decision("s-show-remote-dev", "show_user", allow).rule_id == "identity.channel_unsupported"
+    finally:
+        sp.clear_turn_actor("s-show-priv-noch")
+        sp.clear_turn_actor("s-show-remote-dev")
+
 
 def test_group_allows_only_read_declared_mcp_tools(monkeypatch):
     """group 档按 MCP 声明 effect 放行只读工具，写/未声明一律拒绝。"""

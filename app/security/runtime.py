@@ -156,7 +156,7 @@ _CREDENTIAL_EXPORT_COMMAND = re.compile(
 # and the recorded reason was the vague "destructive command".
 _STATEMENT_SEPARATOR = r"(?:^|[;&|\n{])\s*"
 _DELETE_COMMAND = re.compile(
-    r"(?im)" + _STATEMENT_SEPARATOR + r"(?:rm|rmdir|del|erase|remove-item|git\s+rm)\b|"
+    r"(?im)" + _STATEMENT_SEPARATOR + r"(?:rm|rmdir|del|erase|remove-item|git\s+rm)\b(?![ \t]*[=:])|"
     r"\b(?:os\.(?:remove|unlink)|shutil\.rmtree|pathlib\.[^\r\n]*\.unlink)\s*\("
 )
 
@@ -521,6 +521,13 @@ def set_session_permission_mode(session_id: str, mode: object) -> PermissionMode
     return normalized
 
 
+_CD_STATEMENT_RE = re.compile(
+    r"(?:^|[;&\r\n]+)\s*(?:cd|chdir|set-location|sl)\s+"
+    r"(?:(?:/d|-literalpath|-path|--)\s+)*"
+    r"(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'|><;&]+))"
+    r"(?=\s*(?:$|&&|\|\||[;|&|\r\n]))",
+    re.IGNORECASE,
+)
 _LEADING_CD_RE = re.compile(
     r"^\s*(?:cd|chdir|set-location|sl)\s+"
     r"(?:(?:/d|-literalpath|-path|--)\s+)*"
@@ -550,6 +557,22 @@ _READONLY_SHELL_VERBS = frozenset({
 })
 _READONLY_ASSIGN_RE = re.compile(r"^\$?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)$", re.S)
 _BENIGN_STDERR_REDIRECTS = frozenset({"2>$null", "2>/dev/null", "2>&1"})
+
+
+def _extract_cd_targets(command: str) -> list[str]:
+    """Extract directory targets of `cd`/`chdir`/`Set-Location`/`sl` at statement boundaries."""
+    text = str(command or "")
+    if not text.strip():
+        return []
+    targets: list[str] = []
+    for m in _CD_STATEMENT_RE.finditer(text):
+        target = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not target or target.startswith(("-", "$", "%")):
+            continue
+        if any(ch in target for ch in (";", "|", "\n", "\r")):
+            continue
+        targets.append(target)
+    return targets
 
 
 def _extract_leading_cd_target(command: str) -> str | None:
@@ -781,26 +804,32 @@ def _effective_shell_base(
         if workdir_base is None:
             return None
 
-    cd_target = _extract_leading_cd_target(command)
-    if cd_target:
-        start_base = workdir_base if workdir_base is not None else workspace.resolve()
-        try:
-            from agent_tools import _resolve_shell_token_for_workspace_restrict
+    cd_targets = _extract_cd_targets(command)
+    if cd_targets:
+        ws_resolved = workspace.resolve()
+        cur = workdir_base if workdir_base is not None else ws_resolved
+        adopted: Path | None = None
+        for cd_target in cd_targets:
+            try:
+                from agent_tools import _resolve_shell_token_for_workspace_restrict
 
-            cd_base = _resolve_shell_token_for_workspace_restrict(
-                cd_target, workspace, base=start_base
-            )
-            ws_resolved = workspace.resolve()
-            if is_within(cd_base, ws_resolved):
+                cd_base = _resolve_shell_token_for_workspace_restrict(
+                    cd_target, workspace, base=cur
+                )
+                if not is_within(cd_base, ws_resolved):
+                    return workdir_base
                 if ".." in cd_target:
                     recheck = _resolve_shell_token_for_workspace_restrict(
                         cd_target, workspace, base=cd_base
                     )
                     if not is_within(recheck, ws_resolved):
                         return workdir_base
-                return cd_base
-        except Exception:
-            pass
+                cur = cd_base
+                adopted = cd_base
+            except Exception:
+                return workdir_base
+        if adopted is not None:
+            return adopted
 
     return workdir_base
 
@@ -991,7 +1020,7 @@ def classify_tool(
                 return False
             try:
                 from agent_tools import _outside_workspace_tokens, _readonly_git_scope_ok, _resolve_shell_token_for_workspace_restrict
-                raw_outside = _outside_workspace_tokens(command, workspace, base=exec_base)
+                raw_outside = _outside_workspace_tokens(command, workspace, base=workdir_base)
                 outside_tokens = []
                 for raw in raw_outside:
                     try:
@@ -1466,7 +1495,7 @@ def authorize_request(
                         if not any(is_within(_extra, ad) for ad in exec_allowed_dirs):
                             exec_allowed_dirs.append(_extra)
                 outside_tokens = []
-                for raw in _outside_workspace_tokens(cmd, workspace, base=exec_base):
+                for raw in _outside_workspace_tokens(cmd, workspace, base=workdir_base):
                     if _is_posix_special_path_skip_workspace_check(raw):
                         continue
                     try:
@@ -1674,18 +1703,22 @@ def _identity_tool_decision(
 
         level = turn_level(session_id)
         axes = axes_for(level)
-        # show_user 只在有界面承载的通道上有意义。桥接通道（welink/feishu/…）
-        # 不消费展示事件，放行只会让 agent 误以为交付完成，用户却打不开。
+        # show_user 只在有界面承载的本机通道上有意义。桥接通道（welink/feishu/wechat/qq/remote…）
+        # 以及任何非机主远端身份都没有 UI 展示承载，放行只会让 agent 误以为交付完成，用户却看不到。
         channel = str(get_turn_actor(session_id).get("channel") or "").strip().lower()
-        if tool_name == "show_user" and channel and channel not in SHOW_USER_CHANNELS:
+        if tool_name == "show_user" and (
+            (channel and channel not in SHOW_USER_CHANNELS)
+            or (not channel and level != "owner")
+        ):
             from .models import SecurityDecision as _ChannelDecision
+            channel_desc = channel or f"远端身份({level})"
             return _ChannelDecision(
                 DecisionOutcome.DENY,
-                f"工具 show_user 在当前通道（{channel}）没有展示承载，展示请求不会到达用户。"
+                f"工具 show_user 在当前通道（{channel_desc}）没有展示承载，展示请求不会到达用户。"
                 "改用回复正文交付：写出本地绝对路径或 Markdown 链接，桥接会自动上传并给出分享链接。",
                 "identity.channel_unsupported",
                 decision.request_digest,
-                {"identity_denial": {"tool": "show_user", "channel": channel,
+                {"identity_denial": {"tool": "show_user", "channel": channel_desc,
                                      "rule": "identity.channel_unsupported",
                                      "turn_actor": level}},
             )
@@ -1787,7 +1820,7 @@ def _process_exec_tier2_denial(
             _resolve_shell_token_for_workspace_restrict,
         )
 
-        for raw in _outside_workspace_tokens(cmd, workspace, base=exec_base):
+        for raw in _outside_workspace_tokens(cmd, workspace, base=workdir_base):
             if _is_posix_special_path_skip_workspace_check(raw):
                 continue
             try:

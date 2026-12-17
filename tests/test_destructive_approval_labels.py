@@ -101,6 +101,74 @@ def test_method_call_named_shutdown_is_not_system_power():
     assert dangerous_matches(command) == []
 
 
+@pytest.mark.parametrize("command", [
+    (
+        'try { $r = Invoke-WebRequest -Uri '
+        '"https://commons.wikimedia.org/w/api.php?action=query&list=search'
+        '&srsearch=Plaza%20Necaxa&srnamespace=6&format=json&srlimit=20" '
+        '-Headers @{ "User-Agent" = "Mozilla/5.0 (research; contact: local)" } '
+        '-UseBasicParsing -TimeoutSec 20; '
+        '$r.Content.Substring(0, [Math]::Min(1500,$r.Content.Length)) } '
+        'catch { $_.Exception.Message }'
+    ),
+    'Invoke-WebRequest -Uri "https://api.example.com/v1/items?page=1&del=0&rm=false&format=json"',
+    'curl -sS "https://en.wikipedia.org/wiki/Diskpart"',
+    'curl -sS "https://man7.org/linux/man-pages/man8/mkfs.8.html"',
+    'curl -sS "https://docs.example.com/api/shutdown"',
+    'Invoke-WebRequest -Uri "https://learn.microsoft.com/en-us/powershell/module/netadapter/disable-netadapter"',
+    'powershell -Command "Invoke-WebRequest -Uri \'https://commons.wikimedia.org/w/api.php?action=query&format=json&del=0\'"',
+    "Get-Process | Format-Table -AutoSize",
+    'git log -1 --format="%h"',
+    'python -c "a=1; format(x)"',
+    'python -c "a=1\nformat = \'json\'"',
+    'node -e "const { format } = require(\'util\')"',
+    'node -e "const x = { format: \'json\', del: 1, rm: 2 }"',
+    'echo "{format}"',
+])
+def test_url_query_and_code_tokens_are_not_destructive(command):
+    assert dangerous_matches(command) == [], command
+    meta = dict(classify_tool("run_shell", {"command": command}, WORKSPACE).metadata)
+    assert meta["destructive"] is False, (command, meta)
+    assert meta["deletion"] is False, (command, meta)
+
+
+@pytest.mark.parametrize("command", [
+    "format C:",
+    "format D: /fs:ntfs /q /y",
+    "format.com D:",
+    "format.exe D:",
+    r"C:\Windows\System32\format.com D:",
+    r'& "C:\Windows\System32\format.com" D:',
+    "echo Y | format D: /q",
+    "if ($ok) { format D: }",
+    'cmd /c "format D: /q"',
+    "cmd /c format D: /q",
+    'powershell -Command "format C:"',
+    'bash -c "format C:"',
+    "Format-Volume -DriveLetter D",
+    'Invoke-WebRequest -Uri "https://example.com/api?format=json"; format C:',
+    'Invoke-WebRequest -Uri "https://example.com/$(format C:)"',
+    "curl https://example.com/api?a=1&format C:",
+])
+def test_real_disk_format_commands_are_still_detected(command):
+    hits = dangerous_matches(command)
+    assert any(hit["kind"] == "disk.format" for hit in hits), (command, hits)
+
+
+@pytest.mark.parametrize("command,expected_kind", [
+    ('curl "https://example.com/$(rm -rf /)"', "delete.rm_recursive"),
+    ('bash -c "https://example.com/?a=1&reboot"', "system.power"),
+    ('powershell -Command "https://example.com/?a=1;logoff"', "system.session_end"),
+    ('cmd /c "https://example.com/?a=1&diskpart"', "disk.partition"),
+    ('echo "https://example.com/?a=1;reboot" | bash', "system.power"),
+    ('$u="https://example.com/?a=1;reboot"; iex $u', "system.power"),
+    ("python -c \"import os; os.system('https://example.com/?a=1;reboot')\"", "system.power"),
+])
+def test_url_stripping_cannot_bypass_shell_exec_wrappers(command, expected_kind):
+    hits = dangerous_matches(command)
+    assert any(hit["kind"] == expected_kind for hit in hits), (command, hits)
+
+
 @pytest.mark.parametrize("command,kind", [
     ("Remove-Item -Recurse -Force $p", "delete.remove_item_recursive_force"),
     ("rm -rf /tmp/x", "delete.rm_recursive"),
@@ -156,6 +224,39 @@ def test_approval_spec_names_the_matched_kind():
     assert "拦截原因" in spec["subtitle"]
     assert "递归强制删除" in spec["subtitle"]
     assert "命中规则" in spec["consequence"]
+
+
+def test_approval_spec_prioritizes_danger_title_over_egress_title():
+    from agent_loop import _security_approval_spec
+
+    dangerous_net_cmd = 'Invoke-WebRequest -Uri "https://example.com/api?format=json"; format C:'
+    danger_request = classify_tool("run_shell", {"command": dangerous_net_cmd}, WORKSPACE)
+    danger_spec = _security_approval_spec(
+        "run_shell", {"command": dangerous_net_cmd}, _decision(), danger_request, WORKSPACE
+    )
+    assert danger_spec["approval_level"] == "danger"
+    assert danger_spec["title"] == "危险命令，需要确认"
+    assert danger_spec["destructive_kinds"] == ["disk.format"]
+
+    safe_net_cmd = (
+        'try { $r = Invoke-WebRequest -Uri '
+        '"https://commons.wikimedia.org/w/api.php?action=query&format=json" '
+        '-UseBasicParsing } catch { $_.Exception.Message }'
+    )
+    safe_request = classify_tool("run_shell", {"command": safe_net_cmd}, WORKSPACE)
+    egress_decision = SecurityDecision(
+        DecisionOutcome.ASK,
+        "Unknown network egress requires approval.",
+        "egress.unknown",
+        "digest",
+        {},
+    )
+    safe_spec = _security_approval_spec(
+        "run_shell", {"command": safe_net_cmd}, egress_decision, safe_request, WORKSPACE
+    )
+    assert safe_spec["approval_level"] == "warning"
+    assert safe_spec["title"] == "未知网络操作需要确认"
+    assert safe_spec["destructive_kinds"] == []
 
 
 def test_approval_record_persists_rule_id_and_pattern(tmp_path):

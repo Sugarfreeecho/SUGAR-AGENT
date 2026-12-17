@@ -42,6 +42,16 @@ CASES = [
         "no-danger",
     ),
     (
+        "URL 查询参数 &format=json 不是格式化磁盘",
+        'try { $r = Invoke-WebRequest -Uri "https://commons.wikimedia.org/w/api.php?action=query&format=json&del=0" -UseBasicParsing } catch { $_.Exception.Message }',
+        "no-danger",
+    ),
+    (
+        "真正的磁盘格式化命令不能漏检",
+        'Invoke-WebRequest -Uri "https://example.com/a?format=json"; format D: /q',
+        "danger",
+    ),
+    (
         "块内的删除识别为工作区内删除",
         "if(Test-Path $p){ Remove-Item -Recurse -Force $p }",
         "ws-delete",
