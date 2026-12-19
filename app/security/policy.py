@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-import os
-import re
 import fnmatch
+import ntpath
+import os
+import posixpath
+import re
+import sys
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlsplit
@@ -123,6 +126,19 @@ _POSIX_PROTECTED_DELETE_TREES = (
     "/applications",
 )
 
+# App-install directories under which a packaged desktop build may place its
+# own runtime workspace (e.g. /Applications/SugarAgent.app/.../workspace on
+# macOS, or C:\Program Files\...\workspace on Windows). Deleting the container
+# itself or another app remains a red-line system deletion, while deleting a
+# strict child of a deeply nested authorized workspace / WORK_DIR is ordinary.
+_APP_CONTAINER_PROTECTED_TREES = (
+    "c:\\program files",
+    "c:\\program files (x86)",
+    "c:\\programdata",
+    "/applications",
+)
+_TRAILING_WILDCARD_SEGMENT_RE = re.compile(r"([\\/])[*?]+[\\/]*$")
+
 
 def _protected_delete_trees() -> tuple[str, ...]:
     """Protected system trees including the active OS drive/directories."""
@@ -142,45 +158,190 @@ def _protected_delete_trees() -> tuple[str, ...]:
     return tuple(trees)
 
 
-def _is_posix_root_or_protected(raw: str) -> bool:
+def _app_container_protected_trees() -> tuple[str, ...]:
+    """App-install roots under which a packaged workspace may legitimately live."""
+
+    trees = list(_APP_CONTAINER_PROTECTED_TREES)
+    for var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        val = str(os.environ.get(var) or "").strip()
+        if val:
+            norm = val.lower().replace("/", "\\").rstrip("\\")
+            if norm and norm not in trees:
+                trees.append(norm)
+    return tuple(trees)
+
+
+def _strip_trailing_wildcard_segments(raw: str) -> str:
+    cleaned = str(raw or "").strip()
+    while len(cleaned) > 2:
+        match = _TRAILING_WILDCARD_SEGMENT_RE.search(cleaned)
+        if not match:
+            break
+        prefix = cleaned[: match.start()]
+        sep = match.group(1)
+        # Preserve separator when stripping down to a filesystem/drive root
+        # (e.g. "C:\*" -> "C:\" rather than drive-relative "C:").
+        cleaned = (
+            (prefix + sep)
+            if (not prefix or (len(prefix) == 2 and prefix[1] == ":"))
+            else prefix
+        )
+    return cleaned
+
+
+def _norm_posix_protected(raw: str) -> str:
+    text = _strip_trailing_wildcard_segments(raw)
+    if not text or not text.startswith("/"):
+        return ""
+    norm = posixpath.normpath(text).lower()
+    return norm.rstrip("/") or "/"
+
+
+def _norm_native_protected(raw: str) -> str:
+    text = _strip_trailing_wildcard_segments(raw)
+    if not text:
+        return ""
+    if re.match(r"^[a-zA-Z]:[\\/]", text):
+        norm = ntpath.normpath(text.replace("/", "\\")).lower()
+        return norm.rstrip("\\") or norm
+    if text.startswith("/"):
+        norm = posixpath.normpath(text).lower()
+        return norm.rstrip("/") or "/"
+    return ""
+
+
+def _normalize_safe_delete_roots(
+    safe_roots: Iterable[Path | str] | None,
+) -> tuple[list[str], list[str]]:
+    posix_roots: list[str] = []
+    native_roots: list[str] = []
+    for root in safe_roots or ():
+        if root is None:
+            continue
+        if isinstance(root, Path):
+            if os.name == "nt" and not root.drive:
+                raw_posix = root.as_posix().strip()
+                if raw_posix.startswith("/"):
+                    norm_p = _norm_posix_protected(raw_posix)
+                    if norm_p and norm_p not in posix_roots:
+                        posix_roots.append(norm_p)
+                    continue
+            raw_root = str(root).strip()
+        else:
+            raw_root = str(root).strip()
+            if os.name == "nt" and raw_root.startswith("/"):
+                norm_p = _norm_posix_protected(raw_root)
+                if norm_p and norm_p not in posix_roots:
+                    posix_roots.append(norm_p)
+                continue
+        if not raw_root:
+            continue
+        try:
+            resolved_str = str(Path(raw_root).resolve())
+        except Exception:
+            continue
+        norm_n = _norm_native_protected(resolved_str)
+        if not norm_n:
+            continue
+        if norm_n not in native_roots:
+            native_roots.append(norm_n)
+        if norm_n.startswith("/") and norm_n not in posix_roots:
+            posix_roots.append(norm_n)
+    return posix_roots, native_roots
+
+
+def _is_strict_subpath_of_nested_root(
+    target_norm: str,
+    matched_tree: str,
+    safe_roots_norm: list[str],
+    sep: str,
+    app_container_trees: tuple[str, ...],
+) -> bool:
+    if matched_tree not in app_container_trees:
+        return False
+    tree_prefix = matched_tree + sep
+    for root in safe_roots_norm:
+        if not root.startswith(tree_prefix):
+            continue
+        rel = root[len(tree_prefix):]
+        parts = [part for part in rel.split(sep) if part]
+        # Require at least two levels below the app container (e.g.
+        # /Applications/SugarAgent.app/.../workspace or
+        # C:\Program Files\SugarAgent\workspace). Neither /Applications nor
+        # /Applications/SugarAgent.app itself may ever be exempted.
+        if len(parts) < 2:
+            continue
+        if target_norm.startswith(root + sep):
+            return True
+    return False
+
+
+def _is_posix_root_or_protected(
+    raw: str,
+    *,
+    posix_safe_roots: list[str] | None = None,
+    app_container_trees: tuple[str, ...] = (),
+) -> bool:
     text = str(raw or "").strip()
     if not text:
         return False
     if text in {"/", "\\", "/*", "\\*"}:
         return True
-    lowered = text.lower().rstrip("/")
-    if not lowered.startswith("/"):
+    cleaned = _strip_trailing_wildcard_segments(text)
+    if cleaned in {"/", "\\", "/*", "\\*"}:
+        return True
+    norm = _norm_posix_protected(text)
+    if not norm:
         return False
+    if norm == "/":
+        return True
+    roots = posix_safe_roots or []
     for tree in _POSIX_PROTECTED_DELETE_TREES:
-        if lowered == tree or lowered.startswith(tree + "/"):
+        if norm == tree or norm.startswith(tree + "/"):
+            if roots and _is_strict_subpath_of_nested_root(
+                norm, tree, roots, "/", app_container_trees
+            ):
+                continue
             return True
     return False
 
 
-def deletion_hits_protected_target(request: "CapabilityRequest") -> bool:
+def deletion_hits_protected_target(
+    request: "CapabilityRequest",
+    *,
+    safe_roots: Iterable[Path | str] | None = None,
+) -> bool:
     """Return whether a deletion targets a root or a system tree.
 
     ``remove-item -recurse -force C:\\Windows`` deletes a specific path, so it
     looks like an ordinary deletion, but the path is the operating system. Those
     targets keep the forced red approval.
+
+    When a packaged desktop install places its workspace inside an app container
+    such as ``/Applications/SugarAgent.app/Contents/Resources/runtime/workspace``,
+    deleting a strict child inside that workspace is an ordinary deletion rather
+    than deleting ``/Applications``; deleting the workspace root itself, the app
+    bundle, or any other app keeps the forced red approval.
     """
 
     targets = [str(item) for item in (request.metadata.get("deletion_targets") or [])]
     if not targets:
         return False
     protected_trees = _protected_delete_trees()
+    app_container_trees = _app_container_protected_trees()
+    posix_safe_roots, native_safe_roots = _normalize_safe_delete_roots(safe_roots)
     try:
         home = Path.home().resolve()
     except Exception:
         home = None
     for raw in targets:
-        if _is_posix_root_or_protected(raw):
+        if _is_posix_root_or_protected(
+            raw,
+            posix_safe_roots=posix_safe_roots,
+            app_container_trees=app_container_trees,
+        ):
             return True
-        cleaned = str(raw or "").strip()
-        # Strip trailing wildcard segments (e.g. "C:\\*", "C:\\Windows\\*") so
-        # deleting every child of a root or system tree still hits the red line.
-        while cleaned.endswith(("\\*", "/*")) and len(cleaned) > 2:
-            cleaned = cleaned[:-1]
+        cleaned = _strip_trailing_wildcard_segments(raw)
         try:
             candidate = Path(cleaned).resolve()
         except Exception:
@@ -190,12 +351,23 @@ def deletion_hits_protected_target(request: "CapabilityRequest") -> bool:
             continue
         if candidate.parent == candidate:
             return True  # drive root ("C:\\") or filesystem root ("/")
+        if home is not None and (candidate == home or candidate == home.parent):
+            return True
         text = str(candidate).lower().rstrip("\\/")
         for tree in protected_trees:
             if text == tree or text.startswith(tree + "\\") or text.startswith(tree + "/"):
+                sep = "/" if tree.startswith("/") else "\\"
+                roots_for_tree = posix_safe_roots if sep == "/" else native_safe_roots
+                norm_target = (
+                    _norm_posix_protected(str(candidate))
+                    if sep == "/"
+                    else _norm_native_protected(str(candidate))
+                )
+                if norm_target and _is_strict_subpath_of_nested_root(
+                    norm_target, tree, roots_for_tree, sep, app_container_trees
+                ):
+                    continue
                 return True
-        if home is not None and (candidate == home or candidate == home.parent):
-            return True
     return False
 
 
@@ -510,12 +682,35 @@ def suggest_rule_pattern(
 
 class PolicyEngine:
     def __init__(self, workspace: Path, policy_version: int = 1, authorized_dirs: list[Path] | None = None):
+        raw_inputs: list[Path | str] = [workspace, *(authorized_dirs or ())]
+        self._posix_safe_roots: tuple[str, ...] = (
+            tuple(
+                p.as_posix()
+                for p in raw_inputs
+                if isinstance(p, Path) and not p.drive and p.as_posix().startswith("/")
+            )
+            if os.name == "nt"
+            else ()
+        )
         self.workspace = workspace.resolve()
         self.policy_version = max(1, int(policy_version))
         if authorized_dirs:
             self.authorized_dirs = [Path(d).resolve() for d in authorized_dirs]
         else:
             self.authorized_dirs = [self.workspace]
+
+    def _protected_delete_safe_roots(self) -> tuple[Path | str, ...]:
+        roots: list[Path | str] = [self.workspace, *self.authorized_dirs]
+        if self._posix_safe_roots:
+            roots.extend(self._posix_safe_roots)
+        env_work_dir = str(os.environ.get("WORK_DIR") or "").strip()
+        if env_work_dir:
+            roots.append(env_work_dir)
+        harness = sys.modules.get("agent_harness")
+        harness_work_dir = getattr(harness, "WORK_DIR", None) if harness is not None else None
+        if harness_work_dir:
+            roots.append(harness_work_dir)
+        return tuple(roots)
 
     def _is_authorized(self, path: Path) -> bool:
         try:
@@ -654,7 +849,10 @@ class PolicyEngine:
                     "process.policy_change",
                     "Security policy or Agent controller tampering is denied.",
                 )
-            protected_delete = deletion_hits_protected_target(request)
+            protected_delete = deletion_hits_protected_target(
+                request,
+                safe_roots=self._protected_delete_safe_roots(),
+            )
             ordinary_deletion = deletion_only_destructive(
                 request
             ) and not protected_delete

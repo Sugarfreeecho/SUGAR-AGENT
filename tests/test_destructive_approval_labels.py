@@ -203,13 +203,39 @@ def test_classify_tool_records_matched_red_line():
 
 
 def test_plain_deletion_still_gets_a_label():
-    """``Remove-Item -Force`` hits no dangerous pattern but must stay explainable."""
+    """``Remove-Item -Force`` and ``rm -f`` hit no recursive pattern but stay explainable."""
     meta = dict(
         classify_tool("run_shell", {"command": "Remove-Item -Force $f"}, WORKSPACE).metadata
     )
     assert meta["destructive"] is True
     assert meta["destructive_kinds"] == ["delete.command"]
     assert meta["destructive_summary"] == "删除 Remove-Item"
+
+    rm_f_meta = dict(
+        classify_tool("run_shell", {"command": 'rm -f "/tmp/chrome-default-link"'}, WORKSPACE).metadata
+    )
+    assert dangerous_matches('rm -f "/tmp/chrome-default-link"') == []
+    assert dangerous_matches("rm -f -- -r") == []
+    assert rm_f_meta["deletion"] is True
+    assert rm_f_meta["destructive"] is True
+    assert rm_f_meta["destructive_kinds"] == ["delete.command"]
+    assert rm_f_meta["destructive_labels"] == ["删除 rm"]
+    assert rm_f_meta["destructive_summary"] == "删除 rm"
+
+
+@pytest.mark.parametrize("command", [
+    "rm -r /tmp/x",
+    "rm -rf /tmp/x",
+    "rm -fr /tmp/x",
+    "rm -R /tmp/x",
+    "rm -f -r /tmp/x",
+    "rm -vrf /tmp/x",
+    "rm --recursive /tmp/x",
+    "rm --force -r /tmp/x",
+])
+def test_recursive_rm_variants_still_match_rm_recursive(command):
+    hits = dangerous_matches(command)
+    assert any(hit["kind"] == "delete.rm_recursive" for hit in hits), (command, hits)
 
 
 def test_approval_spec_names_the_matched_kind():

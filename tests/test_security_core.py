@@ -1549,6 +1549,174 @@ def test_workspace_delete_cannot_override_protected_home_red_line():
     assert forced_approval_for(decision) is True
 
 
+def test_macos_app_bundle_workspace_delete_is_not_forced_red(tmp_path, monkeypatch):
+    """macOS 打包版工作区位于 /Applications/SugarAgent.app/.../workspace 下时，
+    删除工作区或其 TempOutput 内的具体文件不应误触发 /Applications 系统树红卡。"""
+    import os
+
+    app_ws = Path("/Applications/SugarAgent.app/Contents/Resources/runtime/workspace")
+    target = f"{app_ws.as_posix()}/TempOutput/chrome-default-link"
+
+    for command in (
+        f'rm -f "{target}"',
+        'rm -f "TempOutput/chrome-default-link"',
+    ):
+        req = classify_tool("run_shell", {"command": command}, app_ws)
+        assert req.metadata["deletion"] is True
+        assert req.metadata["workspace_delete"] is True
+        assert req.metadata["destructive_kinds"] == ["delete.command"]
+        ask_dec = PolicyEngine(app_ws).decide(
+            req, PERMISSION_PRESETS[PermissionMode.ASK_FOR_APPROVAL]
+        )
+        assert ask_dec.outcome == DecisionOutcome.ASK
+        assert ask_dec.rule_id == "process.workspace_delete"
+        assert forced_approval_for(ask_dec) is False
+        full_dec = PolicyEngine(app_ws).decide(
+            req, PERMISSION_PRESETS[PermissionMode.FULL_ACCESS]
+        )
+        assert full_dec.outcome == DecisionOutcome.ALLOW
+        assert full_dec.rule_id == "preset.full_access"
+
+    compound = (
+        'pkill -f "Google Chrome.app/Contents/MacOS/Google Chrome" 2>/dev/null || true; sleep 2\n'
+        f'rm -f "{target}"\n'
+        'PROFILE="$HOME/Library/Application Support/Google/ChromeSugarAgent"\n'
+        'mkdir -p "$PROFILE"'
+    )
+    compound_req = classify_tool("run_shell", {"command": compound}, app_ws)
+    ask_compound = PolicyEngine(app_ws).decide(
+        compound_req, PERMISSION_PRESETS[PermissionMode.ASK_FOR_APPROVAL]
+    )
+    assert ask_compound.outcome == DecisionOutcome.ASK
+    assert ask_compound.rule_id == "delete.review"
+    assert forced_approval_for(ask_compound) is False
+    full_compound = PolicyEngine(app_ws).decide(
+        compound_req, PERMISSION_PRESETS[PermissionMode.FULL_ACCESS]
+    )
+    assert full_compound.outcome == DecisionOutcome.ALLOW
+    assert full_compound.rule_id == "preset.full_access"
+
+    # 会话切到其他项目目录，但清理宿主 WORK_DIR/TempOutput 时同样走普通审批而非系统红卡。
+    other_ws = tmp_path / "project"
+    other_ws.mkdir()
+    monkeypatch.setenv("WORK_DIR", app_ws.as_posix())
+    cross_req = classify_tool("run_shell", {"command": f'rm -f "{target}"'}, other_ws)
+    cross_ask = PolicyEngine(other_ws).decide(
+        cross_req, PERMISSION_PRESETS[PermissionMode.ASK_FOR_APPROVAL]
+    )
+    assert cross_ask.outcome == DecisionOutcome.ASK
+    assert forced_approval_for(cross_ask) is False
+    if os.name != "nt":
+        assert cross_ask.rule_id == "delete.review"
+    else:
+        assert cross_ask.rule_id in {"delete.review", "process.workspace_delete"}
+    cross_full = PolicyEngine(other_ws).decide(
+        cross_req, PERMISSION_PRESETS[PermissionMode.FULL_ACCESS]
+    )
+    assert cross_full.outcome == DecisionOutcome.ALLOW
+
+
+def test_windows_program_files_nested_workspace_exemption_helper():
+    """Windows 下位于 Program Files / ProgramData 的嵌套工作区子路径免误伤，容器与其他目录仍红线。"""
+    from security.policy import (
+        _APP_CONTAINER_PROTECTED_TREES,
+        _is_strict_subpath_of_nested_root,
+    )
+
+    ws_root = r"c:\program files\sugaragent\resources\runtime\workspace"
+    assert _is_strict_subpath_of_nested_root(
+        rf"{ws_root}\tempoutput\tmp.txt",
+        r"c:\program files",
+        [ws_root],
+        "\\",
+        _APP_CONTAINER_PROTECTED_TREES,
+    ) is True
+    assert _is_strict_subpath_of_nested_root(
+        ws_root,
+        r"c:\program files",
+        [ws_root],
+        "\\",
+        _APP_CONTAINER_PROTECTED_TREES,
+    ) is False
+    assert _is_strict_subpath_of_nested_root(
+        r"c:\program files\otherapp\bin.exe",
+        r"c:\program files",
+        [ws_root],
+        "\\",
+        _APP_CONTAINER_PROTECTED_TREES,
+    ) is False
+    assert _is_strict_subpath_of_nested_root(
+        r"c:\program files\sugaragent\app.exe",
+        r"c:\program files",
+        [r"c:\program files\sugaragent"],
+        "\\",
+        _APP_CONTAINER_PROTECTED_TREES,
+    ) is False
+    assert _is_strict_subpath_of_nested_root(
+        r"c:\windows\temp\ws\file.txt",
+        r"c:\windows",
+        [r"c:\windows\temp\ws"],
+        "\\",
+        _APP_CONTAINER_PROTECTED_TREES,
+    ) is False
+
+
+@pytest.mark.parametrize(
+    ("ws_path", "command"),
+    [
+        (
+            "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace",
+            'rm -rf "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace"',
+        ),
+        (
+            "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace",
+            'rm -rf "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace/*"',
+        ),
+        (
+            "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace",
+            'rm -rf "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace/**"',
+        ),
+        (
+            "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace",
+            'rm -rf "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace/../../../Info.plist"',
+        ),
+        (
+            "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace",
+            'rm -rf "/Applications/SugarAgent.app"',
+        ),
+        (
+            "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace",
+            'rm -rf "/Applications/Google Chrome.app"',
+        ),
+        (
+            "/Applications/SugarAgent.app/Contents/Resources/runtime/workspace",
+            'rm -rf "/Applications"',
+        ),
+        (
+            "/Applications",
+            'rm -rf "/Applications/Safari.app"',
+        ),
+        (
+            "/Applications/SugarAgent.app",
+            'rm -rf "/Applications/SugarAgent.app/Contents/MacOS/SugarAgent"',
+        ),
+        (
+            "/etc/custom/workspace",
+            'rm -rf "/etc/custom/workspace/file.txt"',
+        ),
+    ],
+)
+def test_macos_app_bundle_protected_boundaries_stay_forced_red(ws_path, command):
+    """删除工作区根、通配清空、路径穿越、应用本体、其他应用或非应用容器系统目录仍强制红卡。"""
+    workspace = Path(ws_path)
+    request = classify_tool("run_shell", {"command": command}, workspace)
+    for mode in (PermissionMode.ASK_FOR_APPROVAL, PermissionMode.FULL_ACCESS):
+        decision = PolicyEngine(workspace).decide(request, PERMISSION_PRESETS[mode])
+        assert decision.outcome == DecisionOutcome.ASK, (ws_path, command, mode)
+        assert decision.rule_id == "process.destructive", (ws_path, command, mode)
+        assert forced_approval_for(decision) is True, (ws_path, command, mode)
+
+
 def test_deletion_compounded_with_dynamic_or_credential_read_does_not_downgrade(
     tmp_path, monkeypatch
 ):

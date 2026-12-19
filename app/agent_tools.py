@@ -555,7 +555,11 @@ def _sensitive_tool_resource_error(action: str = "access") -> str:
 # ("recursive force delete" vs "disk format") instead of only saying
 # "destructive command".
 DELETION_DANGEROUS_SPECS = (
-    ("delete.rm_recursive", "递归删除 rm -r/-rf", r"\brm\s+-[rf]{1,2}\b"),
+    (
+        "delete.rm_recursive",
+        "递归删除 rm -r/-rf",
+        r"\brm\b(?:[ \t]+--?[a-z][a-z0-9-]*)*[ \t]+(?:-[a-z]*r[a-z]*|--recursive)\b",
+    ),
     ("delete.del_force", "强制删除 del /f 或 /q", r"\bdel\s+/[fq]\b"),
     ("delete.rmdir_recursive", "递归删除目录 rmdir /s", r"\brmdir\s+/s\b"),
     (
