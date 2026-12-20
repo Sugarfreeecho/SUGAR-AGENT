@@ -19,6 +19,14 @@ def test_mcp_sdk_exposes_all_configured_transports():
     assert agent_mcp._MCP_IMPORT_OK is True
 
 
+def test_stdio_host_context_requires_explicit_opt_in():
+    import agent_mcp
+
+    for value in (None, False, "true", True):
+        server = agent_mcp._make_stdio_connector("test", {"command": sys.executable, "host_context": value})
+        assert server.host_context is (value is True)
+
+
 def test_mcp_headers_expand_environment_references_at_connection_time(monkeypatch):
     import agent_mcp
 

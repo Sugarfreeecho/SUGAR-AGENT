@@ -910,7 +910,9 @@ def _make_stdio_connector(alias: str, cfg: dict, *, register_tools: bool = True)
             yield rw
 
     call_timeout = float(cfg.get("tool_timeout", cfg.get("call_timeout", cfg.get("callTimeout", 120))))
-    return _PersistentMcpServer(alias, "stdio", _cm, call_timeout_sec=call_timeout, register_tools=register_tools)
+    server = _PersistentMcpServer(alias, "stdio", _cm, call_timeout_sec=call_timeout, register_tools=register_tools)
+    server.host_context = cfg.get("host_context") is True
+    return server
 
 
 def _make_sse_connector(alias: str, cfg: dict) -> _PersistentMcpServer:
