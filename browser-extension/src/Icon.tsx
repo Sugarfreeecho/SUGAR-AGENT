@@ -1,6 +1,13 @@
 import React from 'react';
+export { toolLabel } from './tool-labels.mjs';
 const paths: Record<string, React.ReactNode> = {
   down: <path d="m6 9 6 6 6-6" />,
+  terminal: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="m7.5 10 3 2.5-3 2.5M12.5 15h4" /></>,
+  image: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="8.5" cy="9.5" r="1.4" /><path d="m21 15.5-4.5-4.5-5.5 5.5-2.5-2.5L3 19" /></>,
+  search: <><circle cx="11" cy="11" r="6.5" /><path d="m20 20-4.2-4.2" /></>,
+  file: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></>,
+  thought: <><circle cx="12" cy="12" r="8" /><path d="M12 8v4l2.5 1.5" /></>,
+  question: <><circle cx="12" cy="12" r="9" /><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .8-1 1.7v.5M12 17.5v.1" /></>,
   shield: <><path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6Z" /><path d="m8 12 3 3 5-6" /></>,
   'permission-ask': <path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z" />,
   'permission-auto': <><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z" /><path d="M9.2 11.8l2 2 3.8-4" /></>,
@@ -29,4 +36,3 @@ const paths: Record<string, React.ReactNode> = {
 export function Icon({ name, size = 18, strokeWidth = 1.6 }: { name: string; size?: number; strokeWidth?: number }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] || paths.globe}</svg>;
 }
-export const toolLabel = (name: string) => ({ browser_get_context: '读取浏览器上下文', browser_snapshot: '读取网页', browser_find: '查找页面内容', browser_click: '点击页面元素', browser_type: '填写内容', browser_navigate: '打开网页', browser_tabs: '查看标签页', browser_take_screenshot: '截取页面', browser_file_upload: '上传文件', browser_wait_for: '等待页面', browser_fill_form: '填写表单', browser_press_key: '键盘操作' } as Record<string, string>)[name] || name;

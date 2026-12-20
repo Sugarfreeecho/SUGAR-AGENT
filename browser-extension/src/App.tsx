@@ -12,10 +12,10 @@ import {PendingQueue,PendingMessage,ComposerDraft} from './PendingQueue';
 import {mergePendingMessages,steerDelivery,pendingRecovery,clearPendingRecovery,reconcilePendingTurns} from './pending-messages.mjs';
 import { RichMarkdown as Markdown, ThemeContext } from './Markdown';
 import { AttachmentImage, MediaBaseUrl, MediaSession, MessageImage } from './media';
-import { usePreferences } from './preferences';
+import { LanguageContext, usePreferences } from './preferences';
 import { applyTimeline, buildUserMessage, initialTimeline, timelineFromHistory, prependTimeline, mergeLiveTurns, stageUserMessage, acknowledgeUserMessage, rejectUserMessage, stageSteerMessage, acknowledgeSteerMessage, rejectSteerMessage, mergeSteerSnapshot } from './timeline.mjs';
 import { eventKey, localAppUrl, loopbackUrl, readJsonSafe } from './shared.mjs';
-import { Icon, toolLabel } from './Icon';
+import { Icon } from './Icon';
 import { AttachmentMenu, SkillChoice } from './AttachmentMenu';
 import {skillDisplayMessage} from './skill-selection.mjs';
 import { extension, rpc } from './api';
@@ -31,10 +31,9 @@ import { Feedback } from './Feedback';
 import { SessionPicker } from './SessionPicker';
 import { SessionActions, Session } from './SessionActions';
 import { Dialog } from './Dialog';
-import { ThinkingBlock } from './ThinkingBlock';
-import { ToolBlock } from './ToolBlock';
+import { ProcessSegment } from './ProcessSegment';
+import { buildTurnLayout } from './process-summary.mjs';
 import {executionSnapshotEvent} from './execution-recovery.mjs';
-import { ProcessElapsed } from './ProcessElapsed';
 import {clipboardFiles,mergeUploads} from './clipboard.mjs';
 import { readBrowserContext } from './browser-context';
 import {createFollowGroup,ScrollFollowContext,useSmoothFollow} from './useSmoothFollow';
@@ -52,20 +51,11 @@ type PageContext = { title: string; url: string; text: string; capturedAt: strin
 type Upload = { id: string; name: string; size: number };
 
 const noHumans:any[]=[];
-type ProcessView={expanded:boolean;showHeading:boolean;hasProcess:boolean;status:string;transient:string;count:number;toggle:()=>void};
+type ProcessView={expanded:boolean;expandEpoch:number;showHeading:boolean;hasProcess:boolean;status:string;transient:string;count:number;toggle:()=>void};
 const Turn=React.memo(function Turn({ turn:sourceTurn, sessionId, humans, onHumanUpdate, onHumanRefresh, revealEpoch, processView }: { turn: any; sessionId: string; revealEpoch:number; humans:any[];onHumanUpdate:(record:any)=>void;onHumanRefresh:()=>void;processView:ProcessView }) {
   const turn=useSmoothTimeline({turns:[sourceTurn]},sessionId+':'+revealEpoch).turns[0];
-  const {expanded}=processView;
-  const groups: { answer?: string; blocks?: any[]; steer?: any }[] = [];
-  for (const block of turn.process) {
-    if(block.kind==='error')continue;
-    if (block.kind === 'steer') groups.push({steer:block});
-    else if (block.kind === 'answer' || block.kind === 'text') groups.push({ answer: block.content });
-    else {
-      if (!groups.at(-1)?.blocks) groups.push({ blocks: [] });
-      groups.at(-1)!.blocks!.push(block);
-    }
-  }
+  const {expanded,expandEpoch}=processView;
+  const {groups,trailingHumans}=useMemo(()=>buildTurnLayout(turn,humans),[turn,humans]);
   return <MediaSession.Provider value={sessionId}><article className="turn" data-run-id={turn.runId}>
     {turn.user && <div className="user-message"><Markdown text={turn.user} /></div>}
     {turn.pending && <div className="user-delivery">{turn.status === 'sending' ? '正在发送…' : '等待执行'}</div>}
@@ -74,33 +64,35 @@ const Turn=React.memo(function Turn({ turn:sourceTurn, sessionId, humans, onHuma
       <span className={expanded ? 'chevron open' : 'chevron'}><Icon name="chevron" size={14} /></span><span className={processView.status === 'running' ? 'shimmer' : ''}>{processView.status === 'running' ? processView.transient || '正在处理' : processView.status === 'failed' ? '执行失败' : processView.status === 'interrupted' ? '已停止' : processView.status === 'unknown' ? '执行状态未确认' : '查看执行过程'}</span><span className="process-count">{processView.count} 次操作</span>
     </button></div>}
     {!processView.hasProcess && turn.transient && <div className="status-line shimmer">{turn.transient}</div>}
-    {groups.map((group, index) => group.steer ? <React.Fragment key={group.steer.id}><div className="user-message steer-message" data-steer-id={group.steer.steerId}><Markdown text={group.steer.content} />{group.steer.images?.map((identity:string)=><MessageImage key={identity} identity={identity} meta={group.steer.imageMeta?.[identity]}/>)}</div><div className="user-delivery">{group.steer.mode==='interrupt'?'打断插话 · 已采纳':'插话 · 已采纳'}</div></React.Fragment> : group.answer !== undefined ? <div className="answer" key={'answer-' + index}><Markdown text={group.answer} /></div> : expanded && <div className="process process-segment" key={'process-' + index}><div className="process-contents">{group.blocks!.map((block: any) => block.kind === 'status' ? <div key={block.id} className="status-line">{block.content}</div>
-      : block.kind === 'reason' ? <ThinkingBlock key={block.id} block={block} />
-      : block.kind === 'tool' ? <ToolBlock key={block.id} block={block}/>
-      : <details key={block.id} className={`process-block ${block.kind}`} open={block.kind === 'error'}><summary><span className="chevron entry-chevron"><Icon name="chevron" size={12} /></span><span className="process-title">{toolLabel(block.title)}</span><span className="entry-meta secondary"><span>{block.status}</span><ProcessElapsed block={block} /></span></summary>{block.format === 'json' ? <pre>{block.content}</pre> : <Markdown text={block.content} />}{block.images?.map((identity: string) => <AttachmentImage key={identity} identity={identity} />)}</details>)}</div></div>)}
+    {groups.map((group:any) => group.kind === 'steer'
+      ? <React.Fragment key={group.key}><div className="user-message steer-message" data-steer-id={group.steer.steerId}><Markdown text={group.steer.content} />{group.steer.images?.map((identity:string)=><MessageImage key={identity} identity={identity} meta={group.steer.imageMeta?.[identity]}/>)}</div><div className="user-delivery">{group.steer.mode==='interrupt'?'打断插话 · 已采纳':'插话 · 已采纳'}</div></React.Fragment>
+      : group.kind === 'answer'
+      ? <div className="answer" key={group.key}><Markdown text={group.content} /></div>
+      : <ProcessSegment key={group.key} group={group} globalExpanded={expanded} expandEpoch={expandEpoch} onHumanUpdate={onHumanUpdate} onHumanRefresh={onHumanRefresh} />)}
     {turn.body && <div className="answer streaming"><Markdown text={turn.body} /></div>}
     {turn.finalImages?.map((identity: string) => <AttachmentImage key={identity} identity={identity} />)}
     {turn.final && <div className="answer"><Markdown text={turn.final} /><div className="answer-actions"><CopyButton text={turn.final}/></div></div>}
     {turn.process.filter((block:any)=>block.kind==='error').map((block:any)=><RunNotice key={block.id} block={block}/>)}
-    {humans.map(record=><HumanCard key={humanKey(record)+':'+(record.request_version || 1)} record={record} onUpdate={onHumanUpdate} onRefresh={onHumanRefresh}/>)}
+    {trailingHumans.map((record:any)=><HumanCard key={humanKey(record)+':'+(record.request_version || 1)} record={record} onUpdate={onHumanUpdate} onRefresh={onHumanRefresh}/>)}
   </article></MediaSession.Provider>;
 });
 
 const TurnGroup=React.memo(function TurnGroup({group,sessionId,revealEpoch,humansByRun,onHumanUpdate,onHumanRefresh}:{group:any;sessionId:string;revealEpoch:number;humansByRun:Map<string,any[]>;onHumanUpdate:(record:any)=>void;onHumanRefresh:()=>void}){
   const latest=group.turns.at(-1),status=latest.status;
   const [expanded,setExpanded]=useState(status!=='succeeded');
-  useEffect(()=>setExpanded(status!=='succeeded'),[status]);
-  const toggle=useCallback(()=>setExpanded(value=>!value),[]);
+  const [expandEpoch,setExpandEpoch]=useState(0);
+  useEffect(()=>{setExpanded(status!=='succeeded');setExpandEpoch(value=>value+1);},[status]);
+  const toggle=useCallback(()=>{setExpanded(value=>!value);setExpandEpoch(value=>value+1);},[]);
   const hasProcess=group.turns.some((turn:any)=>turn.process.some((block:any)=>!['answer','text','steer','error'].includes(block.kind)));
   const count=group.turns.reduce((sum:number,turn:any)=>sum+turn.process.filter((block:any)=>block.kind==='tool').length,0);
   const views=useMemo(()=>{
-    return group.turns.map((_turn:any,index:number)=>({expanded,showHeading:index===0,hasProcess,status,transient:latest.transient,count,toggle}));
-  },[group.turns.length,expanded,hasProcess,count,status,latest.transient,toggle]);
+    return group.turns.map((_turn:any,index:number)=>({expanded,expandEpoch,showHeading:index===0,hasProcess,status,transient:latest.transient,count,toggle}));
+  },[group.turns.length,expanded,expandEpoch,hasProcess,count,status,latest.transient,toggle]);
   return <section className="turn-group" data-process-group={group.processGroupId || undefined}>{group.turns.map((turn:any,index:number)=><Turn key={turnKey(turn)} turn={turn} sessionId={sessionId} revealEpoch={revealEpoch} humans={humansByRun.get(turnKey(turn)) || noHumans} onHumanUpdate={onHumanUpdate} onHumanRefresh={onHumanRefresh} processView={views[index]}/>)}</section>;
 });
 
 export function Sidebar() {
-  const { preferences, update: updatePreferences } = usePreferences();
+  const { preferences, resolvedLanguage, update: updatePreferences } = usePreferences();
   const [systemDark, setSystemDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
   useEffect(() => {
     const query = matchMedia('(prefers-color-scheme: dark)');
@@ -825,7 +817,7 @@ export function Sidebar() {
   const dismissError = () => { setError(''); setModelsError(''); };
   const beginRename = (session: Session) => { setDialogError(''); setEditing(session); setNewName(session.name || ''); };
   const beginDelete = (session: Session) => { setDialogError(''); setDeleting(session); };
-  return <ThemeContext.Provider value={resolvedTheme}><MediaBaseUrl.Provider value={connection.baseUrl || baseUrl}><main className="app" data-design="selected-m"><header className="topbar"><img className="topbar-brand" src={chrome.runtime.getURL('icon.png')} alt="SugarAgent" /><SessionPicker title={current?.name || '新会话'} value={sessionId} sessions={sessions} onOpen={() => void refreshSessions().catch(caught => setError(caught.message))} onSelect={selectSession} onManage={() => setView('history')} busy={sessionActionBusy} onRename={beginRename} onDelete={beginDelete} onUpdate={updateSession} />{view==='chat' && <SubagentPicker sessionId={sessionId} catalog={subagentCatalog} busy={loading || busy || creating} evidence={!!childEvidence[sessionId] || !!current?.is_subagent} onSelect={navigateSubagent}/>}<nav><button title="新会话" onClick={() => void newSession().catch(caught => setError(caught.message))} disabled={!connected || unavailable || busy}><Icon name="edit" size={17} /></button>
+  return <ThemeContext.Provider value={resolvedTheme}><LanguageContext.Provider value={resolvedLanguage}><MediaBaseUrl.Provider value={connection.baseUrl || baseUrl}><main className="app" data-design="selected-m"><header className="topbar"><img className="topbar-brand" src={chrome.runtime.getURL('icon.png')} alt="SugarAgent" /><SessionPicker title={current?.name || '新会话'} value={sessionId} sessions={sessions} onOpen={() => void refreshSessions().catch(caught => setError(caught.message))} onSelect={selectSession} onManage={() => setView('history')} busy={sessionActionBusy} onRename={beginRename} onDelete={beginDelete} onUpdate={updateSession} />{view==='chat' && <SubagentPicker sessionId={sessionId} catalog={subagentCatalog} busy={loading || busy || creating} evidence={!!childEvidence[sessionId] || !!current?.is_subagent} onSelect={navigateSubagent}/>}<nav><button title="新会话" onClick={() => void newSession().catch(caught => setError(caught.message))} disabled={!connected || unavailable || busy}><Icon name="edit" size={17} /></button>
     <Popover className="header-more" label="更多操作" placement="bottom" align="end" trigger={<Icon name="more" size={17} />}>{close => <><div className="popover-heading">设置</div><div className="quick-setting"><span>主题</span><div className="theme-options">{(['light', 'dark', 'purple'] as const).map((theme, index) => <button key={theme} aria-pressed={preferences.theme === theme} onClick={() => updatePreferences({ theme })}>{['浅色', '深色', '紫色'][index]}</button>)}</div></div><div className="quick-setting"><span>本机服务</span><span className="server-address" title={baseUrl}>{baseUrl}</span></div><div className="menu-divider" /><button className="menu-item" disabled={!connected} onClick={() => { close(); void extension({ type: 'pause', paused: !connection.paused }).catch(caught => setError(caught.message)); }}><Icon name="stop" size={15} />{connection.paused ? '恢复控制' : '暂停控制'}</button><button className="menu-item" onClick={() => { close(); setView('history'); void refreshSessions().catch(caught => setError(caught.message)); }}><Icon name="history" size={15} />会话历史</button><button className="menu-item" onClick={() => { close(); setView('settings'); }}><Icon name="settings" size={15} />设置</button><button className="menu-item" onClick={() => { close(); openLocalApp('/'); }}><Icon name="external" size={15} />打开主程序</button></>}</Popover></nav></header>
     {noticeError && (!connected || view !== 'chat') && <div className="error-banner" role="alert"><span>{noticeError}</span>{modelsError && <button disabled={modelsLoading} onClick={() => void loadModels()}>重试加载模型</button>}<button onClick={dismissError} aria-label="关闭提示">×</button></div>}
     {!connected && !needsPairing && view!=='settings' && <div className="connection-recovery" role="status"><span>{connection.error || '正在连接本机服务，配对信息会自动恢复'}</span><button onClick={()=>void extension({type:'reconnect'}).catch(caught=>setError(caught.message))}>重试连接</button><button title="连接设置" onClick={()=>setView('settings')}><Icon name="settings" size={14}/></button></div>}
@@ -851,5 +843,5 @@ export function Sidebar() {
       : deleting ? <><h2>删除会话</h2><p>确认删除“{deleting.name || '未命名会话'}”？</p><div className="dialog-actions"><button disabled={sessionActionBusy} onClick={() => setDeleting(null)}>取消</button><button disabled={sessionActionBusy} className="danger" onClick={() => void updateSession(deleting, 'session.delete').then(ok => { if (ok) setDeleting(null); })}>删除</button></div></>
       : <><div className="view-heading"><h2>附加标签页</h2><button onClick={() => setTabPicker(null)}>关闭</button></div><div className="tab-list">{tabPicker?.map(tab => <button key={tab.id} onClick={() => void attachPage(tab.id)}><strong>{tab.title || tab.url}</strong><small>{tab.url}</small></button>)}</div></>}
     </Dialog>}
-  </main></MediaBaseUrl.Provider></ThemeContext.Provider>;
+  </main></MediaBaseUrl.Provider></LanguageContext.Provider></ThemeContext.Provider>;
 }

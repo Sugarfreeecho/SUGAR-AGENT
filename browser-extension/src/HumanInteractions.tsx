@@ -51,7 +51,7 @@ export function HumanCard({record, onUpdate, onRefresh}: {record:Record;onUpdate
     if(invalid>=0){patch({step:invalid,review:false});setError(questionError(record.questions[invalid],draft.answers[record.questions[invalid].question_id]));return;}
     void act('resolve',{answers});
   }
-  const title=question?'需要你的回答':record.title || '需要操作审批';
+  const title=question?'需要你的回答':record.title || record.tool || '需要操作审批';
   const terminalSummary=question?(record.status==='resolved'?'已回答':labels[record.status]):record.status==='resolved'?labels[record.decision] || '已处理':labels[record.status];
   function answered(){return <div className="human-answer-summary">{(record.questions || []).map((q:Record)=>{
     const a=(record.answers || answers).find((item:Record)=>item.question_id===q.question_id) || {};

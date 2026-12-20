@@ -1,6 +1,11 @@
-import { useEffect, useState } from 'react';
+import { createContext, useEffect, useState } from 'react';
 
 type Preferences = { language: 'auto' | 'zh-CN' | 'en'; theme: 'system' | 'light' | 'purple' | 'dark'; design?: string; autoPageContext?: boolean };
+export type ResolvedLanguage = 'zh-CN' | 'en';
+export const LanguageContext = createContext<ResolvedLanguage>('zh-CN');
+export function resolveLanguage(language: Preferences['language']): ResolvedLanguage {
+  return language === 'auto' ? (navigator.language.startsWith('zh') ? 'zh-CN' : 'en') : language;
+}
 const english: Record<string, string> = {
   '子 Agent 会话':'Subagent conversations','主／子会话':'Main / subagent conversations','主会话':'Main conversation','返回父会话':'Return to parent','仅记录':'Record only','暂无子 Agent 会话。':'No subagent conversations.','正在读取子 Agent…':'Loading subagents…','父会话不可用，当前子会话仅可查看。':'Parent unavailable; this conversation is read-only.',
   '插话方式':'Steering mode','待发队列':'Pending queue','当前任务结束后执行 · 再按 Enter 插话':'Runs after this task · Enter again to steer',
@@ -78,6 +83,10 @@ const english: Record<string, string> = {
   '文件预览': 'File preview', '图片预览': 'Image preview', '文件夹预览': 'Folder preview', '下载文件': 'Download file', '上一级': 'Parent folder',
   '文件夹为空': 'Folder is empty', '仅显示前 200 项。': 'Showing first 200 entries only.', '此文件可下载后查看。': 'Download this file to view it.', '正在读取文件…': 'Loading file…', '正在读取图片…': 'Loading image…',
   '侧栏渲染遇到异常': 'Sidebar rendering error', '重试渲染': 'Retry render', '重新加载侧栏': 'Reload sidebar', '复制错误信息': 'Copy error details', '已复制错误': 'Error details copied',
+  '已回答': 'Answered', '已处理': 'Resolved', '已过期': 'Expired',
+  '已允许本次操作': 'Allowed once', '已允许当前任务内的同类操作': 'Allowed for this task', '已保存长期规则': 'Always allowed',
+  '已允许后续目录处理': 'Allowed external folders', '已允许本次目录处理': 'Allowed folder once', '已拒绝执行': 'Denied',
+  '详情': 'Details', '收起': 'Collapse',
 };
 const originalText = new WeakMap<Node, { source: string; painted: string }>();
 const originalAttributes = new WeakMap<Element, Record<string, { source: string; painted: string }>>();
@@ -143,8 +152,9 @@ export function usePreferences() {
     if (preferences.theme === 'system') delete document.documentElement.dataset.theme;
     else document.documentElement.dataset.theme = preferences.theme;
   },[preferences.theme]);
+  const resolvedLanguage = resolveLanguage(preferences.language);
   useEffect(() => {
-    const language = preferences.language === 'auto' ? navigator.language.startsWith('zh') ? 'zh-CN' : 'en' : preferences.language;
+    const language = resolvedLanguage;
     document.documentElement.lang = language;
     const root=document.getElementById('root')!;
     paint(root,language);
@@ -178,10 +188,10 @@ export function usePreferences() {
     const observer = new MutationObserver(apply);
     observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['title', 'placeholder', 'aria-label'] });
     return () => {disposed=true;observer.disconnect();};
-  }, [preferences.language]);
+  }, [resolvedLanguage]);
   const update = (patch: Partial<Preferences>) => {
     const next = { ...preferences, ...patch }; setPreferences(next);
     void chrome.storage.local.set({ 'sugar.preferences': next });
   };
-  return { preferences, update };
+  return { preferences, resolvedLanguage, update };
 }
