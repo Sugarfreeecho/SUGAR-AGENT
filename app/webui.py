@@ -6364,9 +6364,12 @@ async def post_session_steer(session_id: str, request: Request):
         return JSONResponse(content=result, status_code=400)
     item = result.get("item") if isinstance(result.get("item"), dict) else {}
     if item.get("after_turn"):
+        promote_updates: Dict[str, Any] = {"after_turn": False, "mode": steer_mode}
+        if not item.get("source"):
+            promote_updates["source"] = "desktop"
         promoted = transition_session_steer(
             sid, str(item.get("id") or ""), {"queued"}, "queued",
-            after_turn=False, mode=steer_mode,
+            **promote_updates,
         ) if item.get("state") == "queued" else {"ok": False}
         if not promoted.get("ok"):
             return JSONResponse({**result, "restart": False, "aborted": False})

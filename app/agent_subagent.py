@@ -872,6 +872,7 @@ async def switch_subagent_model_profile(
             client_id=f"model-switch-{switch_id}",
             source_run_id=str(source_run_id or ""),
             mode="interrupt",
+            source="model_switch",
         )
         queued = bool(queued_result.get("ok"))
         queue_error = str(queued_result.get("error") or "") if not queued else ""
@@ -2717,6 +2718,7 @@ async def _run_single_subagent(
                 client_id=str(tool_args.get("client_id") or ""),
                 source_run_id=str(parent_run_id or ""),
                 mode=steer_mode,
+                source="parent_agent",
             )
             if not queued.get("ok"):
                 return f"Error: could not steer subagent: {queued.get('error')}"

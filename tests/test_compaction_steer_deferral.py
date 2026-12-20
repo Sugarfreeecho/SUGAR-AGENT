@@ -345,8 +345,8 @@ def test_auto_compaction_defers_interrupt_steer_and_consumes_after_commit(monkey
     assert len(llm_calls) == 1
     sent_contents = [str(getattr(m, "content", "")) for m in llm_calls[0]]
     assert "[压缩摘要] summary of old turn" in sent_contents
-    assert "focus on option B instead" in sent_contents
-    assert sent_contents.index("[压缩摘要] summary of old turn") < sent_contents.index("focus on option B instead")
+    assert "[补充] focus on option B instead" in sent_contents
+    assert sent_contents.index("[压缩摘要] summary of old turn") < sent_contents.index("[补充] focus on option B instead")
     assert final_state["final_response"] == "final answer after compact and steer"
 
 
@@ -439,7 +439,7 @@ def test_responses_native_compaction_defers_interrupt_steer_without_local_fallba
     assert not any(ev.get("type") == "llm_stream_aborted" for ev in emitted)
     assert len(llm_calls) == 1
     sent_contents = [str(getattr(m, "content", "")) for m in llm_calls[0]]
-    assert "steer during responses compact" in sent_contents
+    assert "[补充] steer during responses compact" in sent_contents
     assert final_state["final_response"] == "done with responses compact"
 
 
@@ -538,6 +538,6 @@ def test_context_manage_compact_defers_interrupt_steer_and_preserves_result(monk
     second_call_contents = [str(getattr(m, "content", "")) for m in llm_calls[1]]
     assert "[压缩摘要] manual compact summary" in second_call_contents
     assert "手动压缩已完成" in second_call_contents
-    assert "after compact please check file X" in second_call_contents
-    assert second_call_contents.index("手动压缩已完成") < second_call_contents.index("after compact please check file X")
+    assert "[补充] after compact please check file X" in second_call_contents
+    assert second_call_contents.index("手动压缩已完成") < second_call_contents.index("[补充] after compact please check file X")
     assert final_state["final_response"] == "continued cleanly after manual compact and steer"

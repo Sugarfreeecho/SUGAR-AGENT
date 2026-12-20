@@ -112,8 +112,14 @@ def test_interrupt_aborts_real_control_and_preserves_image_in_live_and_history(b
                 assert receipt['item']['ui_attachments'][0]['attachmentId']
                 model={'session_id':sid,'_runtime_v2_run_id':'held-interrupt-run','work_messages':[],'llm_history':[],'stream_events':[]}
                 assert await agent_loop._consume_steer_messages(model,modes={'interrupt'})
-                assert model['work_messages'][0].content==receipt['item']['user_content']
+                canonical_user_content = receipt['item']['user_content']
+                expected_model_content = [
+                    {**canonical_user_content[0], 'text': '[补充] ' + canonical_user_content[0]['text']},
+                    *canonical_user_content[1:],
+                ]
+                assert model['work_messages'][0].content == expected_model_content
                 event=model['stream_events'][0]
+                assert event['content'] == '按图片调整'
                 assert event['steer_mode']=='interrupt' and event['attachments']==receipt['item']['ui_attachments']
                 history,_=await c.service.execute(c.admin,'session.history',{'session_id':sid})
                 consumed=[event for event in history['events'] if event['type']=='user_steer']

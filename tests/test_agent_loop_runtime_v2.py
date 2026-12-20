@@ -262,8 +262,9 @@ def test_append_steer_commit_emits_mode_at_safe_boundary(monkeypatch, tmp_path):
     ))
 
     assert consumed is True
-    assert state["llm_history"][-1].content == "new constraint"
+    assert state["llm_history"][-1].content == "[补充] new constraint"
     assert emitted[-1]["type"] == "user_steer"
+    assert emitted[-1]["content"] == "new constraint"
     assert emitted[-1]["steer_mode"] == "append"
     assert agent_loop.get_session_steer("s-append", steer_id=item["id"])["item"]["state"] == "consumed"
 

@@ -425,6 +425,66 @@ def _default_steer_mode() -> str:
     return mode if mode in _STEER_MODES else "append"
 
 
+_USER_STEER_MODEL_TAG = "[补充]"
+_NON_USER_STEER_SOURCES = frozenset({
+    "parent_agent",
+    "subagent",
+    "model_switch",
+    "internal",
+    "system",
+    "automation",
+})
+
+
+def _should_tag_user_steer(
+    source: Any = "",
+    *,
+    client_id: Any = "",
+    operation_id: Any = "",
+) -> bool:
+    """Whether an in-turn steer comes from a user/IM channel (not internal/parent control)."""
+    normalized_source = _normalize_run_source(source)
+    if normalized_source in _NON_USER_STEER_SOURCES:
+        return False
+    for identifier in (client_id, operation_id):
+        if str(identifier or "").strip().startswith("model-switch-"):
+            return False
+    return True
+
+
+def _prepend_user_steer_tag_to_text(text: str) -> str:
+    raw = str(text or "")
+    if not raw.strip():
+        return _USER_STEER_MODEL_TAG
+    if raw.lstrip().startswith(_USER_STEER_MODEL_TAG):
+        return raw
+    return f"{_USER_STEER_MODEL_TAG} {raw}"
+
+
+def _prepend_user_steer_tag(content: Any) -> Any:
+    """Prepend ``[补充] `` to model-facing user steer content without mutating inputs."""
+    if isinstance(content, str):
+        return _prepend_user_steer_tag_to_text(content)
+    if isinstance(content, list):
+        from attachments.im import InlineImage
+
+        updated = list(content)
+        for index, block in enumerate(updated):
+            if (
+                isinstance(block, dict)
+                and not isinstance(block, InlineImage)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                updated[index] = {
+                    **block,
+                    "text": _prepend_user_steer_tag_to_text(block["text"]),
+                }
+                return updated
+        return [{"type": "text", "text": _USER_STEER_MODEL_TAG}, *updated]
+    return content
+
+
 def _hook_decision_reason(result: Any, fallback: str) -> str:
     for item in getattr(result, "results", ()) or ():
         reason = str(getattr(item, "reason", "") or getattr(item, "error", "")).strip()
@@ -5342,6 +5402,12 @@ async def _consume_steer_messages(
                 AdmissionContext(get_attachment_store(WORK_DIR), inline_local=inline_enabled()),
                 scan_paths=True, scan_remote=True,
             )
+        if not after_turn and _should_tag_user_steer(
+            item.get("source"),
+            client_id=item.get("client_id"),
+            operation_id=steer_id,
+        ):
+            content = _prepend_user_steer_tag(content)
         msg = UserMessage(content=content)
         try:
             committed = _runtime_v2_commit_user_turn(
@@ -12612,6 +12678,11 @@ async def astream_events(
     )
     init_timings["attachment_admission"] = _timing_ms(_t_pre)
     _t_pre = time.perf_counter()
+    if str(ui_user_event_type or "") == "user_steer" and _should_tag_user_steer(
+        run_source,
+        operation_id=user_operation_id,
+    ):
+        admitted_content = _prepend_user_steer_tag(admitted_content)
     user_message = UserMessage(content=admitted_content)
     context_token_mode = get_context_token_mode(context_token_mode)
 

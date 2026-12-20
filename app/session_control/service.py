@@ -1116,9 +1116,12 @@ class SessionControlService:
             raise ControlError("steer_rejected", str(result.get("error") or "steer rejected"), details=result)
         item = result.get("item") if isinstance(result.get("item"), dict) else {}
         if item.get("after_turn"):
+            promote_updates = {"after_turn": False, "mode": mode}
+            if source and not item.get("source"):
+                promote_updates["source"] = source
             promoted = (
                 transition_session_steer(
-                    sid, str(item.get("id") or ""), {"queued"}, "queued", after_turn=False, mode=mode
+                    sid, str(item.get("id") or ""), {"queued"}, "queued", **promote_updates
                 )
                 if item.get("state") == "queued"
                 else {"ok": False}

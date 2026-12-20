@@ -820,7 +820,7 @@ SSE 是后端向前端展示 Agent 过程的主通道。事件至少应覆盖以
 - Runtime V2 的 TOC 用户轮次必须优先来自 projection index/cache；`/user_turns` 和 session history snapshot 不得为了 TOC 预览重新物化完整 UI events。
 - Runtime V2 UI projection 的 `ui_index`、`runtime_seq` 映射必须基于最终可见 UI 投影，而不是原始 runtime seq 列表；删除、改写、截断、visible range 等历史操作必须先作用到投影后再生成 count/user_turns/index。
 - Runtime V2 recent-turn tail 快路径遇到删除、改写、截断等 history ops 时必须回退到完整 projection，不能用原始尾窗绕过可见历史规则。
-- `user_steer` 只表示 UI 展示类型差异：模型上下文仍按普通 user message 处理，UI projection 必须恢复为执行过程块中的“追问”，且不得进入 TOC 用户轮次。
+- `user_steer` 表示轮内插话：UI 展示保持原正文并由执行过程块“追问”行标签区分，不得进入 TOC 用户轮次；由用户或 IM 渠道发起的轮内 `user_steer` 在写入模型上下文（`UserMessage`）时统一前置 `[补充] ` 标签（多模态消息加在首个文本块前），轮末排队的普通新轮次、父调子 `steer` 及内部 `model-switch` 交接不加该标签。
 - 带图片或文件附件的追问与纯文本追问一样允许手动“立即发送”；`/steer` 与普通追问队列共用附件准入，运行中追加/打断、持久化恢复、模型上下文和 UI 事件都保留结构化附件引用。仅由待回答问题创建的条目继续等待所属运行结束；旧版本因附件而设置的延后标记在恢复时迁移。
 - 运行中输入的追问先进入本地待发送队列；入队、刷新及普通服务端同步本身均不得发送 `pending` 条目。用户可点击任意 pending 条目的“立即发送”；若未点击，则上一轮对话正常结束后必须先完成服务端对账，并仅在本地 run、服务端 stream、发送管线锁和会话 dispatcher 全部空闲时按 FIFO 自动续发队首一条；用户主动停止及其抑制窗口不得自动续发。`consumed` 事件只能唤醒同一套空闲门禁，不得绕过活跃 run 直接续发。新 run 启动后其余条目继续等待该 run 的终止边界。手动与自动发送共用同一 per-session dispatcher，重复终止事件必须合并为一个 drain；每个终止边界最多尝试一条，失败时保留队列项且不得形成自动重试环。
 - `interrupt` 追问必须用 `client_id/steer_id` 原位提交同一乐观行，并在追问处封口旧 process group；新运行即使从 `react_iter=1` 重新计数，也只能在新 process group 内查找/upsert reasoning 与 response 行，不得覆盖旧运行中编号相同的行。

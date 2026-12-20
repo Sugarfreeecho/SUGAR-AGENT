@@ -50,8 +50,13 @@ def test_browser_append_uses_real_steer_queue_and_attachment_admission(browser_h
                 assert str(uploaded) not in listing.text
                 model = {'session_id':sid, '_runtime_v2_run_id':'existing-run', 'work_messages':[], 'llm_history':[], 'stream_events':[]}
                 assert await agent_loop._consume_steer_messages(model, modes={'append'})
-                assert model['work_messages'][0].content == canonical
+                expected_model_content = [
+                    {**canonical[0], 'text': '[补充] ' + canonical[0]['text']},
+                    *canonical[1:],
+                ]
+                assert model['work_messages'][0].content == expected_model_content
                 assert model['stream_events'][0]['type'] == 'user_steer'
+                assert model['stream_events'][0]['content'] == '改用简短回答'
                 assert model['stream_events'][0]['steer_id'] == row['id']
                 assert not await agent_loop._consume_steer_messages(model, modes={'append'})
                 listing = await client.post('/api/browser/v1/steers', headers=headers, json={'session_id':sid})
