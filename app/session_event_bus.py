@@ -472,6 +472,7 @@ async def subscribe_session_events(
     after_runtime_seq: int | None = None,
     persistent: bool = False,
     fail_on_overflow: bool = False,
+    on_subscribed=None,
 ) -> AsyncGenerator[dict | None, None]:
     sid = _sid(session_id)
     if not sid:
@@ -503,6 +504,8 @@ async def subscribe_session_events(
                     continue
                 q.put_nowait(dict(ev, replayed_recent=True))
         _subscribers[sid].add(subscriber)
+    if on_subscribed is not None:
+        on_subscribed()
     try:
         while True:
             item = await q.get()

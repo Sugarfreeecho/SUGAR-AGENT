@@ -215,7 +215,8 @@ def install(app, context, plugin):
         return {"opened": True}
 
     @router.get("/status")
-    async def status():
+    async def status(request: Request):
+        require_setup_ui(request)
         application = control()
         records = application.store.list("browser_connections")
         return {"extension_origin": extension_origin(), "plugin_enabled": bool(_manager and _manager.enabled()),
@@ -789,12 +790,18 @@ def install(app, context, plugin):
                     if selected_session == target:
                         await outgoing.put({"type": "session.error", "session_id": target, "message": "执行记录恢复失败，请重新打开会话；实时连接仍可接收新事件。"})
             await outgoing.put({"type": "ready", "browser_id": record["id"], "relay_url": runtime.relay_url()})
-            async def forward(session_id):
+            async def forward(session_id, registered=None):
                 from session_event_bus import SessionStreamOverflow, subscribe_session_events
                 from session_control.errors import ControlError
                 try:
                     application.service.authorize(principal, "session.attach", {"session_id": session_id})
-                    async for event in subscribe_session_events(session_id, replay_recent=True, persistent=True, fail_on_overflow=True):
+                    async for event in subscribe_session_events(
+                        session_id,
+                        replay_recent=True,
+                        persistent=True,
+                        fail_on_overflow=True,
+                        on_subscribed=registered.set if registered is not None else None,
+                    ):
                         if event is None:
                             break
                         actual_session = str(event.get("session_id") or session_id)
@@ -817,6 +824,9 @@ def install(app, context, plugin):
                     await close_socket(websocket_close_code(error), "Session authorization unavailable")
                 except Exception:
                     await close_socket(1011, "Session subscription failed; reconnect to recover")
+                finally:
+                    if registered is not None and not registered.is_set():
+                        registered.set()
             while True:
                 message = await asyncio.wait_for(socket.receive_json(), 45)
                 application.service.authorize(principal, "system.health", {})
@@ -850,6 +860,7 @@ def install(app, context, plugin):
                         forwarder.cancel()
                         await asyncio.gather(forwarder, return_exceptions=True)
                     session_id = str(message.get("session_id") or "")
+                    request_id = message.get("request_id")
                     selected_session = ""
                     if session_id:
                         from session_control.errors import ControlError
@@ -858,14 +869,19 @@ def install(app, context, plugin):
                         except ControlError as error:
                             if error.code in {"unauthorized", "source_disabled", "authorization_revoked"}:
                                 raise
-                            await outgoing.put({"type": "session.error", "session_id": session_id, "code": error.code, "message": error.message})
+                            await outgoing.put({"type": "session.error", "session_id": session_id, "code": error.code, "message": error.message,
+                                                **({"request_id": request_id} if request_id is not None else {})})
                             continue
                         _manager.bindings[session_id] = record["id"]
-                        forwarder = asyncio.create_task(forward(session_id))
-                        # Run the generator through subscriber registration before
+                        registered = asyncio.Event()
+                        forwarder = asyncio.create_task(forward(session_id, registered))
+                        # Wait until the event-bus subscriber is registered before
                         # acknowledging. The client fetches history only after this.
-                        await asyncio.sleep(0)
-                    await outgoing.put({"type": "subscribed", "session_id": session_id})
+                        await registered.wait()
+                        if forwarder.done():
+                            continue
+                    await outgoing.put({"type": "subscribed", "session_id": session_id,
+                                        **({"request_id": request_id} if request_id is not None else {})})
                     selected_session = session_id
                     if session_id:
                         metadata_changed.set()

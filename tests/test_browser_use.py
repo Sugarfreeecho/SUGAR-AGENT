@@ -29,6 +29,8 @@ def test_browser_setup_checks_fixed_artifacts_and_rejects_cross_origin_actions(b
             assert response.json()['extension_directory'] == str(ROOT / 'browser-extension' / 'dist')
             assert 'token' not in response.json()
             assert (await client.get('/api/browser/v1/setup', headers={'Origin': 'https://attacker.example'})).status_code == 403
+            assert (await client.get('/api/browser/v1/status')).status_code == 200
+            assert (await client.get('/api/browser/v1/status', headers={'Origin': 'https://attacker.example'})).status_code == 403
             assert (await client.post('/api/browser/v1/setup/reveal', headers={'Origin': 'https://attacker.example'}, json={})).status_code == 403
             assert (await client.post('/api/browser/v1/setup/reveal', headers={'Origin': 'http://127.0.0.1'}, json={'path': 'C:/ignored'})).status_code == 200
             assert opened == ['fixed-extension-directory']
