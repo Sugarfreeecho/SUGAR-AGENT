@@ -6,7 +6,56 @@ import {isSessionChatEvent} from './session-scope.mjs';
 import {acceptLlmFrame} from './execution-recovery.mjs';
 import {runOutcome} from './run-outcome.mjs';
 
-export function initialTimeline(sessionId='') { return { turns: [], seen: new Set(), running: false, pendingSteers: [], steerStates: {},...(sessionId?{sessionId}:{}) }; }
+const SEEN_CHUNK_SIZE = 128;
+const MAX_LIVE_CHUNKS = 32;
+class SeenIndex {
+  constructor(facts = [], factsHead = new Set(), live = [], liveHead = new Set()) {
+    this._facts = facts;
+    this._factsHead = factsHead;
+    this._live = live;
+    this._liveHead = liveHead;
+  }
+  has(key) {
+    if (!key) return false;
+    if (this._liveHead.has(key) || this._factsHead.has(key)) return true;
+    for (let i = this._live.length - 1; i >= 0; i--) if (this._live[i].has(key)) return true;
+    for (let i = this._facts.length - 1; i >= 0; i--) if (this._facts[i].has(key)) return true;
+    return false;
+  }
+  add(key) {
+    if (!key || this.has(key)) return this;
+    if (String(key).includes(':live:')) {
+      if (this._liveHead.size >= SEEN_CHUNK_SIZE) {
+        const nextLive = [...this._live, this._liveHead];
+        if (nextLive.length > MAX_LIVE_CHUNKS) nextLive.shift();
+        return new SeenIndex(this._facts, this._factsHead, nextLive, new Set([key]));
+      }
+      const nextHead = new Set(this._liveHead);
+      nextHead.add(key);
+      return new SeenIndex(this._facts, this._factsHead, this._live, nextHead);
+    }
+    if (this._factsHead.size >= SEEN_CHUNK_SIZE) {
+      return new SeenIndex([...this._facts, this._factsHead], new Set([key]), this._live, this._liveHead);
+    }
+    const nextHead = new Set(this._factsHead);
+    nextHead.add(key);
+    return new SeenIndex(this._facts, nextHead, this._live, this._liveHead);
+  }
+  merge(other) {
+    let result = this;
+    for (const key of other) result = result.add(key);
+    return result;
+  }
+  *[Symbol.iterator]() {
+    for (const chunk of this._facts) yield* chunk;
+    yield* this._factsHead;
+    for (const chunk of this._live) yield* chunk;
+    yield* this._liveHead;
+  }
+  toJSON() { return {}; }
+}
+
+export function initialTimeline(sessionId='') { return { turns: [], seen: new SeenIndex(), running: false, pendingSteers: [], steerStates: {},...(sessionId?{sessionId}:{}) }; }
 
 const sameSteer = (left, right) => !!(left.steerId && left.steerId === right.steerId
   || left.operationId && left.operationId === right.operationId);
@@ -131,7 +180,7 @@ function plain(value) {
     }
     if (['image_url', 'input_image', 'image'].includes(block.type) && !ref?.attachmentId) {
       const source = path || (block.source?.type === 'base64' ? `data:${block.source.media_type};base64,${block.source.data}` : '');
-      return source ? `![图片](${String(source).replaceAll(' ', '%20')})` : '';
+      return source ? `![图片](${String(source).replaceAll(' ', '%20').replace(/[()]/g, c => '%' + c.charCodeAt(0).toString(16))})` : '';
     }
     return Array.isArray(block.content) ? plain(block.content) : '';
   }).filter(Boolean).join('\n\n');
@@ -204,8 +253,9 @@ function updateResponse(turn,event,content,committed,reveal=false) {
 export function applyTimeline(state, event, identity, timing = {}) {
   if(!isSessionChatEvent(event,timing.sessionId || state.sessionId))return state;
   if (identity && state.seen.has(identity)) return state;
-  const seen = new Set(state.seen);
-  if (identity) seen.add(identity);
+  const seen = identity
+    ? (state.seen instanceof SeenIndex ? state.seen.add(identity) : new SeenIndex().merge(state.seen).add(identity))
+    : state.seen;
   const type = event.type || '';
   const reveal=timing.reveal!==false && !timing.history && !event.replayed_snapshot && !event.replayed_recent;
   if (/^(interaction_|approval_)/.test(type) || ['question_requested', 'tool_approval_required'].includes(type)) return {...state,seen};
@@ -370,9 +420,9 @@ export function applyTimeline(state, event, identity, timing = {}) {
   }
   if(type==='error' && !running)turn.status='failed';
   if (transient.includes(type)) turn.transient = ['succeeded', 'failed', 'interrupted', 'unknown'].includes(turn.status) ? '' : plain(event.content || event.message || event.status);
-  if (['warning', 'subagent_start', 'subagent_finish'].includes(type)) {
+  if (type === 'warning') {
     const content = plain(event.content || event.message || event.status);
-    const key = type === 'warning' ? 'warning-' + content : 'subagent-' + (event.agent_id || event.subagent_id || event.name || 'current');
+    const key = 'warning-' + content;
     if (content) {
       const previous = turn.process.find(block => block.id === key);
       if (previous) previous.content = content;
@@ -412,7 +462,8 @@ export function prependTimeline(current, older) {
         process: [...previous.process.filter(block => !latestIds.has(block.id) && !(block.kind==='tool' && findToolBlock(turn.process,{execution_id:block.executionId,tool_call_id:block.toolCallId,tool_call_index:block.toolIndex,react_iter:block.phase,stream_seq:block.streamSeq}))), ...turn.process] };
     }
   }
-  return { ...current, turns, seen: new Set([...older.seen, ...current.seen]) };
+  const seen = current.seen instanceof SeenIndex ? current.seen.merge(older.seen) : new SeenIndex().merge(older.seen).merge(current.seen);
+  return { ...current, turns, seen };
 }
 
 export function mergeLiveTurns(next, previous) {
@@ -434,8 +485,22 @@ export function mergeLiveTurns(next, previous) {
       imageMeta: {...(turn.imageMeta || {}), ...(existing.imageMeta || {})},
     });
   }
-  if (!replacements.size && !extra.length) return next;
-  return {...next, turns: [...next.turns.map(turn => replacements.get(turn) || turn), ...extra]};
+  const mergedTurns = replacements.size || extra.length
+    ? [...next.turns.map(turn => replacements.get(turn) || turn), ...extra]
+    : next.turns;
+  const nextState = { ...next, turns: mergedTurns };
+  const carriedSteers = (previous.pendingSteers || []).filter(item =>
+    item.status !== 'cancelled' && !hasSteer(nextState, item)
+    && !(next.pendingSteers || []).some(existing => sameSteer(existing, item) || item.clientId && existing.clientId === item.clientId));
+  const previousSteerStates = previous.steerStates || {};
+  const hasCarriedStates = Object.keys(previousSteerStates).length > 0;
+  if (!replacements.size && !extra.length && !carriedSteers.length && !hasCarriedStates) return next;
+  return {
+    ...next,
+    turns: mergedTurns,
+    ...(carriedSteers.length ? { pendingSteers: [...(next.pendingSteers || []), ...carriedSteers] } : {}),
+    ...(hasCarriedStates ? { steerStates: { ...previousSteerStates, ...(next.steerStates || {}) } } : {}),
+  };
 }
 
 export function buildUserMessage(text, contexts) {

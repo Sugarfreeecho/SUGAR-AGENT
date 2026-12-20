@@ -7,23 +7,29 @@ export function useSubagentCatalog(sessionId:string,active:boolean,revision:numb
   const [snapshot,setSnapshot]=useState<any>(null),[error,setError]=useState('');
   const refreshRef=useRef<()=>Promise<void>>(async()=>{});
   useEffect(()=>{
-    let disposed=false,inFlight=false,again=false;
+    let disposed=false,inFlight=false,again=false,fast=false,timer:ReturnType<typeof setTimeout>|undefined;
     setSnapshot(null);setError('');
+    function schedule(){
+      clearTimeout(timer);
+      if(!disposed && active && sessionId && !document.hidden)timer=setTimeout(()=>void read(),fast?3000:15000);
+    }
     async function read(){
       if(disposed || !active || !sessionId || document.hidden)return;
       if(inFlight){again=true;return;}
       inFlight=true;
+      clearTimeout(timer);
       try{
         const result=await extension({type:'api',path:'/api/browser/v1/subagents',body:{session_id:sessionId}});
         if(result.session_id!==sessionId || !result.root?.id || !Array.isArray(result.entries))throw new Error('子 Agent 目录响应不完整，请重试。');
+        fast=!!(result.parent || result.entries.some((row:any)=>row.running || row.pending_human_count>0));
         if(!disposed){setSnapshot(result);setError('');}
       }catch(caught){if(!disposed)setError((caught as Error).message);}
-      finally{inFlight=false;if(again && !disposed){again=false;void read();}}
+      finally{inFlight=false;if(again && !disposed){again=false;void read();}else schedule();}
     }
     refreshRef.current=read;void read();
-    const timer=setInterval(()=>void read(),3000),visible=()=>void read();
+    const visible=()=>{if(!document.hidden)void read();else clearTimeout(timer);};
     document.addEventListener('visibilitychange',visible);
-    return()=>{disposed=true;clearInterval(timer);document.removeEventListener('visibilitychange',visible);};
+    return()=>{disposed=true;clearTimeout(timer);document.removeEventListener('visibilitychange',visible);};
   },[sessionId,active]);
   useEffect(()=>{const timer=setTimeout(()=>void refreshRef.current(),60);return()=>clearTimeout(timer);},[revision]);
   const refresh=useCallback(()=>refreshRef.current(),[]);

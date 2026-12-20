@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import ts from 'typescript';
-import {loopbackUrl,ordinaryTab} from '../src/shared.mjs';
+import {loopbackUrl,ordinaryTab,readJsonSafe} from '../src/shared.mjs';
 import {controlResult} from '../src/control.mjs';
 import {applicationMethod} from '../src/application-api.mjs';
 import {verifyPairing,isCurrentConnection} from '../src/connection.mjs';
+import {noteFrame,streamTrace} from '../src/stream-diagnostics.mjs';
 test('a delayed state reply cannot roll back newer live connection status; a fresh worker has its own revision',()=>{
   assert.equal(isCurrentConnection({generation:'old',revision:4},{generation:'old',revision:2}),false);
   assert.equal(isCurrentConnection({generation:'old',revision:4},{generation:'old',revision:4}),true);
@@ -31,18 +32,28 @@ function fixture({delayed=false,stored={...original}}={}){
     open(){this.readyState=1;this.onopen?.();}
     receive(value){this.onmessage?.({data:JSON.stringify(value)});}
     send(value){this.sent.push(JSON.parse(value));}
-    async close(code=1000){this.readyState=3;await this.onclose?.({code});}
+    async close(code=1000,reason=''){this.readyState=3;await this.onclose?.({code,reason});}
   }
+  const relayInstances=[];
+  class MockRelay{
+    constructor(ws){this.ws=ws;this.attachedTabs=new Set();relayInstances.push(this);}
+    attachTab(){}
+    didInitialize(){}
+    close(reason=''){this.closed=reason;this.onclose?.(reason);}
+  }
+  let rawClaimText=null;
   async function request(url,options){requests.push({url,options});const claim=url.endsWith('/claim');if(!claim && probeGate)await probeGate;
-    const status=claim?claimStatus:probeStatus;return{status,ok:status===200,async json(){return status!==200 ? {detail:'fixture failure'} : claim?{token:'new-credential',browser_id:'new-browser'}:{paired:true,browser_id:original.browserId};}};}
-  const imports={'./upstream/relayConnection':{RelayConnection:class{}},'./shared.mjs':{loopbackUrl,ordinaryTab},'./control.mjs':{controlResult},'./application-api.mjs':{applicationMethod},'./browser-context':{readBrowserContext:async()=>({})},'./presence.mjs':{createPresenceBridge:()=>({ready(){},attach(){},detach(){},report(){},focusChanged(){}})},'./connection.mjs':{verifyPairing:connection=>verifyPairing(connection,request)}};
-  const context={exports:{},require:name=>imports[name],chrome,WebSocket:Socket,fetch:request,URL,crypto:globalThis.crypto,Date:class extends Date{static now(){return clock;}},
+    const status=claim?claimStatus:probeStatus;
+    const payload=claim && rawClaimText!==null ? rawClaimText : JSON.stringify(status!==200 ? {detail:'fixture failure'} : claim?{token:'new-credential',browser_id:'new-browser'}:{paired:true,browser_id:original.browserId});
+    return{status,ok:status===200,async text(){return payload;},async json(){return JSON.parse(payload);}};}
+  const imports={'./upstream/relayConnection':{RelayConnection:MockRelay},'./shared.mjs':{loopbackUrl,ordinaryTab,readJsonSafe},'./control.mjs':{controlResult},'./application-api.mjs':{applicationMethod},'./browser-context':{readBrowserContext:async()=>({})},'./presence.mjs':{createPresenceBridge:()=>({ready(){},attach(){},detach(){},report(){},focusChanged(){}})},'./connection.mjs':{verifyPairing:connection=>verifyPairing(connection,request)},'./stream-diagnostics.mjs':{noteFrame,streamTrace}};
+  const context={exports:{},require:name=>imports[name],chrome,WebSocket:Socket,fetch:request,URL,AbortSignal:globalThis.AbortSignal,crypto:globalThis.crypto,Date:class extends Date{static now(){return clock;}},
     setTimeout(fn,ms){const timer={fn,ms};timers.add(timer);return timer;},clearTimeout(timer){timers.delete(timer);},setInterval(fn){intervals.push(fn);return intervals.length;},clearInterval(){}};
   new vm.Script(source).runInNewContext(context);
   async function message(value){return new Promise(resolve=>chrome.runtime.onMessage.listeners[0](value,{id:'fixture',url:'chrome-extension://fixture/sidepanel.html'},resolve));}
   const port={sender:{id:'fixture',url:'chrome-extension://fixture/sidepanel.html'},name:'fixture',postMessage:value=>messages.push(value),onDisconnect:event(),onMessage:event()};
   chrome.runtime.onConnect.listeners[0](port);
-  return{data,alarms,requests,Socket,timers,messages,intervals,message,async state(){return(await message({type:'state'})).result;},release(){delayed=false;releaseRead?.();},setProbe(status){probeStatus=status;},setClaim(status){claimStatus=status;},holdProbe(){let release;probeGate=new Promise(resolve=>release=resolve);return()=>{probeGate=null;release();};},advance(ms){clock+=ms;},async ready(){await flush();const socket=Socket.instances.at(-1);socket.open();socket.receive({type:'ready'});await flush();return socket;},async retry(){const timer=[...timers].find(item=>item.ms<=30000 && item.ms!==10000);assert.ok(timer,'Reconnect was not scheduled');timers.delete(timer);timer.fn();await flush();return Socket.instances.at(-1);}};
+  return{data,session,alarms,requests,Socket,relayInstances,timers,messages,intervals,chrome,message,async state(){return(await message({type:'state'})).result;},release(){delayed=false;releaseRead?.();},setProbe(status){probeStatus=status;},setClaim(status,raw=null){claimStatus=status;rawClaimText=raw;},holdProbe(){let release;probeGate=new Promise(resolve=>release=resolve);return()=>{probeGate=null;release();};},advance(ms){clock+=ms;},async ready(extra={}){await flush();const socket=Socket.instances.at(-1);socket.open();socket.receive({type:'ready',...extra});await flush();return socket;},async retry(){const timer=[...timers].find(item=>item.ms<=30000 && item.ms!==10000);assert.ok(timer,'Reconnect was not scheduled');timers.delete(timer);timer.fn();await flush();return Socket.instances.at(-1);}};
 }
 test('worker wake waits for persistent credentials before answering the sidebar',async()=>{
   const f=fixture({delayed:true});let answered=false;const pending=f.state().then(value=>{answered=true;return value;});await flush();assert.equal(answered,false);assert.equal(f.Socket.instances.length,0);
@@ -77,4 +88,44 @@ test('silent handshake and heartbeat stalls reconnect, while only explicit disco
   const f=fixture();await flush();const first=f.Socket.instances[0];first.open();[...f.timers].find(timer=>timer.ms===10000).fn();await flush();assert.equal(first.readyState,3);await f.retry();
   const socket=await f.ready();f.advance(70000);f.intervals[0]();await flush();assert.equal(socket.readyState,3);assert.deepEqual(f.data['sugar.connection'],original);
   await f.message({type:'disconnect'});assert.equal(f.data['sugar.connection'],undefined);assert.equal((await f.state()).status,'unpaired');
+});
+test('user-canceled debugger detach pauses browser control instead of reattaching in a loop',async()=>{
+  const f=fixture();const app=await f.ready({relay_url:'ws://127.0.0.1:9123/extension?token=t'});
+  const relayWs=f.Socket.instances.at(-1);relayWs.open();await flush();
+  assert.equal(f.relayInstances.length,1);
+  f.relayInstances[0].close('canceled_by_user');await flush();
+  assert.equal((await f.state()).paused,true);
+  assert.equal(f.session['sugar.paused'],true);
+  assert.ok(app.sent.some(msg=>msg.type==='pause' && msg.paused===true));
+  assert.ok(!app.sent.some(msg=>msg.type==='relay.request'));
+});
+test('relay handshake rejection before open schedules backed-off retry instead of wedging',async()=>{
+  const f=fixture();const app=await f.ready({relay_url:'ws://127.0.0.1:9123/extension?token=t'});
+  const relayWs=f.Socket.instances.at(-1);
+  await relayWs.close(1006,'handshake failed');await flush();
+  const retryTimer=[...f.timers].find(timer=>timer.ms===1000);
+  assert.ok(retryTimer,'Relay retry timer was not scheduled after handshake failure');
+  f.timers.delete(retryTimer);retryTimer.fn();await flush();
+  assert.ok(app.sent.some(msg=>msg.type==='relay.request'));
+});
+test('subscribe matches request_id to ignore stale subscribed replies and remains backwards-compatible',async()=>{
+  const f=fixture();const app=await f.ready();
+  let resolved=false;
+  const sub=f.message({type:'subscribe',sessionId:'s1'}).then(reply=>{resolved=true;return reply;});
+  await flush();
+  const sent=app.sent.find(msg=>msg.type==='subscribe');
+  assert.ok(sent?.request_id,'Subscribe must carry a request_id');
+  app.receive({type:'subscribed',session_id:'s1',request_id:'stale-id'});await flush();
+  assert.equal(resolved,false,'Stale request_id must not resolve the active subscribe waiter');
+  app.receive({type:'subscribed',session_id:'s1',request_id:sent.request_id});
+  assert.equal((await sub).ok,true);
+  const compat=f.message({type:'subscribe',sessionId:'s2'});await flush();
+  app.receive({type:'subscribed',session_id:'s2'});
+  assert.equal((await compat).ok,true);
+});
+test('non-JSON HTTP errors report status/body text instead of crashing with SyntaxError',async()=>{
+  const f=fixture();await f.ready();f.setClaim(502,'<html>Bad Gateway</html>');
+  const reply=await f.message({type:'pair',code:'abc'});
+  assert.equal(reply.ok,false);
+  assert.match(reply.error,/Bad Gateway/);
 });

@@ -13,8 +13,10 @@ corresponding files under `licenses/` for their complete license texts.
 - Mermaid — Mermaid contributors, MIT.
 - highlight.js — highlight.js contributors, BSD-3-Clause.
 
-The extension relay's diagnostic logging is disabled and application heartbeat
-responses are excluded from Chrome command dispatch. The host browser model
-coalesces concurrent debugger attachment requests to handle global tab discovery.
-Only import paths and the documented integration behaviour differ from the
-vendored upstream bridge; page actions and model tool schemas remain upstream.
+The extension relay's diagnostic logging is disabled, application heartbeat
+responses are excluded from Chrome command dispatch, and user-canceled debugger
+detaches propagate so the worker pauses browser control instead of reattaching.
+The host browser model coalesces concurrent debugger attachment requests to
+handle global tab discovery. Only import paths and the documented integration
+behaviour differ from the vendored upstream bridge; page actions and model tool
+schemas remain upstream.

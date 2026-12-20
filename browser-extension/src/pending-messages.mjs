@@ -13,8 +13,20 @@ export function reconcilePendingTurns(state,items){
 async function recoveryKey(sessionId){const saved=(await chrome.storage.local.get('sugar.connection'))['sugar.connection'];return 'sugar.pendingRecovery.'+saved?.browserId+'.'+sessionId;}
 export async function pendingRecovery(sessionId,item,remove=false){
   const key=await recoveryKey(sessionId),rows=(await chrome.storage.local.get(key))[key] || [];
-  if(item){const next=rows.filter(row=>row.operationId!==item.operationId);if(!remove)next.push({...item,recovery:true,status:'recovery'});await chrome.storage.local.set({[key]:next});return next;}
+  if(item){
+    const next=rows.filter(row=>row.operationId!==item.operationId);
+    if(!remove)next.push({...item,recovery:true,status:'recovery'});
+    if(next.length)await chrome.storage.local.set({[key]:next});
+    else if(typeof chrome.storage.local.remove==='function')await chrome.storage.local.remove(key);
+    else await chrome.storage.local.set({[key]:next});
+    return next;
+  }
   return rows;
+}
+export async function clearPendingRecovery(sessionId){
+  const key=await recoveryKey(sessionId);
+  if(typeof chrome.storage.local.remove==='function')await chrome.storage.local.remove(key);
+  else await chrome.storage.local.set({[key]:[]});
 }
 export function steerDelivery(item,running){
   const prefix=item.mode==='interrupt'?'打断插话':'插话';

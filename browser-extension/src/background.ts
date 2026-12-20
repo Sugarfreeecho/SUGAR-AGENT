@@ -1,5 +1,5 @@
 import { RelayConnection } from './upstream/relayConnection';
-import { loopbackUrl, ordinaryTab } from './shared.mjs';
+import { loopbackUrl, ordinaryTab, readJsonSafe } from './shared.mjs';
 import { controlResult } from './control.mjs';
 import { applicationMethod } from './application-api.mjs';
 import { readBrowserContext } from './browser-context';
@@ -13,15 +13,17 @@ let appSocket: WebSocket | null = null;
 let relay: RelayConnection | null = null;
 let relaySocket: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+let relayRetryTimer: ReturnType<typeof setTimeout> | undefined;
 let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
-let socketEpoch=0,lastMessageAt=0;
-let retry = 1000;
+let socketEpoch=0,lastMessageAt=0,subscribeSeq=0;
+let retry = 1000, relayRetry = 1000;
 let paused = false;
 let status = 'disconnected';
 let statusError='',connectionRevision=0;
 const generation=crypto.randomUUID();
 const ports = new Set<chrome.runtime.Port>();
+const sidepanelPorts = new Set<chrome.runtime.Port>();
 const presence=createPresenceBridge({readWindow:(id:number)=>chrome.windows.get(id),send:(message:any)=>{if(appSocket?.readyState===WebSocket.OPEN)appSocket.send(JSON.stringify(message));}});
 const subscriptions = new Set<string>();
 const knownTabs = new Set<number>();
@@ -29,10 +31,10 @@ const ownedDebuggerTabs = new Set<number>();
 function saveOwnedDebuggerTabs() {
   void chrome.storage.session.set({ 'sugar.debuggerTabs': [...ownedDebuggerTabs] });
 }
-let subscriptionWaiter: { sessionId: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null;
+let subscriptionWaiter: { sessionId: string; requestId: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null;
 
 function publish(message: unknown) {
-  for (const port of ports) { try { port.postMessage(message); } catch { ports.delete(port); } }
+  for (const port of ports) { try { port.postMessage(message); } catch { ports.delete(port); sidepanelPorts.delete(port); } }
 }
 function setStatus(value: string, error = '') {
   status = value;statusError=error;++connectionRevision;
@@ -41,11 +43,27 @@ function setStatus(value: string, error = '') {
   void chrome.action.setBadgeText({ text: paused ? 'Ⅱ' : error ? '!' : '' });
 }
 function closeRelay() {
+  clearTimeout(relayRetryTimer);
+  relayRetryTimer = undefined;
   const previous = relay;
+  const previousSocket = relaySocket;
   relay = null;
   relaySocket = null;
   knownTabs.clear();
-  previous?.close('Connection changed');
+  if (previous) previous.close('Connection changed');
+  else if (previousSocket && previousSocket.readyState <= WebSocket.OPEN) previousSocket.close(1000, 'Connection changed');
+}
+function scheduleRelayRetry() {
+  clearTimeout(relayRetryTimer);
+  if (paused || appSocket?.readyState !== WebSocket.OPEN) return;
+  const delay = relayRetry;
+  relayRetry = Math.min(relayRetry * 2, 15000);
+  relayRetryTimer = setTimeout(() => {
+    relayRetryTimer = undefined;
+    if (!paused && !relaySocket && appSocket?.readyState === WebSocket.OPEN) {
+      appSocket.send(JSON.stringify({ type: 'relay.request' }));
+    }
+  }, delay);
 }
 function connectRelay(raw: string) {
   if (paused) return;
@@ -54,21 +72,36 @@ function connectRelay(raw: string) {
   closeRelay();
   const socket = new WebSocket(url.href);
   relaySocket = socket;
+  const handleRelayClose = (reason = '') => {
+    if (relaySocket !== socket) return;
+    relay = null;
+    relaySocket = null;
+    knownTabs.clear();
+    if (reason === 'canceled_by_user') {
+      paused = true;
+      clearTimeout(relayRetryTimer);
+      relayRetryTimer = undefined;
+      void chrome.storage.session.set({ 'sugar.paused': true });
+      if (appSocket?.readyState === WebSocket.OPEN) appSocket.send(JSON.stringify({ type: 'pause', paused: true }));
+      setStatus(status);
+      publish({ type: 'browser', connected: false, paused: true });
+      return;
+    }
+    publish({ type: 'browser', connected: false, paused });
+    scheduleRelayRetry();
+  };
+  socket.onclose = event => handleRelayClose(event?.reason || '');
   socket.onopen = async () => {
-    if (relaySocket !== socket) { socket.close(); return; }
+    if (relaySocket !== socket || paused) { socket.close(); return; }
+    relayRetry = 1000;
+    clearTimeout(relayRetryTimer);
+    relayRetryTimer = undefined;
     relay = new RelayConnection(socket, readBrowserContext);
     relay.ontabattached = tabId => { ownedDebuggerTabs.add(tabId); saveOwnedDebuggerTabs(); };
     relay.ontabdetached = tabId => { ownedDebuggerTabs.delete(tabId); saveOwnedDebuggerTabs(); };
-    relay.onclose = () => {
-      if (relaySocket !== socket) return;
-      relay = null;
-      relaySocket = null;
-      knownTabs.clear();
-      publish({ type: 'browser', connected: false, paused });
-      if (appSocket?.readyState === WebSocket.OPEN && !paused)
-        appSocket.send(JSON.stringify({ type: 'relay.request' }));
-    };
+    relay.onclose = reason => handleRelayClose(reason || '');
     const tabs = await chrome.tabs.query({});
+    if (relaySocket !== socket || paused) { closeRelay(); return; }
     for (const tab of tabs.filter(ordinaryTab)) {
       if (tab.id !== undefined) { knownTabs.add(tab.id); relay.attachTab(tab); }
     }
@@ -102,32 +135,50 @@ async function connectApp() {
   socket.onmessage = event => {
     if(appSocket!==socket || connection!==paired)return;
     lastMessageAt=Date.now();
+    let message: any;
     try {
-      const message = JSON.parse(event.data);
-      if(message.type==='session.event')noteFrame('background_received',message.session_id,message.event);
-      if (message.type === 'ready') {
-        clearTimeout(handshakeTimer);
-        retry = 1000;
-        setStatus('connected');
-        presence.ready();
-        if (message.relay_url) connectRelay(message.relay_url);
-        for (const sessionId of subscriptions) socket.send(JSON.stringify({ type: 'subscribe', session_id: sessionId }));
-      } else if (message.type === 'relay') {
-        if (!paused && message.url) connectRelay(message.url);
-      } else if (message.type === 'subscribed') {
-        const waiter = subscriptionWaiter;
-        if (waiter && waiter.sessionId === message.session_id) {
-          clearTimeout(waiter.timer); waiter.resolve({ subscribed: true }); subscriptionWaiter = null;
+      message = JSON.parse(event.data);
+    } catch {
+      setStatus('error', '连接消息格式不正确');
+      return;
+    }
+    if(message.type==='session.event')noteFrame('background_received',message.session_id,message.event);
+    if (message.type === 'ready') {
+      clearTimeout(handshakeTimer);
+      retry = 1000;
+      relayRetry = 1000;
+      setStatus('connected');
+      presence.ready();
+      if (message.relay_url) {
+        try { connectRelay(message.relay_url); }
+        catch (caught) { publish({ type: 'browser', connected: false, error: (caught as Error).message }); }
+      }
+      // When a live sidepanel port is connected, its loadConnected/selectSession
+      // handshake issues the authoritative subscribe before hydrating history.
+      if (!sidepanelPorts.size) {
+        for (const sessionId of subscriptions) {
+          socket.send(JSON.stringify({ type: 'subscribe', session_id: sessionId, request_id: 'auto-' + (++subscribeSeq) }));
         }
-      } else if (message.type === 'error') {
-        setStatus('error', message.message || '浏览器运行时暂时不可用');
-      } else if (message.type === 'session.error') {
-        if (subscriptionWaiter && (!message.session_id || subscriptionWaiter.sessionId === message.session_id)) {
-          clearTimeout(subscriptionWaiter.timer); subscriptionWaiter.reject(new Error(message.message || '无法打开此会话')); subscriptionWaiter = null;
-        }
-        publish(message);
-      } else publish(message);
-    } catch { setStatus('error', '连接消息格式不正确'); }
+      }
+    } else if (message.type === 'relay') {
+      if (!paused && message.url) {
+        try { connectRelay(message.url); }
+        catch (caught) { publish({ type: 'browser', connected: false, error: (caught as Error).message }); }
+      }
+    } else if (message.type === 'subscribed') {
+      const waiter = subscriptionWaiter;
+      if (waiter && waiter.sessionId === message.session_id && (!message.request_id || message.request_id === waiter.requestId)) {
+        clearTimeout(waiter.timer); waiter.resolve({ subscribed: true }); subscriptionWaiter = null;
+      }
+    } else if (message.type === 'error') {
+      setStatus('error', message.message || '浏览器运行时暂时不可用');
+    } else if (message.type === 'session.error') {
+      if (subscriptionWaiter && (!message.session_id || subscriptionWaiter.sessionId === message.session_id)
+          && (!message.request_id || message.request_id === subscriptionWaiter.requestId)) {
+        clearTimeout(subscriptionWaiter.timer); subscriptionWaiter.reject(new Error(message.message || '无法打开此会话')); subscriptionWaiter = null;
+      }
+      publish(message);
+    } else publish(message);
   };
   socket.onclose = async event => {
     if (appSocket !== socket) return;
@@ -156,24 +207,33 @@ async function backend(path: string, body?: unknown, target=connection) {
   url.pathname = path;
   const response = await fetch(url.href, {
     method: body === undefined ? 'GET' : 'POST',
+    credentials: 'omit',
+    redirect: 'error',
+    signal: AbortSignal.timeout(30000),
     headers: { 'Content-Type': 'application/json', ...(target.token ? { Authorization: `Bearer ${target.token}` } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = await response.json();
+  const data = await readJsonSafe(response);
   if (response.status === 404 && path === '/api/browser/v1/messages') throw new Error('请重启 SugarAgent 后端以启用自动页面关联，然后重试。');
-  if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : data.error?.message || data.detail || `HTTP ${response.status}`);
+  if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : data.error?.message || data.detail || data._rawText || `HTTP ${response.status}`);
   return controlResult(data);
 }
-async function capture(tabId?: number, selectionOnly = false) {
+async function capture(tabId?: number, selectionOnly = false, fallbackSelection = '') {
   const tab = tabId === undefined ? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0] : await chrome.tabs.get(tabId);
   if (!tab?.id || !ordinaryTab(tab)) throw new Error('这个页面不能附加');
-  const result = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => ({
-    title: document.title, url: location.href, selection: getSelection()?.toString() || '',
+  const result = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: selectionOnly }, func: () => ({
+    title: document.title, url: location.href, selection: getSelection()?.toString() || '', focused: document.hasFocus(),
     text: ((document.querySelector('main,article,[role=main]') || document.body) as HTMLElement)?.innerText || '',
   }) });
-  const value = result[0]?.result;
-  if (!value) throw new Error('无法读取页面');
-  return { title: value.title, url: value.url, text: (selectionOnly ? value.selection : value.text).slice(0, 32000), tabId: tab.id, capturedAt: new Date().toISOString() };
+  const main = result.find(frame => frame.frameId === 0)?.result || result[0]?.result;
+  if (!main) throw new Error('无法读取页面');
+  let picked = main.text;
+  if (selectionOnly) {
+    const selectedFrame = result.find(frame => frame.result?.selection && frame.result.focused) || result.find(frame => frame.result?.selection);
+    picked = selectedFrame?.result?.selection || fallbackSelection || '';
+    if (!picked) throw new Error('当前页面没有选中的文字');
+  }
+  return { title: main.title, url: main.url, text: picked.slice(0, 32000), tabId: tab.id, capturedAt: new Date().toISOString() };
 }
 async function message(request: any) {
   await initializing;
@@ -200,11 +260,12 @@ async function message(request: any) {
       subscriptions.clear();
       if (request.sessionId) subscriptions.add(request.sessionId);
       if (appSocket?.readyState !== WebSocket.OPEN) throw new Error('会话连接尚未就绪');
-      if (subscriptionWaiter) { clearTimeout(subscriptionWaiter.timer); subscriptionWaiter.reject(new Error('会话订阅已切换')); }
+      if (subscriptionWaiter) { clearTimeout(subscriptionWaiter.timer); subscriptionWaiter.reject(new Error('会话订阅已切换')); subscriptionWaiter = null; }
+      const requestId = 'sub-' + (++subscribeSeq);
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => { subscriptionWaiter = null; reject(new Error('会话订阅确认超时')); }, 10000);
-        subscriptionWaiter = { sessionId: request.sessionId || '', resolve, reject, timer };
-        appSocket!.send(JSON.stringify({ type: 'subscribe', session_id: request.sessionId || '' }));
+        subscriptionWaiter = { sessionId: request.sessionId || '', requestId, resolve, reject, timer };
+        appSocket!.send(JSON.stringify({ type: 'subscribe', session_id: request.sessionId || '', request_id: requestId }));
       });
     }
     case 'tabs': return (await chrome.tabs.query({})).filter(ordinaryTab).map(tab => ({ id: tab.id, title: tab.title, url: tab.url }));
@@ -214,6 +275,7 @@ async function message(request: any) {
       paused = !!request.paused;
       await chrome.storage.session.set({ 'sugar.paused': paused });
       if (paused) closeRelay();
+      else relayRetry = 1000;
       if (appSocket?.readyState === WebSocket.OPEN) appSocket.send(JSON.stringify({ type: 'pause', paused }));
       setStatus(status); return { paused };
     }
@@ -237,9 +299,9 @@ chrome.runtime.onConnect.addListener(port => {
   if (port.sender?.id !== chrome.runtime.id || !port.sender?.url?.startsWith(chrome.runtime.getURL(''))) { port.disconnect(); return; }
   ports.add(port);
   const sidepanel=port.name==='sugaragent-sidepanel' && new URL(port.sender.url!).pathname==='/sidepanel.html';
-  if(sidepanel){presence.attach(port);port.onMessage.addListener(message=>{void presence.report(port,message);});}
+  if(sidepanel){sidepanelPorts.add(port);presence.attach(port);port.onMessage.addListener(message=>{void presence.report(port,message);});}
   void initializing.then(()=>port.postMessage({ type: 'connection', status,error:statusError, paused, paired:!!connection.token,revision:connectionRevision,generation })).catch(()=>{});
-  port.onDisconnect.addListener(() => {ports.delete(port);if(sidepanel)presence.detach(port);});
+  port.onDisconnect.addListener(() => {ports.delete(port);sidepanelPorts.delete(port);if(sidepanel)presence.detach(port);});
 });
 chrome.windows.onFocusChanged.addListener(id=>presence.focusChanged(id));
 chrome.tabs.onCreated.addListener(tab => {
@@ -262,9 +324,11 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (!tab?.windowId || !tab.id) return;
   void chrome.sidePanel.open({ windowId: tab.windowId });
-  void capture(tab.id, info.menuItemId === 'sugar-selection').then(value => {
+  void capture(tab.id, info.menuItemId === 'sugar-selection', info.selectionText || '').then(value => {
     void chrome.storage.session.set({ 'sugar.pendingContext': value });
     publish({ type: 'context', value });
+  }).catch(error => {
+    publish({ type: 'session.error', message: (error as Error)?.message || '无法附加此页面' });
   });
 });
 chrome.commands.onCommand.addListener(() => {

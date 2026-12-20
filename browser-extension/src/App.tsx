@@ -9,12 +9,12 @@ import {createUserBackfill} from './user-backfill.mjs';
 import {replaySessionBuffer} from './session-hydration.mjs';
 import {SendMode,SteerMode} from './SendModePicker';
 import {PendingQueue,PendingMessage,ComposerDraft} from './PendingQueue';
-import {mergePendingMessages,steerDelivery,pendingRecovery,reconcilePendingTurns} from './pending-messages.mjs';
-import { RichMarkdown as Markdown } from './Markdown';
-import { AttachmentImage, MediaSession, MessageImage } from './media';
+import {mergePendingMessages,steerDelivery,pendingRecovery,clearPendingRecovery,reconcilePendingTurns} from './pending-messages.mjs';
+import { RichMarkdown as Markdown, ThemeContext } from './Markdown';
+import { AttachmentImage, MediaBaseUrl, MediaSession, MessageImage } from './media';
 import { usePreferences } from './preferences';
 import { applyTimeline, buildUserMessage, initialTimeline, timelineFromHistory, prependTimeline, mergeLiveTurns, stageUserMessage, acknowledgeUserMessage, rejectUserMessage, stageSteerMessage, acknowledgeSteerMessage, rejectSteerMessage, mergeSteerSnapshot } from './timeline.mjs';
-import { eventKey, loopbackUrl } from './shared.mjs';
+import { eventKey, localAppUrl, loopbackUrl, readJsonSafe } from './shared.mjs';
 import { Icon, toolLabel } from './Icon';
 import { AttachmentMenu, SkillChoice } from './AttachmentMenu';
 import {skillDisplayMessage} from './skill-selection.mjs';
@@ -101,6 +101,14 @@ const TurnGroup=React.memo(function TurnGroup({group,sessionId,revealEpoch,human
 
 export function Sidebar() {
   const { preferences, update: updatePreferences } = usePreferences();
+  const [systemDark, setSystemDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
+  useEffect(() => {
+    const query = matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => setSystemDark(query.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
+  const resolvedTheme: 'light' | 'dark' = preferences.theme === 'light' ? 'light' : preferences.theme === 'system' ? (systemDark ? 'dark' : 'light') : 'dark';
   const [connection, setConnection] = useState<any>({ status: 'connecting', baseUrl: 'http://127.0.0.1:8192' });
   const [view, updateView] = useState<'chat' | 'history' | 'settings'>(location.hash === '#settings' ? 'settings' : 'chat');
   const viewRef=useRef(view);viewRef.current=view;
@@ -122,7 +130,23 @@ export function Sidebar() {
   const pendingFacts=useRef<any[]>([]);
   const recentPending=useRef(''),keyboardSubmission=useRef<{sessionId:string;epoch:number;immediate:boolean}|null>(null),pendingAction=useRef(false);
   useEffect(()=>{void chrome.storage.local.get('sugar.pendingModes').then(saved=>setPendingModes(saved['sugar.pendingModes'] || {}));},[]);
-  function choosePendingMode(id:string,mode:SteerMode){setPendingModes(previous=>{const next={...previous,[id]:mode};void chrome.storage.local.set({'sugar.pendingModes':next});return next;});}
+  function choosePendingMode(id:string,mode:SteerMode){
+    setPendingModes(previous=>{
+      const entries=Object.entries({...previous,[id]:mode}).slice(-128);
+      const next=Object.fromEntries(entries) as Record<string,SteerMode>;
+      void chrome.storage.local.set({'sugar.pendingModes':next});
+      return next;
+    });
+  }
+  function forgetPendingMode(id?:string){
+    if(!id)return;
+    setPendingModes(previous=>{
+      if(!(id in previous))return previous;
+      const next={...previous};delete next[id];
+      void chrome.storage.local.set({'sugar.pendingModes':next});
+      return next;
+    });
+  }
   const uploading = useRef(false), sending = useRef(false), pendingUploads = useRef(new Map<string,Upload[]>());
   const [skills,setSkills]=useState<SkillChoice[]>([]),[selectedSkills,setSelectedSkills]=useState<string[]>([]);
   const composerRef=useRef<any>(null);composerRef.current={text:draft,contexts,uploads,selectedSkills};
@@ -166,7 +190,7 @@ export function Sidebar() {
   const [sessionActionBusy, setSessionActionBusy] = useState(false), [dialogError, setDialogError] = useState('');
   const [tabPicker, setTabPicker] = useState<any[] | null>(null), [older, setOlder] = useState<number | null>(null), [unread, setUnread] = useState(false);
   const followGroup=useMemo(createFollowGroup,[]);
-  const scrolling=useSmoothFollow({active:timeline.running,visible:connection.status==='connected' && view==='chat' && !loading,boundary:sessionId,group:followGroup,root:true,snapOnBoundary:true,onChange:value=>setUnread(!value && timeline.running)});
+  const scrolling=useSmoothFollow({active:timeline.running,visible:connection.status==='connected' && view==='chat' && !loading,boundary:sessionId,group:followGroup,root:true,snapOnBoundary:true,contentKey:timeline.turns,onChange:value=>setUnread(!value && timeline.running)});
   const {ref:viewport,following:follow}=scrolling;
   const hydrating = useRef(false), buffer = useRef<any[]>([]), history = useRef<any[]>([]), loadedConnection = useRef(false), files = useRef<HTMLInputElement>(null);
   const current = sessions.find(session => session.id === sessionId) || (activeSession?.id===sessionId?activeSession:null);
@@ -225,18 +249,16 @@ export function Sidebar() {
     if (sessionsRequest.current === epoch && metadataRevision.current === revision) setSessions(result.sessions || []);
     return result.sessions as Session[] || [];
   }
+  const frameKey = (event: any, id: string) => event.replayed_snapshot && event.execution_id ? 'execution:' + id + ':' + event.execution_id + ':' + event.execution_runtime_seq : eventKey(event, id);
   async function selectSession(id: string, preserveComposer = false, streamRepair = false) {
     if (!id || typeof id !== 'string') throw new Error('会话标识无效，未打开会话');
     const epoch = ++selectionEpoch.current;
-    humanOwners.current.clear();
     userBackfill.current.cancel();
     const previousId = sessionRef.current;
     const previousComposer=composerRef.current;
     let installed=false;
-    if(!streamRepair){++pendingRevision.current;setPendingMessages([]);pendingFacts.current=[];recentPending.current='';keyboardSubmission.current=null;}
     pendingSession.current = id;setRepairing(streamRepair);setLoading(true);if(!streamRepair)setError('');
-    ++stateEpoch.current; setStateLoading(false); if(!streamRepair){setUsage(null);setUsageError('');}
-    if(!streamRepair){scrolling.reset();setUnread(false);}hydrating.current = true; buffer.current = [];
+    hydrating.current = true; buffer.current = [];
     try {
       if(previousId)await Promise.all([
         chrome.storage.local.set({['sugar.draft.'+previousId]:previousComposer.text}),
@@ -250,6 +272,12 @@ export function Sidebar() {
       ]);
       if (selectionEpoch.current !== epoch) return;
       if (info.session?.id !== id) throw new Error('后端返回了不同的会话，未切换');
+      if(!streamRepair){
+        humanOwners.current.clear();
+        ++pendingRevision.current;setPendingMessages([]);pendingFacts.current=[];recentPending.current='';keyboardSubmission.current=null;
+        ++stateEpoch.current;setStateLoading(false);setUsage(null);setUsageError('');
+        scrolling.reset();setUnread(false);
+      }
       streamWatch.snapshot(id,{...result,events:[...(result.events || []),...buffer.current]});
       noteFrame('history_installed',id,{type:'history',runtime_seq:result.last_runtime_seq},{reason:streamRepair?'automatic_repair':'selection',event_count:result.events?.length || 0});
       const saved = temporary['sugar.composer.' + id] || {};
@@ -257,14 +285,17 @@ export function Sidebar() {
       let next: any = timelineFromHistory(history.current, result.range_start || 0, id); next.running = !!info.session.stream_active;
       if(next.running && next.turns.at(-1)?.status==='history' && !next.turns.at(-1)?.final)next.turns.at(-1).status='running';
       const snapshotBuffer=buffer.current;
-      for (const event of snapshotBuffer) next = applyTimeline(next, event, eventKey(event, id));
+      for (const event of snapshotBuffer) next = applyTimeline(next, event, frameKey(event, id));
       buffer.current = [];
       next=settleTimelineReveal(next);
       sessionRef.current = id;installed=true; setSessionId(id);setActiveSession(info.session); if(!streamRepair)setView('chat');
       ++humanEpoch.current; setHumanError(''); setHumans(mergeHumans([], [...history.current, ...snapshotBuffer].filter(event=>isSessionChatEvent(event,id)).map(event=>humanEvent(event,id)).filter(Boolean)));
+      let consumedPendingContext = false;
       if (!preserveComposer) {
         setDraft(local['sugar.draft.' + id] || '');
-        setContexts([...(saved.contexts || []), ...(temporary['sugar.pendingContext'] ? [temporary['sugar.pendingContext']] : [])]);
+        const pendingCtx = temporary['sugar.pendingContext'];
+        consumedPendingContext = !!pendingCtx;
+        setContexts([...(saved.contexts || []), ...(pendingCtx ? [pendingCtx] : [])]);
         setUploads(saved.uploads || []);
         const selected=skillDrafts.current.get(id) ?? (Array.isArray(saved.selectedSkills) ? saved.selectedSkills.filter((name:any)=>typeof name==='string') : []);
         skillDrafts.current.set(id,selected);setSelectedSkills(selected);
@@ -277,7 +308,7 @@ export function Sidebar() {
       setUsage(next.usage || null); setUsageError(''); void loadSessionState(id);
       setOlder(result.has_older ? result.range_start : null); void refreshHumans(id);
       await chrome.storage.local.set({ 'sugar.lastSession': id });
-      await chrome.storage.session.remove('sugar.pendingContext');
+      if (consumedPendingContext) await chrome.storage.session.remove('sugar.pendingContext');
     } catch (caught) {
       if (selectionEpoch.current === epoch) {
         setError((caught as Error).message);
@@ -285,6 +316,7 @@ export function Sidebar() {
           // Drop B's events before switching the buffering owner back to A.
           buffer.current=[];pendingSession.current=previousId;
           await extension({ type: 'subscribe', sessionId: previousId }).catch(() => {});
+          void loadSessionState(previousId);
         }
       }
     } finally {
@@ -471,7 +503,7 @@ export function Sidebar() {
         const events=(message.records || []).filter((row:any)=>isSessionChatEvent(row,message.session_id)).map(executionSnapshotEvent).filter(Boolean);
         streamWatch.restored(message.session_id,events);
         if(hydrating.current && message.session_id===pendingSession.current)buffer.current.push(...events);
-        else if(!hydrating.current)setTimeline((previous:any)=>events.reduce((state:any,event:any)=>applyTimeline(state,event,'execution:'+message.session_id+':'+event.execution_id+':'+event.execution_runtime_seq),previous));
+        else if(!hydrating.current)setTimeline((previous:any)=>events.reduce((state:any,event:any)=>applyTimeline(state,event,frameKey(event,message.session_id)),previous));
       } else if (message.type === 'session.event' && (message.session_id === sessionRef.current || message.session_id === pendingSession.current)) {
         noteFrame('sidebar_received',message.session_id,message.event);
         if(isSubagentNotice(message.event)){
@@ -485,12 +517,18 @@ export function Sidebar() {
         else if (!hydrating.current){
           const event=message.event,key=[message.session_id,event.run_id,event.stream_seq ?? event.react_iter ?? '',event.type].join(':');
           const first=['llm_reasoning_delta','llm_response_delta'].includes(event.type) && (event.delta || event.content_delta) && !event.replayed_snapshot && !event.replayed_recent && !firstChunks.has(key);
-          const apply=()=>setTimeline((previous:any)=>{
-            const key=eventKey(event,message.session_id),next=applyTimeline(previous,event,key,{reveal:viewRef.current==='chat'});
-            const before=eventTurn(previous.turns,event,String(event.run_id || '')),after=eventTurn(next.turns,event,String(event.run_id || ''));
-            noteFrame('reduced',message.session_id,event,{outcome:previous.seen.has(key)?'duplicate':next.turns===previous.turns?'ignored':'applied',status_before:before?.status,status_after:after?.status,running_before:previous.running,running_after:next.running});
-            return next;
-          });
+          let reducedNote: any = null;
+          const apply=()=>{
+            setTimeline((previous:any)=>{
+              const idKey=eventKey(event,message.session_id),next=applyTimeline(previous,event,idKey,{reveal:viewRef.current==='chat'});
+              if(!reducedNote){
+                const before=eventTurn(previous.turns,event,String(event.run_id || '')),after=eventTurn(next.turns,event,String(event.run_id || ''));
+                reducedNote={outcome:previous.seen.has(idKey)?'duplicate':next.turns===previous.turns?'ignored':'applied',status_before:before?.status,status_after:after?.status,running_before:previous.running,running_after:next.running};
+              }
+              return next;
+            });
+            queueMicrotask(()=>{if(reducedNote)noteFrame('reduced',message.session_id,event,reducedNote);});
+          };
           if(first){
             firstChunks.add(key);if(firstChunks.size>256)firstChunks.delete(firstChunks.values().next().value!);
             flushSync(apply);
@@ -544,7 +582,17 @@ export function Sidebar() {
       try{
         const revision=pendingRevision.current;
         const result=await extension({type:'api',path:'/api/browser/v1/steers',body:{session_id:sessionId}});
-        const recoveries:PendingMessage[]=[];for(const row of await pendingRecovery(sessionId)){try{const op=await rpc('operation.get',{id:row.operationId});if(['queued','cancelled'].includes(op.status))recoveries.push(row);else await pendingRecovery(sessionId,row,true);}catch{recoveries.push(row);}}
+        const recoveries:PendingMessage[]=[];
+        for(const row of await pendingRecovery(sessionId)){
+          try{
+            const op=await rpc('operation.get',{id:row.operationId});
+            if(['queued','cancelled'].includes(op.status))recoveries.push(row);
+            else await pendingRecovery(sessionId,row,true);
+          }catch(caught){
+            if(/404|not found|不存在|未找到/i.test((caught as Error)?.message || ''))await pendingRecovery(sessionId,row,true);
+            else recoveries.push(row);
+          }
+        }
         if(!cancelled && sessionRef.current===sessionId && selectionEpoch.current===epoch){
           pendingFacts.current=result.started_pending || [];
           setTimeline((previous:any)=>reconcilePendingTurns(mergeSteerSnapshot(previous,result.items || []),pendingFacts.current));
@@ -581,10 +629,22 @@ export function Sidebar() {
         else setTimeline((previous:any)=>(asSteer?acknowledgeSteerMessage:acknowledgeUserMessage)(previous,clientId,receipt));
       }
       if(!override){
+        const submittedPages=new Set(pages.map(page=>page.capturedAt+'\0'+page.url));
+        const submittedUploadIds=new Set(attachments.map(item=>item.id));
         skillDrafts.current.set(id,[]);
-        if(sessionRef.current===id){setDraft('');setContexts([]);setUploads([]);setSelectedSkills([]);}
+        if(sessionRef.current===id){
+          setDraft('');
+          setContexts(previous=>previous.filter(page=>!submittedPages.has(page.capturedAt+'\0'+page.url)));
+          setUploads(previous=>previous.filter(item=>!submittedUploadIds.has(item.id)));
+          setSelectedSkills([]);
+        }
         const composerKey='sugar.composer.'+id,saved=(await chrome.storage.session.get(composerKey).catch(()=>({} as Record<string,any>)))[composerKey] || {};
-        await chrome.storage.session.set({[composerKey]:{...saved,selectedSkills:[]}}).catch(()=>{});
+        const nextSaved={
+          contexts:(saved.contexts || []).filter((page:any)=>!submittedPages.has(page.capturedAt+'\0'+page.url)),
+          uploads:(saved.uploads || []).filter((item:any)=>!submittedUploadIds.has(item.id)),
+          selectedSkills:[],
+        };
+        await chrome.storage.session.set({[composerKey]:nextSaved}).catch(()=>{});
         await chrome.storage.local.remove('sugar.draft.'+id);
       }
       return asPending?{clientId,content:skillDisplayMessage(uiMessage,selected),draft:snapshot,...receipt.pending_item,operationId:receipt.operation_id,runId:receipt.run_id,status:'queued'} as PendingMessage:true;
@@ -601,7 +661,7 @@ export function Sidebar() {
     await extension({type:'api',path:'/api/browser/v1/pending/cancel',body:{session_id:target,operation_id:item.operationId}});
     if(sessionRef.current!==target || selectionEpoch.current!==epoch)throw new Error('会话已切换，待发操作已结束');
     ++pendingRevision.current;setPendingMessages(previous=>previous.filter(row=>row.operationId!==item.operationId));
-    if(!preserveRecovery)await pendingRecovery(target,item,true);
+    if(!preserveRecovery){forgetPendingMode(item.operationId);await pendingRecovery(target,item,true);}
   }
   async function editPending(item:PendingMessage,snapshot:ComposerDraft,key:string){
     const target=sessionRef.current;
@@ -619,6 +679,7 @@ export function Sidebar() {
       await pendingRecovery(target,recovery);
       await withdrawPending(item,true);
       if(!await send(item.draft,mode,'pending-steer-'+item.operationId))throw new Error('当前暂不能插话');
+      forgetPendingMode(item.operationId);
       await pendingRecovery(target,item,true);
     }catch(caught){
       try{const state=await rpc('operation.get',{id:item.operationId});if(!['queued','cancelled'].includes(state.status)){await pendingRecovery(target,item,true);throw caught;}}
@@ -675,10 +736,11 @@ export function Sidebar() {
     try {
       const id = sessionRef.current || await newSession(true);
       const settings = (await chrome.storage.local.get('sugar.connection'))['sugar.connection'];
+      if (!settings?.token || !settings?.baseUrl) throw new Error('配对已失效，请重新连接 SugarAgent');
       const url = loopbackUrl(settings.baseUrl); url.pathname = '/api/browser/v1/uploads'; url.searchParams.set('session_id', id);
       const body = new FormData(); for (const file of Array.from(list)) body.append('files', file);
-      const response = await fetch(url.href, { method: 'POST', headers: { Authorization: 'Bearer ' + settings.token }, body });
-      const result = await response.json(); if (!response.ok) throw new Error(result.detail || result.error || '上传失败');
+      const response = await fetch(url.href, { method: 'POST', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(60000), headers: { Authorization: 'Bearer ' + settings.token }, body });
+      const result = await readJsonSafe(response); if (!response.ok) throw new Error(result.detail || result.error || result._rawText || `上传失败（HTTP ${response.status}）`);
       if(!Array.isArray(result.files) || result.files.some((item:any)=>!item?.id || !item.name))throw new Error('上传未返回有效附件，请重试。');
       pendingUploads.current.set(id,mergeUploads(pendingUploads.current.get(id) || [],result.files));
       const key='sugar.composer.'+id,saved=(await chrome.storage.session.get(key))[key] || {};
@@ -692,9 +754,35 @@ export function Sidebar() {
   async function updateSession(session: Session, method: string, extra: object = {}) {
     if (sessionActionBusy) return false;
     setSessionActionBusy(true); setDialogError('');
-    try { await rpc(method, { session_id: session.id, ...extra }); await refreshSessions(); if (method === 'session.delete' && sessionRef.current === session.id) { skillDrafts.current.delete(session.id); setSelectedSkills([]); sessionRef.current = ''; setSessionId(''); setTimeline(initialTimeline()); ++stateEpoch.current; setStateLoading(false); setUsage(null); setUsageError(''); setPermissions((previous: any) => previous ? {...previous, can_change:false} : null); ++humanEpoch.current; setHumans([]); setHumanError(''); } return true; }
+    try {
+      await rpc(method, { session_id: session.id, ...extra });
+      await refreshSessions();
+      if (method === 'session.delete') {
+        skillDrafts.current.delete(session.id);
+        void chrome.storage.local.remove('sugar.draft.' + session.id);
+        void chrome.storage.session.remove('sugar.composer.' + session.id);
+        void clearPendingRecovery(session.id);
+        void chrome.storage.local.get('sugar.lastSession').then(saved => {
+          if (saved['sugar.lastSession'] === session.id) return chrome.storage.local.remove('sugar.lastSession');
+        }).catch(() => {});
+        if (sessionRef.current === session.id) {
+          ++selectionEpoch.current; setSelectedSkills([]); sessionRef.current = ''; pendingSession.current = ''; hydrating.current = false; buffer.current = [];
+          setSessionId(''); setActiveSession(null); setTimeline(initialTimeline()); setPendingMessages([]); pendingFacts.current = [];
+          ++stateEpoch.current; setStateLoading(false); setUsage(null); setUsageError('');
+          setPermissions((previous: any) => previous ? {...previous, can_change:false} : null);
+          ++humanEpoch.current; setHumans([]); setHumanError('');
+          void extension({ type: 'subscribe', sessionId: '' }).catch(() => {});
+          void loadSessionState('');
+        }
+      }
+      return true;
+    }
     catch (caught) { if (editing || deleting) setDialogError((caught as Error).message); else setError((caught as Error).message); return false; }
     finally { setSessionActionBusy(false); }
+  }
+  function openLocalApp(path = '/') {
+    try { void chrome.tabs.create({ url: localAppUrl(baseUrl, path) }); }
+    catch (caught) { setError((caught as Error).message); }
   }
   async function loadOlder() {
     if (older === null || !sessionId) return;
@@ -703,7 +791,7 @@ export function Sidebar() {
       const result = await rpc('session.history', { session_id: id, turns: 15, before_index: older });
       if(sessionRef.current!==id || selectionEpoch.current!==epoch)return;
       scrolling.preserveViewport();
-      setTimeline((previous: any) => prependTimeline(previous, timelineFromHistory(result.events, result.range_start, sessionId))); setOlder(result.has_older ? result.range_start : null);
+      setTimeline((previous: any) => prependTimeline(previous, timelineFromHistory(result.events, result.range_start, id))); setOlder(result.has_older ? result.range_start : null);
     } catch (caught) { setError((caught as Error).message); }
   }
   const connected = connection.status === 'connected';
@@ -717,13 +805,13 @@ export function Sidebar() {
   const dismissError = () => { setError(''); setModelsError(''); };
   const beginRename = (session: Session) => { setDialogError(''); setEditing(session); setNewName(session.name || ''); };
   const beginDelete = (session: Session) => { setDialogError(''); setDeleting(session); };
-  return <main className="app" data-design="selected-m"><header className="topbar"><img className="topbar-brand" src={chrome.runtime.getURL('icon.png')} alt="SugarAgent" /><SessionPicker title={current?.name || '新会话'} value={sessionId} sessions={sessions} onOpen={() => void refreshSessions().catch(caught => setError(caught.message))} onSelect={selectSession} onManage={() => setView('history')} busy={sessionActionBusy} onRename={beginRename} onDelete={beginDelete} onUpdate={updateSession} />{view==='chat' && <SubagentPicker sessionId={sessionId} catalog={subagentCatalog} busy={loading || busy || creating} evidence={!!childEvidence[sessionId] || !!current?.is_subagent} onSelect={navigateSubagent}/>}<nav><button title="新会话" onClick={() => void newSession().catch(caught => setError(caught.message))} disabled={!connected || unavailable || busy}><Icon name="edit" size={17} /></button>
-    <Popover className="header-more" label="更多操作" placement="bottom" align="end" trigger={<Icon name="more" size={17} />}>{close => <><div className="popover-heading">设置</div><div className="quick-setting"><span>主题</span><div className="theme-options">{(['light', 'dark', 'purple'] as const).map((theme, index) => <button key={theme} aria-pressed={preferences.theme === theme} onClick={() => updatePreferences({ theme })}>{['浅色', '深色', '紫色'][index]}</button>)}</div></div><div className="quick-setting"><span>本机服务</span><span className="server-address" title={baseUrl}>{baseUrl}</span></div><div className="menu-divider" /><button className="menu-item" disabled={!connected} onClick={() => { close(); void extension({ type: 'pause', paused: !connection.paused }).catch(caught => setError(caught.message)); }}><Icon name="stop" size={15} />{connection.paused ? '恢复控制' : '暂停控制'}</button><button className="menu-item" onClick={() => { close(); setView('history'); void refreshSessions().catch(caught => setError(caught.message)); }}><Icon name="history" size={15} />会话历史</button><button className="menu-item" onClick={() => { close(); setView('settings'); }}><Icon name="settings" size={15} />设置</button><button className="menu-item" onClick={() => { close(); void chrome.tabs.create({ url: baseUrl }); }}><Icon name="external" size={15} />打开主程序</button></>}</Popover></nav></header>
+  return <ThemeContext.Provider value={resolvedTheme}><MediaBaseUrl.Provider value={connection.baseUrl || baseUrl}><main className="app" data-design="selected-m"><header className="topbar"><img className="topbar-brand" src={chrome.runtime.getURL('icon.png')} alt="SugarAgent" /><SessionPicker title={current?.name || '新会话'} value={sessionId} sessions={sessions} onOpen={() => void refreshSessions().catch(caught => setError(caught.message))} onSelect={selectSession} onManage={() => setView('history')} busy={sessionActionBusy} onRename={beginRename} onDelete={beginDelete} onUpdate={updateSession} />{view==='chat' && <SubagentPicker sessionId={sessionId} catalog={subagentCatalog} busy={loading || busy || creating} evidence={!!childEvidence[sessionId] || !!current?.is_subagent} onSelect={navigateSubagent}/>}<nav><button title="新会话" onClick={() => void newSession().catch(caught => setError(caught.message))} disabled={!connected || unavailable || busy}><Icon name="edit" size={17} /></button>
+    <Popover className="header-more" label="更多操作" placement="bottom" align="end" trigger={<Icon name="more" size={17} />}>{close => <><div className="popover-heading">设置</div><div className="quick-setting"><span>主题</span><div className="theme-options">{(['light', 'dark', 'purple'] as const).map((theme, index) => <button key={theme} aria-pressed={preferences.theme === theme} onClick={() => updatePreferences({ theme })}>{['浅色', '深色', '紫色'][index]}</button>)}</div></div><div className="quick-setting"><span>本机服务</span><span className="server-address" title={baseUrl}>{baseUrl}</span></div><div className="menu-divider" /><button className="menu-item" disabled={!connected} onClick={() => { close(); void extension({ type: 'pause', paused: !connection.paused }).catch(caught => setError(caught.message)); }}><Icon name="stop" size={15} />{connection.paused ? '恢复控制' : '暂停控制'}</button><button className="menu-item" onClick={() => { close(); setView('history'); void refreshSessions().catch(caught => setError(caught.message)); }}><Icon name="history" size={15} />会话历史</button><button className="menu-item" onClick={() => { close(); setView('settings'); }}><Icon name="settings" size={15} />设置</button><button className="menu-item" onClick={() => { close(); openLocalApp('/'); }}><Icon name="external" size={15} />打开主程序</button></>}</Popover></nav></header>
     {noticeError && (!connected || view !== 'chat') && <div className="error-banner" role="alert"><span>{noticeError}</span>{modelsError && <button disabled={modelsLoading} onClick={() => void loadModels()}>重试加载模型</button>}<button onClick={dismissError} aria-label="关闭提示">×</button></div>}
     {!connected && !needsPairing && view!=='settings' && <div className="connection-recovery" role="status"><span>{connection.error || '正在连接本机服务，配对信息会自动恢复'}</span><button onClick={()=>void extension({type:'reconnect'}).catch(caught=>setError(caught.message))}>重试连接</button><button title="连接设置" onClick={()=>setView('settings')}><Icon name="settings" size={14}/></button></div>}
-    {(needsPairing || view === 'settings') ? <section className="settings view"><div className="view-heading"><h1>{connected ? '设置' : '连接 SugarAgent'}</h1>{!needsPairing && <button onClick={() => setView('chat')}>返回</button>}</div><p className="secondary">连接本机 Agent，在这里继续会话，并使用已登录的网页完成任务。</p><div className="connection-guide"><span className="guide-index">01</span><div><strong>先在主程序完成准备</strong><p>按步骤加载扩展、生成配对码。</p><button onClick={() => void chrome.tabs.create({ url: baseUrl + '/plugins/browser-use' })}>打开连接向导 <Icon name="external" size={13} /></button></div></div><div className="guide-form-label"><span className="guide-index">02</span><strong>填入地址，完成配对</strong></div>
+    {(needsPairing || view === 'settings') ? <section className="settings view"><div className="view-heading"><h1>{connected ? '设置' : '连接 SugarAgent'}</h1>{!needsPairing && <button onClick={() => setView('chat')}>返回</button>}</div><p className="secondary">连接本机 Agent，在这里继续会话，并使用已登录的网页完成任务。</p><div className="connection-guide"><span className="guide-index">01</span><div><strong>先在主程序完成准备</strong><p>按步骤加载扩展、生成配对码。</p><button onClick={() => openLocalApp('/plugins/browser-use')}>打开连接向导 <Icon name="external" size={13} /></button></div></div><div className="guide-form-label"><span className="guide-index">02</span><strong>填入地址，完成配对</strong></div>
       <form onSubmit={event => { event.preventDefault(); setBusy(true); void extension({ type: 'pair', baseUrl, code: pairCode }).then(() => { setPairCode(''); setView('chat'); }).catch(caught => setError(caught.message)).finally(() => setBusy(false)); }}><label>服务地址<input value={baseUrl} onChange={event => setBaseUrl(event.target.value)} placeholder="http://127.0.0.1:8192" /></label><label>一次性配对码<input value={pairCode} onChange={event => setPairCode(event.target.value)} autoComplete="off" placeholder="在主程序的浏览器连接设置中生成" /></label><button className="primary" disabled={busy || !pairCode.trim()}>配对并连接</button></form>
-      <button onClick={() => void chrome.tabs.create({ url: baseUrl + '/settings?section=plugin%3Abrowser-use%3Abrowser' })}>打开主程序设置 ↗</button><div className="setting-row"><label>语言<select data-pref-language value={preferences.language} onChange={event => updatePreferences({ language: event.target.value as 'auto' | 'zh-CN' | 'en' })}><option value="auto">跟随浏览器</option><option value="zh-CN">中文</option><option value="en">English</option></select></label><label>主题<select data-pref-theme value={preferences.theme} onChange={event => updatePreferences({ theme: event.target.value as 'system' | 'light' | 'purple' | 'dark' })}><option value="system">跟随系统</option><option value="light">浅色</option><option value="purple">紫色</option><option value="dark">深色</option></select></label></div><div className="setting-row"><label className="auto-page-label"><span>自动关联当前网页</span><input type="checkbox" data-pref-auto-page checked={preferences.autoPageContext !== false} onChange={event => updatePreferences({autoPageContext:event.target.checked})} /></label></div><div className="setting-row"><span>浏览器控制</span><button disabled={!connected} onClick={() => void extension({ type: 'pause', paused: !connection.paused }).catch(caught => setError(caught.message))}>{connection.paused ? '恢复控制' : '暂停控制'}</button></div><div className="setting-row"><span>连接状态</span><span className="secondary">{connection.status}</span></div><button onClick={() => void extension({ type: 'reconnect' })}>重新连接</button><button onClick={() => void extension({ type: 'disconnect' })}>清除本机配对</button>
+      <button onClick={() => openLocalApp('/settings?section=plugin%3Abrowser-use%3Abrowser')}>打开主程序设置 ↗</button><div className="setting-row"><label>语言<select data-pref-language value={preferences.language} onChange={event => updatePreferences({ language: event.target.value as 'auto' | 'zh-CN' | 'en' })}><option value="auto">跟随浏览器</option><option value="zh-CN">中文</option><option value="en">English</option></select></label><label>主题<select data-pref-theme value={preferences.theme} onChange={event => updatePreferences({ theme: event.target.value as 'system' | 'light' | 'purple' | 'dark' })}><option value="system">跟随系统</option><option value="light">浅色</option><option value="purple">紫色</option><option value="dark">深色</option></select></label></div><div className="setting-row"><label className="auto-page-label"><span>自动关联当前网页</span><input type="checkbox" data-pref-auto-page checked={preferences.autoPageContext !== false} onChange={event => updatePreferences({autoPageContext:event.target.checked})} /></label></div><div className="setting-row"><span>浏览器控制</span><button disabled={!connected} onClick={() => void extension({ type: 'pause', paused: !connection.paused }).catch(caught => setError(caught.message))}>{connection.paused ? '恢复控制' : '暂停控制'}</button></div><div className="setting-row"><span>连接状态</span><span className="secondary">{connection.status}</span></div><button onClick={() => void extension({ type: 'reconnect' }).catch(caught => setError(caught.message))}>重新连接</button><button onClick={() => void extension({ type: 'disconnect' }).catch(caught => setError(caught.message))}>清除本机配对</button>
       <div className="setting-row"><span>当前版本</span><span className="secondary" data-extension-version>v{chrome.runtime.getManifest().version}</span></div>
       <div className="setting-row"><span>会话同步</span><button onClick={()=>void copyStreamDiagnostics()}>{diagnosticCopy}</button></div>
     </section> : view === 'history' ? <section className="history view"><div className="view-heading"><h1>会话</h1><button onClick={() => setView('chat')}>返回</button></div><input className="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="搜索会话标题" /><label className="checkbox"><input type="checkbox" checked={showArchived} onChange={event => setShowArchived(event.target.checked)} />显示已归档</label>
@@ -743,5 +831,5 @@ export function Sidebar() {
       : deleting ? <><h2>删除会话</h2><p>确认删除“{deleting.name || '未命名会话'}”？</p><div className="dialog-actions"><button disabled={sessionActionBusy} onClick={() => setDeleting(null)}>取消</button><button disabled={sessionActionBusy} className="danger" onClick={() => void updateSession(deleting, 'session.delete').then(ok => { if (ok) setDeleting(null); })}>删除</button></div></>
       : <><div className="view-heading"><h2>附加标签页</h2><button onClick={() => setTabPicker(null)}>关闭</button></div><div className="tab-list">{tabPicker?.map(tab => <button key={tab.id} onClick={() => void attachPage(tab.id)}><strong>{tab.title || tab.url}</strong><small>{tab.url}</small></button>)}</div></>}
     </Dialog>}
-  </main>;
+  </main></MediaBaseUrl.Provider></ThemeContext.Provider>;
 }

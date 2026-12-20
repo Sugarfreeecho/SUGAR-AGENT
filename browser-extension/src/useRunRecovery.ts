@@ -11,8 +11,14 @@ export function useRunRecovery(timeline:any,enabled:boolean,setTimeline:(update:
   const sessionId=timeline.sessionId || '';
   useEffect(()=>{
     if(!enabled || !sessionId)return;
-    let cancelled=false,timer:ReturnType<typeof setTimeout>,idleOwner:any=null,failures=0;
+    let cancelled=false,timer:ReturnType<typeof setTimeout>|undefined,inFlight=false,idleOwner:any=null,failures=0;
+    function schedule(delay=3000){
+      clearTimeout(timer);
+      if(!cancelled && !document.hidden)timer=setTimeout(()=>void check(),delay);
+    }
     async function check(){
+      if(cancelled || document.hidden || inFlight)return;
+      inFlight=true;
       try{
         const observed=activeRunTurn(latest.current);
         const info=await rpc('session.get',{session_id:sessionId,include_runtime:true});
@@ -40,10 +46,12 @@ export function useRunRecovery(timeline:any,enabled:boolean,setTimeline:(update:
         }
         failures=0;
       }catch(error){if(!cancelled && ++failures===3)onError('无法核对会话执行状态：'+(error as Error).message);}
-      if(!cancelled)timer=setTimeout(check,3000);
+      finally{inFlight=false;schedule(3000);}
     }
-    timer=setTimeout(check,3000);
-    return()=>{cancelled=true;clearTimeout(timer);};
+    const onVisibility=()=>{if(!document.hidden)schedule(200);else clearTimeout(timer);};
+    document.addEventListener('visibilitychange',onVisibility);
+    schedule(3000);
+    return()=>{cancelled=true;clearTimeout(timer);document.removeEventListener('visibilitychange',onVisibility);};
   },[sessionId,enabled,setTimeline,onError]);
   return watch.current;
 }

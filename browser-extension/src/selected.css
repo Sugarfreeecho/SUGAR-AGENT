@@ -138,4 +138,12 @@ html,body,#root{width:100%;height:100%;margin:0;overflow:hidden}
 .subagent-dot{display:block;width:5px;height:5px;flex:none;border-radius:50%;background:var(--secondary);opacity:.6}.subagent-dot.running{background:var(--accent);opacity:1}.subagent-dot.attention{background:var(--permission-full);opacity:1}.subagent-dot.failed{background:var(--error);opacity:1}
 .app .subagent-picker .subagent-row>.subagent-dot{flex:0 0 5px;width:5px;height:5px}
 .app .subagent-picker .subagent-row{min-height:30px;gap:6px;padding-top:5px;padding-bottom:5px}.subagent-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.subagent-row>small{flex:none;font-size:10px;color:var(--secondary)}.subagent-root>span{flex:1;min-width:0}.subagent-root strong{display:block;font-size:11px;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.subagent-root small{display:block;font-size:10px;color:var(--secondary)}.subagent-readonly{margin:0 3px 5px;font-size:11px;color:var(--secondary)}
+.attachment-image-trigger{display:inline-flex;padding:0;border:0;background:transparent;cursor:zoom-in;max-width:100%}
+.external-image-gate{display:inline-flex;align-items:center;gap:6px;max-width:100%;margin:4px 0;padding:4px 8px;border:1px dashed var(--border);border-radius:6px;background:var(--surface);color:var(--secondary);font-size:11px;line-height:1.4;text-align:left;overflow-wrap:anywhere}
+.external-image-gate:hover{border-color:var(--accent);color:var(--text)}
+.external-image-gate.is-private{border-color:color-mix(in srgb,var(--error) 45%,var(--border));color:var(--error)}
+.error-boundary{padding:20px 16px;display:flex;flex-direction:column;gap:10px;font-size:12px;line-height:1.6}
+.error-boundary h1{font-size:14px;margin:0}
+.error-boundary pre{margin:0;padding:8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto}
+.error-boundary-actions{display:flex;gap:8px;flex-wrap:wrap}
 

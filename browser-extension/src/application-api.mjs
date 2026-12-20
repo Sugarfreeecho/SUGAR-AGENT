@@ -4,7 +4,6 @@ const endpoints = Object.freeze({
   '/api/browser/v1/workspaces': 'GET',
   '/api/browser/v1/workspaces/pick': 'POST',
   '/api/browser/v1/workspaces/validate': 'POST',
-  '/api/browser/v1/plugins': 'GET',
   '/api/browser/v1/skills': 'GET',
   '/api/browser/v1/messages': 'POST',
   '/api/browser/v1/steers': 'POST',

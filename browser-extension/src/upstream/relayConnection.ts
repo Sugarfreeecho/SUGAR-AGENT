@@ -70,7 +70,7 @@ export class RelayConnection {
   private _recentReattach = new Set<number>();
   private _contextProvider?: (options: any) => Promise<any>;
 
-  onclose?: () => void;
+  onclose?: (reason?: string) => void;
   ontabattached?: (tabId: number) => void;
   ontabdetached?: (tabId: number) => void;
 
@@ -98,7 +98,7 @@ export class RelayConnection {
     this._ws.close(1000, message);
     // ws.onclose is called asynchronously, so we call it here to avoid forwarding
     // CDP events to the closed connection.
-    this._onClose();
+    this._onClose(message);
   }
 
   // Called when the UI adds a tab to the Playwright group, whether as the
@@ -153,7 +153,7 @@ export class RelayConnection {
     }
   }
 
-  private _onClose() {
+  private _onClose(reason?: string) {
     if (this._closed)
       return;
     this._closed = true;
@@ -166,12 +166,13 @@ export class RelayConnection {
       chrome.debugger.detach({ tabId }).catch(() => {});
       this._notifyTabDetached(tabId);
     }
-    this.onclose?.();
+    this.onclose?.(reason);
   }
 
-  private _checkLastTabDetached(): void {
+  private _checkLastTabDetached(reason?: string): void {
     if (this._hasEverAttached && this._attachedTabs.size === 0 && this._pendingReattach.size === 0)
-      this.close('All controlled tabs detached');
+      // SugarAgent: propagate user-canceled debugger detach so the worker pauses instead of reattaching.
+      this.close(reason === 'canceled_by_user' ? 'canceled_by_user' : 'All controlled tabs detached');
   }
 
   // Forwards chrome.* events concerning attached tabs to the relay, then runs
@@ -187,7 +188,7 @@ export class RelayConnection {
       this._notifyTabDetached(tabId);
       if (reason === 'target_closed' && this._maybeScheduleReattach(tabId))
         return;
-      this._checkLastTabDetached();
+      this._checkLastTabDetached(reason);
     }
   }
 

@@ -1,16 +1,16 @@
 import { applicationMethod } from './application-api.mjs';
 import { controlResult } from './control.mjs';
-import { loopbackUrl } from './shared.mjs';
+import { loopbackUrl, readJsonSafe } from './shared.mjs';
 
 async function compatibleApi(request: { path: string; body?: unknown }) {
   const method = applicationMethod(request.path, request.body);
   const connection = (await chrome.storage.local.get('sugar.connection'))['sugar.connection'];
   if (!connection?.token) throw new Error('配对已失效，请重新连接 SugarAgent');
   const url = loopbackUrl(connection.baseUrl); url.pathname = request.path;
-  const response = await fetch(url.href, { method, credentials: 'omit', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + connection.token }, body: request.body === undefined ? undefined : JSON.stringify(request.body) });
+  const response = await fetch(url.href, { method, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(30000), headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + connection.token }, body: request.body === undefined ? undefined : JSON.stringify(request.body) });
   if (response.status === 404 || response.status === 405) throw new Error('本机服务尚未加载此功能，请在主程序连接设置中重启后端后重试。');
-  const data = await response.json();
-  if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : data.error?.message || data.detail || 'HTTP ' + response.status);
+  const data = await readJsonSafe(response);
+  if (!response.ok) throw new Error(typeof data.error === 'string' ? data.error : data.error?.message || data.detail || data._rawText || 'HTTP ' + response.status);
   return controlResult(data);
 }
 

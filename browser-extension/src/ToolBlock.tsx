@@ -15,11 +15,12 @@ function inlineCommand(block:any) {
 
 export const ToolBlock=React.memo(function ToolBlock({block}:{block:any}) {
   const [open,setOpen]=useState(!!block.active);
-  const scrolling=useNestedSmoothFollow(!!block.active,open),wasActive=useRef(!!block.active);
+  const output=toolOutput(block).replace(/^\s*实时输出\r?\n/,''),covered=outputCoveredByResult(block),command=inlineCommand(block);
+  const contentKey=`${block.argsText?.length || 0}:${output.length}:${block.content?.length || 0}:${block.statusCode || ''}`;
+  const scrolling=useNestedSmoothFollow(!!block.active,open,contentKey),wasActive=useRef(!!block.active);
   useLayoutEffect(()=>{
     if(wasActive.current!==!!block.active){setOpen(!!block.active);wasActive.current=!!block.active;}
   },[block.active]);
-  const output=toolOutput(block).replace(/^\s*实时输出\r?\n/,''),covered=outputCoveredByResult(block),command=inlineCommand(block);
   return <details className="process-block tool" data-tool-call-id={block.toolCallId} data-execution-id={block.executionId} open={open} onToggle={event=>setOpen(event.currentTarget.open)}>
     <summary><span className="chevron entry-chevron"><Icon name="chevron" size={12}/></span><span className="process-title">{toolLabel(block.title)}</span>{command && <span className="process-command" title={command}>{command}</span>}<span className="entry-meta secondary"><span className={block.active ? 'shimmer' : ''}>{block.status}</span><ProcessElapsed block={block}/></span></summary>
     <div ref={scrolling.ref} className="tool-scroll" onScroll={scrolling.onScroll} tabIndex={0}>

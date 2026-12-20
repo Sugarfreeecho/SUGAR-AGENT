@@ -53,14 +53,47 @@ const english: Record<string, string> = {
   '发送': 'Send', '排队发送': 'Queue message', '停止任务': 'Stop task', 'Agent 正在执行': 'Agent is working',
   '浏览器控制已暂停': 'Browser control paused', '打开主程序 ↗': 'Open main app ↗',
   'Enter 发送 · Shift + Enter 换行': 'Enter to send · Shift + Enter for a new line', '↓ 新内容': '↓ New content',
-  '查看执行过程': 'View process', '正在处理': 'Working', '执行失败': 'Execution failed', '已停止': 'Stopped',
+  '查看执行过程': 'View process', '正在处理': 'Working', '执行失败': 'Execution failed', '执行已中断': 'Execution interrupted', '执行状态未确认': 'Status unconfirmed', '已停止': 'Stopped',
   '正在思考': 'Thinking', '思考': 'Reasoning', '复制': 'Copy', '已复制':'Copied', '正在复制…':'Copying…', '复制失败，请重试':'Copy failed, retry', '需要确认': 'Approval required', '操作详情': 'Operation details',
   'AI 分析': 'AI analysis', '允许': 'Allow', '拒绝': 'Deny', '确认拒绝': 'Confirm denial', '拒绝原因': 'Reason for denial',
   '可填写拒绝原因': 'Optional reason', '关闭提示': 'Dismiss notice', '移除网页': 'Remove webpage', '移除文件': 'Remove file',
+  '会话同步': 'Conversation sync', '复制同步诊断': 'Copy sync diagnostics', '已复制同步诊断': 'Sync diagnostics copied',
+  '重试连接': 'Retry connection', '连接设置': 'Connection settings', '等待你处理交互卡片': 'Waiting for your response', '重新加载交互卡片': 'Reload interaction card',
+  '请求批准': 'Ask for approval', '替我审批': 'Approve for me', '完全访问': 'Full access', '权限': 'Permissions', '权限选择': 'Choose permissions',
+  '权限 · 对所有会话生效': 'Permissions · Applies to all conversations', '正在读取权限…': 'Loading permissions…', '安全控制已在主程序关闭': 'Security controls are disabled in the main app',
+  '操作前由你确认': 'Confirm before running actions', '由安全审查器评估操作': 'Evaluated by the safety reviewer', '普通操作不逐项询问，保留安全红线': 'Routine actions run automatically; safety boundaries remain',
+  '此连接只能查看权限，请在主程序修改。': 'This connection is read-only for permissions; change in the main app.',
+  '开启完全访问': 'Enable full access', '确认开启': 'Confirm enable', '正在保存…': 'Saving…',
+  '上下文使用占比': 'Context usage', '上下文使用量': 'Context usage', '暂无用量数据': 'Usage unavailable', '等待重新估算': 'Recalculating',
+  '系统提示': 'System prompt', '工具': 'Tools', '对话': 'Messages', '正在更新…': 'Updating…', '刷新用量': 'Refresh usage', '与主程序采用相同的 token 统计口径。': 'Matches the main app token accounting.',
+  '参数': 'Arguments', '参数草稿': 'Arguments draft', '正在生成参数…': 'Generating arguments…', '实时输出': 'Live output', '结果': 'Result', '实时输出记录': 'Live output log',
+  '需要你的回答': 'Your answer is needed', '需要操作审批': 'Approval required', '待回答': 'Pending answer', '待审批': 'Pending approval',
+  '正在读取交互内容…': 'Loading interaction…', '确认回答': 'Review answers', '返回修改': 'Edit answers', '查看预览': 'Preview', '其他答案': 'Other answer',
+  '输入你的答案…': 'Enter your answer…', '补充说明（可选）': 'Additional notes (optional)', '补充说明': 'Additional notes', '已跳过当前题目': 'Question skipped',
+  '取消提问': 'Cancel question', '提交答案': 'Submit answers', '上一题': 'Previous', '不回答': 'Skip', '下一题': 'Next', '刷新卡片': 'Refresh card',
+  '替我分析': 'Analyze for me', '正在分析…': 'Analyzing…', '拒绝执行': 'Deny', '本次允许': 'Allow once', '当前任务允许同类操作': 'Allow similar in this task',
+  '始终允许同类操作': 'Always allow similar', '允许后续工作区外处理': 'Allow future external workspace access', '允许所列目录后续处理': 'Allow listed folders',
+  '分析暂不可用': 'Analysis unavailable', '分析建议：允许': 'Recommendation: Allow', '分析建议：拒绝': 'Recommendation: Deny', '分析仅供参考，审批仍由你决定。': 'Analysis is advisory only; you decide.',
+  '拒绝原因（可选）': 'Reason for denial (optional)', '可留空；填写后 Agent 会据此调整后续操作': 'Optional; the Agent will adapt based on this',
+  '文件预览': 'File preview', '图片预览': 'Image preview', '文件夹预览': 'Folder preview', '下载文件': 'Download file', '上一级': 'Parent folder',
+  '文件夹为空': 'Folder is empty', '仅显示前 200 项。': 'Showing first 200 entries only.', '此文件可下载后查看。': 'Download this file to view it.', '正在读取文件…': 'Loading file…', '正在读取图片…': 'Loading image…',
+  '侧栏渲染遇到异常': 'Sidebar rendering error', '重试渲染': 'Retry render', '重新加载侧栏': 'Reload sidebar', '复制错误信息': 'Copy error details', '已复制错误': 'Error details copied',
 };
 const originalText = new WeakMap<Node, { source: string; painted: string }>();
 const originalAttributes = new WeakMap<Element, Record<string, { source: string; painted: string }>>();
-const excluded = '.markdown,pre,.history-open strong,.session-title,.context-chip small,.context-chip summary span,.file-chip span,.approval p,.dialog p,.pending-queue-copy>span';
+const excluded = [
+  '.markdown', 'pre', '.history-open strong', '.session-title', '.context-chip small', '.context-chip summary span',
+  '.file-chip span', '.approval p', '.dialog p', '.pending-queue-copy>span', '.process-command', '.subagent-name',
+  '.subagent-root strong', '.skill-option strong', '.skill-option small', '.directory-list button span',
+  '.directory-path', '.file-preview h2', '.tab-list strong', '.tab-list small', '.workspace-options strong',
+  '.workspace-options small', '.model-options button span', '.model-name', '.msg-attachment-name',
+  '.human-tool code', '.human-resource code', '.human-scope code', '[data-no-i18n]',
+].join(',');
+
+function translatable(source: string) {
+  const trimmed = source.trim();
+  return !!(trimmed && (english[trimmed] || /^\d+ 次操作$/.test(trimmed)));
+}
 
 function translation(source: string, language: string) {
   const trimmed = source.trim();
@@ -77,23 +110,25 @@ function paint(root: Element, language: string) {
     const current = node.textContent || '';
     const known = originalText.get(node);
     const source = known && current === known.painted ? known.source : current;
-    if (!english[source.trim()] && !/^\d+ 次操作$/.test(source.trim())) continue;
+    if (!translatable(source)) continue;
     const target = translation(source, language);
     originalText.set(node, { source, painted: target });
     if (current !== target) node.textContent = target;
   }
   for (const element of [root,...root.querySelectorAll('[placeholder],[aria-label],[title]')]) {
     if (element.closest(excluded)) continue;
-    const known = originalAttributes.get(element) || {};
+    const existing = originalAttributes.get(element);
+    let known = existing;
     for (const name of ['placeholder', 'aria-label', 'title']) {
       const current = element.getAttribute(name);
       if (current === null) continue;
-      const source = known[name] && current === known[name].painted ? known[name].source : current;
+      const source = known?.[name] && current === known[name].painted ? known[name].source : current;
+      if (!known?.[name] && !translatable(source)) continue;
       const target = translation(source, language);
+      if (!known) { known = {}; originalAttributes.set(element, known); }
       known[name] = { source, painted: target };
       if (current !== target) element.setAttribute(name, target);
     }
-    originalAttributes.set(element, known);
   }
 }
 

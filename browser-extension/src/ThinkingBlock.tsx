@@ -5,7 +5,7 @@ import {useNestedSmoothFollow} from './useSmoothFollow';
 
 export const ThinkingBlock=React.memo(function ThinkingBlock({ block }: { block: any }) {
   const [open, setOpen] = useState(!!block.active);
-  const scrolling=useNestedSmoothFollow<HTMLPreElement>(!!block.active,open);
+  const scrolling=useNestedSmoothFollow<HTMLPreElement>(!!block.active,open,block.content?.length || 0);
   const wasActive = useRef(!!block.active);
   useLayoutEffect(() => {
     if (wasActive.current !== !!block.active) { setOpen(!!block.active); wasActive.current = !!block.active; }

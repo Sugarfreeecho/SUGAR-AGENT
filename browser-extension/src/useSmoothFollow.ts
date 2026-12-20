@@ -15,7 +15,7 @@ export function createFollowGroup(){
 }
 type Group=ReturnType<typeof createFollowGroup>;
 export const ScrollFollowContext=React.createContext<Group|null>(null);
-type Options={active:boolean;visible?:boolean;boundary?:string;group?:Group|null;root?:boolean;snapOnBoundary?:boolean;onChange?:(following:boolean)=>void};
+type Options={active:boolean;visible?:boolean;boundary?:string;group?:Group|null;root?:boolean;snapOnBoundary?:boolean;contentKey?:unknown;onChange?:(following:boolean)=>void};
 
 export function useSmoothFollow<T extends HTMLElement=HTMLDivElement>(options:Options){
   const ref=useRef<T|null>(null),following=useRef(true),detached=useRef(false);
@@ -60,6 +60,7 @@ export function useSmoothFollow<T extends HTMLElement=HTMLDivElement>(options:Op
       preserveViewport(){const node=state.current.node;if(!node)return;pause();latest.current.group?.pause();state.current.anchor={top:node.scrollTop,height:node.scrollHeight};},
     };
   }
+  const visibleFlag=options.visible!==false;
   useLayoutEffect(()=>{
     const s=state.current,node=ref.current,opt=latest.current,visible=opt.visible!==false;
     const changed=s.node!==node || s.boundary!==opt.boundary;
@@ -85,12 +86,12 @@ export function useSmoothFollow<T extends HTMLElement=HTMLDivElement>(options:Op
     else if(s.active && !opt.active && following.current && !opt.group?.blocked){actions.current.cancel();controller.snapToBottom(node);}
     s.active=opt.active;s.lastTop=node.scrollTop;
     actions.current.request();
-  });
+  },[options.active,visibleFlag,options.boundary,options.group,options.root,options.snapOnBoundary,options.contentKey]);
   useLayoutEffect(()=>()=>{state.current.cleanup?.();actions.current.cancel();},[]);
   return {ref,following,...actions.current} as {ref:React.MutableRefObject<T|null>;following:React.MutableRefObject<boolean>;onScroll:()=>void;toBottom:()=>void;reset:()=>void;preserveViewport:()=>void};
 }
 
-export function useNestedSmoothFollow<T extends HTMLElement=HTMLDivElement>(active:boolean,visible:boolean){
+export function useNestedSmoothFollow<T extends HTMLElement=HTMLDivElement>(active:boolean,visible:boolean,contentKey?:unknown){
   const group=useContext(ScrollFollowContext);
-  return useSmoothFollow<T>({active,visible,group});
+  return useSmoothFollow<T>({active,visible,group,contentKey});
 }

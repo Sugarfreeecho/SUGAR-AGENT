@@ -12,8 +12,7 @@
     "scripting",
     "contextMenus",
     "alarms",
-    "activeTab",
-    "downloads"
+    "activeTab"
   ],
   "host_permissions": [
     "http://*/*",
@@ -50,7 +49,7 @@
     }
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' http: https: ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*"
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' http: https: ws://127.0.0.1:* ws://localhost:* ws://[::1]:*; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:* http://[::1]:*"
   },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt7WpeU7aA2VsIsE4lFfFqmwUQctblhxi2kaLhf6sxIIDMVtAnmEm+uvGIKY00mqErJvRtr4xiBXDQ61zW0X3AupoVDZ0EnjZmp7ijy5f+aqLzrfD4ABfqm2YkIQ4b38APrYMMvKbvYAA7CTvgAASq53VthT5w5Zh2+oVgVHanIgtf+FhGexVUIX/1LdlOZae2j1tiBgr0H9HVM3VLYGGs6khERid4qAlu8AN6zX37vUm5Ug6VZL8LKO0awd/kbMmzwkGTSt0rUXqE04k+0EsCCFZCMcjrMMr4YWjOeTrTlUKUHd37fsqS/R5zw/1+2NQq2FEQUb9PFeVz2D0fXK+1wIDAQAB"
 }
