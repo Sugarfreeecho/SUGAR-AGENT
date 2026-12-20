@@ -24,7 +24,7 @@ import { WorkspacePicker } from './WorkspacePicker';
 import { PermissionPicker } from './PermissionPicker';
 import { ContextMeter } from './ContextMeter';
 import { HumanCard } from './HumanInteractions';
-import { humanEvent, humanKey, mergeHumans } from './human.mjs';
+import { humanEvent, humanKey, mergeHumans, reconcileHumans } from './human.mjs';
 import { mergeSessionMetadata, latestPermission } from './session-sync.mjs';
 import { Popover } from './Popover';
 import { Feedback } from './Feedback';
@@ -223,7 +223,11 @@ export function Sidebar() {
     const epoch = ++humanEpoch.current;
     try {
       const result = await extension({type:'api',path:'/api/browser/v1/human/list',body:{session_id:id,include_descendants:false}});
-      if (sessionRef.current === id && humanEpoch.current === epoch) {setHumans(previous=>mergeHumans(previous,(result.records || []).filter((record:any)=>record.session_id===id)));setHumanError('');}
+      if (sessionRef.current === id && humanEpoch.current === epoch) {
+        const rows = (result.records || []).map((record:any)=>record.session_id?record:{...record,session_id:id}).filter((record:any)=>record.session_id===id);
+        setHumans(previous=>reconcileHumans(previous,rows,id));
+        setHumanError('');
+      }
     } catch (caught) { if (sessionRef.current === id && humanEpoch.current === epoch) setHumanError((caught as Error).message); }
   },[]);
   const updateHuman=useCallback((record:any)=>{setHumans(previous=>mergeHumans(previous,[record]));},[]);
@@ -541,7 +545,12 @@ export function Sidebar() {
         }
         const human=humanEvent(message.event,message.session_id);
         if(human && !hydrating.current) updateHuman(human);
-        if(human || ['tool_approval_required','question_requested'].includes(message.event.type)) void refreshHumans(message.session_id);
+        const toolName=String(message.event.tool || message.event.tool_name || message.event.name || '');
+        if(human || ['tool_approval_required','question_requested'].includes(message.event.type)
+          || (message.event.type==='tool_call' && toolName==='ask_user')
+          || (message.event.type==='tool_execution_state' && toolName==='ask_user' && message.event.status!=='waiting_input')) {
+          void refreshHumans(message.session_id);
+        }
         if (['run_finished', 'run_failed', 'run_interrupted'].includes(message.event.type)) { void refreshSessions().catch(() => {}); void loadSessionState(message.session_id); void refreshHumans(message.session_id); }
       } else if (message.type === 'session.error') setError(message.message);
       else if (message.type === 'context') { setContexts(previous => [...previous, message.value]); void chrome.storage.session.remove('sugar.pendingContext'); }
@@ -573,6 +582,17 @@ export function Sidebar() {
     if (sessionId && !loading) void chrome.storage.session.set({ ['sugar.composer.' + sessionId]: { contexts, uploads, selectedSkills } });
   }, [contexts, uploads, selectedSkills, sessionId, loading]);
   useEffect(()=>{if(pendingMessages.length || pendingFacts.current.length)setTimeline((previous:any)=>reconcilePendingTurns(previous,[...pendingMessages,...pendingFacts.current]));},[pendingMessages,timeline.turns]);
+  const hasPendingHumans=humans.some(record=>record.session_id===sessionId && record.status==='pending');
+  useEffect(()=>{
+    if(!sessionId || loading || connection.status!=='connected' || view!=='chat' || !hasPendingHumans)return;
+    let cancelled=false,timer:ReturnType<typeof setTimeout>|undefined;
+    const schedule=(delay=2500)=>{clearTimeout(timer);if(!cancelled && !document.hidden)timer=setTimeout(tick,delay);};
+    const tick=()=>{if(cancelled || document.hidden)return;void refreshHumans(sessionId).finally(()=>schedule(2500));};
+    const onVisibility=()=>{if(!document.hidden)schedule(200);else clearTimeout(timer);};
+    document.addEventListener('visibilitychange',onVisibility);
+    schedule(2500);
+    return()=>{cancelled=true;clearTimeout(timer);document.removeEventListener('visibilitychange',onVisibility);};
+  },[sessionId,loading,connection.status,view,hasPendingHumans,refreshHumans]);
   const hasPendingSteers=!!pendingMessages.length || !!timeline.pendingSteers?.some((item:any)=>['sending','queued','claimed','interrupting','restarting','deferred'].includes(item.status));
   useEffect(()=>{
     if(!sessionId || loading || connection.status!=='connected' || view!=='chat')return;

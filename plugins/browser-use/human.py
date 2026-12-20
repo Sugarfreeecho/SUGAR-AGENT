@@ -57,8 +57,9 @@ def install_human_routes(router, authenticate, authorize_session, control):
                                 continue
                             raise
                     rows = await asyncio.to_thread(service().list, target, kind=kind)
-                    terminal = [row for row in rows if row.get("status") != "pending"][-100:]
-                    target_records.extend([{**row, "session_id": target} for row in rows if row.get("status") == "pending"] + terminal)
+                    pending_rows = [{**row, "session_id": target} for row in rows if row.get("status") == "pending"]
+                    terminal_rows = [{**row, "session_id": target} for row in rows if row.get("status") != "pending"][-100:]
+                    target_records.extend(pending_rows + terminal_rows)
                 # A child may disappear or lose its grant while disk reads yield.
                 authorize_target("session.history", target)
             except HTTPException as error:

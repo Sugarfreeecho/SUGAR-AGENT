@@ -675,6 +675,14 @@ def install(app, context, plugin):
                         break
                     before = next_before
                 if not permitted:
+                    from runtime_v2.execution_journal import ExecutionJournal
+                    journal = ExecutionJournal(
+                        application.service.manager.sessions_dir,
+                        path_resolver=application.service.manager._resolve_session_path,
+                    )
+                    recovery = await asyncio.to_thread(journal.read, session_id)
+                    permitted = references(recovery.get("execution_records", []))
+                if not permitted:
                     raise HTTPException(404, "Image not found in this conversation")
                 ref = await asyncio.to_thread(store.ref_by_id, attachment_id)
                 stored = await store.read_image(ref)

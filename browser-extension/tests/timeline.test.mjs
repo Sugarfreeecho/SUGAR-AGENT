@@ -319,3 +319,40 @@ test('history reload still drops finished turns that the snapshot owns', () => {
   const merged=mergeLiveTurns(next,previous);
   assert.equal(merged,next);
 });
+
+test('tool_call and tool_snapshot extract image attachments from event.attachments with path fallback and deduplication', () => {
+  const attachment = { attachmentId: 'img-read-1', mediaType: 'image/png', bytes: 20480, width: 640, height: 480 };
+  const nonImage = { attachmentId: 'doc-1', mediaType: 'application/pdf', bytes: 1024 };
+  let state = applyTimeline(initialTimeline('s'), { type: 'user', run_id: 'r', content: '看下这张图' });
+  state = applyTimeline(state, {
+    type: 'tool_call',
+    run_id: 'r',
+    tool_call_id: 'call-read',
+    tool: 'read_file',
+    args: { path: '/workspace/screenshots/preview.png' },
+    result: '{"ok":true,"path":"screenshots/preview.png"}',
+    attachments: [attachment, nonImage],
+    execution_status: 'completed',
+  }, 'live:1');
+  let block = state.turns[0].process[0];
+  assert.deepEqual(block.images, ['img-read-1']);
+  assert.equal(block.imageMeta['img-read-1'].name, 'preview.png');
+  assert.equal(block.imageMeta['img-read-1'].bytes, 20480);
+
+  // Replaying an execution snapshot with the same attachment does not duplicate IDs.
+  state = applyTimeline(state, {
+    type: 'tool_snapshot',
+    run_id: 'r',
+    tool_call_id: 'call-read',
+    tool: 'read_file',
+    args: { path: '/workspace/screenshots/preview.png' },
+    result: '{"ok":true,"path":"screenshots/preview.png"}',
+    attachments: [attachment],
+    execution_status: 'completed',
+    execution_runtime_seq: 10,
+    replayed_snapshot: true,
+  }, 'snap:10');
+  block = state.turns[0].process[0];
+  assert.deepEqual(block.images, ['img-read-1']);
+  assert.equal(block.imageMeta['img-read-1'].name, 'preview.png');
+});

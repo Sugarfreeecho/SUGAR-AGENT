@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {humanEvent,mergeHumans,approvalChoices,questionAnswers,questionError} from '../src/human.mjs';
+import {humanEvent,mergeHumans,reconcileHumans,approvalChoices,questionAnswers,questionError} from '../src/human.mjs';
 import {applyTimeline,initialTimeline} from '../src/timeline.mjs';
 
 test('human events keep child session identity and never add empty message turns',()=>{
@@ -27,4 +27,22 @@ test('approval buttons follow server flags, forced confirmation and workspace ax
   assert.deepEqual(approvalChoices({allow_session_available:false}).map(x=>x.decision),['allow_once']);
   assert.deepEqual(approvalChoices({allow_always_available:true,rule_pattern:'git status'}).map(x=>x.decision),['allow_once','allow_always']);
   assert.deepEqual(approvalChoices({external_workspace_grantable:true}).map(x=>x.decision),['allow_external_workspace_once','allow_external_workspace']);
+});
+test('reconcileHumans prunes stale pending cards missing from authoritative snapshot and applies terminal updates',()=>{
+  const staleAsk={session_id:'s1',kind:'question',interaction_id:'ask-stale',status:'pending',created_at:'2026-01-01T00:00:01Z'};
+  const answeredAsk={session_id:'s1',kind:'question',interaction_id:'ask-done',status:'pending',created_at:'2026-01-01T00:00:02Z'};
+  const otherSessionAsk={session_id:'s2',kind:'question',interaction_id:'ask-other',status:'pending',created_at:'2026-01-01T00:00:03Z'};
+  const alreadyTerminal={session_id:'s1',kind:'question',interaction_id:'ask-old',status:'resolved',created_at:'2026-01-01T00:00:00Z'};
+  const rows=reconcileHumans(
+    [alreadyTerminal,staleAsk,answeredAsk,otherSessionAsk],
+    [{...answeredAsk,status:'resolved',answers:[{question_id:'q1',selected_option_ids:['o1']}]}],
+    's1',
+  );
+  assert.deepEqual(rows.map(r=>[r.interaction_id,r.status]),[
+    ['ask-old','resolved'],
+    ['ask-done','resolved'],
+    ['ask-other','pending'],
+  ]);
+  const cleared=reconcileHumans([staleAsk],[],'s1');
+  assert.deepEqual(cleared,[]);
 });

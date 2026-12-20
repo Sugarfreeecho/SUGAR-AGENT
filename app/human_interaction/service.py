@@ -792,10 +792,32 @@ async def wait_for_user_answers(
         future = _register_waiter(session_id, "question", iid)
 
     async def cancel_request(reason):
-        return await run_fact_commit(
+        cancelled = await run_fact_commit(
             partial(service.cancel, reason=reason), session_id, iid,
             trace_state=trace_state,
         )
+        if isinstance(cancelled, dict):
+            event_payload = {
+                "type": "interaction_cancelled",
+                **cancelled,
+                "session_id": str(cancelled.get("session_id") or session_id),
+                "react_iter": react_iter,
+                "_runtime_v2_committed": True,
+            }
+            emitted = False
+            if emit is not None:
+                try:
+                    await emit(event_payload)
+                    emitted = True
+                except Exception:
+                    emitted = False
+            if not emitted:
+                try:
+                    from session_event_bus import publish_session_event
+                    await publish_session_event(session_id, event_payload)
+                except Exception:
+                    pass
+        return cancelled
 
     try:
         trace = LocalOperationTrace("ask_user_card_prepare", session_id=session_id,

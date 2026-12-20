@@ -186,14 +186,43 @@ function plain(value) {
   }).filter(Boolean).join('\n\n');
   return value ? JSON.stringify(value, null, 2) : '';
 }
-const images = value => Array.isArray(value) ? value.filter(block => block.type === 'image' && block.attachment?.attachmentId).map(block => block.attachment.attachmentId) : [];
-const imageMeta = value => {
+const isImageAttachment = attachment => !!(attachment?.attachmentId
+  && (!attachment.mediaType || String(attachment.mediaType).toLowerCase().startsWith('image/'))
+  && (!attachment.kind || attachment.kind === 'image'));
+const images = value => Array.isArray(value) ? value.filter(block => block?.type === 'image' && isImageAttachment(block.attachment)).map(block => block.attachment.attachmentId) : [];
+const imageMeta = (value, fallbackName = '') => {
   const out = {};
   if (Array.isArray(value)) for (const block of value) {
     const attachment = block?.type === 'image' ? block.attachment : null;
-    if (attachment?.attachmentId) out[attachment.attachmentId] = {...attachment};
+    if (isImageAttachment(attachment)) {
+      out[attachment.attachmentId] = {
+        ...attachment,
+        ...(fallbackName && !attachment.name ? { name: fallbackName } : {}),
+      };
+    }
   }
   return out;
+};
+const attachmentImages = value => Array.isArray(value)
+  ? value.map(row => row?.attachment || row).filter(isImageAttachment).map(attachment => attachment.attachmentId)
+  : [];
+const attachmentImageMeta = (value, fallbackName = '') => {
+  const out = {};
+  if (Array.isArray(value)) for (const row of value) {
+    const attachment = row?.attachment || row;
+    if (isImageAttachment(attachment)) {
+      out[attachment.attachmentId] = {
+        ...attachment,
+        ...(fallbackName && !attachment.name ? { name: fallbackName } : {}),
+      };
+    }
+  }
+  return out;
+};
+const toolPathName = args => {
+  if (!args || typeof args !== 'object') return '';
+  const raw = typeof args.path === 'string' ? args.path : typeof args.file_path === 'string' ? args.file_path : '';
+  return raw ? raw.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || '' : '';
 };
 
 const toolName = event => [event.name, event.tool_name, event.tool].find(value => typeof value === 'string' && value) || '工具操作';
@@ -401,10 +430,21 @@ export function applyTimeline(state, event, identity, timing = {}) {
       insertProcessBlock(turn,block);
     }
     applyToolEvent(block,event,plain,{...timing,reveal});
-    if(block.hasResult)block.images=images(block.result);
+    const fallbackName = toolPathName(block.args);
+    const resultImages = block.hasResult ? images(block.result) : [];
+    const eventImages = attachmentImages(event.attachments);
+    const mergedImages = [...new Set([...(block.images || []), ...resultImages, ...eventImages])];
+    if (mergedImages.length) {
+      block.images = mergedImages;
+      block.imageMeta = {
+        ...(block.imageMeta || {}),
+        ...(block.hasResult ? imageMeta(block.result, fallbackName) : {}),
+        ...attachmentImageMeta(event.attachments, fallbackName),
+      };
+    }
     if(block.active && !timing.history && type!=='tool_snapshot') {turn.status='running';if(turn===turns.at(-1))running=true;}
   }
-  if (type === 'final') { turn.final = plain(event.content); turn.finalImages = images(event.content); turn.body = '';turn.bodyPhase=null;turn.bodyCommitted=false; if (!event.ephemeral && turn.status === 'history') turn.status = 'succeeded'; }
+  if (type === 'final') { turn.final = plain(event.content); turn.finalImages = [...new Set([...images(event.content), ...attachmentImages(event.attachments)])]; turn.body = '';turn.bodyPhase=null;turn.bodyCommitted=false; if (!event.ephemeral && turn.status === 'history') turn.status = 'succeeded'; }
   const activeRun=state.turns.findLast(item=>item.status==='running')?.runId || (state.running?state.turns.at(-1)?.runId:'');
   const endsActiveRun=!run || !activeRun || activeRun===run;
   const outcome=runOutcome(event);

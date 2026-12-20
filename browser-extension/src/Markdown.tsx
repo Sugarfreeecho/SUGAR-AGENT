@@ -90,7 +90,7 @@ export const RichMarkdown=React.memo(function RichMarkdown({ text, basePath = ''
       setPreview({...file, source, ...(file.blob ? {url:URL.createObjectURL(file.blob)} : {})});
     } catch (error) { if (epoch === previewEpoch.current) setPreview({name:'无法打开文件', source, error:(error as Error).message}); }
   }
-  const html = useMemo(() => DOMPurify.sanitize(marked.parse(text || '', { async: false, gfm: true }) as string,
+  const html = useMemo(() => DOMPurify.sanitize(marked.parse(text || '', { async: false, gfm: true, breaks: true }) as string,
     { FORBID_TAGS: ['iframe', 'form', 'input'] }), [text]);
   useEffect(() => {
     const container = root.current;

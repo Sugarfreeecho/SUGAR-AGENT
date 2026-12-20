@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { marked } from 'marked';
 import {
   classifyImageSource,
   eventKey,
@@ -114,4 +115,22 @@ test('manifest removes unused downloads permission and allows IPv6 loopback in C
   assert.equal(manifest.permissions.includes('downloads'), false);
   assert.match(manifest.content_security_policy.extension_pages, /ws:\/\/\[::1\]:\*/);
   assert.match(manifest.content_security_policy.extension_pages, /http:\/\/\[::1\]:\*/);
+});
+
+test('markdown breaks:true preserves single newlines in text without breaking code blocks or tables', async () => {
+  const source = await readFile(new URL('../src/Markdown.tsx', import.meta.url), 'utf8');
+  assert.match(source, /marked\.parse\([^)]*breaks:\s*true/);
+  const prose = marked.parse('第一行\n第二行\n第三行', { async: false, gfm: true, breaks: true });
+  assert.match(prose, /第一行<br>\s*第二行<br>\s*第三行/);
+  const code = marked.parse('```txt\nline1\nline2\n```', { async: false, gfm: true, breaks: true });
+  assert.doesNotMatch(code, /<br>/);
+  const table = marked.parse('| A | B |\n| - | - |\n| 1 | 2 |', { async: false, gfm: true, breaks: true });
+  assert.match(table, /<table>/);
+  assert.doesNotMatch(table, /<br>/);
+});
+
+test('ToolBlock renders tool results in pre blocks and image strips outside collapsed details', async () => {
+  const source = await readFile(new URL('../src/ToolBlock.tsx', import.meta.url), 'utf8');
+  assert.match(source, /tool-result"><strong>结果<\/strong><pre>\{block\.content\}<\/pre>/);
+  assert.match(source, /<\/details>\s*\{!!block\.images\?\.length && <div className="message-images tool-images">/);
 });

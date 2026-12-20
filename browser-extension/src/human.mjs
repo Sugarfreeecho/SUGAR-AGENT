@@ -20,6 +20,14 @@ export function mergeHumans(current, incoming) {
   }
   return [...rows.values()].sort((a,b)=>String(a.created_at || '').localeCompare(String(b.created_at || '')));
 }
+export function reconcileHumans(current, authoritative, sessionId) {
+  const incomingKeys = new Set(authoritative.map(humanKey));
+  // /human/list always includes every pending interaction for the session.
+  // Any local pending card absent from the authoritative snapshot was already
+  // resolved, cancelled, or truncated outside this sidebar and must not linger.
+  const pruned = current.filter(row => !(row.session_id === sessionId && row.status === 'pending' && !incomingKeys.has(humanKey(row))));
+  return mergeHumans(pruned, authoritative);
+}
 export function approvalChoices(record) {
   const workspace = !record.force_approval && record.external_workspace_grantable;
   const choices = [{decision:workspace?'allow_external_workspace_once':'allow_once',label:'本次允许'}];

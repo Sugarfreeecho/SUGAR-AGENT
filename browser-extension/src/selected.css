@@ -107,7 +107,7 @@ html,body,#root{width:100%;height:100%;margin:0;overflow:hidden}
 /* Tool sections are compact rows, rather than page sections with 16px padding. */
 .tool-section{padding:0;margin:0 0 6px;min-width:0}.tool-section:last-child{margin-bottom:0}
 .tool-section>strong{display:block;font-size:10px;font-weight:400;line-height:17px;color:var(--secondary)}
-.app .tool-scroll pre{margin:2px 0 0;max-height:none;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere;font-size:10px;line-height:16px}
+.app .tool-scroll pre{margin:2px 0 0;max-height:none;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;font-size:10px;line-height:16px}
 .app .tool-section>pre,.app .tool-output-history>pre{padding:0}
 .tool-scroll .markdown{max-height:none;overflow:visible;font-size:11px;line-height:17px}
 .tool-scroll>p{font-size:10px;margin:0}.tool-output-history{font-size:10px;color:var(--secondary)}
@@ -146,4 +146,6 @@ html,body,#root{width:100%;height:100%;margin:0;overflow:hidden}
 .error-boundary h1{font-size:14px;margin:0}
 .error-boundary pre{margin:0;padding:8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto}
 .error-boundary-actions{display:flex;gap:8px;flex-wrap:wrap}
+.markdown :not(pre)>code{overflow-wrap:anywhere;word-break:break-word}
+.tool-images{justify-content:flex-start;margin:4px 0 6px}
 
