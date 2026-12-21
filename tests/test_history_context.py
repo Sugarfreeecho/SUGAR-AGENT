@@ -486,3 +486,144 @@ def test_raw_scan_handles_non_ascii_uppercase_and_snapshot_non_dict_ui_indices(t
     assert res["results"][0]["ref"] == f"history:{sid}:event:7:ui:1"
     read = history_context(manager, sid, action="read", scope="current", ref=res["results"][0]["ref"])
     assert "ПРИВЕТ ÜBER secret" in read["content"]
+
+
+def test_history_context_tags_truncated_and_deleted_events_on_search_and_read(tmp_path):
+    import history_global_index as hgi
+    from history_context import (
+        DELETED_TAG,
+        _render_event_row,
+        _ui_row_text,
+        history_context,
+    )
+    from runtime_v2 import RuntimeHistoryOps
+
+    sid = str(uuid.uuid4())
+    ops = RuntimeHistoryOps(tmp_path)
+    u1 = ops.commit_user_turn(sid, "keep_alpha shared_token", operation_id="u1")
+    a1 = ops.commit_assistant_final(sid, "keep_beta", operation_id="a1")
+    u2 = ops.commit_user_turn(sid, "removed_gamma shared_token", operation_id="u2")
+    a2 = ops.commit_assistant_final(sid, "removed_delta", operation_id="a2")
+    ops.truncate_visible_history_before_seq(
+        sid, target_seq=u2.seq, keep_to_seq=a1.seq, reason="runtime_v2_truncate",
+    )
+    u2_new = ops.commit_user_turn(sid, "rewritten_epsilon shared_token", operation_id="u2-new")
+    # Also test standalone message_deleted on one post-truncate turn.
+    u3 = ops.commit_user_turn(sid, "single_deleted_zeta", operation_id="u3")
+    ops.delete_message(sid, u3.seq, reason="single_delete")
+
+    manager = _SessionManager(tmp_path)
+
+    def verify_queries():
+        # 1) Active kept turn -> no deleted tag/flag.
+        kept = history_context(manager, sid, action="search", scope="current", query="keep_alpha")
+        assert len(kept["results"]) == 1
+        assert kept["results"][0]["content"] == "用户：keep_alpha shared_token"
+        assert "deleted" not in kept["results"][0]
+        read_kept = history_context(manager, sid, action="read", scope="current", ref=kept["results"][0]["ref"])
+        assert read_kept == {"content": "用户：keep_alpha shared_token"}
+
+        # 2) Truncated turn -> tagged [已删除] and deleted=True on both search and read.
+        removed = history_context(manager, sid, action="search", scope="current", query="removed_gamma")
+        assert len(removed["results"]) == 1
+        assert removed["results"][0]["content"].startswith(f"{DELETED_TAG} 用户：removed_gamma")
+        assert removed["results"][0]["deleted"] is True
+        read_removed = history_context(manager, sid, action="read", scope="current", ref=removed["results"][0]["ref"])
+        assert read_removed["deleted"] is True
+        assert read_removed["content"].startswith(f"{DELETED_TAG} 用户：removed_gamma")
+
+        # 3) Truncated assistant reply -> also tagged [已删除].
+        removed_a = history_context(manager, sid, action="search", scope="current", query="removed_delta")
+        assert len(removed_a["results"]) == 1
+        assert removed_a["results"][0]["deleted"] is True
+        assert removed_a["results"][0]["content"] == f"{DELETED_TAG} 助手：removed_delta"
+
+        # 4) Rewritten turn written AFTER truncate -> active (NOT tagged).
+        rewritten = history_context(manager, sid, action="search", scope="current", query="rewritten_epsilon")
+        assert len(rewritten["results"]) == 1
+        assert "deleted" not in rewritten["results"][0]
+        assert rewritten["results"][0]["content"] == "用户：rewritten_epsilon shared_token"
+
+        # 5) Standalone message_deleted -> tagged [已删除].
+        single = history_context(manager, sid, action="search", scope="current", query="single_deleted_zeta")
+        assert len(single["results"]) == 1
+        assert single["results"][0]["deleted"] is True
+        assert single["results"][0]["content"] == f"{DELETED_TAG} 用户：single_deleted_zeta"
+
+    # Verify on raw scan path.
+    verify_queries()
+
+    # Verify identical behavior via global SQLite index path.
+    hgi._build(tmp_path, tmp_path / sid / "events.jsonl", _render_event_row, _ui_row_text)
+    verify_queries()
+
+    # Verify identical text in a deleted turn never hides a later active turn with the same text.
+    ops.truncate_visible_history_before_seq(
+        sid, target_seq=u2_new.seq, keep_to_seq=a1.seq, reason="runtime_v2_truncate",
+    )
+    ops.commit_user_turn(sid, "rewritten_epsilon shared_token", operation_id="u2-again")
+    both = history_context(manager, sid, action="search", scope="current", query="rewritten_epsilon")
+    assert len(both["results"]) == 2
+    assert any(r.get("deleted") is True and r["content"].startswith(DELETED_TAG) for r in both["results"])
+    assert any("deleted" not in r and not r["content"].startswith(DELETED_TAG) for r in both["results"])
+
+
+def test_history_context_tags_deleted_compacted_ui_rows_and_archives(tmp_path):
+    import history_global_index as hgi
+    from agent_messages import UserMessage
+    from history_context import (
+        DELETED_TAG,
+        _archive_renderer,
+        _render_event_row,
+        _ui_row_text,
+        archive_messages,
+        history_context,
+    )
+    from runtime_v2 import RuntimeHistoryOps, RuntimeV2LogCompactionService
+
+    sid = str(uuid.uuid4())
+    manager = _SessionManager(tmp_path)
+    ops = RuntimeHistoryOps(tmp_path)
+    u1 = ops.commit_user_turn(sid, "compacted_keep_one", operation_id="u1")
+    a1 = ops.commit_assistant_final(sid, "compacted_keep_ans", operation_id="a1")
+    u2 = ops.commit_user_turn(sid, "compacted_drop_two", operation_id="u2")
+    ops.commit_assistant_final(sid, "compacted_drop_ans", operation_id="a2")
+    for i in range(20):
+        ops._append_and_snapshot(sid, "status", {"content": f"pad-{i}-" + "x" * 200})
+
+    compact_res = RuntimeV2LogCompactionService(tmp_path).compact(sid, keep_backup=False)
+    assert compact_res["compacted"] is True
+
+    # Add an archive referenced by a post-compaction event, then truncate back to a1.
+    arch = archive_messages(manager, sid, [UserMessage(content="archived_truncated_secret")], reason="test")
+    ops.commit_user_turn(sid, f"summary referencing {arch['ref']}", operation_id="u3")
+    ops.truncate_visible_history_before_seq(
+        sid, target_seq=u2.seq, keep_to_seq=a1.seq, reason="runtime_v2_truncate",
+    )
+
+    def check():
+        kept = history_context(manager, sid, action="search", scope="current", query="compacted_keep_one")
+        assert len(kept["results"]) == 1
+        assert "deleted" not in kept["results"][0]
+        assert not kept["results"][0]["content"].startswith(DELETED_TAG)
+
+        dropped = history_context(manager, sid, action="search", scope="current", query="compacted_drop_two")
+        assert len(dropped["results"]) == 1
+        assert dropped["results"][0]["deleted"] is True
+        assert dropped["results"][0]["content"].startswith(f"{DELETED_TAG} 用户：compacted_drop_two")
+        read_dropped = history_context(manager, sid, action="read", scope="current", ref=dropped["results"][0]["ref"])
+        assert read_dropped["deleted"] is True
+        assert read_dropped["content"].startswith(f"{DELETED_TAG} 用户：compacted_drop_two")
+
+        dropped_arch = history_context(manager, sid, action="search", scope="current", query="archived_truncated_secret")
+        assert len(dropped_arch["results"]) == 1
+        assert dropped_arch["results"][0]["deleted"] is True
+        assert dropped_arch["results"][0]["content"].startswith(f"{DELETED_TAG} 用户：archived_truncated_secret")
+        read_arch = history_context(manager, sid, action="read", scope="current", ref=dropped_arch["results"][0]["ref"])
+        assert read_arch["deleted"] is True
+        assert read_arch["content"].startswith(f"{DELETED_TAG} 用户：archived_truncated_secret")
+
+    check()
+    hgi._build(tmp_path, tmp_path / sid / "events.jsonl", _render_event_row, _ui_row_text)
+    hgi._build(tmp_path, Path(arch["path"]), _archive_renderer(Path(arch["path"])), None)
+    check()

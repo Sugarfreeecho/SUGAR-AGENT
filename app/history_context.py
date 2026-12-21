@@ -21,6 +21,7 @@ from agent_messages import AssistantMessage, SystemMessage, ToolMessage, UserMes
 
 
 ARCHIVE_DIR_NAME = "history_context_archives"
+DELETED_TAG = "[已删除]"
 _ARCHIVE_LOCK = threading.RLock()
 _REF_RE = re.compile(
     r"^history:(?P<session>[0-9a-fA-F-]{32,36}):"
@@ -625,6 +626,249 @@ def _indexed_file(
     )
 
 
+def _int_or_none(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_deletion_ops_from_rows(rows: Iterable[Mapping[str, Any]]) -> tuple[tuple[Any, ...], ...]:
+    ops: list[tuple[Any, ...]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        event_type = str(row.get("type") or "")
+        if event_type not in {"visible_range_changed", "message_deleted"}:
+            continue
+        op_seq = _int_or_none(row.get("seq"))
+        if op_seq is None or op_seq <= 0:
+            continue
+        payload = row.get("payload")
+        if not isinstance(payload, Mapping):
+            payload = {}
+        ts = str(row.get("timestamp") or "")
+        if event_type == "visible_range_changed":
+            ops.append((
+                "range",
+                op_seq,
+                _int_or_none(payload.get("from_seq")),
+                _int_or_none(payload.get("to_seq")),
+                ts,
+            ))
+        else:
+            target_seq = _int_or_none(payload.get("target_seq"))
+            if target_seq is not None and target_seq > 0:
+                ops.append(("delete", op_seq, target_seq, None, ts))
+    ops.sort(key=lambda item: item[1])
+    return tuple(ops)
+
+
+def _load_deletion_ops(session_dir: Path) -> tuple[tuple[Any, ...], ...]:
+    """Load chronological truncation/deletion operations for one session."""
+    events_path = session_dir / "events.jsonl"
+    if not events_path.is_file():
+        return ()
+    try:
+        ev_stat = events_path.stat()
+    except OSError:
+        return ()
+
+    # Fast path: reuse fresh, reasonably sized snapshot.json history_ops.
+    snapshot_path = session_dir / "snapshots" / "snapshot.json"
+    try:
+        if snapshot_path.is_file() and snapshot_path.stat().st_size <= 2 * 1024 * 1024:
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8", errors="replace"))
+            stamp = snapshot.get("_event_log") if isinstance(snapshot, dict) else None
+            if (
+                isinstance(stamp, Mapping)
+                and _int_or_none(stamp.get("size")) == int(ev_stat.st_size)
+                and _int_or_none(stamp.get("mtime_ns")) == int(ev_stat.st_mtime_ns)
+            ):
+                history_ops = snapshot.get("history_ops")
+                if isinstance(history_ops, list):
+                    return _extract_deletion_ops_from_rows(history_ops)
+    except (OSError, TypeError, ValueError):
+        pass
+
+    # Fallback: C-level byte prefilter on events.jsonl; zero JSON decoding when untouched.
+    matched_rows: list[Mapping[str, Any]] = []
+    try:
+        with events_path.open("rb") as handle:
+            for raw in handle:
+                if b"visible_range_changed" not in raw and b"message_deleted" not in raw:
+                    continue
+                try:
+                    event = json.loads(raw.decode("utf-8", errors="replace"))
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(event, Mapping):
+                    matched_rows.append(event)
+    except OSError:
+        return ()
+    return _extract_deletion_ops_from_rows(matched_rows)
+
+
+def _seq_is_deleted(
+    ops: tuple[tuple[Any, ...], ...],
+    event_seq: int,
+    effective_seq: Optional[int] = None,
+) -> bool:
+    if not ops or event_seq <= 0:
+        return False
+    check_seq = int(effective_seq) if effective_seq is not None and int(effective_seq) > 0 else int(event_seq)
+    for kind, op_seq, arg1, arg2, _ts in ops:
+        if event_seq >= op_seq:
+            continue
+        if kind == "range":
+            from_seq, to_seq = arg1, arg2
+            if from_seq is not None and check_seq < from_seq:
+                return True
+            if to_seq is not None and check_seq > to_seq:
+                return True
+        elif kind == "delete":
+            if arg1 is not None and check_seq == arg1:
+                return True
+    return False
+
+
+def _compacted_row_runtime_seq(
+    events_path: Path,
+    compacted_seq: int,
+    ui_index: int,
+    cache: dict[int, Optional[list[Optional[int]]]],
+) -> Optional[int]:
+    if compacted_seq not in cache:
+        seqs: Optional[list[Optional[int]]] = None
+        try:
+            with events_path.open("rb") as handle:
+                for raw in handle:
+                    if b"runtime_snapshot_compacted" not in raw:
+                        continue
+                    try:
+                        event = json.loads(raw.decode("utf-8", errors="replace"))
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(event, Mapping) or _int_or_none(event.get("seq")) != compacted_seq:
+                        continue
+                    payload = event.get("payload")
+                    rows = payload.get("ui_events") if isinstance(payload, Mapping) else None
+                    if isinstance(rows, list):
+                        seqs = [
+                            _int_or_none(row.get("runtime_seq")) if isinstance(row, Mapping) else None
+                            for row in rows
+                        ]
+                    break
+        except OSError:
+            seqs = None
+        cache[compacted_seq] = seqs
+    seq_list = cache.get(compacted_seq)
+    if seq_list is not None and 0 <= ui_index < len(seq_list):
+        return seq_list[ui_index]
+    return None
+
+
+def _archive_is_deleted(
+    session_dir: Path,
+    archive_id: str,
+    archive_path: Path,
+    ops: tuple[tuple[Any, ...], ...],
+    cache: dict[str, bool],
+) -> bool:
+    if not ops or not archive_id:
+        return False
+    if archive_id in cache:
+        return cache[archive_id]
+    events_path = session_dir / "events.jsonl"
+    needle = archive_id.encode("utf-8")
+    saw_ref = False
+    saw_active_ref = False
+    try:
+        if events_path.is_file():
+            with events_path.open("rb") as handle:
+                for raw in handle:
+                    if needle not in raw:
+                        continue
+                    try:
+                        event = json.loads(raw.decode("utf-8", errors="replace"))
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(event, Mapping):
+                        continue
+                    ev_seq = _int_or_none(event.get("seq")) or 0
+                    if ev_seq <= 0:
+                        continue
+                    saw_ref = True
+                    if not _seq_is_deleted(ops, ev_seq):
+                        saw_active_ref = True
+                        break
+    except OSError:
+        pass
+    if saw_ref:
+        deleted = not saw_active_ref
+    else:
+        deleted = False
+        try:
+            if archive_path.is_file():
+                with archive_path.open("r", encoding="utf-8", errors="replace") as handle:
+                    first = json.loads(handle.readline() or "{}")
+                created_at = str(first.get("created_at") or "") if isinstance(first, Mapping) else ""
+                if created_at:
+                    for kind, _op_seq, _from_seq, to_seq, ts in ops:
+                        if kind == "range" and to_seq == 0 and ts and created_at <= ts:
+                            deleted = True
+                            break
+        except (OSError, TypeError, ValueError):
+            deleted = False
+    cache[archive_id] = deleted
+    return deleted
+
+
+def _ref_is_deleted(
+    session_dir: Path,
+    ref: str,
+    ops: tuple[tuple[Any, ...], ...],
+    *,
+    compacted_cache: dict[int, Optional[list[Optional[int]]]],
+    archive_cache: dict[str, bool],
+    ui_row_runtime_seq: Optional[int] = None,
+) -> bool:
+    if not ops:
+        return False
+    match = _REF_RE.match(str(ref or "").strip())
+    if not match:
+        return False
+    if match.group("seq") is not None:
+        ev_seq = int(match.group("seq"))
+        if match.group("ui") is not None:
+            if not any(op_seq > ev_seq for _k, op_seq, *_ in ops):
+                return False
+            effective = (
+                ui_row_runtime_seq
+                if ui_row_runtime_seq is not None
+                else _compacted_row_runtime_seq(
+                    session_dir / "events.jsonl",
+                    ev_seq,
+                    int(match.group("ui")),
+                    compacted_cache,
+                )
+            )
+            return _seq_is_deleted(ops, ev_seq, effective)
+        return _seq_is_deleted(ops, ev_seq)
+    archive_id = str(match.group("archive") or "")
+    if not archive_id:
+        return False
+    return _archive_is_deleted(
+        session_dir,
+        archive_id,
+        session_dir / ARCHIVE_DIR_NAME / f"{archive_id}.jsonl",
+        ops,
+        archive_cache,
+    )
+
+
 def _search_session(
     session_id: str,
     session_dir: Path,
@@ -638,18 +882,41 @@ def _search_session(
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     seen_content: set[str] = set()
+    deletion_ops: Optional[tuple[tuple[Any, ...], ...]] = None
+    compacted_seq_cache: dict[int, Optional[list[Optional[int]]]] = {}
+    archive_deleted_cache: dict[str, bool] = {}
+
+    def is_ref_deleted(ref: str) -> bool:
+        nonlocal deletion_ops
+        if deletion_ops is None:
+            deletion_ops = _load_deletion_ops(session_dir)
+        if not deletion_ops:
+            return False
+        return _ref_is_deleted(
+            session_dir,
+            ref,
+            deletion_ops,
+            compacted_cache=compacted_seq_cache,
+            archive_cache=archive_deleted_cache,
+        )
 
     def add_hit(ref: str, clean_text: str, source_path: Path) -> bool:
         if not clean_text or not all(term in clean_text.casefold() for term in terms):
             return False
-        content_key = " ".join(clean_text.split()).casefold()
+        deleted = is_ref_deleted(ref)
+        content_key = ("D:" if deleted else "A:") + " ".join(clean_text.split()).casefold()
         if content_key in seen_content:
             return False
         seen_content.add(content_key)
+        snippet = _search_snippet(clean_text, terms)
+        if deleted:
+            snippet = f"{DELETED_TAG} {snippet}"
         result: dict[str, Any] = {
             "ref": ref,
-            "content": _search_snippet(clean_text, terms),
+            "content": snippet,
         }
+        if deleted:
+            result["deleted"] = True
         if global_scope:
             result["session_id"] = session_id
         if include_source:
@@ -732,6 +999,7 @@ def _read_ref(
     session_dir = Path(session_manager._resolve_session_path(session_id)).resolve()
     rendered = ""
     source_file = ""
+    ui_row_runtime_seq: Optional[int] = None
     if match.group("seq") is not None:
         wanted = int(match.group("seq"))
         path = session_dir / "events.jsonl"
@@ -756,6 +1024,7 @@ def _read_ref(
                 rows = payload.get("ui_events") if isinstance(payload, Mapping) else None
                 row = rows[index] if isinstance(rows, list) and 0 <= index < len(rows) else None
                 if isinstance(row, Mapping):
+                    ui_row_runtime_seq = _int_or_none(row.get("runtime_seq"))
                     rendered = _ui_row_text(row)
             if not rendered:
                 rendered = _clean_event_text(value)
@@ -779,10 +1048,23 @@ def _read_ref(
             rendered = "\n\n".join(rendered_rows)
     if not rendered:
         raise ValueError("history_context ref not found")
+    deletion_ops = _load_deletion_ops(session_dir)
+    deleted = _ref_is_deleted(
+        session_dir,
+        ref,
+        deletion_ops,
+        compacted_cache={},
+        archive_cache={},
+        ui_row_runtime_seq=ui_row_runtime_seq,
+    )
+    if deleted:
+        rendered = f"{DELETED_TAG} {rendered}"
     start = max(0, int(offset or 0))
     limit = min(50_000, max(200, int(max_chars or 8_000)))
     chunk = rendered[start : start + limit]
     result: dict[str, Any] = {"content": chunk}
+    if deleted:
+        result["deleted"] = True
     next_offset = start + len(chunk) if start + len(chunk) < len(rendered) else None
     if next_offset is not None:
         result["next_offset"] = next_offset
@@ -1046,6 +1328,7 @@ def history_context(
 
 __all__ = [
     "ARCHIVE_DIR_NAME",
+    "DELETED_TAG",
     "active_excerpt",
     "archive_ref",
     "archive_item_ref",

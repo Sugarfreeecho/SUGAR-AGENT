@@ -5908,6 +5908,7 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "history_context",
         "Search or read durable conversation history (compressed archives and events). Default "
         "scope=current; use global only for other sessions. Search returns refs; pass one to action=read. "
+        "Records truncated or deleted from active history are tagged [已删除] (deleted=true). "
         "include_source=true only when raw-file inspection is required.",
         {
             "action": {
