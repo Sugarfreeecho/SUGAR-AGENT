@@ -1274,6 +1274,7 @@ function newDomContext(streamEl) {
         stream: streamEl,
         currentProcessGroup: null,
         lastUserEventIndex: -1,
+        turnRootUserEventIndex: -1,
         progressScrollers: {},
         progressStream: {},
         keyContextStreamFilter: { phase: 'seek', carry: '' },

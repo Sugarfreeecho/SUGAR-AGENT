@@ -1012,6 +1012,38 @@ function latestVisibleUserEventIndex(stream) {
     return maxIdx;
 }
 
+function latestVisibleUserWrap(stream) {
+    if (!stream || !stream.querySelectorAll) return null;
+    var best = null;
+    var bestIdx = -1;
+    stream.querySelectorAll('.msg-wrap--user[data-event-index]').forEach(function (wrap) {
+        var n = Number(wrap.getAttribute('data-event-index'));
+        if (Number.isFinite(n) && Math.floor(n) >= bestIdx) {
+            bestIdx = Math.floor(n);
+            best = wrap;
+        }
+    });
+    if (best) return best;
+    var users = stream.querySelectorAll('.msg-wrap--user');
+    return users.length ? users[users.length - 1] : null;
+}
+
+function seedTurnAnchorFromStream(ctx, stream) {
+    if (!ctx) return;
+    var wrap = latestVisibleUserWrap(stream || ctx.stream);
+    if (!wrap) return;
+    var idx = Number(wrap.getAttribute('data-event-index'));
+    if (Number.isFinite(idx) && idx >= 0) {
+        ctx.lastUserEventIndex = Math.floor(idx);
+        ctx.turnRootUserEventIndex = Math.floor(idx);
+    }
+    var seq = Number(wrap.getAttribute('data-runtime-seq'));
+    if (Number.isFinite(seq) && seq > 0) {
+        ctx.lastUserRuntimeSeq = Math.floor(seq);
+        ctx.turnRootUserRuntimeSeq = Math.floor(seq);
+    }
+}
+
 function hasVisibleFinalAfterUser(stream, userEventIndex) {
     if (!stream || !stream.querySelectorAll) return false;
     var found = false;
@@ -1057,6 +1089,7 @@ function renderFinalRecordIfMissing(sessionId, ctx, stream, finalRecord, userEve
     if (hasDuplicateVisibleFinal(stream, userEventIndex, content)) return true;
     var renderCtx = ctx || newDomContext(stream);
     renderCtx.stream = stream;
+    seedTurnAnchorFromStream(renderCtx, stream);
     renderCtx.lastUserEventIndex = Math.max(renderCtx.lastUserEventIndex || -1, userEventIndex);
     renderMessageRecord(renderCtx, finalRecord, sessionId);
     return hasVisibleFinalAfterUser(stream, userEventIndex);
@@ -1356,31 +1389,41 @@ function applySkippedRuntimeV2EventMetadata(event, runCtx, sessionId) {
     if (!event || !event.skip_ui) return;
     const runtimeEvent = event.runtime_event && typeof event.runtime_event === 'object' ? event.runtime_event : null;
     if (!runtimeEvent || (runtimeEvent.type !== 'message_user' && runtimeEvent.type !== 'user_turn_committed')) return;
-    if (runtimeEvent.payload && runtimeEvent.payload.operation_id) {
+    const runtimePayload = runtimeEvent.payload && typeof runtimeEvent.payload === 'object' ? runtimeEvent.payload : null;
+    if (runtimePayload && runtimePayload.operation_id) {
         // Optimistic rendering skips the duplicate bubble, not the durable
         // operation receipt. Background queues need the receipt as well.
-        removeConsumedFollowupSteer(sessionId, {type:'user', operation_id:runtimeEvent.payload.operation_id});
+        removeConsumedFollowupSteer(sessionId, {type:'user', operation_id:runtimePayload.operation_id});
     }
+    if (runtimePayload && runtimePayload.ui_type === 'user_steer') return;
     const runtimeSeq = Number(event.runtime_seq || event.seq);
     if (!Number.isFinite(runtimeSeq) || runtimeSeq <= 0) return;
-    if (runCtx) runCtx.lastUserRuntimeSeq = Math.floor(runtimeSeq);
-    if (sessionId && sessionId !== currentSessionId) return;
-    const eventIndex = runCtx && Number.isFinite(Number(runCtx.lastUserEventIndex))
-        ? Math.floor(Number(runCtx.lastUserEventIndex))
-        : NaN;
+    const seqInt = Math.floor(runtimeSeq);
+    if (runCtx) {
+        runCtx.lastUserRuntimeSeq = seqInt;
+        runCtx.turnRootUserRuntimeSeq = seqInt;
+        runCtx.lastRuntimeSeq = Math.max(Number(runCtx.lastRuntimeSeq || 0), seqInt);
+    }
+    const eventIndex = runCtx && Number.isFinite(Number(runCtx.turnRootUserEventIndex)) && Number(runCtx.turnRootUserEventIndex) >= 0
+        ? Math.floor(Number(runCtx.turnRootUserEventIndex))
+        : (runCtx && Number.isFinite(Number(runCtx.lastUserEventIndex)) && Number(runCtx.lastUserEventIndex) >= 0
+            ? Math.floor(Number(runCtx.lastUserEventIndex))
+            : NaN);
     let wrap = null;
-    const stream = (runCtx && runCtx.stream) || getVisibleChatStream();
+    let matchedByIndex = false;
+    const stream = (runCtx && runCtx.stream) || (sessionId === currentSessionId ? getVisibleChatStream() : null);
     if (stream && Number.isFinite(eventIndex)) {
         try {
             wrap = stream.querySelector('.msg-wrap--user[data-event-index="' + String(eventIndex) + '"]');
+            matchedByIndex = !!wrap;
         } catch (e) { wrap = null; }
     }
     if (!wrap && stream) {
         const users = stream.querySelectorAll('.msg-wrap--user');
         wrap = users.length ? users[users.length - 1] : null;
     }
-    if (wrap) {
-        wrap.setAttribute('data-runtime-seq', String(Math.floor(runtimeSeq)));
+    if (wrap && (matchedByIndex || !wrap.getAttribute('data-runtime-seq'))) {
+        wrap.setAttribute('data-runtime-seq', String(seqInt));
     }
 }
 
@@ -1472,6 +1515,7 @@ async function attachSessionEventStream(sessionId, opts) {
         if (!opts.force && !isServerStreamActive(runSessionId)) return;
         if (!getVisibleChatStream()) ensureVisibleChatStreamSlot();
         runCtx = newDomContext(getVisibleChatStream());
+        seedTurnAnchorFromStream(runCtx, runCtx.stream);
         savedRecovery = typeof executionRecoveryBySession !== 'undefined' ? executionRecoveryBySession.get(String(sessionId)) : null;
         runCtx.lastRuntimeSeq = savedRecovery ? Number(savedRecovery.lastRuntimeSeq || 0) : 0;
         seedEphemeralRecoveryScope(runCtx, runSessionId);
@@ -1531,6 +1575,9 @@ async function attachSessionEventStream(sessionId, opts) {
         if (runCtx && runSessionId === currentSessionId) appendLog(runCtx, '恢复实时流失败: ' + msg, 'error-log', runSessionId);
     } finally {
         sessionStreamAttachments.delete(runSessionId);
+        if (typeof uiEventCountCache !== 'undefined' && typeof uiEventCountCache.invalidate === 'function') {
+            uiEventCountCache.invalidate(runSessionId);
+        }
         if (runCtx) {
             finalizeLlmStreamChunks(runCtx);
             finalizeProgressStreamChunks(runCtx);
@@ -3914,6 +3961,14 @@ async function sendMessage(options) {
     initRunFinalTracking(runCtx);
     runCtx.runStartedAt = userSentAt;
     runCtx.lastUserEventIndex = preCount;
+    if (options.asSteer) {
+        seedTurnAnchorFromStream(runCtx, runCtx.stream);
+        runCtx.lastUserEventIndex = preCount;
+    } else {
+        runCtx.lastUserRuntimeSeq = undefined;
+        runCtx.turnRootUserEventIndex = preCount;
+        runCtx.turnRootUserRuntimeSeq = undefined;
+    }
     resetLlmState(runCtx);
     finalizeLlmStreamChunks(runCtx);
     sealProcessGroup(runCtx);
@@ -4139,6 +4194,9 @@ async function sendMessage(options) {
         return false;
     } finally {
         _clientStepStart = nowPipelineMs();
+        if (typeof uiEventCountCache !== 'undefined' && typeof uiEventCountCache.invalidate === 'function') {
+            uiEventCountCache.invalidate(runSessionId);
+        }
         if (getSessionRunState(runSessionId) === optimisticRunState) {
             clearSessionRunStateIfMatch(runSessionId, clientRunId);
         }

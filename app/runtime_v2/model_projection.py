@@ -192,7 +192,10 @@ class RuntimeModelProjection:
         reference_seq = int(reference.get("seq") or 0)
         materialized = any(
             isinstance(row, dict)
-            and row.get("type") in {"model_history_replaced", "model_prefix_compacted"}
+            and self._is_materializing_history_op(
+                str(row.get("type") or ""),
+                row.get("payload"),
+            )
             and int(row.get("seq") or 0) > reference_seq
             for row in history_ops
         )
@@ -222,7 +225,10 @@ class RuntimeModelProjection:
         if reference is None:
             return self._messages_from_snapshot(snapshot)
         materialized = any(
-            event.type in {"model_history_replaced", "model_prefix_compacted"}
+            self._is_materializing_history_op(
+                str(event.type or ""),
+                event.payload,
+            )
             and int(event.seq) > int(reference.seq)
             for event in events
         )
@@ -232,6 +238,19 @@ class RuntimeModelProjection:
             materialized,
             seen,
         )
+
+    @staticmethod
+    def _is_materializing_history_op(event_type: str, payload: Any) -> bool:
+        if event_type in {"model_history_replaced", "model_prefix_compacted"}:
+            return True
+        if event_type == "visible_range_changed" and isinstance(payload, dict):
+            return bool(
+                payload.get("apply_model")
+                or payload.get("reason") == "runtime_v2_truncate"
+                or "restore_model_messages" in payload
+                or "restore_model_messages_count" in payload
+            )
+        return False
 
     def _messages_with_branch_reference(
         self,

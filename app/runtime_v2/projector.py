@@ -951,6 +951,12 @@ class RuntimeProjector:
                     if isinstance(restored_extensions, dict)
                     else {}
                 )
+            if "restore_plugin_context" in payload:
+                restored_plugin_context = payload.get("restore_plugin_context")
+                if isinstance(restored_plugin_context, dict):
+                    snapshot["context"]["plugin_context"] = copy.deepcopy(restored_plugin_context)
+                else:
+                    snapshot["context"].pop("plugin_context", None)
         elif event.type == "model_window_changed":
             snapshot["model_window"] = {
                 "from_seq": payload.get("from_seq"),
@@ -998,6 +1004,7 @@ class RuntimeProjector:
         "visible_range_changed": (
             "restore_model_messages",
             "restore_extensions",
+            "restore_plugin_context",
         ),
     }
 

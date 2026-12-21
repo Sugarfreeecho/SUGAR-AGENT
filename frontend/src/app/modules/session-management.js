@@ -1648,6 +1648,10 @@ const uiEventCountCache = {
 
     updateFromServer(sessionId, count) {
         this.set(sessionId, count);
+    },
+
+    invalidate(sessionId) {
+        if (sessionId) this.cache.delete(sessionId);
     }
 };
 

@@ -11103,6 +11103,7 @@ function newDomContext(streamEl) {
         stream: streamEl,
         currentProcessGroup: null,
         lastUserEventIndex: -1,
+        turnRootUserEventIndex: -1,
         progressScrollers: {},
         progressStream: {},
         keyContextStreamFilter: { phase: 'seek', carry: '' },
@@ -15235,6 +15236,30 @@ function hasPreviousUserMessageBefore(wrap) {
     return false;
 }
 
+function findOwningUserWrapForAssistant(assistantWrap, targetIndex, targetSeq) {
+    if (!assistantWrap) return null;
+    var nearestUser = null;
+    var node = assistantWrap.previousElementSibling;
+    while (node) {
+        if (node.classList && node.classList.contains('msg-wrap--user')) {
+            if (!nearestUser) nearestUser = node;
+            var nodeSeq = Number(node.dataset && node.dataset.runtimeSeq);
+            if (Number.isFinite(targetSeq) && targetSeq > 0 && Number.isFinite(nodeSeq) && Math.floor(nodeSeq) === Math.floor(targetSeq)) {
+                return node;
+            }
+            var nodeIdx = Number(node.dataset && node.dataset.eventIndex);
+            if (Number.isFinite(targetIndex) && targetIndex >= 0 && Number.isFinite(nodeIdx) && Math.floor(nodeIdx) === Math.floor(targetIndex)) {
+                return node;
+            }
+            if (!Number.isFinite(targetIndex) && !(Number.isFinite(targetSeq) && targetSeq > 0)) {
+                return nearestUser;
+            }
+        }
+        node = node.previousElementSibling;
+    }
+    return nearestUser;
+}
+
 let activeInlineRewriteWrap = null;
 
 function restoreUserMessageBubble(wrap, rawText) {
@@ -15320,10 +15345,11 @@ function openInlineRewriteEditor(wrap, rawText, beforeIndex) {
         }
         confirmBtn.disabled = true;
         cancelBtn.disabled = true;
+        var rewriteRuntimeSeq = Number(wrap.dataset.runtimeSeq);
         pendingRewriteTruncate = {
             sessionId: currentSessionId,
             before: Number(beforeIndex),
-            beforeSeq: Number.isFinite(Number(wrap.dataset.runtimeSeq)) ? Math.floor(Number(wrap.dataset.runtimeSeq)) : null,
+            beforeSeq: Number.isFinite(rewriteRuntimeSeq) && rewriteRuntimeSeq > 0 ? Math.floor(rewriteRuntimeSeq) : null,
             prevInput: ''
         };
         try {
@@ -15952,8 +15978,32 @@ function onMessageToolbarClick(wrap, role, act) {
     const runtimeSeq = runtimeSeqRaw !== undefined && runtimeSeqRaw !== '' ? parseInt(runtimeSeqRaw, 10) : NaN;
     const truncateBeforeSeq = truncateBeforeSeqRaw !== undefined && truncateBeforeSeqRaw !== '' ? parseInt(truncateBeforeSeqRaw, 10) : NaN;
     const truncateFrom = tf !== undefined && tf !== '' ? parseInt(tf, 10) : NaN;
-    const before = role === 'user' ? eventIndex : truncateFrom;
-    const beforeSeq = role === 'user' ? runtimeSeq : truncateBeforeSeq;
+    let before = role === 'user' ? eventIndex : truncateFrom;
+    let beforeSeq = role === 'user' ? runtimeSeq : truncateBeforeSeq;
+    let removeAnchor = wrap;
+    if (role === 'assistant') {
+        const owningUserWrap = findOwningUserWrapForAssistant(wrap, before, beforeSeq);
+        if (owningUserWrap) {
+            const ownerIdxRaw = owningUserWrap.dataset ? owningUserWrap.dataset.eventIndex : undefined;
+            const ownerSeqRaw = owningUserWrap.dataset ? owningUserWrap.dataset.runtimeSeq : undefined;
+            const ownerIdx = ownerIdxRaw !== undefined && ownerIdxRaw !== '' ? parseInt(ownerIdxRaw, 10) : NaN;
+            const ownerSeq = ownerSeqRaw !== undefined && ownerSeqRaw !== '' ? parseInt(ownerSeqRaw, 10) : NaN;
+            if (!Number.isFinite(before) || before < 0) {
+                if (Number.isFinite(ownerIdx) && ownerIdx >= 0) before = ownerIdx;
+                if ((!Number.isFinite(beforeSeq) || beforeSeq <= 0) && Number.isFinite(ownerSeq) && ownerSeq > 0) {
+                    beforeSeq = ownerSeq;
+                }
+            } else if ((!Number.isFinite(beforeSeq) || beforeSeq <= 0)
+                && Number.isFinite(ownerIdx) && ownerIdx === before
+                && Number.isFinite(ownerSeq) && ownerSeq > 0) {
+                beforeSeq = ownerSeq;
+            }
+            if ((Number.isFinite(ownerSeq) && ownerSeq > 0 && Number.isFinite(beforeSeq) && ownerSeq === beforeSeq)
+                || (Number.isFinite(ownerIdx) && ownerIdx >= 0 && Number.isFinite(before) && ownerIdx === before)) {
+                removeAnchor = owningUserWrap;
+            }
+        }
+    }
     if ((act === 'delete' || act === 'rewrite') && isSessionRunning(currentSessionId)) {
         showUiAlert({
             title: '生成中不可操作',
@@ -15971,8 +16021,8 @@ function onMessageToolbarClick(wrap, role, act) {
         return;
     }
     if (act === 'delete') {
-        if (!Number.isFinite(before) || before < 0 || (before === 0 && hasPreviousUserMessageBefore(wrap))) {
-            if (Number.isFinite(before) && (before < 0 || (before === 0 && hasPreviousUserMessageBefore(wrap)))) {
+        if (!Number.isFinite(before) || before < 0 || (before === 0 && hasPreviousUserMessageBefore(removeAnchor))) {
+            if (Number.isFinite(before) && (before < 0 || (before === 0 && hasPreviousUserMessageBefore(removeAnchor)))) {
                 showUiAlert({
                     title: '无法删除该条',
                     message: '消息索引异常，已阻止清空整个会话。请刷新后再试。',
@@ -15980,9 +16030,11 @@ function onMessageToolbarClick(wrap, role, act) {
                 });
                 return;
             }
-            removeMessagesFromNode(wrap);
-            syncDisconnectedProcessGroups();
-            rebuildToc();
+            showUiAlert({
+                title: '无法删除该条',
+                message: '该消息尚未与服务器索引对齐，请刷新当前会话后再试。',
+                variant: 'warning',
+            });
             return;
         }
         openUiModal({
@@ -16008,7 +16060,7 @@ function onMessageToolbarClick(wrap, role, act) {
                         });
                         return;
                     }
-                    applyClientHistoryTruncate(currentSessionId, before, wrap);
+                    applyClientHistoryTruncate(currentSessionId, before, removeAnchor);
                 });
             });
         });
@@ -25007,9 +25059,17 @@ function renderEvent(ctx, event, eventIndex, runSessionId, renderOptions) {
     }
     if (renderPluginContextInjection(ctx, event, eventSessionId)) return;
     if (event.type === 'user') {
-        if (typeof eventIndex === 'number') ctx.lastUserEventIndex = eventIndex;
-        if (Number.isFinite(Number(event.runtime_seq || event.runtimeSeq))) {
-            ctx.lastUserRuntimeSeq = Math.floor(Number(event.runtime_seq || event.runtimeSeq));
+        if (typeof eventIndex === 'number' && eventIndex >= 0) {
+            ctx.lastUserEventIndex = eventIndex;
+            ctx.turnRootUserEventIndex = eventIndex;
+        }
+        var userRuntimeSeq = Number(event.runtime_seq || event.runtimeSeq);
+        if (Number.isFinite(userRuntimeSeq) && userRuntimeSeq > 0) {
+            ctx.lastUserRuntimeSeq = Math.floor(userRuntimeSeq);
+            ctx.turnRootUserRuntimeSeq = Math.floor(userRuntimeSeq);
+        } else {
+            ctx.lastUserRuntimeSeq = undefined;
+            ctx.turnRootUserRuntimeSeq = undefined;
         }
         sealProcessGroup(ctx);
         appendMessage(ctx, 'user', event.content || '', {
@@ -25049,8 +25109,34 @@ function renderEvent(ctx, event, eventIndex, runSessionId, renderOptions) {
             var finalAnswerRows = finalStream.querySelectorAll('.feed-item[data-log-type="llm-response"]');
             if (finalAnswerRows.length) finalAnswerRows[finalAnswerRows.length - 1].classList.add('feed--final');
         }
-        var userIdx = (ctx && Number.isFinite(Number(ctx.lastUserEventIndex))) ? Number(ctx.lastUserEventIndex) : latestVisibleUserEventIndex(finalStream);
+        var ctxUserIdx = (ctx && Number.isFinite(Number(ctx.lastUserEventIndex)) && Number(ctx.lastUserEventIndex) >= 0)
+            ? Math.floor(Number(ctx.lastUserEventIndex))
+            : -1;
+        var userIdx = ctxUserIdx >= 0 ? ctxUserIdx : latestVisibleUserEventIndex(finalStream);
         if (typeof hasDuplicateVisibleFinal === 'function' && hasDuplicateVisibleFinal(finalStream, userIdx, event.content)) return;
+        var turnRootIdx = (ctx && Number.isFinite(Number(ctx.turnRootUserEventIndex)) && Number(ctx.turnRootUserEventIndex) >= 0)
+            ? Math.floor(Number(ctx.turnRootUserEventIndex))
+            : -1;
+        var turnRootSeq = (ctx && Number.isFinite(Number(ctx.turnRootUserRuntimeSeq)) && Number(ctx.turnRootUserRuntimeSeq) > 0)
+            ? Math.floor(Number(ctx.turnRootUserRuntimeSeq))
+            : NaN;
+        if (turnRootIdx < 0 || !Number.isFinite(turnRootSeq)) {
+            var fallbackUserWrap = typeof latestVisibleUserWrap === 'function' ? latestVisibleUserWrap(finalStream) : null;
+            if (fallbackUserWrap) {
+                if (turnRootIdx < 0) {
+                    var fbIdx = Number(fallbackUserWrap.getAttribute('data-event-index'));
+                    if (Number.isFinite(fbIdx) && fbIdx >= 0) turnRootIdx = Math.floor(fbIdx);
+                }
+                if (!Number.isFinite(turnRootSeq)) {
+                    var fbSeq = Number(fallbackUserWrap.getAttribute('data-runtime-seq'));
+                    if (Number.isFinite(fbSeq) && fbSeq > 0) turnRootSeq = Math.floor(fbSeq);
+                }
+            }
+        }
+        if (turnRootIdx < 0 && userIdx >= 0) turnRootIdx = userIdx;
+        if (!Number.isFinite(turnRootSeq) && ctx && Number.isFinite(Number(ctx.lastUserRuntimeSeq)) && Number(ctx.lastUserRuntimeSeq) > 0) {
+            turnRootSeq = Math.floor(Number(ctx.lastUserRuntimeSeq));
+        }
         var finalContent = event.content || '';
         if (typeof splitThinkTagsForUi === 'function') {
             var finalThinkSplit = splitThinkTagsForUi(finalContent);
@@ -25060,10 +25146,10 @@ function renderEvent(ctx, event, eventIndex, runSessionId, renderOptions) {
         }
         appendMessage(ctx, 'assistant', finalContent, {
             eventIndex: eventIndex,
-            turnTruncateIdx: ctx.lastUserEventIndex,
+            turnTruncateIdx: turnRootIdx >= 0 ? turnRootIdx : undefined,
             runtimeSeq: event.runtime_seq || event.runtimeSeq,
             runtimeEventType: event.runtime_event_type || event.runtimeEventType,
-            truncateBeforeSeq: ctx.lastUserRuntimeSeq,
+            truncateBeforeSeq: Number.isFinite(turnRootSeq) && turnRootSeq > 0 ? turnRootSeq : undefined,
             uiRuntimeText: typeof isUiRuntimeFinalText === 'function' && isUiRuntimeFinalText(finalContent),
         }, runSessionId);
     } else if (event.type === 'process_metrics') {
@@ -26800,6 +26886,10 @@ const uiEventCountCache = {
 
     updateFromServer(sessionId, count) {
         this.set(sessionId, count);
+    },
+
+    invalidate(sessionId) {
+        if (sessionId) this.cache.delete(sessionId);
     }
 };
 
@@ -31822,6 +31912,38 @@ function latestVisibleUserEventIndex(stream) {
     return maxIdx;
 }
 
+function latestVisibleUserWrap(stream) {
+    if (!stream || !stream.querySelectorAll) return null;
+    var best = null;
+    var bestIdx = -1;
+    stream.querySelectorAll('.msg-wrap--user[data-event-index]').forEach(function (wrap) {
+        var n = Number(wrap.getAttribute('data-event-index'));
+        if (Number.isFinite(n) && Math.floor(n) >= bestIdx) {
+            bestIdx = Math.floor(n);
+            best = wrap;
+        }
+    });
+    if (best) return best;
+    var users = stream.querySelectorAll('.msg-wrap--user');
+    return users.length ? users[users.length - 1] : null;
+}
+
+function seedTurnAnchorFromStream(ctx, stream) {
+    if (!ctx) return;
+    var wrap = latestVisibleUserWrap(stream || ctx.stream);
+    if (!wrap) return;
+    var idx = Number(wrap.getAttribute('data-event-index'));
+    if (Number.isFinite(idx) && idx >= 0) {
+        ctx.lastUserEventIndex = Math.floor(idx);
+        ctx.turnRootUserEventIndex = Math.floor(idx);
+    }
+    var seq = Number(wrap.getAttribute('data-runtime-seq'));
+    if (Number.isFinite(seq) && seq > 0) {
+        ctx.lastUserRuntimeSeq = Math.floor(seq);
+        ctx.turnRootUserRuntimeSeq = Math.floor(seq);
+    }
+}
+
 function hasVisibleFinalAfterUser(stream, userEventIndex) {
     if (!stream || !stream.querySelectorAll) return false;
     var found = false;
@@ -31867,6 +31989,7 @@ function renderFinalRecordIfMissing(sessionId, ctx, stream, finalRecord, userEve
     if (hasDuplicateVisibleFinal(stream, userEventIndex, content)) return true;
     var renderCtx = ctx || newDomContext(stream);
     renderCtx.stream = stream;
+    seedTurnAnchorFromStream(renderCtx, stream);
     renderCtx.lastUserEventIndex = Math.max(renderCtx.lastUserEventIndex || -1, userEventIndex);
     renderMessageRecord(renderCtx, finalRecord, sessionId);
     return hasVisibleFinalAfterUser(stream, userEventIndex);
@@ -32166,31 +32289,41 @@ function applySkippedRuntimeV2EventMetadata(event, runCtx, sessionId) {
     if (!event || !event.skip_ui) return;
     const runtimeEvent = event.runtime_event && typeof event.runtime_event === 'object' ? event.runtime_event : null;
     if (!runtimeEvent || (runtimeEvent.type !== 'message_user' && runtimeEvent.type !== 'user_turn_committed')) return;
-    if (runtimeEvent.payload && runtimeEvent.payload.operation_id) {
+    const runtimePayload = runtimeEvent.payload && typeof runtimeEvent.payload === 'object' ? runtimeEvent.payload : null;
+    if (runtimePayload && runtimePayload.operation_id) {
         // Optimistic rendering skips the duplicate bubble, not the durable
         // operation receipt. Background queues need the receipt as well.
-        removeConsumedFollowupSteer(sessionId, {type:'user', operation_id:runtimeEvent.payload.operation_id});
+        removeConsumedFollowupSteer(sessionId, {type:'user', operation_id:runtimePayload.operation_id});
     }
+    if (runtimePayload && runtimePayload.ui_type === 'user_steer') return;
     const runtimeSeq = Number(event.runtime_seq || event.seq);
     if (!Number.isFinite(runtimeSeq) || runtimeSeq <= 0) return;
-    if (runCtx) runCtx.lastUserRuntimeSeq = Math.floor(runtimeSeq);
-    if (sessionId && sessionId !== currentSessionId) return;
-    const eventIndex = runCtx && Number.isFinite(Number(runCtx.lastUserEventIndex))
-        ? Math.floor(Number(runCtx.lastUserEventIndex))
-        : NaN;
+    const seqInt = Math.floor(runtimeSeq);
+    if (runCtx) {
+        runCtx.lastUserRuntimeSeq = seqInt;
+        runCtx.turnRootUserRuntimeSeq = seqInt;
+        runCtx.lastRuntimeSeq = Math.max(Number(runCtx.lastRuntimeSeq || 0), seqInt);
+    }
+    const eventIndex = runCtx && Number.isFinite(Number(runCtx.turnRootUserEventIndex)) && Number(runCtx.turnRootUserEventIndex) >= 0
+        ? Math.floor(Number(runCtx.turnRootUserEventIndex))
+        : (runCtx && Number.isFinite(Number(runCtx.lastUserEventIndex)) && Number(runCtx.lastUserEventIndex) >= 0
+            ? Math.floor(Number(runCtx.lastUserEventIndex))
+            : NaN);
     let wrap = null;
-    const stream = (runCtx && runCtx.stream) || getVisibleChatStream();
+    let matchedByIndex = false;
+    const stream = (runCtx && runCtx.stream) || (sessionId === currentSessionId ? getVisibleChatStream() : null);
     if (stream && Number.isFinite(eventIndex)) {
         try {
             wrap = stream.querySelector('.msg-wrap--user[data-event-index="' + String(eventIndex) + '"]');
+            matchedByIndex = !!wrap;
         } catch (e) { wrap = null; }
     }
     if (!wrap && stream) {
         const users = stream.querySelectorAll('.msg-wrap--user');
         wrap = users.length ? users[users.length - 1] : null;
     }
-    if (wrap) {
-        wrap.setAttribute('data-runtime-seq', String(Math.floor(runtimeSeq)));
+    if (wrap && (matchedByIndex || !wrap.getAttribute('data-runtime-seq'))) {
+        wrap.setAttribute('data-runtime-seq', String(seqInt));
     }
 }
 
@@ -32282,6 +32415,7 @@ async function attachSessionEventStream(sessionId, opts) {
         if (!opts.force && !isServerStreamActive(runSessionId)) return;
         if (!getVisibleChatStream()) ensureVisibleChatStreamSlot();
         runCtx = newDomContext(getVisibleChatStream());
+        seedTurnAnchorFromStream(runCtx, runCtx.stream);
         savedRecovery = typeof executionRecoveryBySession !== 'undefined' ? executionRecoveryBySession.get(String(sessionId)) : null;
         runCtx.lastRuntimeSeq = savedRecovery ? Number(savedRecovery.lastRuntimeSeq || 0) : 0;
         seedEphemeralRecoveryScope(runCtx, runSessionId);
@@ -32341,6 +32475,9 @@ async function attachSessionEventStream(sessionId, opts) {
         if (runCtx && runSessionId === currentSessionId) appendLog(runCtx, '恢复实时流失败: ' + msg, 'error-log', runSessionId);
     } finally {
         sessionStreamAttachments.delete(runSessionId);
+        if (typeof uiEventCountCache !== 'undefined' && typeof uiEventCountCache.invalidate === 'function') {
+            uiEventCountCache.invalidate(runSessionId);
+        }
         if (runCtx) {
             finalizeLlmStreamChunks(runCtx);
             finalizeProgressStreamChunks(runCtx);
@@ -34724,6 +34861,14 @@ async function sendMessage(options) {
     initRunFinalTracking(runCtx);
     runCtx.runStartedAt = userSentAt;
     runCtx.lastUserEventIndex = preCount;
+    if (options.asSteer) {
+        seedTurnAnchorFromStream(runCtx, runCtx.stream);
+        runCtx.lastUserEventIndex = preCount;
+    } else {
+        runCtx.lastUserRuntimeSeq = undefined;
+        runCtx.turnRootUserEventIndex = preCount;
+        runCtx.turnRootUserRuntimeSeq = undefined;
+    }
     resetLlmState(runCtx);
     finalizeLlmStreamChunks(runCtx);
     sealProcessGroup(runCtx);
@@ -34949,6 +35094,9 @@ async function sendMessage(options) {
         return false;
     } finally {
         _clientStepStart = nowPipelineMs();
+        if (typeof uiEventCountCache !== 'undefined' && typeof uiEventCountCache.invalidate === 'function') {
+            uiEventCountCache.invalidate(runSessionId);
+        }
         if (getSessionRunState(runSessionId) === optimisticRunState) {
             clearSessionRunStateIfMatch(runSessionId, clientRunId);
         }

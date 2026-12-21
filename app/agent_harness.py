@@ -5630,6 +5630,33 @@ class SessionManager:
         return lines
 
     @pending_results_transaction
+    def prune_pending_subagent_notifications_from_index(self, session_id: str, before_index: int) -> int:
+        """Drop pending subagent notifications anchored at or after a truncated UI index."""
+        rows = self._load_pending_subagent_results(session_id)
+        if not rows:
+            return 0
+        cutoff = max(0, int(before_index))
+        keep: List[dict] = []
+        removed = 0
+        for item in rows:
+            afi = item.get("after_final_index") if isinstance(item, dict) else None
+            if afi is None:
+                keep.append(item)
+                continue
+            try:
+                anchor = int(afi)
+            except (TypeError, ValueError):
+                keep.append(item)
+                continue
+            if anchor >= cutoff:
+                removed += 1
+            else:
+                keep.append(item)
+        if removed:
+            self._save_pending_subagent_results(session_id, keep)
+        return removed
+
+    @pending_results_transaction
     def claim_pending_subagent_notifications(
         self, session_id: str, claim_id: str, *, parent_run_id: str = ""
     ) -> List[dict]:
@@ -7066,6 +7093,16 @@ class SessionManager:
                         truncate_before_seq,
                     )
                     return False
+                try:
+                    self.prune_pending_subagent_notifications_from_index(session_id, before_index)
+                except Exception:
+                    logger.debug("pending subagent notification prune failed for %s", session_id, exc_info=True)
+                try:
+                    from agent_loop import invalidate_runtime_v2_committed_summary
+
+                    invalidate_runtime_v2_committed_summary(session_id)
+                except Exception:
+                    pass
                 return True
             events = self._load_ui_events_for_active_runtime(session_id)
             n = len(events)

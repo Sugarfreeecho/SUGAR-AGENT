@@ -679,12 +679,116 @@ class RuntimeHistoryOps:
         from a different token baseline. The checkpoint is stored on the
         append-only truncate event so replay restores the same context state.
         """
+        from .model_projection import RuntimeModelProjection, strip_responses_continuation_from_message
+
+        target_seq = int(target_seq)
+        keep_to_seq = max(0, int(keep_to_seq))
         checkpoint = self.projector.empty_snapshot()
+        reference_branch = None
+        reference_materialized = False
+        normal_branch_created = None
+        seen_branch_model_seed = False
+        later_branch_model_seed = None
+        compacted_event = None
         for event in self.event_log.iter_events(session_id):
-            if int(event.seq) >= int(target_seq):
-                break
+            ev_seq = int(event.seq)
+            if ev_seq >= target_seq:
+                if event.type == "runtime_snapshot_compacted" and int(checkpoint.get("last_seq") or 0) == 0:
+                    compacted_event = event
+                    break
+                if (
+                    normal_branch_created is not None
+                    and not seen_branch_model_seed
+                    and keep_to_seq > 0
+                    and event.type == "model_history_replaced"
+                    and str((event.payload or {}).get("reason") or "") == "branch_model_seed"
+                ):
+                    later_branch_model_seed = event
+                    break
+                if normal_branch_created is None or seen_branch_model_seed or keep_to_seq <= 0:
+                    break
+                continue
             self.projector.apply(checkpoint, event)
-        self.projector.finalize(checkpoint)
+            if event.type == "history_branch_created":
+                payload = event.payload or {}
+                if str(payload.get("reference_mode") or "") == "immutable_model_prefix":
+                    if reference_branch is None:
+                        reference_branch = event
+                elif normal_branch_created is None:
+                    normal_branch_created = event
+            elif reference_branch is not None and ev_seq > int(reference_branch.seq):
+                if RuntimeModelProjection._is_materializing_history_op(str(event.type or ""), event.payload):
+                    reference_materialized = True
+            if (
+                event.type == "model_history_replaced"
+                and str((event.payload or {}).get("reason") or "") == "branch_model_seed"
+            ):
+                seen_branch_model_seed = True
+
+        checkpoint_model_rows: Optional[list] = None
+        if compacted_event is not None:
+            if keep_to_seq > 0:
+                self.projector.apply(checkpoint, compacted_event)
+                self.projector.finalize(checkpoint)
+                raw_rows = list(checkpoint.get("raw_model_messages") or [])
+                has_post_target_replacement = any(
+                    isinstance(row, dict)
+                    and (self.projector._int_or_none(row.get("replaced_by_seq")) or 0) >= target_seq
+                    for row in raw_rows
+                )
+                if has_post_target_replacement:
+                    compacted_ui = (compacted_event.payload or {}).get("ui_events")
+                    checkpoint_model_rows = self._trim_replaced_rows_for_compacted_truncate(
+                        raw_rows,
+                        compacted_ui if isinstance(compacted_ui, list) else [],
+                        target_seq=target_seq,
+                        keep_to_seq=keep_to_seq,
+                    )
+                else:
+                    checkpoint_model_rows = self.projector._truncate_rows(
+                        raw_rows,
+                        {"target_seq": target_seq, "to_seq": keep_to_seq},
+                    )
+            else:
+                self.projector.finalize(checkpoint)
+                checkpoint_model_rows = []
+        elif normal_branch_created is not None and not seen_branch_model_seed:
+            if keep_to_seq > 0:
+                source_snapshot = self._source_snapshot_at_seq(session_id, keep_to_seq)
+                source_rows = list(source_snapshot.get("model_messages") or source_snapshot.get("raw_model_messages") or [])
+                if source_rows or int(source_snapshot.get("last_seq") or 0) > 0:
+                    checkpoint = source_snapshot
+                    checkpoint_model_rows = source_rows
+                elif later_branch_model_seed is not None:
+                    self.projector.apply(checkpoint, later_branch_model_seed)
+                    self.projector.finalize(checkpoint)
+                    from .ui_projection import RuntimeUiProjection
+
+                    all_ui_events = RuntimeUiProjection(
+                        self.event_log.root,
+                        path_resolver=self._path_resolver,
+                    ).read_ui_events(session_id)
+                    seed_seq = int(later_branch_model_seed.seq)
+                    ui_events = [
+                        ev for ev in all_ui_events
+                        if isinstance(ev, dict)
+                        and (self.projector._int_or_none(ev.get("runtime_seq")) or 0) <= seed_seq
+                    ]
+                    checkpoint_model_rows = self._trim_replaced_rows_for_compacted_truncate(
+                        list(checkpoint.get("raw_model_messages") or []),
+                        ui_events,
+                        target_seq=target_seq,
+                        keep_to_seq=keep_to_seq,
+                    )
+                else:
+                    self.projector.finalize(checkpoint)
+                    checkpoint_model_rows = []
+            else:
+                self.projector.finalize(checkpoint)
+                checkpoint_model_rows = []
+        else:
+            self.projector.finalize(checkpoint)
+
         context = checkpoint.get("context") if isinstance(checkpoint, dict) else {}
         if not isinstance(context, dict):
             context = {}
@@ -697,25 +801,141 @@ class RuntimeHistoryOps:
         context_tokens = context.get("tokens")
         if not isinstance(context_tokens, dict):
             context_tokens = None
+        plugin_context = context.get("plugin_context")
+        if not isinstance(plugin_context, dict):
+            plugin_context = None
         extensions = checkpoint.get("extensions") if isinstance(checkpoint, dict) else None
         if not isinstance(extensions, dict):
             extensions = {}
-        checkpoint_model_rows = self.projector._truncate_rows(
-            list(checkpoint.get("raw_model_messages") or []),
-            {"target_seq": int(target_seq), "to_seq": max(0, int(keep_to_seq))},
-        )
+        if checkpoint_model_rows is None:
+            checkpoint_model_rows = self.projector._truncate_rows(
+                list(checkpoint.get("raw_model_messages") or []),
+                {"target_seq": target_seq, "to_seq": keep_to_seq},
+            )
         model_messages = [
-            self._model_row_to_message_dict(row)
+            strip_responses_continuation_from_message(item)
             for row in checkpoint_model_rows
             if isinstance(row, dict)
+            and (item := self._model_row_to_message_dict(row))
         ]
+        if reference_branch is not None and not reference_materialized:
+            ref_payload = dict(reference_branch.payload or {})
+            source_id = str(ref_payload.get("source_session_id") or "").strip()
+            source_seq = self.projector._int_or_none(ref_payload.get("branch_from_seq")) or 0
+            if source_id and source_seq > 0:
+                prefix = RuntimeModelProjection(
+                    self.event_log.root,
+                    path_resolver=self._path_resolver,
+                )._read_message_dicts(source_id, source_seq, set())
+                model_messages = [
+                    *(strip_responses_continuation_from_message(item) for item in prefix),
+                    *model_messages,
+                ]
         return {
             "restore_model_messages": [item for item in model_messages if item],
             "restore_context_summary": dict(summary),
             "restore_history_compaction": dict(history_compaction) if history_compaction else None,
             "restore_context_tokens": dict(context_tokens) if context_tokens else None,
+            "restore_plugin_context": copy.deepcopy(plugin_context) if plugin_context else None,
             "restore_extensions": copy.deepcopy(extensions),
         }
+
+    def _trim_replaced_rows_for_compacted_truncate(
+        self,
+        raw_rows: list,
+        ui_events: list,
+        *,
+        target_seq: int,
+        keep_to_seq: int,
+    ) -> list:
+        """Trim model_history_replaced/prefix_compacted rows when earlier events were compacted away."""
+        if keep_to_seq <= 0:
+            return []
+        replaced_rows = [
+            row for row in raw_rows
+            if isinstance(row, dict)
+            and (self.projector._int_or_none(row.get("replaced_by_seq")) or 0) >= target_seq
+        ]
+        if not replaced_rows:
+            return self.projector._truncate_rows(
+                raw_rows,
+                {"target_seq": target_seq, "to_seq": keep_to_seq},
+            )
+        max_replaced_seq = max(
+            (self.projector._int_or_none(row.get("replaced_by_seq")) or 0)
+            for row in replaced_rows
+        )
+        tail_rows = [
+            row for row in raw_rows
+            if isinstance(row, dict) and row.get("replaced_by_seq") is None
+        ]
+        tail_seqs = [
+            s for row in tail_rows
+            if (s := self.projector._int_or_none(row.get("seq"))) is not None
+        ]
+        min_tail_seq = min(tail_seqs) if tail_seqs else None
+        upper_seq = (
+            min(max_replaced_seq, min_tail_seq - 1)
+            if min_tail_seq is not None
+            else max_replaced_seq
+        )
+        kept_tail_rows = self.projector._truncate_rows(
+            tail_rows,
+            {"target_seq": target_seq, "to_seq": keep_to_seq},
+        )
+        kept_user_turns = 0
+        dropped_user_turns = 0
+        dropped_steers = 0
+        dropped_finals = 0
+        for ev in ui_events:
+            if not isinstance(ev, dict):
+                continue
+            ev_seq = self.projector._int_or_none(ev.get("runtime_seq"))
+            if ev_seq is None or ev_seq > upper_seq:
+                continue
+            ev_type = str(ev.get("type") or "")
+            if ev_seq <= keep_to_seq:
+                if ev_type == "user":
+                    kept_user_turns += 1
+            elif ev_seq >= target_seq:
+                if ev_type == "user":
+                    dropped_user_turns += 1
+                elif ev_type == "user_steer":
+                    dropped_steers += 1
+                elif ev_type == "final":
+                    dropped_finals += 1
+
+        def _is_non_turn_user(row: dict) -> bool:
+            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+            return bool(metadata.get("plugin_context") or payload.get("steer"))
+
+        real_user_indices = [
+            idx for idx, row in enumerate(replaced_rows)
+            if str(row.get("role") or "") == "user" and not _is_non_turn_user(row)
+        ]
+        kept_replaced = replaced_rows
+        if dropped_user_turns > 0:
+            if kept_user_turns <= 0:
+                kept_replaced = []
+            elif dropped_user_turns < len(real_user_indices):
+                kept_replaced = replaced_rows[:real_user_indices[-dropped_user_turns]]
+            else:
+                kept_replaced = replaced_rows[:real_user_indices[0]] if real_user_indices else []
+        elif dropped_steers > 0:
+            steer_indices = [
+                idx for idx, row in enumerate(replaced_rows)
+                if str(row.get("role") or "") == "user"
+                and bool((row.get("payload") or {}).get("steer"))
+            ]
+            if steer_indices and dropped_steers <= len(steer_indices):
+                kept_replaced = replaced_rows[:steer_indices[-dropped_steers]]
+        elif dropped_finals > 0:
+            for idx in range(len(replaced_rows) - 1, -1, -1):
+                if str(replaced_rows[idx].get("role") or "") == "assistant":
+                    kept_replaced = replaced_rows[:idx]
+                    break
+        return [*kept_replaced, *kept_tail_rows]
 
     def change_model_window(self, session_id: str, *, from_seq: Optional[int] = None, to_seq: Optional[int] = None, reason: str = "") -> RuntimeEvent:
         payload = {"reason": reason}

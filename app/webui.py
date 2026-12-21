@@ -9561,6 +9561,12 @@ async def _truncate_session_events_once(session_id, before_index, before_seq, ba
         )
     _session_search.invalidate(session_id)
     try:
+        from agent_loop import invalidate_runtime_v2_committed_summary
+
+        invalidate_runtime_v2_committed_summary(session_id)
+    except Exception:
+        logger.debug("runtime v2 summary cache invalidation failed for %s", session_id, exc_info=True)
+    try:
         from workflow_extensions import session_workflows
 
         await asyncio.to_thread(session_workflows.call, "history_truncated", session_id)

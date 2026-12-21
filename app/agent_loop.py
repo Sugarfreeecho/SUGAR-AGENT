@@ -3149,6 +3149,12 @@ def _runtime_v2_replace_model_history(state: State, messages: List[Any], reason:
 _RUNTIME_V2_COMMITTED_SUMMARY: Dict[str, str] = {}
 
 
+def invalidate_runtime_v2_committed_summary(session_id: str) -> None:
+    sid = str(session_id or "").strip()
+    if sid:
+        _RUNTIME_V2_COMMITTED_SUMMARY.pop(sid, None)
+
+
 def _runtime_v2_commit_context_summary(state: State) -> None:
     sid = str(state.get("session_id") or "").strip()
     summary = str(state.get("key_context") or "")
@@ -12887,6 +12893,24 @@ async def astream_events(
         atomic_user_turn = await run_fact_commit(commit_turn, trace_state=state)
         if not atomic_user_turn:
             _runtime_v2_append_model_message(state, user_message)
+        user_turn_seq = int(state.get("_runtime_v2_user_turn_seq") or 0)
+        if user_ui_type == "user" and user_turn_seq > 0 and consumer_attached:
+            user_receipt_payload: Dict[str, Any] = {}
+            if str(user_operation_id or "").strip():
+                user_receipt_payload["operation_id"] = str(user_operation_id).strip()
+            await queue.put({
+                "protocol": "runtime_v2",
+                "seq": user_turn_seq,
+                "runtime_seq": user_turn_seq,
+                "session_id": session_id,
+                "run_id": runtime_v2_run_id,
+                "skip_ui": True,
+                "runtime_event": {
+                    "type": "user_turn_committed",
+                    "seq": user_turn_seq,
+                    "payload": user_receipt_payload,
+                },
+            })
         if str(user_operation_id or "").strip():
             transition_session_steer(
                 session_id,

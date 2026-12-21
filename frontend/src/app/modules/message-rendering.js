@@ -196,6 +196,30 @@ function hasPreviousUserMessageBefore(wrap) {
     return false;
 }
 
+function findOwningUserWrapForAssistant(assistantWrap, targetIndex, targetSeq) {
+    if (!assistantWrap) return null;
+    var nearestUser = null;
+    var node = assistantWrap.previousElementSibling;
+    while (node) {
+        if (node.classList && node.classList.contains('msg-wrap--user')) {
+            if (!nearestUser) nearestUser = node;
+            var nodeSeq = Number(node.dataset && node.dataset.runtimeSeq);
+            if (Number.isFinite(targetSeq) && targetSeq > 0 && Number.isFinite(nodeSeq) && Math.floor(nodeSeq) === Math.floor(targetSeq)) {
+                return node;
+            }
+            var nodeIdx = Number(node.dataset && node.dataset.eventIndex);
+            if (Number.isFinite(targetIndex) && targetIndex >= 0 && Number.isFinite(nodeIdx) && Math.floor(nodeIdx) === Math.floor(targetIndex)) {
+                return node;
+            }
+            if (!Number.isFinite(targetIndex) && !(Number.isFinite(targetSeq) && targetSeq > 0)) {
+                return nearestUser;
+            }
+        }
+        node = node.previousElementSibling;
+    }
+    return nearestUser;
+}
+
 let activeInlineRewriteWrap = null;
 
 function restoreUserMessageBubble(wrap, rawText) {
@@ -281,10 +305,11 @@ function openInlineRewriteEditor(wrap, rawText, beforeIndex) {
         }
         confirmBtn.disabled = true;
         cancelBtn.disabled = true;
+        var rewriteRuntimeSeq = Number(wrap.dataset.runtimeSeq);
         pendingRewriteTruncate = {
             sessionId: currentSessionId,
             before: Number(beforeIndex),
-            beforeSeq: Number.isFinite(Number(wrap.dataset.runtimeSeq)) ? Math.floor(Number(wrap.dataset.runtimeSeq)) : null,
+            beforeSeq: Number.isFinite(rewriteRuntimeSeq) && rewriteRuntimeSeq > 0 ? Math.floor(rewriteRuntimeSeq) : null,
             prevInput: ''
         };
         try {
@@ -913,8 +938,32 @@ function onMessageToolbarClick(wrap, role, act) {
     const runtimeSeq = runtimeSeqRaw !== undefined && runtimeSeqRaw !== '' ? parseInt(runtimeSeqRaw, 10) : NaN;
     const truncateBeforeSeq = truncateBeforeSeqRaw !== undefined && truncateBeforeSeqRaw !== '' ? parseInt(truncateBeforeSeqRaw, 10) : NaN;
     const truncateFrom = tf !== undefined && tf !== '' ? parseInt(tf, 10) : NaN;
-    const before = role === 'user' ? eventIndex : truncateFrom;
-    const beforeSeq = role === 'user' ? runtimeSeq : truncateBeforeSeq;
+    let before = role === 'user' ? eventIndex : truncateFrom;
+    let beforeSeq = role === 'user' ? runtimeSeq : truncateBeforeSeq;
+    let removeAnchor = wrap;
+    if (role === 'assistant') {
+        const owningUserWrap = findOwningUserWrapForAssistant(wrap, before, beforeSeq);
+        if (owningUserWrap) {
+            const ownerIdxRaw = owningUserWrap.dataset ? owningUserWrap.dataset.eventIndex : undefined;
+            const ownerSeqRaw = owningUserWrap.dataset ? owningUserWrap.dataset.runtimeSeq : undefined;
+            const ownerIdx = ownerIdxRaw !== undefined && ownerIdxRaw !== '' ? parseInt(ownerIdxRaw, 10) : NaN;
+            const ownerSeq = ownerSeqRaw !== undefined && ownerSeqRaw !== '' ? parseInt(ownerSeqRaw, 10) : NaN;
+            if (!Number.isFinite(before) || before < 0) {
+                if (Number.isFinite(ownerIdx) && ownerIdx >= 0) before = ownerIdx;
+                if ((!Number.isFinite(beforeSeq) || beforeSeq <= 0) && Number.isFinite(ownerSeq) && ownerSeq > 0) {
+                    beforeSeq = ownerSeq;
+                }
+            } else if ((!Number.isFinite(beforeSeq) || beforeSeq <= 0)
+                && Number.isFinite(ownerIdx) && ownerIdx === before
+                && Number.isFinite(ownerSeq) && ownerSeq > 0) {
+                beforeSeq = ownerSeq;
+            }
+            if ((Number.isFinite(ownerSeq) && ownerSeq > 0 && Number.isFinite(beforeSeq) && ownerSeq === beforeSeq)
+                || (Number.isFinite(ownerIdx) && ownerIdx >= 0 && Number.isFinite(before) && ownerIdx === before)) {
+                removeAnchor = owningUserWrap;
+            }
+        }
+    }
     if ((act === 'delete' || act === 'rewrite') && isSessionRunning(currentSessionId)) {
         showUiAlert({
             title: '生成中不可操作',
@@ -932,8 +981,8 @@ function onMessageToolbarClick(wrap, role, act) {
         return;
     }
     if (act === 'delete') {
-        if (!Number.isFinite(before) || before < 0 || (before === 0 && hasPreviousUserMessageBefore(wrap))) {
-            if (Number.isFinite(before) && (before < 0 || (before === 0 && hasPreviousUserMessageBefore(wrap)))) {
+        if (!Number.isFinite(before) || before < 0 || (before === 0 && hasPreviousUserMessageBefore(removeAnchor))) {
+            if (Number.isFinite(before) && (before < 0 || (before === 0 && hasPreviousUserMessageBefore(removeAnchor)))) {
                 showUiAlert({
                     title: '无法删除该条',
                     message: '消息索引异常，已阻止清空整个会话。请刷新后再试。',
@@ -941,9 +990,11 @@ function onMessageToolbarClick(wrap, role, act) {
                 });
                 return;
             }
-            removeMessagesFromNode(wrap);
-            syncDisconnectedProcessGroups();
-            rebuildToc();
+            showUiAlert({
+                title: '无法删除该条',
+                message: '该消息尚未与服务器索引对齐，请刷新当前会话后再试。',
+                variant: 'warning',
+            });
             return;
         }
         openUiModal({
@@ -969,7 +1020,7 @@ function onMessageToolbarClick(wrap, role, act) {
                         });
                         return;
                     }
-                    applyClientHistoryTruncate(currentSessionId, before, wrap);
+                    applyClientHistoryTruncate(currentSessionId, before, removeAnchor);
                 });
             });
         });

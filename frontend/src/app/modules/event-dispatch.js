@@ -220,9 +220,17 @@ function renderEvent(ctx, event, eventIndex, runSessionId, renderOptions) {
     }
     if (renderPluginContextInjection(ctx, event, eventSessionId)) return;
     if (event.type === 'user') {
-        if (typeof eventIndex === 'number') ctx.lastUserEventIndex = eventIndex;
-        if (Number.isFinite(Number(event.runtime_seq || event.runtimeSeq))) {
-            ctx.lastUserRuntimeSeq = Math.floor(Number(event.runtime_seq || event.runtimeSeq));
+        if (typeof eventIndex === 'number' && eventIndex >= 0) {
+            ctx.lastUserEventIndex = eventIndex;
+            ctx.turnRootUserEventIndex = eventIndex;
+        }
+        var userRuntimeSeq = Number(event.runtime_seq || event.runtimeSeq);
+        if (Number.isFinite(userRuntimeSeq) && userRuntimeSeq > 0) {
+            ctx.lastUserRuntimeSeq = Math.floor(userRuntimeSeq);
+            ctx.turnRootUserRuntimeSeq = Math.floor(userRuntimeSeq);
+        } else {
+            ctx.lastUserRuntimeSeq = undefined;
+            ctx.turnRootUserRuntimeSeq = undefined;
         }
         sealProcessGroup(ctx);
         appendMessage(ctx, 'user', event.content || '', {
@@ -262,8 +270,34 @@ function renderEvent(ctx, event, eventIndex, runSessionId, renderOptions) {
             var finalAnswerRows = finalStream.querySelectorAll('.feed-item[data-log-type="llm-response"]');
             if (finalAnswerRows.length) finalAnswerRows[finalAnswerRows.length - 1].classList.add('feed--final');
         }
-        var userIdx = (ctx && Number.isFinite(Number(ctx.lastUserEventIndex))) ? Number(ctx.lastUserEventIndex) : latestVisibleUserEventIndex(finalStream);
+        var ctxUserIdx = (ctx && Number.isFinite(Number(ctx.lastUserEventIndex)) && Number(ctx.lastUserEventIndex) >= 0)
+            ? Math.floor(Number(ctx.lastUserEventIndex))
+            : -1;
+        var userIdx = ctxUserIdx >= 0 ? ctxUserIdx : latestVisibleUserEventIndex(finalStream);
         if (typeof hasDuplicateVisibleFinal === 'function' && hasDuplicateVisibleFinal(finalStream, userIdx, event.content)) return;
+        var turnRootIdx = (ctx && Number.isFinite(Number(ctx.turnRootUserEventIndex)) && Number(ctx.turnRootUserEventIndex) >= 0)
+            ? Math.floor(Number(ctx.turnRootUserEventIndex))
+            : -1;
+        var turnRootSeq = (ctx && Number.isFinite(Number(ctx.turnRootUserRuntimeSeq)) && Number(ctx.turnRootUserRuntimeSeq) > 0)
+            ? Math.floor(Number(ctx.turnRootUserRuntimeSeq))
+            : NaN;
+        if (turnRootIdx < 0 || !Number.isFinite(turnRootSeq)) {
+            var fallbackUserWrap = typeof latestVisibleUserWrap === 'function' ? latestVisibleUserWrap(finalStream) : null;
+            if (fallbackUserWrap) {
+                if (turnRootIdx < 0) {
+                    var fbIdx = Number(fallbackUserWrap.getAttribute('data-event-index'));
+                    if (Number.isFinite(fbIdx) && fbIdx >= 0) turnRootIdx = Math.floor(fbIdx);
+                }
+                if (!Number.isFinite(turnRootSeq)) {
+                    var fbSeq = Number(fallbackUserWrap.getAttribute('data-runtime-seq'));
+                    if (Number.isFinite(fbSeq) && fbSeq > 0) turnRootSeq = Math.floor(fbSeq);
+                }
+            }
+        }
+        if (turnRootIdx < 0 && userIdx >= 0) turnRootIdx = userIdx;
+        if (!Number.isFinite(turnRootSeq) && ctx && Number.isFinite(Number(ctx.lastUserRuntimeSeq)) && Number(ctx.lastUserRuntimeSeq) > 0) {
+            turnRootSeq = Math.floor(Number(ctx.lastUserRuntimeSeq));
+        }
         var finalContent = event.content || '';
         if (typeof splitThinkTagsForUi === 'function') {
             var finalThinkSplit = splitThinkTagsForUi(finalContent);
@@ -273,10 +307,10 @@ function renderEvent(ctx, event, eventIndex, runSessionId, renderOptions) {
         }
         appendMessage(ctx, 'assistant', finalContent, {
             eventIndex: eventIndex,
-            turnTruncateIdx: ctx.lastUserEventIndex,
+            turnTruncateIdx: turnRootIdx >= 0 ? turnRootIdx : undefined,
             runtimeSeq: event.runtime_seq || event.runtimeSeq,
             runtimeEventType: event.runtime_event_type || event.runtimeEventType,
-            truncateBeforeSeq: ctx.lastUserRuntimeSeq,
+            truncateBeforeSeq: Number.isFinite(turnRootSeq) && turnRootSeq > 0 ? turnRootSeq : undefined,
             uiRuntimeText: typeof isUiRuntimeFinalText === 'function' && isUiRuntimeFinalText(finalContent),
         }, runSessionId);
     } else if (event.type === 'process_metrics') {
