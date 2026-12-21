@@ -141,6 +141,7 @@ class SessionControlService:
             if getattr(p, "credential_kind", "") == "plugin":
                 caps += [
                     "session.prompt.set",
+                    "session.config.update",
                     "automation.create", "automation.update", "automation.pause",
                     "automation.resume", "automation.run", "automation.delete",
                 ]

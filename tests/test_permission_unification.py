@@ -412,7 +412,9 @@ def test_plugin_private_and_whitelist_schedules_are_workspace_scoped_and_inherit
     # 1. 插件拿得到 automation.* 写能力，但远程配对设备 device 拿不到
     plugin_principal = c.service.principal(plugin_dev)
     assert plugin_principal.permits("automation.create")
+    assert plugin_principal.permits("session.config.update")
     assert not c.service.principal(remote_dev).permits("automation.create")
+    assert not c.service.principal(remote_dev).permits("session.config.update")
 
     observed_levels: list[tuple[str, str, str]] = []
     orig_astream = c.service.deps.astream_events
