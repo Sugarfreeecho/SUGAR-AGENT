@@ -148,8 +148,9 @@ html,body,#root{width:100%;height:100%;margin:0;overflow:hidden}
 .error-boundary-actions{display:flex;gap:8px;flex-wrap:wrap}
 .markdown :not(pre)>code{overflow-wrap:anywhere;word-break:break-word}
 .tool-images{justify-content:flex-start;margin:4px 0 6px}
-.app .turn>.process-segment.is-collapsed{margin-top:0;display:flex;flex-direction:column;gap:5px;min-width:0}
-.app .turn>.process+.process-segment.is-collapsed{margin-top:-4px}
+.app .turn>.process-segment{margin-top:0;display:flex;flex-direction:column;gap:5px;min-width:0}
+.app .turn>.process+.process-segment{margin-top:-4px}
+.process-segment>.process-summary-row+.process-contents{margin-top:0;margin-left:6px}
 .app .process-summary-row{display:inline-flex;align-items:center;gap:7px;align-self:flex-start;max-width:100%;min-width:0;padding:3px 6px 3px 4px;margin-left:-4px;border-radius:6px;color:var(--secondary);font-size:12px;line-height:18px;text-align:left}
 .app .process-summary-row:hover{color:var(--text);background:var(--hover)}
 .app .process-summary-row>svg{flex:none;opacity:.82}
