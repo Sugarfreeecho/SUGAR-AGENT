@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -803,13 +804,14 @@ def install(app, context, plugin):
                 from session_control.errors import ControlError
                 try:
                     application.service.authorize(principal, "session.attach", {"session_id": session_id})
-                    async for event in subscribe_session_events(
-                        session_id,
-                        replay_recent=True,
-                        persistent=True,
-                        fail_on_overflow=True,
-                        on_subscribed=registered.set if registered is not None else None,
-                    ):
+                    subscribe_kwargs = {
+                        "replay_recent": True,
+                        "persistent": True,
+                        "fail_on_overflow": True,
+                    }
+                    if registered is not None and "on_subscribed" in inspect.signature(subscribe_session_events).parameters:
+                        subscribe_kwargs["on_subscribed"] = registered.set
+                    async for event in subscribe_session_events(session_id, **subscribe_kwargs):
                         if event is None:
                             break
                         actual_session = str(event.get("session_id") or session_id)
@@ -881,11 +883,16 @@ def install(app, context, plugin):
                                                 **({"request_id": request_id} if request_id is not None else {})})
                             continue
                         _manager.bindings[session_id] = record["id"]
-                        registered = asyncio.Event()
-                        forwarder = asyncio.create_task(forward(session_id, registered))
-                        # Wait until the event-bus subscriber is registered before
-                        # acknowledging. The client fetches history only after this.
-                        await registered.wait()
+                        from session_event_bus import subscribe_session_events
+                        if "on_subscribed" in inspect.signature(subscribe_session_events).parameters:
+                            registered = asyncio.Event()
+                            forwarder = asyncio.create_task(forward(session_id, registered))
+                            # Wait until the event-bus subscriber is registered before
+                            # acknowledging. The client fetches history only after this.
+                            await registered.wait()
+                        else:
+                            forwarder = asyncio.create_task(forward(session_id))
+                            await asyncio.sleep(0)
                         if forwarder.done():
                             continue
                     await outgoing.put({"type": "subscribed", "session_id": session_id,
