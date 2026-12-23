@@ -19,6 +19,14 @@ def setting(name, default):
     return value
 
 
+def budget_setting(name, default):
+    """Like ``setting`` but 0 means unlimited (no cap)."""
+    value = int(os.getenv("MYAGENT_" + name, str(default)))
+    if value < 0:
+        raise ValueError("MYAGENT_" + name + " must be zero (unlimited) or positive")
+    return value
+
+
 @dataclass(frozen=True)
 class QueueLimits:
     total: int = 1024
@@ -48,8 +56,12 @@ def source_key(operation):
 class BoundedWorkPool:
     """Bound submitted work, not merely threads; cancellation retains running slots."""
     def __init__(self, name, workers, pending=0, per_owner=None, on_complete=None):
-        self.name, self.workers, self.capacity = name, workers, workers + pending
-        self.per_owner = per_owner or self.capacity
+        # workers <= 0: no total cap (thread pool uses its default size, queue is unbounded).
+        # per_owner None/<= 0: no per-owner cap.
+        self.name = name
+        self.workers = workers if workers and workers > 0 else None
+        self.capacity = None if self.workers is None else self.workers + pending
+        self.per_owner = per_owner if per_owner and per_owner > 0 else None
         self.on_complete = on_complete
         self._executor = None
         self._lock = threading.Lock()
@@ -60,12 +72,20 @@ class BoundedWorkPool:
 
     def available(self, owner=""):
         with self._lock:
-            return not self.closed and len(self._futures) < self.capacity and self._owners[owner] < self.per_owner
+            if self.closed:
+                return False
+            if self.capacity is not None and len(self._futures) >= self.capacity:
+                return False
+            return self.per_owner is None or self._owners[owner] < self.per_owner
 
     def try_submit(self, owner, function, *args, **kwargs):
         loop, context = asyncio.get_running_loop(), contextvars.copy_context()
         with self._lock:
-            if self.closed or len(self._futures) >= self.capacity or self._owners[owner] >= self.per_owner:
+            if self.closed:
+                return None
+            if self.capacity is not None and len(self._futures) >= self.capacity:
+                return None
+            if self.per_owner is not None and self._owners[owner] >= self.per_owner:
                 return None
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix=self.name)
@@ -149,8 +169,10 @@ class ControlResources:
                                   setting("MONITOR_IO_PER_SOURCE", 2))
         self.business = BoundedWorkPool("control-business", setting("MONITOR_BUSINESS_WORKERS", 4),
                                       setting("MONITOR_BUSINESS_PENDING", 16), setting("MONITOR_BUSINESS_PER_SOURCE", 2))
-        self.runtime = BoundedWorkPool("control-run", setting("CONTROL_RUN_WORKERS", 4), pending=0,
-                                     per_owner=setting("CONTROL_RUN_PER_SOURCE", 2), on_complete=on_complete)
+        # 默认不限并发：每个来源（IM 插件 / 自动化）想同时跑多少会话就跑多少；
+        # 仍可用 MYAGENT_CONTROL_RUN_WORKERS / MYAGENT_CONTROL_RUN_PER_SOURCE 显式设上限。
+        self.runtime = BoundedWorkPool("control-run", budget_setting("CONTROL_RUN_WORKERS", 0), pending=0,
+                                     per_owner=budget_setting("CONTROL_RUN_PER_SOURCE", 0), on_complete=on_complete)
         self.per_task = setting("CONTROL_RUN_PER_TASK", 1)
         self.fair = FairSources()
 
