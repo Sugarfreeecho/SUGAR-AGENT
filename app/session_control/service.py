@@ -215,7 +215,11 @@ class SessionControlService:
             if params.get("mode", "queue") not in {"queue", "append", "interrupt"}:
                 raise ControlError("invalid_params", "Invalid message mode")
             # 同一身份在同一轮内继续发言：合并进当前轮，不另起一轮。
-            if params.get("mode", "queue") == "queue" and self._same_turn_actor(principal, params):
+            if (
+                params.get("mode", "queue") == "queue"
+                and not params.get("_automation_id")
+                and self._same_turn_actor(principal, params)
+            ):
                 self.authorize(principal, "session.steer", params)
                 method = "session.steer"
                 auto_append = True

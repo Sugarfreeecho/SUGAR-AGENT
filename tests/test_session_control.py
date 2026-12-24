@@ -700,6 +700,29 @@ async def test_scheduler_misfire_clock_rewind_and_latest_pending_are_durable(com
 
 
 @run_async
+async def test_automation_send_stays_queued_instead_of_steering_active_turn(composed, monkeypatch):
+    c = composed
+    sid = await new_session(c)
+    c.active[sid] = "run-active"
+    created = await rpc(c, "automation.create", {
+        "name": "queue-only",
+        "trigger": {"kind": "interval", "seconds": 60},
+        "target": {"mode": "existing", "session_id": sid},
+        "action": {"kind": "prompt", "text": "scheduled work"},
+    })
+    task = c.store.get("automations", created.json()["data"]["id"])
+    monkeypatch.setattr(c.service, "_same_turn_actor", lambda *_: True)
+    try:
+        result = await c.service.engine.fire(task, "due-while-busy", time.time())
+        operation = c.store.get_operation(result["operation_id"])
+        assert operation["method"] == "session.send"
+        assert operation["status"] == "queued"
+    finally:
+        c.active.clear()
+        await c.control.close()
+
+
+@run_async
 async def test_temporary_model_override_reaches_actual_client_builder(composed, monkeypatch):
     import agent_harness as harness
     c = composed
