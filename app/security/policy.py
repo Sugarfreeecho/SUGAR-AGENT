@@ -63,15 +63,17 @@ _DANGEROUS_ALLOW_PREFIXES = frozenset(
     }
 )
 
-# Non-delete high-risk commands and session root changes require fresh human
-# approval. Only an exact once grant may authorize their final execution;
-# reusable grants and automatic review cannot. Workspace deletion uses its own
-# ordinary yellow rules.
+# Non-delete high-risk commands, session root changes, and backend restarts
+# require fresh human approval. Only an exact once grant may authorize their
+# final execution; reusable grants and automatic review cannot. Workspace
+# deletion uses its own ordinary yellow rules.
 # Dynamic code (`python -c`, `-EncodedCommand`, eval, ...) is an ordinary
 # (yellow) approval: it may be granted once or for the session, but never
 # becomes an "always allow" rule because its command prefixes are in
 # _DANGEROUS_ALLOW_PREFIXES.
-FORCED_APPROVAL_RULES = frozenset({"process.destructive", "session.workspace_switch"})
+FORCED_APPROVAL_RULES = frozenset(
+    {"process.destructive", "session.workspace_switch", "runtime.restart"}
+)
 
 
 def deletion_only_destructive(request: "CapabilityRequest") -> bool:
@@ -874,6 +876,38 @@ class PolicyEngine:
                 return result(DecisionOutcome.DENY, "session.workspace_invalid", "工作目录必须是已存在的绝对路径。")
             return result(DecisionOutcome.ASK, "session.workspace_switch",
                           "Agent 切换会话工作目录需要用户许可。", one_time_only=True)
+
+        if request.action == "runtime.restart":
+            if request.metadata.get("valid_args") is False:
+                return result(
+                    DecisionOutcome.DENY,
+                    "runtime.restart_invalid",
+                    "请提供不超过 2000 字的重启原因，且改动与恢复说明不超过 4000 字。",
+                )
+            if request.metadata.get("restart_available") is False:
+                return result(
+                    DecisionOutcome.DENY,
+                    "runtime.restart_unavailable",
+                    "restart_unavailable：当前启动方式没有可用的外部监督器，请从托盘或桌面版启动",
+                )
+            if request.metadata.get("restart_draining") is True:
+                return result(
+                    DecisionOutcome.DENY,
+                    "runtime.restart_draining",
+                    "服务正在重启，请等待恢复",
+                )
+            if request.metadata.get("restart_ready") is False:
+                return result(
+                    DecisionOutcome.DENY,
+                    "runtime.restart_not_ready",
+                    "服务尚未就绪，请稍后申请重启",
+                )
+            return result(
+                DecisionOutcome.ASK,
+                "runtime.restart",
+                "Agent 重启后端服务需要用户许可。",
+                one_time_only=True,
+            )
 
         if context.sandbox_profile == SandboxProfile.NO_RESTRICTION:
             return result(

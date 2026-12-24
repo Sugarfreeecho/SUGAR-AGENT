@@ -826,7 +826,7 @@ def _agent_server_port() -> int:
 
 
 def _agent_lifecycle_guidance() -> str:
-    request_guidance = "需要重启时请使用 request_restart 申请，并等待用户确认。"
+    request_guidance = "需要重启时请使用 request_restart 申请，等待用户通过权限审批卡审批。"
     system_name = platform.system()
     if system_name == "Linux":
         return request_guidance + "也可在 Agent 外部运行 `scripts/agentctl restart`，或使用 Ubuntu 顶部栏图标。"
@@ -5624,9 +5624,9 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _openai_function_schema(
         "request_restart",
-        "Request a user-confirmed restart of this Agent backend after changing backend code or configuration. "
+        "Request an approved restart of this Agent backend after changing backend code or configuration. "
         "Call this as the only tool in the assistant turn. Explain the reason, changes and what to verify afterwards. "
-        "The host waits for a human decision, saves the run and hands the restart to its external supervisor. "
+        "The host requires one-time user approval via the permission approval card, then saves the run and hands the restart to its external supervisor. "
         "Never restart or terminate the Agent through shell commands. A request is not a completed restart.",
         {"reason": {"type": "string", "description": "Why restarting the backend is necessary."},
          "change_summary": {"type": "string", "description": "Changes and validation already completed."},

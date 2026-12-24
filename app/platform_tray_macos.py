@@ -112,7 +112,6 @@ def run(root: Path) -> int:
                     from platform_lifecycle import BASE_URL
                     from lifecycle_supervisor import request_manual_restart
                     request_manual_restart(BASE_URL)
-                    open_webui()
                 except Exception as exc:
                     self._error(str(exc))
             threading.Thread(target=request, daemon=True).start()

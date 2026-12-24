@@ -300,8 +300,8 @@ def register_builtin_host_tools() -> None:
         from runtime_lifecycle import invoke_restart
         host_tool_invokers.register(
             "request_restart", invoke_restart,
-            policy=ToolExecutionPolicy(effect="control", interactive=True,
-                                       early_stream_safe=False, interruptibility="cooperative"),
+            policy=ToolExecutionPolicy(effect="control", early_stream_safe=False,
+                                       interruptibility="non_interruptible"),
         )
     if not host_tool_invokers.has("reload_plugin"):
         from plugin_hot_reload import invoke_reload_plugin

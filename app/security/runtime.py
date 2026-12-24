@@ -467,7 +467,7 @@ def permission_context_for_mode(mode: object) -> PermissionContext:
 
 
 def forced_approval_for(decision: SecurityDecision) -> bool:
-    """High-risk commands and session root changes require fresh user approval.
+    """High-risk commands, session root changes, and restarts require fresh user approval.
 
     Rules in ``FORCED_APPROVAL_RULES`` cannot be satisfied by reusable rules,
     session/always grants, or the automatic reviewer. A human-created atomic
@@ -479,9 +479,9 @@ def forced_approval_for(decision: SecurityDecision) -> bool:
 def always_ask_for(decision: SecurityDecision) -> bool:
     """Operations that must surface a fresh human approval every time.
 
-    Covers dangerous commands and session workspace switches. Credential
-    reads inside the workspace are ordinary reads; credential reads outside
-    the workspace are ordinary approvals and may be covered by rules.
+    Covers dangerous commands, session workspace switches, and backend restarts.
+    Credential reads inside the workspace are ordinary reads; credential reads
+    outside the workspace are ordinary approvals and may be covered by rules.
     """
     return forced_approval_for(decision)
 
@@ -855,6 +855,51 @@ def classify_tool(
             effect="control", arguments={"arguments": args, "previous_root": str(workspace.resolve())},
             metadata={"tool": name, "declared": True, "valid_directory": bool(target),
                       "previous_root": str(workspace.resolve())})
+    if name == "request_restart":
+        raw_reason = args.get("reason")
+        raw_change = "" if args.get("change_summary") is None else args.get("change_summary")
+        raw_hint = "" if args.get("resume_hint") is None else args.get("resume_hint")
+        valid_args = (
+            isinstance(raw_reason, str)
+            and bool(raw_reason.strip())
+            and len(raw_reason) <= 2000
+            and isinstance(raw_change, str)
+            and len(raw_change) <= 4000
+            and isinstance(raw_hint, str)
+            and len(raw_hint) <= 4000
+        )
+        reason = raw_reason.strip() if isinstance(raw_reason, str) else str(raw_reason or "").strip()
+        change_summary = raw_change if isinstance(raw_change, str) else str(raw_change or "")
+        resume_hint = raw_hint if isinstance(raw_hint, str) else str(raw_hint or "")
+        metadata: dict[str, Any] = {
+            "tool": name,
+            "declared": True,
+            "valid_args": valid_args,
+        }
+        try:
+            from runtime_lifecycle import current as current_lifecycle
+            lifecycle_service = current_lifecycle()
+        except Exception:
+            lifecycle_service = None
+        if lifecycle_service is not None:
+            metadata["restart_available"] = bool(lifecycle_service.available())
+            metadata["restart_ready"] = bool(lifecycle_service.ready)
+            metadata["restart_draining"] = bool(lifecycle_service.draining)
+            try:
+                metadata["impact"] = dict(lifecycle_service.impact() or {})
+            except Exception:
+                pass
+        return CapabilityRequest.create(
+            action="runtime.restart",
+            resource="runtime.restart",
+            effect="control",
+            arguments={
+                "reason": reason,
+                "change_summary": change_summary,
+                "resume_hint": resume_hint,
+            },
+            metadata=metadata,
+        )
     from host_tool_contracts import tool_contract as host_tool_contract
     computer_contract = host_tool_contract(name)
     if computer_contract.get("managed_by") == "browser-use":
@@ -1267,7 +1312,6 @@ def classify_tool(
     if name in {
         "ask_user",
         "show_user",
-        "request_restart",
         "tool_search",
         "tool_describe",
         "activate_skill",

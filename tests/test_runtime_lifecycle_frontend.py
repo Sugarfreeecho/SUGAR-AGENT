@@ -14,15 +14,15 @@ def install_runtime(page, operation=None, instance_id="old"):
         function persistInputDraft(id,text){drafts.push([id,text]);}
         function getVisibleChatStream(){return document.getElementById('slot');}
         function humanInteractionToolSlot(){return document.getElementById('slot');}
-        var fixtureOperation={restart_id:'restart',target_instance_id:'old',supervisor_id:'host',phase:'awaiting_confirmation',
-            revision:1,created_at:Date.now()/1000,request_digest:'digest',session_id:'session',run_id:'run',tool_call_id:'tool',
+        var fixtureOperation={restart_id:'restart',target_instance_id:'old',supervisor_id:'host',phase:'authorized',
+            revision:1,created_at:Date.now()/1000,session_id:'session',run_id:'run',tool_call_id:'tool',
             reason:'后端已修改，需要重启',change_summary:'会话恢复检查已完成',impact:{running_tasks:3,background_jobs:1,terminals:1}};
         var posts=0, mode='pending', fixtureInstanceId='old';
         window.fetch=async function(url,options){
             if(mode==='offline')throw new TypeError('offline');
             if(options&&options.method==='POST'){
                 posts++;
-                fixtureOperation={...fixtureOperation,phase:JSON.parse(options.body).decision==='deny'?'denied':'authorized',revision:2};
+                fixtureOperation={...fixtureOperation,restart_id:'retry-'+posts,phase:'checkpointed',revision:1,created_at:Date.now()/1000+posts};
                 return {ok:true,json:async()=>({ok:true,operation:fixtureOperation})};
             }
             return {ok:true,json:async()=>({ok:true,ready:true,instance_id:fixtureInstanceId,ui_token:'ui',operations:[fixtureOperation]})};
@@ -64,31 +64,33 @@ def page(lifecycle_browser):
     page.close()
 
 
-def test_confirmation_is_visible_and_denial_keeps_draft(page):
+def test_active_restart_blocks_send_retains_draft_and_renders_no_confirmation_controls(page):
     panel = page.locator("#runtime-lifecycle-panel")
-    assert "3 个运行任务" in panel.inner_text()
-    assert page.locator("#slot .runtime-lifecycle-inline").count() == 1
-    panel.get_by_role("button", name="暂不重启").click()
-    assert "本次未重启" in panel.inner_text()
-    assert page.locator("#message-input").input_value() == "尚未发送的草稿"
-    assert page.evaluate("runtimeLifecycleIsBlocked()") is False
-
-
-def test_confirmation_blocks_send_then_disconnection_retains_page_and_draft(page):
-    page.locator("#runtime-lifecycle-panel").get_by_role("button", name="确认重启").click()
+    assert "已批准，正在保存任务状态" in panel.inner_text()
+    assert panel.get_by_role("button", name="确认重启").count() == 0
+    assert panel.get_by_role("button", name="暂不重启").count() == 0
+    assert page.locator("#slot .runtime-lifecycle-inline").count() == 0
     assert page.evaluate("runtimeLifecycleIsBlocked()") is True
     assert page.evaluate("drafts.at(-1)[1]") == "尚未发送的草稿"
     page.evaluate("mode='offline'; refreshRuntimeLifecycle()")
-    assert "正在等待服务重新连接" in page.locator("#runtime-lifecycle-panel").inner_text()
+    assert "正在等待服务重新连接" in panel.inner_text()
     assert page.locator("#message-input").input_value() == "尚未发送的草稿"
     assert page.url == "http://lifecycle.test/"
 
 
+def test_legacy_awaiting_confirmation_operation_is_ignored(page):
+    page.reload()
+    install_runtime(page, None)
+    page.evaluate("acceptRuntimeLifecycleOperation({...fixtureOperation,phase:'awaiting_confirmation'})")
+    assert page.evaluate("runtimeLifecycle.operation") is None
+    assert page.locator("#runtime-lifecycle-panel").count() == 0
+
+
 def test_old_status_cannot_reopen_a_completed_restart(page):
     page.evaluate("acceptRuntimeLifecycleOperation({...fixtureOperation,phase:'completed',revision:5})")
-    page.evaluate("acceptRuntimeLifecycleOperation({...fixtureOperation,phase:'awaiting_confirmation',revision:1})")
+    page.evaluate("acceptRuntimeLifecycleOperation({...fixtureOperation,phase:'authorized',revision:1})")
     assert "服务已重启" in page.locator("#runtime-lifecycle-panel").inner_text()
-    assert page.locator("#runtime-lifecycle-panel").get_by_role("button", name="确认重启").count() == 0
+    assert page.evaluate("runtimeLifecycleIsBlocked()") is False
 
 
 def test_wrong_new_instance_cannot_release_restart_block(page):
@@ -103,10 +105,14 @@ def test_wrong_new_instance_cannot_release_restart_block(page):
     assert page.evaluate("runtimeLifecycle.instanceId") == "old"
 
 
-def test_global_and_inline_resume_choices_are_synchronized(page):
-    page.locator("#slot input[type=checkbox]").uncheck()
-    assert not page.locator("#runtime-lifecycle-panel input[type=checkbox]").is_checked()
-    assert page.evaluate("runtimeLifecycle.resume") is False
+def test_failed_restart_retry_starts_immediately_without_confirmation(page):
+    page.evaluate("acceptRuntimeLifecycleOperation({...fixtureOperation,phase:'failed',revision:3,error:'停止超时'})")
+    panel = page.locator("#runtime-lifecycle-panel")
+    assert "停止超时" in panel.inner_text()
+    panel.get_by_role("button", name="重新重启").click()
+    assert page.evaluate("posts") == 1
+    assert "任务已保存，正在交接重启" in panel.inner_text()
+    assert page.evaluate("runtimeLifecycleIsBlocked()") is True
 
 
 def test_text_is_rendered_without_html_execution_and_panel_fits_viewport(page):
@@ -153,13 +159,6 @@ def test_refresh_during_restart_still_shows_verified_completion_once(page):
     assert page.locator('#runtime-lifecycle-panel').is_hidden()
 
 
-def test_refresh_preserves_a_pending_confirmation_without_submitting_it(page):
-    operation = page.evaluate('fixtureOperation')
-    reload_runtime(page, operation)
-    assert page.locator('#runtime-lifecycle-panel').get_by_role('button', name='确认重启').is_visible()
-    assert page.evaluate('posts') == 0
-
-
 def test_dismissed_failure_stays_dismissed_after_refresh(page):
     operation = page.evaluate("({...fixtureOperation,phase:'failed',revision:5})")
     page.evaluate('operation => acceptRuntimeLifecycleOperation(operation)', operation)
@@ -168,9 +167,9 @@ def test_dismissed_failure_stays_dismissed_after_refresh(page):
     assert page.locator('#runtime-lifecycle-panel').is_hidden()
     assert page.evaluate('posts') == 0
     new_operation = {**operation, 'restart_id': 'new-request', 'created_at': operation['created_at'] + 1,
-                     'phase': 'awaiting_confirmation', 'revision': 1}
+                     'phase': 'checkpointed', 'revision': 1}
     page.evaluate('operation => acceptRuntimeLifecycleOperation(operation)', new_operation)
-    assert page.locator('#runtime-lifecycle-panel').get_by_role('button', name='确认重启').is_visible()
+    assert '任务已保存，正在交接重启' in page.locator('#runtime-lifecycle-panel').inner_text()
 
 
 def test_old_completed_instance_does_not_break_observing_the_current_service(page):
@@ -198,4 +197,4 @@ def test_chat_history_and_sse_replay_cannot_reopen_lifecycle_ui(page, replay):
     assert page.evaluate('runtimeLifecycle.operation') is None
     assert page.locator('#runtime-lifecycle-panel').count() == 0
     page.evaluate("renderEvent({},{type:'lifecycle_changed',operation:fixtureOperation},0,'session',{source:'sse'})")
-    assert page.locator('#runtime-lifecycle-panel').get_by_role('button', name='确认重启').is_visible()
+    assert '已批准，正在保存任务状态' in page.locator('#runtime-lifecycle-panel').inner_text()

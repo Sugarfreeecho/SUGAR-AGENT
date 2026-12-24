@@ -34,22 +34,16 @@ def request(service, **kwargs):
                            reason="修改后端后加载新代码", **kwargs)
 
 
-def approve(service, record, **kwargs):
-    return service.store.decide(record["restart_id"], instance_id=service.instance_id,
-        digest=record["request_digest"], allow=True, impact=service.impact(), **kwargs)
-
-
 def test_no_supervisor_means_no_request(tmp_path):
     service = RuntimeLifecycle(SimpleNamespace(sessions_dir=tmp_path), store=LifecycleStore(tmp_path / "state"), environment={})
     with pytest.raises(LifecycleConflict, match="restart_unavailable"):
         request(service)
 
 
-def test_human_decision_and_checkpoint_are_both_required(lifecycle):
+def test_tool_request_requires_checkpoint_before_supervisor_claim(lifecycle):
     service, mailbox, _ = lifecycle
     record = request(service)
-    assert mailbox.tick() is None
-    assert approve(service, record)["phase"] == "authorized"
+    assert record["phase"] == "authorized"
     assert mailbox.tick() is None
     service.checkpoint(record["restart_id"], "session", "run")
     claimed = mailbox.tick()
@@ -58,48 +52,19 @@ def test_human_decision_and_checkpoint_are_both_required(lifecycle):
     assert mailbox.tick() is None
 
 
-def test_duplicate_requests_and_concurrent_confirmations_claim_once(lifecycle):
+def test_duplicate_requests_and_concurrent_claims_claim_once(lifecycle):
     service, mailbox, _ = lifecycle
     record = request(service)
     assert request(service)["restart_id"] == record["restart_id"]
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        records = list(pool.map(lambda _: approve(service, record), range(12)))
-    assert all(row["phase"] == "authorized" for row in records)
     service.checkpoint(record["restart_id"], "session", "run")
     with ThreadPoolExecutor(max_workers=6) as pool:
         claims = list(pool.map(lambda _: mailbox.tick(), range(12)))
     assert sum(item is not None for item in claims) == 1
 
 
-def test_denial_and_wrong_identity_cannot_restart(lifecycle):
-    service, mailbox, _ = lifecycle
-    record = request(service)
-    with pytest.raises(LifecycleConflict):
-        service.store.decide(record["restart_id"], instance_id="other", digest=record["request_digest"], allow=True)
-    with pytest.raises(LifecycleConflict):
-        service.store.decide(record["restart_id"], instance_id=service.instance_id, digest="changed", allow=True)
-    result = service.store.decide(record["restart_id"], instance_id=service.instance_id, digest=record["request_digest"], allow=False)
-    assert result["phase"] == "denied"
-    assert approve(service, record)["phase"] == "denied"
-    assert mailbox.tick() is None
-
-
-def test_impact_change_requires_a_new_confirmation(lifecycle, monkeypatch):
-    service, mailbox, _ = lifecycle
-    record = request(service)
-    monkeypatch.setattr(service, "impact", lambda: {"running_tasks": 4, "background_jobs": 0, "terminals": 0})
-    changed = approve(service, record)
-    assert changed["confirmation_changed"] and changed["phase"] == "awaiting_confirmation"
-    assert mailbox.tick() is None
-    with pytest.raises(LifecycleConflict):
-        approve(service, record)
-    assert approve(service, changed)["phase"] == "authorized"
-
-
 def test_foreign_checkpoint_and_wrong_supervisor_secret_rejected(lifecycle):
     service, mailbox, _ = lifecycle
     record = request(service)
-    approve(service, record)
     with pytest.raises(LifecycleConflict):
         service.checkpoint(record["restart_id"], "session", "wrong-run")
     service.checkpoint(record["restart_id"], "session", "run")
@@ -110,7 +75,7 @@ def test_foreign_checkpoint_and_wrong_supervisor_secret_rejected(lifecycle):
 def test_new_instance_restores_result_and_resume_choice_before_recovery(lifecycle):
     service, mailbox, interrupts = lifecycle
     record = request(service, resume_hint="检查新功能")
-    approve(service, record, resume=False)
+    service.store.transition(record["restart_id"], "authorized", resume_requester=False)
     service.checkpoint(record["restart_id"], "session", "run")
     operation = mailbox.tick()
     service.store.transition(record["restart_id"], "stopping")
@@ -136,7 +101,6 @@ def test_restart_receipt_is_written_once_without_finishing_the_user_turn(lifecyc
     mirror = RuntimeMirror(root)
     mirror.mirror_ui_event("session", {"type": "user", "content": "请修改后端并验证"})
     record = request(service, resume_hint="验证修改生效")
-    approve(service, record)
     service.checkpoint(record["restart_id"], "session", "run")
     operation = mailbox.tick()
     service.store.transition(record["restart_id"], "stopping")
@@ -150,34 +114,28 @@ def test_restart_receipt_is_written_once_without_finishing_the_user_turn(lifecyc
     assert RuntimeUiProjection(root).has_unanswered_user("session")
 
 
-def test_manual_confirmation_has_no_tool_waiter(lifecycle):
+def test_manual_restart_enters_checkpointed_immediately_without_approval(lifecycle):
     service, mailbox, _ = lifecycle
-    record = service.request(reason="用户重启")
-    assert approve(service, record)["phase"] == "checkpointed"
-    assert mailbox.tick() is not None
+    record = service.request_manual("用户重启")
+    assert record["phase"] == "checkpointed"
+    claimed = mailbox.tick()
+    assert claimed is not None and claimed["restart_id"] == record["restart_id"]
+    assert claimed["phase"] == "draining"
 
 
-def test_denied_request_cannot_be_repeated_in_the_same_run(lifecycle):
+def test_failed_drain_retry_enters_checkpointed_immediately(lifecycle):
     service, mailbox, _ = lifecycle
-    record = request(service)
-    service.store.decide(record["restart_id"], instance_id=service.instance_id, digest=record["request_digest"], allow=False)
-    repeated = service.request(session_id="session", run_id="run", tool_call_id="another-tool", reason="再问一次")
-    assert repeated["restart_id"] == record["restart_id"] and repeated["phase"] == "denied"
-    assert mailbox.tick() is None
-
-
-def test_failed_drain_can_only_retry_through_new_human_confirmation(lifecycle):
-    service, mailbox, _ = lifecycle
-    record = service.request(reason="manual")
-    approve(service, record)
+    record = service.request_manual("manual")
     claimed = mailbox.tick()
     service.draining = True
     mailbox.fail(claimed, "stop failed")
     with pytest.raises(LifecycleConflict):
         request(service)
-    retry = service.request_manual("用户重新申请")
-    assert retry["phase"] == "awaiting_confirmation" and retry["restart_id"] != record["restart_id"]
-    assert service.draining and mailbox.tick() is None
+    retry = service.request_manual("用户重新重启")
+    assert retry["phase"] == "checkpointed" and retry["restart_id"] != record["restart_id"]
+    assert service.draining
+    reclaimed = mailbox.tick()
+    assert reclaimed is not None and reclaimed["restart_id"] == retry["restart_id"]
 
 
 def test_launch_credentials_are_not_settings_or_extension_environment(tmp_path, monkeypatch):
@@ -248,7 +206,7 @@ def test_supervisor_relaunch_only_settles_verified_dead_old_requests(lifecycle, 
     replacement = RuntimeLifecycle(service.manager, store=service.store,
         environment=supervisor_environment("new-supervisor", "new-secret", "replacement"))
     operation = replacement.status(record["restart_id"])["operations"][0]
-    assert operation["phase"] == ("failed" if owner == "dead" else "awaiting_confirmation")
+    assert operation["phase"] == ("failed" if owner == "dead" else "authorized")
 
 
 @pytest.mark.parametrize("commit_fails", [False, True])
@@ -257,7 +215,6 @@ def test_run_terminal_commit_precedes_supervisor_handoff(lifecycle, monkeypatch,
     import agent_subagent_sync
     service, mailbox, _ = lifecycle
     record = request(service)
-    approve(service, record)
     monkeypatch.setattr("runtime_lifecycle._service", service)
     monkeypatch.setattr(agent_loop, "_workflow_callbacks", lambda: SimpleNamespace(call=lambda *a, **k: None))
     for name in ("_clear_steer_run_control", "_release_pending_queued_turn", "_mark_run_terminal_unread"):
@@ -293,29 +250,122 @@ def test_run_terminal_commit_precedes_supervisor_handoff(lifecycle, monkeypatch,
     asyncio.run(scenario())
 
 
-def test_tool_waits_for_user_and_only_sets_checkpoint_intent(lifecycle, monkeypatch):
+def test_tool_requires_once_grant_and_only_sets_checkpoint_intent(lifecycle, monkeypatch):
+    from security.models import DecisionOutcome
     service, mailbox, _ = lifecycle
     monkeypatch.setattr("runtime_lifecycle._service", service)
     async def scenario():
         async def ignore(*_): return []
-        monkeypatch.setattr("notification_providers.notify_user", ignore)
-        context = SimpleNamespace(session_id="session", run_id="run", tool_call_id="tool",
-                                  state={}, services={}, publish=ignore)
-        task = asyncio.create_task(invoke_restart(context, {"reason": "加载修改"}))
-        for _ in range(100):
-            records = service.store.recent(service.supervisor_id)
-            if records: break
-            await asyncio.sleep(.01)
-        assert not task.done() and mailbox.tick() is None
-        approve(service, records[0])
-        outcome = await asyncio.wait_for(task, 2)
-        assert json.loads(outcome.content)["status"] == "restart_authorized"
-        assert context.state["_lifecycle_restart_id"] == records[0]["restart_id"]
+        unapproved = SimpleNamespace(session_id="session", run_id="run", tool_call_id="tool",
+                                     state={}, services={}, publish=ignore)
+        denied = await invoke_restart(unapproved, {"reason": "加载修改"})
+        assert denied.code == "restart_approval_required"
+        assert service.store.recent(service.supervisor_id) == []
+
+        approved = SimpleNamespace(
+            session_id="session",
+            run_id="run",
+            tool_call_id="tool",
+            state={},
+            services={
+                "security_request": SimpleNamespace(action="runtime.restart"),
+                "security_decision": SimpleNamespace(outcome=DecisionOutcome.ALLOW, rule_id="grant.once"),
+            },
+            publish=ignore,
+        )
+        outcome = await invoke_restart(approved, {"reason": "加载修改", "resume_hint": "验证修改"})
+        payload = json.loads(outcome.content)
+        assert payload["status"] == "restart_authorized"
+        assert payload["resume_hint"] == "验证修改"
+        records = service.store.recent(service.supervisor_id)
+        assert len(records) == 1 and records[0]["phase"] == "authorized"
+        assert approved.state["_lifecycle_restart_id"] == records[0]["restart_id"]
         assert mailbox.tick() is None  # Only persisted finalization may release it.
     asyncio.run(scenario())
 
 
-def test_decision_api_requires_ui_token_and_rejects_automatic_grants(lifecycle, monkeypatch):
+@pytest.mark.parametrize("mode", ["ask_for_approval", "approve_for_me", "full_access"])
+def test_request_restart_requires_forced_once_approval_in_all_modes(lifecycle, monkeypatch, mode, tmp_path):
+    from security import runtime as security
+    from security.models import DecisionOutcome
+    from security.store import SecurityStore
+
+    service, _, _ = lifecycle
+    store = SecurityStore(tmp_path / "security.sqlite3")
+    store.set_global_permission_mode(mode)
+    monkeypatch.setattr(security, "_STORE", store)
+    monkeypatch.setattr("runtime_lifecycle._service", service)
+    monkeypatch.setenv("SECURITY_ENABLED", "1")
+    args = {"reason": "后端代码已修改", "change_summary": "完成回归", "resume_hint": "检查新行为"}
+
+    def check(arguments=args):
+        return security.authorize_tool(session_id="session", tool_name="request_restart", arguments=arguments, workspace=tmp_path)
+
+    req, decision, _ = check()
+    assert req.action == "runtime.restart"
+    assert decision.outcome == DecisionOutcome.ASK
+    assert decision.rule_id == "runtime.restart"
+    assert security.always_ask_for(decision)
+
+    # Reusable grants and user allow rules cannot bypass forced restart approval.
+    security.add_approval_grant("session", decision.request_digest, "allow_session")
+    store.add_permission_rule(behavior="allow", action="runtime.restart", pattern="runtime.restart", source="user", session_id="session")
+    assert check()[1].outcome == DecisionOutcome.ASK
+
+    # Volatile impact changes must not invalidate the approval digest.
+    monkeypatch.setattr(service, "impact", lambda: {"running_tasks": 5, "background_jobs": 2, "terminals": 1})
+    assert check()[1].request_digest == decision.request_digest
+    # Changing the restart arguments produces a distinct digest.
+    assert check({**args, "reason": "其他原因"})[1].request_digest != decision.request_digest
+
+    # Exact one-time grant authorizes once and is consumed immediately.
+    security.add_approval_grant("session", decision.request_digest, "allow_once")
+    allowed = check()[1]
+    assert allowed.outcome == DecisionOutcome.ALLOW and allowed.rule_id == "grant.once"
+    assert check()[1].outcome == DecisionOutcome.ASK
+
+    # Invalid arguments or unavailable supervisor are denied before prompting.
+    assert check({"reason": "   "})[1].outcome == DecisionOutcome.DENY
+    monkeypatch.setattr(service, "available", lambda: False)
+    unavailable = check()[1]
+    assert unavailable.outcome == DecisionOutcome.DENY and unavailable.rule_id == "runtime.restart_unavailable"
+
+
+def test_restart_approval_card_spec_and_only_accepts_once(lifecycle, monkeypatch, tmp_path):
+    import agent_loop
+    from human_interaction.service import HumanInteractionService, HumanInteractionValidationError
+    from security.models import PERMISSION_PRESETS, PermissionMode
+    from security.policy import PolicyEngine
+    from security.runtime import classify_tool
+
+    service, _, _ = lifecycle
+    monkeypatch.setattr("runtime_lifecycle._service", service)
+    monkeypatch.setattr(service, "impact", lambda: {"running_tasks": 3, "background_jobs": 1, "terminals": 2})
+    args = {"reason": "加载后端代码改动", "change_summary": "已通过单测", "resume_hint": "验证接口生效"}
+    req = classify_tool("request_restart", args, tmp_path)
+    decision = PolicyEngine(tmp_path).decide(req, PERMISSION_PRESETS[PermissionMode.FULL_ACCESS])
+    spec = agent_loop._security_approval_spec("request_restart", args, decision, req, tmp_path)
+
+    assert spec["title"] == "重启后端服务"
+    assert "加载后端代码改动" in spec["message"]
+    assert "已通过单测" in spec["message"]
+    assert "验证接口生效" in spec["message"]
+    assert "3 个运行任务" in spec["message"] and "1 个后台命令" in spec["message"] and "2 个终端" in spec["message"]
+    assert spec["force_approval"] is True and spec["approval_level"] == "warning"
+    assert spec["allow_session_available"] is False and spec["allow_always_available"] is False
+
+    sid = "11111111-1111-1111-1111-111111111111"
+    interactions = HumanInteractionService(tmp_path / "interactions")
+    interactions.create_approval(sid, approval_id="restart-card", metadata={
+        **spec, "tool": "request_restart", "security_request_digest": decision.request_digest})
+    with pytest.raises(HumanInteractionValidationError):
+        interactions.resolve_approval(sid, "restart-card", "allow_session")
+    with pytest.raises(HumanInteractionValidationError):
+        interactions.resolve_approval(sid, "restart-card", "allow_always")
+    assert interactions.resolve_approval(sid, "restart-card", "allow_once")["decision"] == "allow_once"
+
+
+def test_manual_restart_api_requires_ui_token_and_removes_decision_endpoint(lifecycle, monkeypatch):
     from fastapi import FastAPI
     import runtime_lifecycle
     service, mailbox, _ = lifecycle
@@ -326,15 +376,17 @@ def test_decision_api_requires_ui_token_and_rejects_automatic_grants(lifecycle, 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             status = (await client.get("/api/lifecycle/status")).json()
             headers = {"X-MyAgent-Lifecycle-UI": status["ui_token"], "Origin": "http://test"}
-            record = request(service)
-            endpoint = f'/api/lifecycle/restarts/{record["restart_id"]}/decision'
-            payload = {"decision": "allow_once", "request_digest": record["request_digest"]}
-            assert (await client.post(endpoint, json=payload)).status_code == 409
-            assert (await client.post(endpoint, json={**payload, "decision": "allow_always"}, headers=headers)).status_code == 409
-            assert (await client.post(endpoint, json=payload, headers={**headers, "Origin": "https://evil.test"})).status_code == 409
+            payload = {"reason": "用户从菜单请求重启服务"}
+            assert (await client.post("/api/lifecycle/restarts", json=payload)).status_code == 409
+            assert (await client.post("/api/lifecycle/restarts", json=payload, headers={**headers, "Origin": "https://evil.test"})).status_code == 409
             assert mailbox.tick() is None
-            response = await client.post(endpoint, json=payload, headers=headers)
-            assert response.status_code == 202 and response.json()["operation"]["phase"] == "authorized"
+            response = await client.post("/api/lifecycle/restarts", json=payload, headers=headers)
+            assert response.status_code == 202
+            operation = response.json()["operation"]
+            assert operation["phase"] == "checkpointed"
+            assert (await client.post(f'/api/lifecycle/restarts/{operation["restart_id"]}/decision', json={"decision": "allow_once"}, headers=headers)).status_code == 404
+            claimed = mailbox.tick()
+            assert claimed is not None and claimed["restart_id"] == operation["restart_id"]
             ready = (await client.get("/api/ready")).json()
             assert ready == {"ok": True, "protocol": "myagent-lifecycle-v1", "instance_id": service.instance_id}
     asyncio.run(scenario())
@@ -351,8 +403,7 @@ def test_prepare_ack_commits_state_before_requesting_server_exit(lifecycle, monk
         return []
     monkeypatch.setattr(runtime_lifecycle, "prepare_runtime", save)
     monkeypatch.setattr(runtime_lifecycle, "_exit_callback", lambda: order.append("exit"))
-    record = service.request(reason="manual")
-    approve(service, record)
+    service.request_manual("manual")
     claimed = mailbox.tick()
     app = FastAPI()
     runtime_lifecycle.register_routes(app, service.manager)
@@ -385,8 +436,7 @@ def test_failed_prepare_after_teardown_exits_instead_of_serving(lifecycle, monke
         raise RuntimeError("execution service is shutting down")
     monkeypatch.setattr(runtime_lifecycle, "prepare_runtime", broken)
     monkeypatch.setattr(runtime_lifecycle, "_exit_callback", lambda: exits.append(True))
-    record = service.request(reason="manual")
-    approve(service, record)
+    record = service.request_manual("manual")
     claimed = mailbox.tick()
     app = FastAPI()
     runtime_lifecycle.register_routes(app, service.manager)
@@ -410,8 +460,7 @@ def test_failed_prepare_before_teardown_keeps_serving(lifecycle, monkeypatch):
         raise RuntimeError("nothing was torn down")
     monkeypatch.setattr(runtime_lifecycle, "prepare_runtime", broken)
     monkeypatch.setattr(runtime_lifecycle, "_exit_callback", lambda: pytest.fail("must not exit"))
-    record = service.request(reason="manual")
-    approve(service, record)
+    service.request_manual("manual")
     claimed = mailbox.tick()
     app = FastAPI()
     runtime_lifecycle.register_routes(app, service.manager)

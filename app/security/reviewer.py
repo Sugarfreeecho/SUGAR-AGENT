@@ -97,6 +97,10 @@ def _intercept_reason_for_request(request: CapabilityRequest | None) -> str:
         return f"命中 shell 审批规则（action=process.exec，effect={effect}），需人工确认"
     if action.startswith("fs."):
         return f"命中文件操作审批（{action}，effect={effect}），需审批"
+    if action == "runtime.restart":
+        return "命中后端服务重启规则（runtime.restart），会保存运行任务并中断当前后台命令与终端，需人工单次许可"
+    if action == "session.switch_work_dir":
+        return "命中切换会话工作目录规则（session.workspace_switch），会改变后续文件与命令的工作根目录，需人工单次许可"
     if action in {"network.connect", "web.search", "mcp.call", "plugin.call"}:
         return f"命中 {action} 审批（effect={effect}），需审批"
     return f"触发安全策略 {action}/{effect}，需人工审批"

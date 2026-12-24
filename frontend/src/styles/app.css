@@ -19,7 +19,6 @@
 .runtime-lifecycle-panel { position:fixed; top:18px; right:20px; z-index:10100; width:min(430px,calc(100vw - 32px)); max-height:calc(100vh - 36px); overflow:auto; }
 .runtime-lifecycle-panel[hidden] { display:none; }
 .runtime-lifecycle-card { padding:16px 18px; border:1px solid var(--border-accent); border-radius:12px; background:var(--space-bg); color:var(--text-primary); box-shadow:0 10px 40px #0005; font-size:13px; line-height:1.65; overflow-wrap:anywhere; }
-.runtime-lifecycle-inline { margin-top:10px; box-shadow:none; }
 .runtime-lifecycle-card strong { font-size:14px; }
 .runtime-lifecycle-clock, .runtime-lifecycle-note { color:var(--text-secondary); }
 .runtime-lifecycle-details { margin:9px 0; }
@@ -29,7 +28,6 @@
 .runtime-lifecycle-actions button { border:1px solid var(--border-accent); border-radius:7px; padding:6px 12px; background:var(--surface-glass2); color:var(--text-primary); cursor:pointer; }
 .runtime-lifecycle-actions button.runtime-lifecycle-primary { background:var(--accent-brand-gradient); color:white; }
 .runtime-lifecycle-actions button:disabled { opacity:.5; cursor:wait; }
-.runtime-lifecycle-resume { display:flex; gap:7px; align-items:center; }
 .runtime-restarting #send-btn { opacity:.5; cursor:wait; }
 
 :root {

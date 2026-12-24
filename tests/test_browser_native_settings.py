@@ -55,11 +55,10 @@ def browser_settings(consoles):
         path = urlsplit(route.request.url).path
         if path.endswith('/status'):
             return send(route, {'restart_available': True, 'ui_token': 'fixture-token'})
-        if path.endswith('/decision'):
-            state['calls'].append(route.request.post_data_json['decision'])
-            return send(route, {'operation': {}})
-        send(route, {'operation': {'restart_id': 'native-test', 'request_digest': 'fixture-digest',
-                                 'impact': {'running_tasks': 2, 'background_jobs': 1}}})
+        if path.endswith('/restarts'):
+            state['calls'].append('restart')
+            return send(route, {'ok': True, 'operation': {'restart_id': 'native-test', 'phase': 'checkpointed'}})
+        send(route, {'ok': False}, 404)
     page.route('**/api/lifecycle/**', lifecycle)
     page.goto('http://127.0.0.1/settings?embedded=1#plugin:browser-use:browser')
     root = page.locator('.browser-settings')
@@ -125,15 +124,14 @@ def test_native_browser_setup_keeps_actions_scoped_and_disposes_on_navigation(br
     root.locator('#revoke-dialog').get_by_role('button', name='取消', exact=True).click()
     root.locator('#step-service .step-heading').click()
     root.get_by_role('button', name='重启开发后端', exact=True).click()
-    root.locator('#restart-dialog').wait_for()
-    root.locator('#restart-dialog').get_by_role('button', name='取消', exact=True).click()
-    page.wait_for_function("document.querySelector('.browser-settings #restart-dialog').open===false")
+    root.get_by_text('正在重启，等待本机服务恢复…', exact=True).wait_for()
+    assert root.locator('#restart-dialog').count() == 0
+    assert 'restart' in state['calls']
     page.locator('[data-act="nav"][data-id="plugin:agent-goal:main"]').click()
     root.wait_for(state='detached')
     before = state['calls'].count('/api/browser/v1/setup')
     page.clock.fast_forward(10000)
     assert state['calls'].count('/api/browser/v1/setup') == before
-    assert 'allow_once' not in state['calls']
     for _ in range(2):
         page.locator('[data-act="nav"][data-id="plugin:browser-use:browser"]').click()
         root.get_by_text('扩展包 v0.6.10', exact=True).wait_for()

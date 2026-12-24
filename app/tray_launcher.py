@@ -60,7 +60,6 @@ MENU_TEXT_EXIT = "\u9000\u51fa Agent"
 TRAY_LIFECYCLE_MENU_ENV_VAR = "MYAGENT_TRAY_SHOW_UPDATE_RESTART"
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
 
-MSG_RESTART_CONFIRM = "\u91cd\u542f\u4f1a\u4e2d\u65ad\u5f53\u524d\u6b63\u5728\u8fd0\u884c\u7684\u4efb\u52a1\uff0c\u662f\u5426\u7ee7\u7eed\uff1f"
 MSG_RESTARTING = "\u6b63\u5728\u91cd\u542f Agent..."
 MSG_RESTARTED = "Agent \u5df2\u91cd\u542f\u3002"
 MSG_RESTART_FAILED = "Agent \u91cd\u542f\u5931\u8d25\uff0c\u8bf7\u67e5\u770b\u7ec8\u7aef\u65e5\u5fd7\u3002"
@@ -554,13 +553,13 @@ def run_starter() -> int:
         return 1
 
     if _is_port_listening():
-        # Repeated launches request user confirmation from the owning tray.
+        # Repeated launches request a direct restart from the owning tray.
         # An unknown port owner must never be killed as a stale backend.
         if _request_existing_restart():
             # The resident tray owns the restart and its _start_agent() path
             # already auto-opens/reuses the UI. Sending a second restore
             # request here races that worker and creates duplicate windows.
-            notice = "已发送重启请求，请在应用中确认。"
+            notice = "已发送重启请求，正在重启服务。"
             print(notice)
             _append_log(notice)
             return 0
@@ -1204,9 +1203,8 @@ class TrayLauncher:
             try:
                 from lifecycle_supervisor import request_manual_restart
                 request_manual_restart(BASE_URL)
-                self._open_url("/", refresh=False)
             except Exception as exc:
-                self._show_message(f"无法提交重启确认：{exc}", error=True)
+                self._show_message(f"无法重启服务：{exc}", error=True)
         threading.Thread(target=request, name="agent-restart-request", daemon=True).start()
 
     def _restart_agent_worker(self) -> None:

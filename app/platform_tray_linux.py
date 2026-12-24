@@ -174,7 +174,6 @@ def run(root: Path) -> int:
                 from platform_lifecycle import BASE_URL
                 from lifecycle_supervisor import request_manual_restart
                 request_manual_restart(BASE_URL)
-                open_webui()
             background(request)
 
         def update(_item) -> None:

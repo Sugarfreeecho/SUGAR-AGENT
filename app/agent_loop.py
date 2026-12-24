@@ -5831,7 +5831,8 @@ def _security_approval_spec(
 ) -> Dict[str, Any]:
     preview = _tool_command_preview(tool_name, tool_args)
     workspace_switch = request.action == "session.switch_work_dir"
-    danger = forced_approval_for(decision) and not workspace_switch
+    runtime_restart = request.action == "runtime.restart"
+    danger = forced_approval_for(decision) and not workspace_switch and not runtime_restart
     force_ask = always_ask_for(decision)
     metadata = dict(getattr(request, "metadata", {}) or {})
     egress_intent = str(metadata.get("egress_intent") or "none")
@@ -5867,6 +5868,24 @@ def _security_approval_spec(
         approval_title = "切换会话工作目录"
         preview = (f"当前目录：{metadata.get('previous_root', workspace)}\n"
                    f"目标目录：{request.resource}\n原因：{tool_args.get('reason', '')}")
+    elif runtime_restart:
+        approval_title = "重启后端服务"
+        impact = metadata.get("impact") if isinstance(metadata.get("impact"), dict) else {}
+        parts = [f"重启原因：{str(tool_args.get('reason') or '').strip()}"]
+        change_summary = str(tool_args.get("change_summary") or "").strip()
+        if change_summary:
+            parts.append(f"改动与验证：{change_summary}")
+        resume_hint = str(tool_args.get("resume_hint") or "").strip()
+        if resume_hint:
+            parts.append(f"重启后计划：{resume_hint}")
+        if impact:
+            parts.append(
+                f"当前影响：{int(impact.get('running_tasks') or 0)} 个运行任务、"
+                f"{int(impact.get('background_jobs') or 0)} 个后台命令、"
+                f"{int(impact.get('terminals') or 0)} 个终端"
+                "（运行任务将保存进度后按策略恢复；后台命令和终端会中断）"
+            )
+        preview = "\n".join(parts)
     elif tool_name == "web_download":
         url = redact_sensitive_tool_text(str(tool_args.get("url") or "").strip())
         fp = redact_sensitive_tool_text(

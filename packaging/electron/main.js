@@ -821,11 +821,10 @@ async function requestBackendRestart() {
   try {
     if (!uiReady || !lifecycleBridge || quitting || backendRestarting || backendPreparing) return false
     const result = await lifecycleBridge.requestManual()
-    showWindow()
     if (mainWindow && mainWindow.webContents.send) mainWindow.webContents.send('sugaragent:lifecycle-status', result.operation)
     return result
   } catch (error) {
-    dialog.showErrorBox('无法提交重启请求', error.message)
+    dialog.showErrorBox('无法重启内置服务', error.message)
     return false
   }
 }

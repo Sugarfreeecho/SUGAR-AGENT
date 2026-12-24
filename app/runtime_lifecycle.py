@@ -1,7 +1,9 @@
-"""Durable, user-confirmed backend restart requests shared with the supervisor.
+"""Durable backend restart requests shared with the supervisor.
 
 This module has no application imports or process-control side effects. Only a
-supervisor holding its launch secret can claim a checkpointed restart.
+supervisor holding its launch secret can claim a checkpointed restart. Tool-call
+restarts are gated by the central permission approval card before entering this
+module; manual/menu restarts enter checkpointed directly without approval.
 """
 from __future__ import annotations
 
@@ -155,43 +157,17 @@ class LifecycleStore:
                 if (tool_call_id and existing.get("tool_call_id") == tool_call_id
                         and existing.get("run_id") == run_id):
                     return existing
-                if (run_id and existing.get("run_id") == run_id and existing.get("session_id") == session_id
-                        and existing["phase"] in {"denied", "cancelled"}):
-                    return existing
                 if existing["phase"] not in TERMINAL:
                     return existing
+            # Tool-call restarts wait for the tool/run checkpoint before the
+            # supervisor may claim them; manual/non-tool restarts have no tool
+            # checkpoint and enter checkpointed directly.
+            initial_phase = "authorized" if tool_call_id else "checkpointed"
             record = dict(restart_id=uuid.uuid4().hex, target_instance_id=instance_id,
                           supervisor_id=supervisor_id, session_id=session_id, run_id=run_id,
                           tool_call_id=tool_call_id, reason=reason.strip(), change_summary=change_summary,
-                          resume_hint=resume_hint, impact=impact or {}, phase="awaiting_confirmation",
-                          created_at=time.time(), resume_requester=True, request_version=1, data_root=data_root)
-            record["request_digest"] = _digest(record)
-            return self._write(db, record)
-
-    def decide(self, restart_id: str, *, instance_id: str, digest: str, allow: bool,
-               resume: bool = True, impact: dict | None = None) -> dict:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT payload FROM restarts WHERE id=?", (restart_id,)).fetchone()
-            if not row:
-                raise LifecycleConflict("restart request not found")
-            record = json.loads(row["payload"])
-            if record["target_instance_id"] != instance_id:
-                raise LifecycleConflict("目标实例已变化，请重新申请重启")
-            if not hmac.compare_digest(str(record["request_digest"]), str(digest)):
-                raise LifecycleConflict("重启请求已变化，请重新确认")
-            if record["phase"] != "awaiting_confirmation":
-                return record
-            if allow and impact is not None and impact != record.get("impact"):
-                record.update(impact=impact, request_version=record["request_version"] + 1)
-                record["request_digest"] = _digest({k: v for k, v in record.items()
-                                                    if k not in {"request_digest", "revision", "updated_at"}})
-                return dict(self._write(db, record), confirmation_changed=True)
-            record.update(phase="authorized" if allow else "denied", resume_requester=bool(resume),
-                          decided_at=time.time(), decision="allow_once" if allow else "deny")
-            # A manual request has no tool/run checkpoint to wait for.
-            if allow and not record.get("tool_call_id"):
-                record["phase"] = "checkpointed"
+                          resume_hint=resume_hint, impact=impact or {}, phase=initial_phase,
+                          created_at=time.time(), resume_requester=True, data_root=data_root)
             return self._write(db, record)
 
     def transition(self, restart_id: str, phase: str, *, expected: set[str] | frozenset | None = None,
@@ -318,7 +294,7 @@ class RuntimeLifecycle:
         if operation_id in set(snapshot.get("operation_ids") or []):
             return
         RuntimeHistoryOps(root, path_resolver=resolver).append_model_message(
-            sid, "system", "[服务重启回执] 本次用户确认的重启已经启动新的后端实例。"
+            sid, "system", "[服务重启回执] 本次重启已经启动新的后端实例。"
             "原重启请求已经消费，不要重复申请同一次重启。请检查新行为后继续。\n"
             + str(record.get("resume_hint") or "") + "\nrestart_id=" + record["restart_id"],
             operation_id=operation_id,
@@ -336,8 +312,8 @@ class RuntimeLifecycle:
         records = self.store.recent(self.supervisor_id, self.instance_id)
         if not self.available() or not records or records[0]["phase"] != "failed":
             raise LifecycleConflict("服务正在处理已有重启，请等待结果")
-        # A failed partial drain stays frozen. A new human-confirmed operation
-        # may replace it, without reopening execution on a partly stopped host.
+        # A failed partial drain stays frozen. A new restart operation may
+        # replace it, without reopening execution on a partly stopped host.
         return self.store.create(instance_id=self.instance_id, supervisor_id=self.supervisor_id,
                                  reason=reason, impact=self.impact(), data_root=str(self.manager.sessions_dir))
 
@@ -403,15 +379,33 @@ def is_draining() -> bool:
 
 
 async def invoke_restart(context, arguments):
+    from security.models import DecisionOutcome
     from tool_registry import ToolOutcome
+
     service = current()
     if service is None:
         return ToolOutcome.failed("restart_unavailable", "重启服务尚未初始化")
+    request = context.service("security_request") if hasattr(context, "service") else context.services.get("security_request")
+    decision = context.service("security_decision") if hasattr(context, "service") else context.services.get("security_decision")
+    if (
+        request is None
+        or decision is None
+        or getattr(request, "action", "") != "runtime.restart"
+        or getattr(decision, "outcome", None) != DecisionOutcome.ALLOW
+        or getattr(decision, "rule_id", "") != "grant.once"
+    ):
+        return ToolOutcome.failed(
+            "restart_approval_required",
+            "重启后端服务需要用户通过权限审批卡单次许可，请重新发起审批。",
+        )
     from agent_subagent import subagent_registry
     if subagent_registry.is_running(context.session_id):
         return ToolOutcome.failed("restart_requires_parent", "请由主 Agent 申请服务重启")
     if context.services.get("tool_batch_size", 1) != 1:
         return ToolOutcome.failed("restart_must_be_single", "请单独调用 request_restart，不要与其他工具并发")
+    interrupt_check = context.services.get("run_interrupt_check")
+    if callable(interrupt_check) and interrupt_check():
+        return ToolOutcome.failed("interrupted", "执行已中断，未执行服务重启。")
     try:
         record = await asyncio.to_thread(service.request, session_id=context.session_id,
                                         run_id=context.run_id, tool_call_id=context.tool_call_id, **dict(arguments))
@@ -420,30 +414,12 @@ async def invoke_restart(context, arguments):
     restart_id = record["restart_id"]
     if record.get("run_id") != context.run_id or record.get("tool_call_id") != context.tool_call_id:
         return ToolOutcome.completed(json.dumps({"status": "restart_already_requested", "restart_id": restart_id}))
-    context.state["_runtime_stage"] = "waiting_user:request_restart"
+    context.state["_lifecycle_restart_id"] = restart_id
     await context.publish({"type": "lifecycle_changed", "operation": record, "ephemeral": True})
     from session_event_bus import publish_lifecycle_event
     await publish_lifecycle_event(record)
-    try:
-        from notification_providers import notify_user
-        await notify_user("Agent 请求重启", "有一个服务重启请求等待你确认。", context.session_id)
-        while record["phase"] == "awaiting_confirmation":
-            check = context.services.get("interaction_interrupt_check")
-            if check and check():
-                service.store.transition(restart_id, "cancelled", expected={"awaiting_confirmation"})
-                return ToolOutcome.completed(json.dumps({"status": "cancelled", "restart_id": restart_id}))
-            await asyncio.sleep(.25)
-            record = await asyncio.to_thread(service.store.read, restart_id)
-        if record["phase"] == "authorized":
-            if record.get("run_id") != context.run_id or record.get("tool_call_id") != context.tool_call_id:
-                return ToolOutcome.completed(json.dumps({"status": "restart_already_requested", "restart_id": restart_id}))
-            context.state["_lifecycle_restart_id"] = restart_id
-            return ToolOutcome.completed(json.dumps({"status": "restart_authorized", "restart_id": restart_id,
-                                                     "resume_hint": record.get("resume_hint", "")}, ensure_ascii=False))
-        return ToolOutcome.completed(json.dumps({"status": record["phase"], "restart_id": restart_id}, ensure_ascii=False))
-    except asyncio.CancelledError:
-        service.store.transition(restart_id, "cancelled", expected={"awaiting_confirmation", "authorized"})
-        raise
+    return ToolOutcome.completed(json.dumps({"status": "restart_authorized", "restart_id": restart_id,
+                                             "resume_hint": record.get("resume_hint", "")}, ensure_ascii=False))
 
 
 def register_routes(app, manager) -> None:
@@ -458,7 +434,7 @@ def register_routes(app, manager) -> None:
         if (request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}
                 or (origin and urlsplit(origin).netloc != request.url.netloc)
                 or not hmac.compare_digest(request.headers.get("x-myagent-lifecycle-ui", ""), service.ui_token)):
-            raise LifecycleConflict("请通过应用中的重启确认卡进行操作")
+            raise LifecycleConflict("请通过应用界面发起重启操作")
 
     @app.get("/api/lifecycle/status")
     async def lifecycle_status(request: Request, restart_id: str = ""):
@@ -494,27 +470,6 @@ def register_routes(app, manager) -> None:
             from session_event_bus import publish_lifecycle_event
             await publish_lifecycle_event(operation)
             return JSONResponse({"ok": True, "operation": operation}, status_code=202)
-        except (LifecycleConflict, ValueError) as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
-
-    @app.post("/api/lifecycle/restarts/{restart_id}/decision")
-    async def decide_restart(restart_id: str, request: Request):
-        service = current()
-        if not service:
-            return JSONResponse({"error": "lifecycle_unavailable"}, status_code=503)
-        try:
-            require_ui(request, service)
-            data = await request.json()
-            if data.get("decision") not in {"allow_once", "deny"}:
-                raise LifecycleConflict("只支持本次允许或拒绝")
-            if data["decision"] == "allow_once" and not service.available():
-                raise LifecycleConflict("外部监督器已离线，未执行重启")
-            record = await asyncio.to_thread(service.store.decide, restart_id, instance_id=service.instance_id,
-                digest=str(data.get("request_digest") or ""), allow=data["decision"] == "allow_once",
-                resume=data.get("resume_requester") is not False, impact=service.impact())
-            from session_event_bus import publish_lifecycle_event
-            await publish_lifecycle_event(record)
-            return JSONResponse({"ok": True, "operation": record}, status_code=409 if record.get("confirmation_changed") else 202)
         except (LifecycleConflict, ValueError) as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
 

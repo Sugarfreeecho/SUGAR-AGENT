@@ -170,12 +170,12 @@ function shellHarness({ argv = [], configured = true, reused = true, packaged = 
       './lifecycle-bridge': { createLifecycleBridge: callbacks => { calls.lifecycleCallbacks = callbacks; return ({
         newInstance: () => 'test-instance', environment: () => ({ MYAGENT_LIFECYCLE_INSTANCE_ID: 'test-instance' }),
         start() {}, close() {}, fail() {}, status: () => null,
-        requestManual: async () => ({ ok: true, operation: { phase: 'awaiting_confirmation' } }),
+        requestManual: async () => ({ ok: true, operation: { phase: 'checkpointed' } }),
       }) } },
       './speech-permissions': require('../../packaging/electron/speech-permissions'),
       './browser-guests': require('../../packaging/electron/browser-guests'),
     })[name],
-    process: { argv, env: {}, resourcesPath: 'D:\\SugarAgent Runtime', platform: 'win32', execPath },
+    process: { argv, env: {}, resourcesPath: 'D:\\SugarAgent Runtime', platform: 'win32', execPath, on() {} },
     __dirname: path.join(ROOT, 'packaging/electron'), URL, Buffer,
     setTimeout: manualTimers ? (callback, delay) => {
       const id = nextTimer++
@@ -450,7 +450,7 @@ test('authorized and recovery restarts share one operation while waiting for rea
   assert.equal(calls.menu.find(item => item.label === '重启内置服务').enabled, true)
 })
 
-test('desktop menu and trusted IPC request confirmation without killing the backend', async () => {
+test('desktop menu and trusted IPC request direct lifecycle restart without force-killing the backend', async () => {
   const { api, calls } = shellHarness()
   api.createWindow()
   api.ready()
@@ -461,8 +461,8 @@ test('desktop menu and trusted IPC request confirmation without killing the back
   assert.throws(() => restart({ sender: {}, senderFrame: {} }), /Invalid browser sender/)
   const sender = calls.window.webContents
   const result = await restart({ sender, senderFrame: sender.mainFrame })
-  assert.equal(result.operation.phase, 'awaiting_confirmation')
-  assert.equal((await calls.menu.find(item => item.label === '重启内置服务').click()).operation.phase, 'awaiting_confirmation')
+  assert.equal(result.operation.phase, 'checkpointed')
+  assert.equal((await calls.menu.find(item => item.label === '重启内置服务').click()).operation.phase, 'checkpointed')
   assert.equal(calls.taskkills.length, 0)
   assert.equal(calls.children.length, 1)
 })

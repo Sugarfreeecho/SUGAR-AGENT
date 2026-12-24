@@ -30,6 +30,5 @@ export const markup = `
 </ol>
 <section class="connections"><div class="section-heading"><div><h2>你的浏览器</h2><p>默认浏览器用于主程序新发起的任务。</p></div><button id="add-browser" class="text-button">＋ 添加浏览器</button></div><div id="devices"></div></section>
 <div id="toast" role="status" hidden></div>
-<dialog id="restart-dialog"><form method="dialog"><h2>重启开发后端</h2><p id="restart-impact">正在检查影响…</p><p class="hint">重启期间连接会暂时中断，页面会自动等待服务恢复。</p><div class="button-row"><button value="cancel">取消</button><button id="confirm-restart" type="button" class="primary">确认重启</button></div></form></dialog>
 <dialog id="revoke-dialog"><form method="dialog"><h2>断开这个浏览器？</h2><p>此浏览器将无法继续操作网页，再次使用时需要重新配对。</p><div class="button-row"><button value="cancel">取消</button><button id="confirm-revoke" type="button" class="danger">撤销配对</button></div></form></dialog>
 `;

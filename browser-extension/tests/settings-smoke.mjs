@@ -27,8 +27,7 @@ const server = http.createServer(async (request, response) => {
   if (request.url === '/api/browser/v1/default') { let body = ''; for await (const chunk of request) body += chunk; defaultId = JSON.parse(body).browser_id; actions.push('default'); return send({ default_browser: defaultId }); }
   if (request.url?.endsWith('/revoke')) { actions.push('revoke'); devices = []; return send({ revoked: true }); }
   if (request.url === '/api/lifecycle/status') return send({ restart_available: available, ui_token: 'fixture-ui-token' });
-  if (request.url === '/api/lifecycle/restarts') return send({ operation: { restart_id: 'fixture-restart', request_digest: 'fixture-digest', impact: { running_tasks: 2, background_jobs: 1, terminals: 0 } } });
-  if (request.url?.endsWith('/decision')) { let body = ''; for await (const chunk of request) body += chunk; const data = JSON.parse(body); assert.equal(request.headers['x-myagent-lifecycle-ui'], 'fixture-ui-token'); actions.push(data.decision); return send({ operation: {} }); }
+  if (request.url === '/api/lifecycle/restarts') { assert.equal(request.headers['x-myagent-lifecycle-ui'], 'fixture-ui-token'); actions.push('restart'); return send({ ok: true, operation: { restart_id: 'fixture-restart', phase: 'checkpointed' } }); }
   const name = request.url === '/' ? 'index.html' : new URL(request.url,'http://localhost').pathname.split('/').at(-1);
   if (!['index.html', 'style.css', 'app.js','view.js','standalone.js'].includes(name)) { response.writeHead(404); response.end(); return; }
   response.setHeader('Content-Type', name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html');
@@ -95,12 +94,9 @@ try {
   await page.getByRole('alert').filter({ hasText: '当前启动方式不支持' }).waitFor();
   available = true;
   await page.getByRole('button', { name: '重启开发后端', exact: true }).click();
-  await page.getByText('重启会影响 2 个运行任务', { exact: false }).waitFor();
-  await page.locator('#restart-dialog').getByRole('button', { name: '取消', exact: true }).click();
-  await page.waitForTimeout(100); assert.ok(actions.includes('deny')); assert.ok(!actions.includes('allow_once'));
-  await page.getByRole('button', { name: '重启开发后端', exact: true }).click();
-  await page.getByRole('button', { name: '确认重启', exact: true }).click();
-  assert.ok(actions.includes('allow_once')); checks.push('restart-availability-impact-and-explicit-decision');
+  await page.getByText('正在重启，等待本机服务恢复…', { exact: true }).waitFor();
+  assert.equal(await page.locator('#restart-dialog').count(), 0);
+  assert.ok(actions.includes('restart')); checks.push('restart-availability-and-direct-trigger');
   await page.getByRole('button', { name: '撤销配对', exact: true }).click();
   assert.ok(!actions.includes('revoke'));
   await page.locator('#revoke-dialog').getByRole('button', { name: '撤销配对', exact: true }).click();

@@ -94,7 +94,7 @@ class RestartMailbox:
                 self.fail(record, "重启交接或启动超时，请查看日志并核实服务状态")
         return self.store.claim(self.supervisor_id, self.token)
 
-    def prepare(self, operation, base_url):
+    def prepare(self, operation, base_url, *, child=None):
         try:
             payload = request_json(base_url, "/api/lifecycle/prepare",
                 data={"restart_id": operation["restart_id"]}, token=self.token, timeout=65)
@@ -104,11 +104,14 @@ class RestartMailbox:
                 from run_ownership import _process_start_time
                 instance = self.store.read_instance(operation["target_instance_id"])
                 deadline = time.monotonic() + 13
-                while time.monotonic() < deadline and instance.get("pid"):
-                    status, started = _process_start_time(int(instance["pid"]))
-                    if status == "dead" or (started is not None and instance.get("process_started_at") is not None
-                        and abs(started - instance["process_started_at"]) >= .01):
+                while time.monotonic() < deadline and (child is not None or instance.get("pid")):
+                    if child is not None and child.poll() is not None:
                         break
+                    if instance.get("pid"):
+                        status, started = _process_start_time(int(instance["pid"]))
+                        if status == "dead" or (started is not None and instance.get("process_started_at") is not None
+                            and abs(started - instance["process_started_at"]) >= .01):
+                            break
                     time.sleep(.1)
                 else:
                     self.store.transition(operation["restart_id"], "draining", expected={"draining"},
@@ -228,7 +231,7 @@ def serve(entry, port):
                 return child.returncode or 0
             operation = mailbox.tick()
             if operation:
-                prepared = mailbox.prepare(operation, f"http://127.0.0.1:{port}")
+                prepared = mailbox.prepare(operation, f"http://127.0.0.1:{port}", child=child)
                 if prepared:
                     try:
                         stop_child(child)

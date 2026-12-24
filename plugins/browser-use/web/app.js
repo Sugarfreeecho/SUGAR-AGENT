@@ -2,14 +2,13 @@ export function mountBrowserSettings(root = document, {native=false,onToast} = {
 const $ = id => root.querySelector("#" + CSS.escape(id));
 const lifetime = new AbortController();
 let disposed=false, observer, resizeObserver;
-let setup, devices = [], loaded = false, adding = false, pairBaseline = null, expires = 0, first = true, refreshing = false, lifecycle, restartOperation, restartSubmitted = false, revokeId;
+let setup, devices = [], loaded = false, adding = false, pairBaseline = null, expires = 0, first = true, refreshing = false, lifecycle, revokeId;
 let toastTimer;
 const error = message => { if(disposed)return; $('error').textContent = message; $('error').hidden = !message; };
 function toast(message) { if(disposed)return;if(onToast){onToast(message);return;} $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 2200); }
 async function request(path, body, headers = {}) {
-  const cleanupDecision=path.startsWith('/api/lifecycle/restarts/') && path.endsWith('/decision') && body?.decision==='deny';
-  if(disposed && !cleanupDecision)throw new DOMException('Settings closed','AbortError');
-  const response = await fetch(path.startsWith('/api/') ? path : '/api/browser/v1' + path, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal:cleanupDecision ? undefined : lifetime.signal, keepalive:cleanupDecision });
+  if(disposed)throw new DOMException('Settings closed','AbortError');
+  const response = await fetch(path.startsWith('/api/') ? path : '/api/browser/v1' + path, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', signal:lifetime.signal });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || data.ok === false) { const failure = new Error(data.detail || data.error || (response.status === 404 ? '后端尚未加载新版接口，请重启开发后端后重新检测。' : '请求未完成，请重试。')); failure.data = data; throw failure; }
   return data;
@@ -122,21 +121,10 @@ $('confirm-revoke').onclick = () => action($('confirm-revoke'), async () => { aw
 $('restart').onclick = () => action($('restart'), async () => {
   lifecycle = await request('/api/lifecycle/status');
   if (!lifecycle.restart_available) throw new Error('当前启动方式不支持页面重启。请从托盘重启，或在启动终端重新启动开发后端，然后点击「重新检测」。');
-  const result = await request('/api/lifecycle/restarts', { reason: '使浏览器扩展与会话附件接口生效' }, { 'x-myagent-lifecycle-ui': lifecycle.ui_token });
-  restartOperation = result.operation;
-  restartSubmitted = false;
-  const impact = restartOperation.impact || lifecycle.impact || {};
-  $('restart-impact').textContent = `重启会影响 ${impact.running_tasks || 0} 个运行任务、${impact.background_jobs || 0} 个后台作业和 ${impact.terminals || 0} 个终端。`;
-  $('restart-dialog').showModal();
+  await request('/api/lifecycle/restarts', { reason: '使浏览器扩展与会话附件接口生效' }, { 'x-myagent-lifecycle-ui': lifecycle.ui_token });
+  $('restart-note').textContent = '正在重启，等待本机服务恢复…';
+  toast('正在重启服务');
 });
-$('confirm-restart').onclick = () => action($('confirm-restart'), async () => {
-  let result;
-  try { result = await request('/api/lifecycle/restarts/' + encodeURIComponent(restartOperation.restart_id) + '/decision', { decision: 'allow_once', request_digest: restartOperation.request_digest, resume_requester: true }, { 'x-myagent-lifecycle-ui': lifecycle.ui_token }); }
-  catch (failure) { if (failure.data?.operation?.confirmation_changed) { restartOperation = failure.data.operation; const impact = restartOperation.impact || {}; $('restart-impact').textContent = `影响已更新：${impact.running_tasks || 0} 个运行任务、${impact.background_jobs || 0} 个后台作业、${impact.terminals || 0} 个终端。请再次确认。`; } throw failure; }
-  restartSubmitted = true;
-  $('restart-dialog').close(); $('restart-note').textContent = '正在重启，等待本机服务恢复…'; toast('已确认重启');
-});
-$('restart-dialog').addEventListener('close', () => { if (!restartSubmitted && restartOperation) void request('/api/lifecycle/restarts/' + encodeURIComponent(restartOperation.restart_id) + '/decision', { decision: 'deny', request_digest: restartOperation.request_digest }, { 'x-myagent-lifecycle-ui': lifecycle.ui_token }).catch(() => {}); });
 function tick() { if (!expires) return; const seconds = Math.max(0, Math.ceil((expires - Date.now()) / 1000)); $('expiry').textContent = seconds ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')} 后过期 · 仅可使用一次` : '配对码已过期，请重新生成'; if (!seconds) { $('code').textContent = '已过期'; for (const button of root.querySelectorAll('[data-copy=code]')) button.disabled = true; } else for (const button of root.querySelectorAll('[data-copy=code]')) button.disabled = false; }
 if(!native)window.addEventListener('message', event => {
   if (event.source !== parent || event.origin !== location.origin || event.data?.type !== 'myagent:plugin-settings-context') return;

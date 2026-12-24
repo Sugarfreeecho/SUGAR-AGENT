@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from app.proc_flags import hidden_flags
@@ -34,7 +35,7 @@ def wait_for(callback, timeout=25):
     raise AssertionError(f"isolated lifecycle process did not reach expected state: {error}")
 
 
-def test_confirmed_restart_replaces_owned_process_once_and_restores_operation(tmp_path):
+def test_restart_replaces_owned_process_once_and_restores_operation(tmp_path):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -81,22 +82,21 @@ server.run()
         status = wait_for(lambda: read(base + "/api/lifecycle/status"))
         first = read(base + "/probe")
         operation = read(base + "/tool-request", {})
-        assert operation["phase"] == "awaiting_confirmation"
+        assert operation["phase"] == "authorized"
         time.sleep(.5)
-        assert read(base + "/probe") == first
+        assert read(base + "/probe") == first  # Tool restart still waits for the tool checkpoint.
         headers = {"X-MyAgent-Lifecycle-UI": status["ui_token"]}
-        decision = {"decision": "allow_once", "request_digest": operation["request_digest"]}
-        endpoint = base + f'/api/lifecycle/restarts/{operation["restart_id"]}/decision'
-        assert read(endpoint, decision, headers)["operation"]["phase"] == "authorized"
-        assert read(endpoint, decision, headers)["operation"]["phase"] == "authorized"
-        time.sleep(.5)
-        assert read(base + "/probe") == first  # Human approval alone cannot skip the tool checkpoint.
+        try:
+            read(base + f'/api/lifecycle/restarts/{operation["restart_id"]}/decision', {"decision": "allow_once"}, headers)
+            raise AssertionError("legacy decision endpoint should be removed")
+        except HTTPError as exc:
+            assert exc.code == 404
         read(base + "/tool-checkpoint?restart_id=" + operation["restart_id"], {})
-        def completed():
-            result = read(base + "/api/lifecycle/status?restart_id=" + operation["restart_id"])
+        def completed(restart_id):
+            result = read(base + "/api/lifecycle/status?restart_id=" + restart_id)
             record = result["operations"][0]
             return result if result["ready"] and record["phase"] == "completed" else None
-        final = wait_for(completed)
+        final = wait_for(lambda: completed(operation["restart_id"]))
         assert not final["operations"][0].get("forced")
         second = read(base + "/probe")
         assert second["pid"] != first["pid"]
@@ -104,6 +104,16 @@ server.run()
         assert (tmp_path / "tool-checkpoint").read_text() == "persisted"
         time.sleep(.8)
         assert read(base + "/probe") == second
+
+        # Manual restart bypasses approval and replaces the process directly.
+        status2 = read(base + "/api/lifecycle/status")
+        manual = read(base + "/api/lifecycle/restarts", {"reason": "手动直接重启"},
+                      {"X-MyAgent-Lifecycle-UI": status2["ui_token"]})["operation"]
+        assert manual["phase"] == "checkpointed"
+        final2 = wait_for(lambda: completed(manual["restart_id"]))
+        third = read(base + "/probe")
+        assert third["pid"] != second["pid"]
+        assert third["instance_id"] == final2["operations"][0]["expected_new_instance_id"]
     except BaseException as exc:
         log.flush()
         raise AssertionError(str(exc) + "\n" + (tmp_path / "process.log").read_text(encoding="utf-8", errors="replace")) from exc
