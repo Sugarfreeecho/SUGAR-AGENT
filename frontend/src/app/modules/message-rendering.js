@@ -2099,14 +2099,16 @@ function renderExecutionRecord(ctx, record, sessionId, opts) {
             ? formatToolDraftLine(record.tool, record.arguments_raw)
             : isExecuting ? String(record.command_preview || '')
             : record.command_preview || String(record.tool || '工具') + '(' + (record.arguments_raw || JSON.stringify(record.args || {})) + ')';
-        var result = String(record.result || '');
+        var result = record.background_job_id
+            ? '[已转为后台任务] ' + record.background_job_id
+            : String(record.result || '');
         var output = String(record.output || '');
         if (output && result.indexOf(output) < 0) text += '\n实时输出\n' + output;
         if (result) text += '\n' + result;
         if (isExecuting) text = formatToolPendingLine(record.tool, record.args, text);
     }
     if (labels[record.status]) text += '\n[' + labels[record.status] + ']';
-    if (record.kind === 'tool' && record.background_execution && record.status === 'completed') {
+    if (record.kind === 'tool' && !record.background_job_id && record.background_execution && record.status === 'completed') {
         text += '\n[后台执行完成]';
     }
     // Animate live text only. History and recovery snapshots install their
@@ -2197,6 +2199,7 @@ function renderExecutionEvent(ctx, event, sessionId) {
     var update = {execution_id:event.execution_id, process_group_id:event.process_group_id,
         kind:category, run_id:event.run_id, react_iter:event.react_iter, stream_seq:event.stream_seq,
         last_runtime_seq:event.execution_runtime_seq};
+    if (event.background_job_id) update.background_job_id = event.background_job_id;
     if (type === 'tool_call_delta') Object.assign(update, event.replayed_snapshot
         ? {status:'generating', tool_call_id:event.id, tool:event.name_delta || '', arguments_raw:event.arguments_delta || ''}
         : {status:'generating', tool_call_id:event.id, name_delta:event.name_delta || '', arguments_delta:event.arguments_delta || ''});

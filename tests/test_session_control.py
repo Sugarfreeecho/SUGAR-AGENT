@@ -593,6 +593,7 @@ async def test_event_inputs_do_not_coalesce_and_tool_overrides_can_narrow(compos
 
 @run_async
 async def test_shell_background_prohibition_prevents_timeout_promotion(tmp_path, monkeypatch):
+    import agent_loop
     import agent_tools
     import execution_services.jobs as jobs
     from execution_services.shell import execute_prepared
@@ -601,11 +602,15 @@ async def test_shell_background_prohibition_prevents_timeout_promotion(tmp_path,
     monkeypatch.setattr(agent_tools, "WORK_DIR", tmp_path)
     shell = ToolDescriptor.from_openai_definition({"type": "function", "function": {"name": "run_shell",
         "parameters": {"type": "object", "properties": {"run_in_background": {"type": "boolean"}}}}},
-        invocation_kind="host", owner="test", effect="write")
+        invocation_kind="host", owner="test", effect="write", interruptibility="cooperative")
+    assert agent_loop._tool_steer_policy("run_shell", shell)["interruptibility"] == "cooperative"
     config = validate_config({"tools": {"bindings": [{"tool_ref": tool_ref(shell), "fixed": {"run_in_background": False}}]}})
     prepared = SimpleNamespace(argv=[sys.executable, "-c", "import time;time.sleep(20)"], env=dict(os.environ))
     try:
         with runtime_scope("owner", config):
+            # The background decision is made before constrain_call records
+            # the current tool in the execution context.
+            assert agent_loop._tool_steer_policy("run_shell", shell)["interruptibility"] == "non_interruptible"
             constrain_call("owner", shell, {}, tmp_path)
             text = await execute_prepared(prepared, tmp_path, {}, "sleeper", .05, False, [],
                 {"session_id": "owner", "context": SimpleNamespace(mode="full_access")})

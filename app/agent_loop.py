@@ -28,7 +28,7 @@ from agent_fact_commit import run_fact_commit
 from ui_process_timing import UiProcessTiming
 from datetime import datetime
 import inspect
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TypedDict, List, Dict, Any, AsyncGenerator, Awaitable, Callable, Mapping, Optional, Tuple
@@ -1221,6 +1221,10 @@ def _normalize_steer_item(item: Dict[str, Any]) -> Dict[str, Any]:
     row["state"] = str(row.get("state") or "queued").strip().lower()
     if row["state"] not in _STEER_PENDING_STATES | _STEER_TERMINAL_STATES:
         row["state"] = "queued"
+    # Older writers deferred every interrupt-mode row, including ordinary
+    # queued turns that had never been promoted to an in-turn steer.
+    if row.get("after_turn") and row["state"] in {"deferred", "interrupting"}:
+        row["state"] = "queued"
     row["version"] = max(0, int(row.get("version") or 0))
     row["source_run_id"] = str(row.get("source_run_id") or "").strip()
     row["replacement_run_id"] = str(row.get("replacement_run_id") or "").strip()
@@ -1367,6 +1371,17 @@ def _register_steer_run_control(session_id: str, run_id: str) -> _SteerRunContro
         except Exception:
             logger.warning("failed to persist active run fence for %s", sid, exc_info=True)
             raise
+        # A crashed owner cannot run the finally block of a deferred wait.
+        # A newly registered owner has not started any such wait yet. Take
+        # the inbox locks in normal order, outside the registration transaction.
+        if _steer_inbox_path(sid).is_file():
+            try:
+                _set_session_steers_deferred(
+                    sid, False, run_state={"session_id": sid, "_steer_control": control}
+                )
+            except BaseException:
+                _clear_steer_run_control(sid, control)
+                raise
     return control
 
 
@@ -1498,6 +1513,7 @@ def enqueue_session_steer(
     source_run_id: str = "",
     mode: str = "",
     source: str = "",
+    promote_after_turn: bool = False,
     user_content: Optional[Any] = None,
     attachments: Optional[List[Dict[str, Any]]] = None,
     ui_attachments: Optional[List[Dict[str, Any]]] = None,
@@ -1540,6 +1556,16 @@ def enqueue_session_steer(
             if client:
                 for existing in q:
                     if str(existing.get("client_id") or "") == client:
+                        # Promotion and deduplication share one transaction. Only
+                        # the caller that actually promotes may signal an abort.
+                        if (promote_after_turn and existing.get("after_turn")
+                                and existing["state"] == "queued"):
+                            existing.update(after_turn=False, mode=steer_mode,
+                                            version=existing["version"] + 1, updated_at=time.time())
+                            if normalized_source and not existing.get("source"):
+                                existing["source"] = normalized_source
+                            _save_steer_queue_locked(sid, _trim_steer_rows(q))
+                            return {"ok": True, "item": dict(existing), "queued": len(q), "promoted": True}
                         return {"ok": True, "item": dict(existing), "queued": len(q), "deduplicated": True}
             q.append(item)
             _save_steer_queue_locked(sid, _trim_steer_rows(q))
@@ -1679,6 +1705,8 @@ def transition_session_steer(
     steer_id: str,
     from_states: set[str],
     to_state: str,
+    *,
+    expected_claimant: Optional[str] = None,
     **updates: Any,
 ) -> Dict[str, Any]:
     sid = str(session_id or "").strip()
@@ -1693,7 +1721,13 @@ def transition_session_steer(
             for index, item in enumerate(rows):
                 if item.get("id") != target_id:
                     continue
+                if expected_claimant is not None and (
+                    item["state"] != "claimed" or item.get("claimed_by") != expected_claimant
+                ):
+                    return {"ok": False, "error": "steer claim changed"}
                 if item.get("state") == target_state:
+                    if target_state == "restarting" and item.get("replacement_run_id"):
+                        return {"ok": True, "item": dict(item), "deduplicated": True}
                     if target_state == "claimed" and "claimed" not in allowed:
                         return {"ok": False, "error": "steer already claimed"}
                     changed_updates = {k: v for k, v in updates.items() if v is not None and item.get(k) != v}
@@ -1706,6 +1740,13 @@ def transition_session_steer(
                     return {"ok": True, "item": dict(item), "deduplicated": True}
                 if item.get("state") not in allowed:
                     return {"ok": False, "error": f"steer is {item.get('state')}"}
+                if item["state"] == "deferred" and target_state == "restarting":
+                    # Check under the same file lock as run registration. A
+                    # stale browser snapshot must not take over a live write.
+                    from run_ownership import inspect_session_run_fence
+                    owner = inspect_session_run_fence(_active_session_path(sid))
+                    if owner.status not in {"absent", "dead"}:
+                        return {"ok": False, "error": "deferred steer still has an owner"}
                 item.update({k: v for k, v in updates.items() if v is not None})
                 item["state"] = target_state
                 item["version"] = int(item.get("version") or 0) + 1
@@ -1722,6 +1763,7 @@ def _claim_session_steers(
     *,
     modes: Optional[set[str]] = None,
     after_turn: bool = False,
+    run_state: Optional[State] = None,
 ) -> List[Dict[str, Any]]:
     sid = str(session_id or "").strip()
     owner = str(run_id or "").strip()
@@ -1732,6 +1774,8 @@ def _claim_session_steers(
     claimed: List[Dict[str, Any]] = []
     with _STEER_LOCK:
         with _steer_transaction(sid):
+            if run_state is not None and not _state_run_has_write_fence(run_state):
+                raise asyncio.CancelledError()
             rows = [_normalize_steer_item(x) for x in _load_steer_queue_locked(sid)]
             changed = False
             for index, item in enumerate(rows):
@@ -1759,7 +1803,9 @@ def _claim_session_steers(
     return claimed
 
 
-def _set_session_steers_deferred(session_id: str, deferred: bool) -> None:
+def _set_session_steers_deferred(
+    session_id: str, deferred: bool, *, run_state: Optional[State] = None
+) -> None:
     sid = str(session_id or "").strip()
     if not sid:
         return
@@ -1767,10 +1813,12 @@ def _set_session_steers_deferred(session_id: str, deferred: bool) -> None:
     target_state = "deferred" if deferred else "interrupting"
     with _STEER_LOCK:
         with _steer_transaction(sid):
+            if run_state is not None and not _state_run_has_write_fence(run_state):
+                return
             rows = [_normalize_steer_item(x) for x in _load_steer_queue_locked(sid)]
             changed = False
             for item in rows:
-                if str(item.get("mode") or "interrupt") != "interrupt":
+                if item.get("after_turn") or item["mode"] != "interrupt":
                     continue
                 if item.get("state") not in source_states:
                     continue
@@ -1961,7 +2009,12 @@ def _tool_steer_policy(tool_name: str, descriptor: Any = None) -> Dict[str, str]
         if policy.effect == "control"
         else "irreversible"
     )
-    return {"interruptibility": policy.interruptibility, "side_effect": side_effect}
+    interruptibility = policy.interruptibility
+    if name == "run_shell":
+        from session_control.integration import shell_background_allowed
+        if not shell_background_allowed(descriptor):
+            interruptibility = "non_interruptible"
+    return {"interruptibility": interruptibility, "side_effect": side_effect}
 READ_ONLY_TOOL_VIRTUAL_LINE_CHARS = 1000
 
 
@@ -2936,15 +2989,22 @@ def _runtime_v2_commit_user_turn(
                 ui_event_metadata.setdefault("source", run_source)
         run_id = str(state.get("_runtime_v2_run_id") or "").strip()
         data.update(ui_event_metadata)
-        committed_event = _runtime_v2_react_history_ops().commit_user_turn(
-            sid,
-            model_content,
-            ui_content=ui_content,
-            ui_type=ui_type,
-            operation_id=operation_id or (f"user:{run_id}" if run_id else ""),
-            run_id=run_id or None,
-            model_payload=data,
-        )
+        # Admission/hooks can yield after a claim. Serialize the final owner
+        # check and the durable write with fence replacement. Do not look up
+        # inbox metadata inside this section (that would invert lock order).
+        fenced = bool(operation_id and _steer_control_from_state(state))
+        with _steer_transaction(sid) if fenced else nullcontext():
+            if fenced and not _state_run_has_write_fence(state):
+                raise asyncio.CancelledError()
+            committed_event = _runtime_v2_react_history_ops().commit_user_turn(
+                sid,
+                model_content,
+                ui_content=ui_content,
+                ui_type=ui_type,
+                operation_id=operation_id or (f"user:{run_id}" if run_id else ""),
+                run_id=run_id or None,
+                model_payload=data,
+            )
         state["_last_user_turn_was_deduplicated"] = committed_event is None and bool(operation_id)
         if ui_type == "user" and committed_event is not None:
             state["_runtime_v2_user_turn_seq"] = int(getattr(committed_event, "seq", 0) or 0)
@@ -4242,7 +4302,7 @@ async def _run_react_node_off_loop(
     emit: Optional[Callable[[Dict[str, Any]], Any]],
 ) -> State:
     if emit is None:
-        return await asyncio.to_thread(lambda: asyncio.run(react_node(state, emit=None)))
+        return await background_tools.run_react_worker(lambda: react_node(state, emit=None))
     main_loop = asyncio.get_running_loop()
     event_bridge = StreamEventBridge(main_loop, emit, session_id=state.get("session_id", ""),
                                     run_id=state.get("_runtime_v2_run_id", ""))
@@ -4291,7 +4351,7 @@ async def _run_react_node_off_loop(
     bridged_emit.flush = event_bridge.flush
     bridged_emit.tool_batch = event_bridge.send_tool_batch
 
-    return await asyncio.to_thread(lambda: asyncio.run(run_and_flush()))
+    return await background_tools.run_react_worker(run_and_flush)
 
 
 def _steer_control_from_state(state: State) -> Optional[_SteerRunControl]:
@@ -4350,6 +4410,7 @@ def _reset_steer_control(state: State) -> None:
         control.reset()
     if isinstance(state, dict):
         state.pop("_steer_abort_event_emitted", None)
+        state.pop("_steer_job_ids", None)
 
 
 async def _emit_steer_abort_event(
@@ -4378,9 +4439,12 @@ async def _emit_steer_abort_event(
         "ephemeral": True,
     }
     moved = background_tools.background_ids(str(state.get("session_id") or ""))
+    if state.get("_steer_job_ids"):
+        event["background_job_ids"] = dict(state["_steer_job_ids"])
+        moved.update(event["background_job_ids"])
     if moved:
-        # Do not close a call that already left the foreground run; its own
-        # completion event owns the final status.
+        # Close promoted calls with their job receipts. Legacy background
+        # calls still own their final completion event.
         event["preserve_tool_call_ids"] = sorted(moved)
     react_iter = state.get("_current_react_iter")
     try:
@@ -4465,10 +4529,10 @@ async def _await_steerable(
                     return task.result()
                 if _has_session_steers(sid, modes={"interrupt"}):
                     deferred_seen = True
-                    _set_session_steers_deferred(sid, True)
+                    _set_session_steers_deferred(sid, True, run_state=state)
         finally:
             if deferred_seen:
-                _set_session_steers_deferred(sid, False)
+                _set_session_steers_deferred(sid, False, run_state=state)
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=poll_sec)
@@ -4485,12 +4549,15 @@ async def _await_steerable(
                     if emit_abort:
                         await _emit_steer_abort_event(state, emit, stage)
                     raise _SteerRestartRequested()
+                if task.done():
+                    return task.result()
             if emit_abort:
                 await _raise_if_steer_requested(state, emit, stage)
             elif _steer_requested(state):
                 raise _SteerRestartRequested()
     except (asyncio.CancelledError, _SteerRestartRequested) as exc:
-        if isinstance(exc, asyncio.CancelledError) and not cancel_on_parent:
+        if (isinstance(exc, asyncio.CancelledError) and not cancel_on_parent
+                and not (passthrough is not None and state.get("_background_tool"))):
             if scope is not None and scope.detached and not task.done():
                 task.add_done_callback(_discard_task_result)
             raise
@@ -4552,12 +4619,15 @@ async def _announce_background_tool(
     scope: Any,
 ) -> None:
     name = str((scope.tool_call or {}).get("name") or "工具")
+    job_id = scope.marker.get("job_id")
     try:
         await _push_stream_event(
             state,
             {
                 "type": "status",
-                "content": f"{name} 已转入后台继续执行，完成后补发结果。",
+                "content": (f"{name} 已转为后台任务 {job_id}" if job_id else
+                            f"{name} 已转入后台继续执行，完成后补发结果。"),
+                **({"background_job_id": job_id} if job_id else {}),
                 "tool_call_id": str((scope.tool_call or {}).get("id") or ""),
                 "background_execution": True,
             },
@@ -4573,20 +4643,44 @@ async def _handoff_background_scope(
     scope: Any,
     task: Any = None,
 ) -> bool:
-    """Idempotently hand a started eligible call over to background_tools."""
+    """The stream and the tool batch may both observe the same steer."""
     if scope is None or not scope.marker.get("executing"):
         return False
-    target_task = task if task is not None else getattr(scope, "task", None)
-    if target_task is None or target_task.done():
-        return False
-    sid = str(state.get("session_id") or "").strip()
-    tool_id = str((scope.tool_call or {}).get("id") or "")
-    owned = _register_background_tool(state, scope, target_task)
-    if not (owned or background_tools.is_backgrounded(sid, tool_id)):
-        return False
-    if scope.detach():
+    async with scope.handoff_lock:
+        if scope.detached:
+            return True
+        target_task = task if task is not None else getattr(scope, "task", None)
+        if target_task is None or target_task.done():
+            return False
+        sid = str(state.get("session_id") or "").strip()
+        tool_id = str((scope.tool_call or {}).get("id") or "")
+        if not sid or not tool_id:
+            return False
+        try:
+            job_id = await background_tools.transfer_to_job(sid, scope, target_task)
+        except Exception:
+            logger.warning("Could not promote tool %s for session %s", tool_id, sid, exc_info=True)
+            # Respect service quotas, permissions and shutdown. Keep the
+            # started call in the foreground until it reaches a safe point.
+            if not target_task.done():
+                _set_session_steers_deferred(sid, True, run_state=state)
+                try:
+                    await asyncio.wait({target_task})
+                finally:
+                    _set_session_steers_deferred(sid, False, run_state=state)
+            return False
+        if job_id:
+            scope.marker["job_id"] = job_id
+            state.setdefault("_steer_job_ids", {})[tool_id] = job_id
+        else:
+            if target_task.done():
+                return False
+            owned = _register_background_tool(state, scope, target_task)
+            if not (owned or background_tools.is_backgrounded(sid, tool_id)):
+                return False
+            scope.detach()
         await _announce_background_tool(state, emit, scope)
-    return True
+        return True
 
 
 def _model_tool_definition_name(definition: Any) -> str:
@@ -5227,10 +5321,11 @@ def _rollback_steer_partial_turn(state: State) -> None:
     records = _execution_recovery_snapshot(state["session_id"])["execution_records"]
     sid = str(state["session_id"] or "")
     moved_ids = background_tools.background_ids(sid)
+    jobs = state.get("_steer_job_ids") or {}
     llm_history, llm_added = close_unfinished_calls(
-        llm_history, records, background_ids=moved_ids)
+        llm_history, records, background_ids=moved_ids, background_jobs=jobs)
     work_messages, work_added = close_unfinished_calls(
-        work_messages, records, background_ids=moved_ids)
+        work_messages, records, background_ids=moved_ids, background_jobs=jobs)
     if not llm_added and not work_added:
         return
     state["llm_history"] = llm_history
@@ -5243,12 +5338,10 @@ def _rollback_steer_partial_turn(state: State) -> None:
         "tool": by_id.get(result.tool_call_id, {}).get("tool", "tool"),
         "args": by_id.get(result.tool_call_id, {}).get("args", {}),
         "result": result.content,
-        "execution_status": (
-            "background"
-            if background_tools.is_backgrounded(sid, str(result.tool_call_id or ""))
-            else "interrupted"
-        ),
-        "background_execution": background_tools.is_backgrounded(sid, str(result.tool_call_id or "")),
+        "execution_status": ("completed" if result.tool_call_id in jobs else
+                             "background" if result.tool_call_id in moved_ids else "interrupted"),
+        "background_execution": result.tool_call_id in moved_ids,
+        **({"background_job_id": jobs[result.tool_call_id]} if result.tool_call_id in jobs else {}),
         "react_iter": by_id.get(result.tool_call_id, {}).get("react_iter"),
         "execution_id": by_id.get(result.tool_call_id, {}).get("execution_id"),
         "stream_seq": by_id.get(result.tool_call_id, {}).get("stream_seq"),
@@ -5351,8 +5444,7 @@ async def _consume_steer_messages(
 ) -> bool:
     sid = str(state.get("session_id") or "").strip()
     run_id = str(state.get("_runtime_v2_run_id") or "").strip()
-    items = (_claim_session_steers(sid, run_id, modes=modes, after_turn=True)
-             if after_turn else _claim_session_steers(sid, run_id, modes=modes))
+    items = _claim_session_steers(sid, run_id, modes=modes, after_turn=after_turn, run_state=state)
     if not items:
         return False
     work_messages = list(state.get("work_messages", []))
@@ -5388,7 +5480,8 @@ async def _consume_steer_messages(
             )
             if prompt_hook.blocked or prompt_hook.should_pause or prompt_hook.requires_approval:
                 reason = _hook_decision_reason(prompt_hook, "UserPromptSubmit Hook rejected this prompt.")
-                transition_session_steer(sid, steer_id, {"claimed"}, "failed", error=reason)
+                transition_session_steer(sid, steer_id, {"claimed"}, "failed",
+                                         expected_claimant=run_id, error=reason)
                 raise RuntimeError(reason)
             if prompt_hook.updated_input is not None:
                 text = str(prompt_hook.updated_input.get("prompt", prompt_hook.updated_input.get("user_input", text)))
@@ -5416,6 +5509,8 @@ async def _consume_steer_messages(
             content = _prepend_user_steer_tag(content)
         msg = UserMessage(content=content)
         try:
+            if not _state_run_has_write_fence(state):
+                raise asyncio.CancelledError()
             committed = _runtime_v2_commit_user_turn(
                 state,
                 msg,
@@ -5430,8 +5525,18 @@ async def _consume_steer_messages(
                 state["_queued_turn_committed"] = True
                 from session_lifecycle import mark_run_running
                 mark_run_running(sid, run_id, phase_seq=int(state.get("_runtime_v2_user_turn_seq") or 0))
+        except asyncio.CancelledError:
+            # The successor can take all uncommitted rows without waiting for
+            # the stale-claim timeout. Never release another owner's claim.
+            for pending in items:
+                transition_session_steer(
+                    sid, pending["id"], {"claimed"}, "queued",
+                    expected_claimant=run_id, claimed_by="", claimed_at=0,
+                )
+            raise
         except Exception:
-            transition_session_steer(sid, steer_id, {"claimed"}, "failed", error="user turn commit failed")
+            transition_session_steer(sid, steer_id, {"claimed"}, "failed",
+                                     expected_claimant=run_id, error="user turn commit failed")
             raise
         deduplicated_commit = bool(state.pop("_last_user_turn_was_deduplicated", False))
         if deduplicated_commit and _runtime_v2_is_primary():
@@ -5477,6 +5582,7 @@ async def _consume_steer_messages(
             steer_id,
             {"claimed"},
             "consumed",
+            expected_claimant=run_id,
             consumed_by=run_id,
             consumed_at=time.time(),
         )
@@ -5554,7 +5660,7 @@ async def _await_thread_with_sse_keepalive(
             if defer_steer:
                 if _has_session_steers(sid, modes={"interrupt"}):
                     deferred_seen = True
-                    _set_session_steers_deferred(sid, True)
+                    _set_session_steers_deferred(sid, True, run_state=state)
             else:
                 await _raise_if_steer_requested(state, emit, "thread_wait")
             if (
@@ -5593,7 +5699,7 @@ async def _await_thread_with_sse_keepalive(
                 last_keep = now
     finally:
         if deferred_seen:
-            _set_session_steers_deferred(sid, False)
+            _set_session_steers_deferred(sid, False, run_state=state)
         if not task.done():
             task.add_done_callback(_discard_task_result)
             task.cancel()
@@ -6062,6 +6168,7 @@ def _tool_result_sse_event(res: Dict[str, Any], react_iter: int) -> Dict[str, An
         "react_iter": int(res.get("execution_react_iter", react_iter)),
         **({"stream_seq": res["execution_stream_seq"]} if "execution_stream_seq" in res else {}),
         **({"background_execution": True} if res.get("background_execution") else {}),
+        **({"background_job_id": res["background_job_id"]} if res.get("background_job_id") else {}),
         "ui": redact_sensitive_tool_obj(res.get("ui") or {}),
     }
 
@@ -8175,18 +8282,25 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                        security_workspace, inject=False)
                     except ValueError as exc:
                         return _blocked_tool_result(tool_name, tool_args, tool_id, str(exc))
-                # Run the final steer check before announcing that execution started.
-                await _raise_if_steer_requested(state, emit, "tool")
-                if background_marker:
-                    # From here on the call has started: a steer moves it to
-                    # the background and the successor run continues instead.
-                    background_marker["executing"] = True
-                await _push_stream_event(state, {
-                    "type": "tool_execution_state", "ephemeral": True,
-                    "tool_call_id": tool_id, "tool_call_index": tool_call_index,
-                    "tool": tool_name, "react_iter": int(iter_count),
-                    "status": "waiting_input" if tool_name == "ask_user" else "running", "executed": True,
-                }, emit=emit)
+                async def mark_execution_started():
+                    await _raise_if_steer_requested(state, emit, "tool")
+                    if background_marker:
+                        background_marker["permission_mode"] = str(sec_context.mode)
+                        background_marker["cancel_event"] = tool_cancel.current_cancel_event()
+                        if tool_name == "run_shell":
+                            background_marker["shell_ready"] = asyncio.get_running_loop().create_future()
+                        background_marker["executing"] = True
+                    await _push_stream_event(state, {
+                        "type": "tool_execution_state", "ephemeral": True,
+                        "tool_call_id": tool_id, "tool_call_index": tool_call_index,
+                        "tool": tool_name, "react_iter": int(iter_count),
+                        "status": "waiting_input" if tool_name == "ask_user" else "running", "executed": True,
+                    }, emit=emit)
+
+                # A queued shell command may still be waiting for the workspace
+                # lease. Do not hand it off or claim it executed at that point.
+                if tool_name != "run_shell":
+                    await mark_execution_started()
 
                 def _response_from_outcome(
                     outcome: ToolOutcome,
@@ -8491,15 +8605,18 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         if workspace_lock is not None:
                             await acquire_workspace_write_lock(workspace_lock)
                             workspace_lock_acquired = True
+                        if tool_name == "run_shell":
+                            await mark_execution_started()
                         _sid = state.get("session_id", "") if isinstance(state, dict) else ""
                         shell_delta_seq = 0
                         shell_output_stream = ""
 
                         def _run_shell_should_interrupt() -> bool:
+                            # Only an explicit stop or loss of ownership ends
+                            # the process. The outer dispatcher handles steer.
                             return bool(
                                 not _state_run_has_write_fence(state)
                                 or _state_interrupt_requested(state)
-                                or (_steer_may_interrupt() and _steer_requested(state))
                             )
 
                         async def _emit_run_shell_output(
@@ -8571,6 +8688,9 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         except Exception:
                             _tool_image_input_enabled = None
                         async def _emit_run_shell_state(payload: dict) -> None:
+                            ready = background_marker.get("shell_ready")
+                            if ready is not None and not ready.done():
+                                ready.set_result(str(payload.get("job_id") or ""))
                             shell_execution_state.update(payload)
                             if emit:
                                 await _push_stream_event(state, {"type": "tool_execution_state",
@@ -8603,7 +8723,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 change_review_capture = _begin_change_review_capture(worktree_root)
                                 _native_background = (
                                     {"marker": background_marker, "passthrough": True}
-                                    if background_marker else None
+                                    if background_marker or tool_name == "run_shell" else None
                                 )
                                 try:
                                     if hasattr(tool_func, "ainvoke"):
@@ -8892,6 +9012,9 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 from session_authorized_dirs import tool_directory_authorization_scope
                 with tool_directory_authorization_scope(state["session_id"]):
                     result = await _execute_one_core(call, state, emit)
+                transfer = (background_marker or {}).get("transfer_settled")
+                if transfer is not None:
+                    await transfer.wait()
                 # Every backend (native, plugin, MCP, host) passes this boundary.
                 # Keep the following workspace audit and result commit in the gap.
                 state["_last_tool_returned_perf"] = time.perf_counter()
@@ -9886,16 +10009,19 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         _res = early_tool_results.get(_idx)
                         _tc = _early_tool_call_from_acc(_idx)
                         if _tc and not isinstance(_res, dict):
-                            from runtime_v2.execution_journal import interrupted_tool_text
+                            from runtime_v2.execution_journal import background_job_receipt, interrupted_tool_text
                             _records = _execution_recovery_snapshot(state["session_id"])["execution_records"]
                             _record = next((row for row in _records if row.get("tool_call_id") == _tc["id"]), None)
                             _moved = background_tools.is_backgrounded(
                                 str(state.get("session_id") or ""), str(_tc.get("id") or ""))
-                            _text = interrupted_tool_text(_record, background=_moved)
+                            _job_id = (state.get("_steer_job_ids") or {}).get(_tc["id"])
+                            _text = (background_job_receipt(_job_id) if _job_id else
+                                     interrupted_tool_text(_record, background=_moved))
                             _res = {"type": "tool", "tool_id": _tc["id"], "tool_name": _tc["name"],
                                     "tool_args": _tc["args"], "tool_call_index": _idx, "result": _text,
                                     "tool_detail_ui": _text, "tool_detail_llm": _text,
-                                    "execution_status": "background" if _moved else "interrupted",
+                                    "execution_status": "completed" if _job_id else "background" if _moved else "interrupted",
+                                    "background_job_id": _job_id,
                                     "background_execution": _moved}
                         if isinstance(_res, dict) and _res.get("type") == "tool" and _tc:
                             completed_early_tool_calls.append(_tc)
@@ -9978,6 +10104,8 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         final_result_retries = 0
                         state["final_result_retries"] = 0
                         state["empty_final_retries"] = 0
+                        # The interrupted request may have used the last slot.
+                        max_react_iter = max(max_react_iter, iter_count + 1)
                         continue
                     _reset_steer_control(state)
                 if stream_error is not None:
@@ -11014,6 +11142,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                     batch_scopes[position] = early_scope
                                 return await _await_steerable(
                                     state, early_task, emit, "tool",
+                                    defer_steer=defer_steer,
                                     cancel_on_steer=not _background_eligible(call),
                                     cancel_on_parent=cancel_on_parent,
                                     emit_abort=False,
@@ -11894,10 +12023,7 @@ async def react_node(state: State, emit: Optional[Callable[[Dict[str, Any]], Any
             release_session_model_concurrency_lease(
                 state.pop("_model_concurrency_lease", None)
             )
-            try:
-                await asyncio.to_thread(owner.finish)
-            except OSError:
-                logger.warning("Run scratch cleanup deferred", exc_info=True)
+            await background_tools.finish_run_files(owner)
 
 
 async def _react_node_replanning(state: State, emit: Optional[Callable[[Dict[str, Any]], Any]] = None) -> State:
@@ -12891,6 +13017,14 @@ async def astream_events(
                 )
 
         atomic_user_turn = await run_fact_commit(commit_turn, trace_state=state)
+        if state.pop("_last_user_turn_was_deduplicated", False):
+            # The original commit survived, but its inbox acknowledgement
+            # did not. Drop the speculative second copy built at startup.
+            history = await asyncio.to_thread(_load_runtime_v2_model_history_dicts, session_id)
+            restored = [_dict_to_message(message) for message in history]
+            state["llm_history"] = restored + new_llm_history[len(prev_llm_history) + 1:]
+            state["work_messages"] = restored + new_work_messages[len(prev_work_messages) + 1:]
+            state["dialogue"] = derive_dialogue_from_assistant_history(state["llm_history"])
         if not atomic_user_turn:
             _runtime_v2_append_model_message(state, user_message)
         user_turn_seq = int(state.get("_runtime_v2_user_turn_seq") or 0)

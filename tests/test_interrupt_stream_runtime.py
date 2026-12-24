@@ -1,7 +1,9 @@
+import asyncio
 import inspect
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,15 +33,38 @@ def test_interrupt_checkpoint_precedes_abort_and_tool_visibility():
         "_emit_steer_abort_event"
     )
 
-    stream_source = inspect.getsource(agent_loop.astream_events)
-    tool_branch = stream_source.split(
-        'if persist and ev.get("type") == "tool_call":', 1
-    )[1].split("return", 1)[0]
-    assert tool_branch.index("append_ui_event") < tool_branch.index("queue.put")
-
     steer_endpoint = inspect.getsource(webui.post_session_steer)
     assert '"cleanup_scope": "none"' in steer_endpoint
     assert '"checkpoint_ok": False' in steer_endpoint
+
+
+def test_tool_result_is_persisted_before_publication(monkeypatch):
+    import agent_loop
+
+    order = []
+
+    async def persist(manager, sid, event, **kwargs):
+        return event
+
+    async def publish(sid, event):
+        order.append("publish")
+
+    async def deliver(event):
+        order.append("deliver")
+
+    monkeypatch.setattr(agent_loop, "session_manager", SimpleNamespace(
+        append_ui_event=lambda sid, event: order.append("persist")))
+    monkeypatch.setattr(agent_loop, "persist_execution_event", persist)
+    monkeypatch.setattr(agent_loop, "publish_session_event", publish)
+    monkeypatch.setattr(agent_loop, "should_persist_ui_event", lambda event: True)
+    emit = agent_loop._build_stream_event_emitter(
+        get_state=lambda: {}, session_id="tool", run_id="run", mode="chat",
+        runtime_lifecycle=SimpleNamespace(allows_stream_event=lambda kind: True),
+        queue=SimpleNamespace(put=deliver), is_consumer_attached=lambda: True,
+        process_timing=SimpleNamespace(annotate=lambda ev: None),
+    )
+    asyncio.run(emit({"type": "tool_call", "tool_call_id": "one"}))
+    assert order == ["persist", "publish", "deliver"]
 
 
 def test_interrupt_stream_frontend_runtime():

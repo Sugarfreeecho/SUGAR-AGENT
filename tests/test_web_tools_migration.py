@@ -125,7 +125,7 @@ def download_executor(web_plugin, monkeypatch, tmp_path):
                      str(ROOT / "app/agent_loop.py"), "exec"), scope)
         result = await scope["_execute_one_core"]({
             "id": "download-call", "name": "web_download", "args": arguments,
-        })
+        }, scope["state"], scope["emit"])
         assert active_security_context() is None
         assert agent_tools.active_tool_work_dir() == default.resolve()
         return result

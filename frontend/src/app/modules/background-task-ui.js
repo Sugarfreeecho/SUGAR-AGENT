@@ -219,8 +219,10 @@ var backgroundTaskUi = (function () {
             put(item.state, jobStatus(job));
             var owner = job.owner_session_id === activeSessionId ? text('当前会话', 'Current conversation')
                 : text('子代理：', 'Subagent: ') + (job.owner_label || job.owner_session_id.slice(0, 12));
-            put(item.meta, owner + ' · ' + (job.kind === 'pty-send' ? text('终端', 'Terminal') : text('进程', 'Process')) + ' · ' + duration(job));
-            item.meta.title = owner;
+            var kind = job.kind === 'pty-send' ? text('终端', 'Terminal')
+                : job.kind === 'tool' ? text('工具', 'Tool') : text('进程', 'Process');
+            put(item.meta, owner + ' · ' + kind + ' · ' + duration(job));
+            item.meta.title = owner + ' · ' + job.id;
             item.stop.disabled = job.status !== 'running' || stopping.has(key);
             put(item.stop, stopping.has(key) ? text('停止中…', 'Stopping…') : text('停止', 'Stop'));
             put(item.error, errors.get(key) || ''); item.error.hidden = !errors.has(key);

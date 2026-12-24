@@ -24,13 +24,17 @@ class FakeManager:
         return False
 
 
-def test_restart_preserves_job_record_and_never_replays_command(tmp_path):
+@pytest.mark.parametrize("promoted", [False, True])
+def test_restart_preserves_job_record_and_never_replays_command(tmp_path, promoted):
     (tmp_path / "owner").mkdir()
     manager = FakeManager(tmp_path)
     async def run():
         first = ExecutionService(manager)
-        job = await first.call(first.admit, "owner", "process", "must not replay")
-        await first.call(first.append, job, b"retained output")
+        job = await first.call(first.admit, "owner", "process", "must not replay", visible=not promoted)
+        await first.call(first.append, job, b"retained ")
+        if promoted:
+            await first.call(first.promote_shell, "owner", job.id)
+        await first.call(first.append, job, b"output")
         # Simulate a stale runtime record, without creating a live process.
         second = ExecutionService(manager)
         try:
@@ -48,7 +52,8 @@ def test_restart_preserves_job_record_and_never_replays_command(tmp_path):
     asyncio.run(run())
 
 
-def test_busy_to_idle_wakeup_uses_single_writer_and_system_notice(tmp_path, monkeypatch, composed):
+@pytest.mark.parametrize("promoted", [False, True])
+def test_busy_to_idle_wakeup_uses_single_writer_and_system_notice(tmp_path, monkeypatch, composed, promoted):
     import agent_loop
     import session_control.integration as integration
     from execution_services.notifications import _continue
@@ -63,7 +68,9 @@ def test_busy_to_idle_wakeup_uses_single_writer_and_system_notice(tmp_path, monk
     async def run():
         sid = await new_session(c)
         state = {"session_id": sid, "llm_history": [], "work_messages": []}
-        job = await service.call(service.admit, sid, "process", "done")
+        job = await service.call(service.admit, sid, "process", "done", visible=not promoted)
+        if promoted:
+            await service.call(service.promote_shell, sid, job.id)
         await service.call(service.settle, job)
         service.manager = c.manager
         async def no_persist(*args):

@@ -20,6 +20,11 @@ _NETWORK_READS = {"web_search", "web_fetch"}
 
 def builtin_tool_policy(name: str) -> ToolExecutionPolicy:
     key = str(name or "").strip()
+    if key == "run_shell":
+        # Keep shell commands serialized as writes. A steer hands an already
+        # running process to the background owner. Explicit stop and timeout
+        # retain their usual behavior in the shell runner.
+        return ToolExecutionPolicy(interruptibility="cooperative")
     if key in _LOCAL_READS:
         return ToolExecutionPolicy(
             effect="read",

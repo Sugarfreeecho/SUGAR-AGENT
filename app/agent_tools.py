@@ -3599,7 +3599,8 @@ async def run_shell(
         if sink is None:
             return
         payload = {"status": status, "result": result, "executed": process is not None,
-                   "process_state": "stopped" if process is not None and process.returncode is not None else "unknown",
+                   "process_state": ("running" if status == "running" else
+                                     "stopped" if process is not None and process.returncode is not None else "unknown"),
                    "exit_code": process.returncode if process is not None else None,
                    "duration_ms": int((time.monotonic() - shell_started) * 1000)}
         if publisher is not None:
@@ -3785,6 +3786,7 @@ async def run_shell(
                     _run_shell_output_sink.get(),
                     max_chars=_run_shell_stream_max_chars(),
                 )
+                await report_state("running", "", process)
                 communicate_task = asyncio.create_task(
                     _communicate_run_shell_process(process, progress_publisher)
                 )

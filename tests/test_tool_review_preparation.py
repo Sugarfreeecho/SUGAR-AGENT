@@ -104,7 +104,7 @@ def test_context_built_only_for_approval_preserving_auth_and_snapshot(
     call = {"id": "fixture", "name": "mcp_fixture", "args": args}
     if hook:
         call["_hook_approval_spec"] = {"title": "hook", "message": "hook permission"}
-    result = asyncio.run(namespace["_execute_one_core"](call))
+    result = asyncio.run(namespace["_execute_one_core"](call, state, noop))
     assert observations[0] == "authorize"
     assert observations.count("context") == int(needs_context)
     assert observations.count("authorize") == (2 if needs_context else 1)

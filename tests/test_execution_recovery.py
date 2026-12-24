@@ -397,6 +397,8 @@ def test_restart_approval_cannot_repeat_an_operation_that_started(journal, monke
     emit(journal, "tool_execution_state", tool_call_id="call", executed=True, status="unknown")
     monkeypatch.setattr(human_interaction, "get_human_interaction_service", lambda: service)
     monkeypatch.setattr(webui, "_has_local_worker_activity", lambda sid: False)
+    monkeypatch.setattr(webui.session_manager.repository, "sessions_dir", journal.log.root)
+    monkeypatch.setattr(webui.session_manager, "_resolve_session_path", journal.log.session_dir)
     class Request:
         headers = {}
         async def json(self):

@@ -45,6 +45,53 @@ def test_jobs_survive_caller_loop_and_enforce_owner(tmp_path):
     asyncio.run(verify())
 
 
+def test_promoted_shell_keeps_pid_and_can_be_killed_after_sender_exits(tmp_path, monkeypatch):
+    from agent_tools import run_shell_runtime_context
+    from execution_services import jobs, shell
+
+    service = ExecutionService(max_concurrent=1)
+    monkeypatch.setattr(jobs, "_SERVICE", service)
+    prepared = SimpleNamespace(argv=[sys.executable, "-c", "import time;time.sleep(20)"],
+                               env=dict(os.environ))
+    active = {"session_id": "owner", "context": SimpleNamespace(mode="test")}
+
+    async def send():
+        started = asyncio.get_running_loop().create_future()
+
+        async def on_state(payload):
+            if payload["status"] == "running":
+                started.set_result(payload["job_id"])
+                # The caller exits before its first poll after promotion.
+                await asyncio.Event().wait()
+
+        with run_shell_runtime_context(state_sink=on_state):
+            caller = asyncio.create_task(shell.execute_prepared(
+                prepared, tmp_path, {}, "sleeper", 10, False, [], active))
+        identifier = await asyncio.wait_for(started, 5)
+        assert not await service.call(service.list_jobs, "owner")
+        with pytest.raises(ValueError, match="not found"):
+            await service.call(service.promote_shell, "other", identifier)
+        pid = (await service.call(service.foreground_snapshot, identifier))["job"]["pid"]
+        assert await service.call(service.promote_shell, "owner", identifier) == identifier
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        return identifier, pid
+
+    async def stop(identifier, pid):
+        job, = await service.call(service.list_jobs, "owner", active_only=True)
+        assert job["id"] == identifier and job["pid"] == pid and job["status"] == "running"
+        await service.call(service.kill, "owner", identifier)
+        result = await service.call(service.output, "owner", identifier, True, 5000, offset=0)
+        assert result["job"]["status"] == "killed"
+        assert not await service.call(service.pending_owners)
+
+    try:
+        asyncio.run(stop(*asyncio.run(send())))
+    finally:
+        asyncio.run(service.shutdown())
+
+
 def test_wait_timeout_does_not_kill_and_stop_suppresses_wake(tmp_path):
     async def verify():
         service = ExecutionService(max_concurrent=1)

@@ -471,8 +471,7 @@ def test_followup_modes_are_merged_into_immediate_interrupt():
     assert '_STEER_MODES = {"interrupt", "append"}' in loop
     assert '_has_session_steers(sid, modes={"interrupt"})' in loop
     assert 'modes={"append", "interrupt"}' in loop
-    # 既有 2 处 + 畸形工具调用/最终结果重试 2 处 + 执行与恢复等待重试 3 处
-    assert loop.count("max_react_iter = max(max_react_iter, iter_count + 1)") == 7
+    # Last-iteration delivery is exercised by test_steer_reliability.
     assert 'if str(item.get("mode") or steer_mode) == "append":' in webui
 
 

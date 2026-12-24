@@ -876,7 +876,7 @@ async def switch_subagent_model_profile(
         )
         queued = bool(queued_result.get("ok"))
         queue_error = str(queued_result.get("error") or "") if not queued else ""
-        if queued:
+        if queued and not queued_result.get("deduplicated"):
             aborted = abort_session_steer_run(child_id, reason="model_switch")
         session_manager.upsert_subagent_task(
             parent_session_id,
@@ -2723,7 +2723,7 @@ async def _run_single_subagent(
             if not queued.get("ok"):
                 return f"Error: could not steer subagent: {queued.get('error')}"
             aborted = False
-            if steer_mode == "interrupt":
+            if steer_mode == "interrupt" and not queued.get("deduplicated"):
                 aborted = abort_session_steer_run(child_id, reason="parent_steer")
             item = queued.get("item") if isinstance(queued.get("item"), dict) else {}
             return (

@@ -3,19 +3,21 @@
 An ``interrupt`` steer used to cancel whatever tool was in flight so the new
 user message could start a fresh model request.  Tools that already started
 have real side effects, so cancelling them is both lossy and misleading.  This
-module gives such a call an isolated execution scope, keeps the task alive
-after the foreground run moved on, and records its real result for the next
-model request.
+module isolates the call from the next run and transfers ownership to the
+execution service, which records the result and notifies the session.
 
 Isolation rules (user decision):
 * only calls that already started are handed over;
 * the detached call keeps its own state/emit view, so it can never touch the
   new run's history, approvals or stream;
-* it finishes on its own, without interaction, and reports through one durable
-  ``tool_call`` row plus a pending note claimed at the next round entry.
+* the execution service owns promoted jobs and their completion notices;
+* installations without execution-tools retain the legacy completion path.
 """
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import contextvars
 import copy
 import inspect
 import json
@@ -37,6 +39,84 @@ _FINISHED_TTL_SEC = 600.0
 _lock = threading.RLock()
 _running: Dict[tuple, Dict[str, Any]] = {}
 _committer: Optional[Callable[[str, Dict[str, Any]], Any]] = None
+_worker_tasks: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
+    "background_tool_worker_tasks", default=None)
+
+
+async def run_react_worker(main):
+    """Return the foreground result without closing a detached tool's loop.
+
+    A task cannot migrate between asyncio loops. The worker owns its loop
+    until its last transferred call settles. Using the caller's default
+    executor here would block the caller's asyncio.run() during shutdown.
+    """
+    foreground = concurrent.futures.Future()
+
+    async def run():
+        tasks = set()
+        _worker_tasks.set((asyncio.get_running_loop(), tasks))
+        try:
+            result = await main()
+        except BaseException as exc:
+            if not tasks:
+                raise
+            foreground.set_exception(exc)
+        else:
+            if not tasks:
+                return result
+            foreground.set_result(result)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def worker():
+        if not foreground.set_running_or_notify_cancel():
+            return
+        try:
+            result = asyncio.run(run())
+        except BaseException as exc:
+            if not foreground.done():
+                foreground.set_exception(exc)
+            else:
+                logger.exception("Background tool worker failed")
+        else:
+            if not foreground.done():
+                foreground.set_result(result)
+
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(worker,), name="react-worker", daemon=True).start()
+    return await asyncio.wrap_future(foreground)
+
+
+def _local_worker_tasks():
+    # A child Agent may inherit the context while running on another loop.
+    worker = _worker_tasks.get()
+    if worker is not None and worker[0] is asyncio.get_running_loop():
+        return worker[1]
+    return None
+
+
+def _keep_worker_alive(task):
+    tasks = _local_worker_tasks()
+    if tasks is not None and not task.done():
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+
+async def finish_run_files(owner):
+    """Keep temporary inputs available to tools that outlive this turn."""
+    pending = tuple(_local_worker_tasks() or ())
+
+    async def finish():
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await asyncio.to_thread(owner.finish)
+        except OSError:
+            logger.warning("Run scratch cleanup deferred", exc_info=True)
+
+    if pending:
+        _keep_worker_alive(asyncio.create_task(finish()))
+    else:
+        await finish()
 
 
 def configure_committer(committer: Optional[Callable[[str, Dict[str, Any]], Any]]) -> None:
@@ -176,6 +256,7 @@ class ExecutionScope:
         self.tool_call = dict(tool_call or {})
         self.react_iter = int(react_iter or 0)
         self.stream_seq = stream_seq
+        self.handoff_lock = asyncio.Lock()
 
     @property
     def detached(self) -> bool:
@@ -196,6 +277,87 @@ def execution_scope(state: Dict[str, Any], emit: Optional[Callable], *,
                     stream_seq: Optional[int] = None) -> ExecutionScope:
     return ExecutionScope(state, emit, tool_call=tool_call, react_iter=react_iter,
                           stream_seq=stream_seq)
+
+
+async def transfer_to_job(session_id: str, scope: ExecutionScope, task: asyncio.Task) -> str:
+    """Promote a managed shell or expose an in-flight tool as one owned job."""
+    from execution_services import jobs
+    from execution_services.shell import jobs_enabled
+
+    if not jobs_enabled():
+        return ""
+    service = jobs.execution_service()
+    marker = scope.marker
+    ready = marker.get("shell_ready")
+    if ready is not None and not ready.done():
+        # A steer can race process startup. Wait for its identity instead of
+        # allocating a second job while spawn_process is still in flight.
+        await asyncio.wait({task, ready}, return_when=asyncio.FIRST_COMPLETED)
+    if task.done():
+        return ""
+
+    async def transfer(operation, *args):
+        # A fast tool may return while the service is persisting the job.
+        # Hold its post-execution hooks until ownership has been decided.
+        settled = marker["transfer_settled"] = asyncio.Event()
+        try:
+            identifier = await service.call(operation, session_id, *args)
+            scope.detach()
+            return identifier
+        finally:
+            settled.set()
+
+    if ready is not None and ready.result():
+        return await transfer(service.promote_shell, ready.result())
+
+    # Asyncio tasks are bound to their original loop. Only a thread-safe
+    # completion and a cancellation callback cross the service boundary.
+    completion = concurrent.futures.Future()
+    loop = task.get_loop()
+
+    async def cancel():
+        token = marker.get("cancel_event")
+        if token is not None:
+            token.set()
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(task.cancel)
+
+    def result_for_job(done):
+        if done.cancelled():
+            return "killed", "", None
+        if done.exception() is not None:
+            return "failed", "Tool execution failed", None
+        value = done.result()
+        status, code = "completed", None
+        if isinstance(value, dict) and value.get("type") == "tool":
+            if value.get("tool_failed") or value.get("execution_status") in {"failed", "timed_out"}:
+                status = "failed"
+            code = (value.get("tool_status") or {}).get("exit_code")
+            value = value.get("tool_detail_llm") or value.get("result") or ""
+        if not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False, default=str)
+        from agent_tools import redact_sensitive_tool_text
+        return status, redact_sensitive_tool_text(value), code
+
+    def finish(done):
+        try:
+            outcome = result_for_job(done)
+        except Exception:
+            logger.exception("Could not format background tool result for %s", session_id)
+            outcome = ("failed", "Could not format tool result", None)
+        if not completion.done():
+            completion.set_result(outcome)
+
+    task.add_done_callback(finish)
+    try:
+        identifier = await transfer(
+            service.adopt_tool, str(scope.tool_call.get("name") or "tool"),
+            completion, cancel, marker.get("permission_mode", ""))
+    except Exception:
+        task.remove_done_callback(finish)
+        raise
+    _keep_worker_alive(task)
+    return identifier
 
 
 def register(
@@ -239,6 +401,7 @@ def register(
         }
     try:
         task.add_done_callback(lambda finished: _on_done(key, finished))
+        _keep_worker_alive(task)
     except Exception:
         logger.debug("background tool callback attach failed", exc_info=True)
         with _lock:

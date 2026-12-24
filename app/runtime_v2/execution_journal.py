@@ -423,6 +423,14 @@ class ExecutionJournal:
                             }:
                                 continue
                         if str(row.get("tool_call_id") or "") in preserved:
+                            job_id = (event.get("background_job_ids") or {}).get(row["tool_call_id"])
+                            if job_id:
+                                self._append(session_id, state, {
+                                    "execution_id": row["execution_id"],
+                                    "status": "completed", "background_job_id": job_id,
+                                    "result": background_job_receipt(job_id),
+                                }, run)
+                                continue
                             # The call left the foreground run but is still
                             # executing; keep a dedicated non-terminal status so
                             # the UI says "已转入后台" instead of "已中断".
@@ -516,8 +524,16 @@ class ExecutionJournal:
                                   attachments=event.get("attachments", []),
                                   tool_status=event.get("status") or {},
                                   duration_ms=(event.get("status") or {}).get("duration_ms"))
-                    if event.get("background_execution"):
+                    if event.get("background_job_id"):
+                        update["background_job_id"] = event["background_job_id"]
+                    elif event.get("background_execution"):
                         update["background_execution"] = True
+                        # Detached shells no longer publish tool_execution_state
+                        # on the old stream. The final result carries the exit
+                        # code once the process has actually settled.
+                        code = update["tool_status"].get("exit_code")
+                        if event.get("tool") == "run_shell" and type(code) is int:
+                            update.update(process_state="stopped", exit_code=code, executed=True)
                     # Plugin-owned UI metadata (change-review rows) belongs to the
                     # result, not to the provider payload. Keep it on the record so
                     # the live execution_update and the replayed record both carry it.
@@ -627,6 +643,12 @@ class ExecutionJournal:
                 "content": str(state.get("_output_continuation") or ""), "updated_at": now_iso()}, run_id)
 
 
+def background_job_receipt(job_id: str) -> str:
+    return (f"[已转为后台任务] {job_id}\n"
+            f'请勿重复执行。使用 job_output(job_id="{job_id}") 读取结果，'
+            f'使用 job_kill(job_id="{job_id}") 停止任务。')
+
+
 def interrupted_tool_text(record: dict | None, *, reason="user_steer", background=False) -> str:
     row = record or {}
     executed = bool(row.get("executed"))
@@ -655,7 +677,7 @@ def interrupted_tool_text(record: dict | None, *, reason="user_steer", backgroun
 
 
 def close_unfinished_calls(messages: list, records: list, *, reason="user_steer",
-                           background_ids=()) -> tuple[list, list]:
+                           background_ids=(), background_jobs=None) -> tuple[list, list]:
     from agent_messages import AssistantMessage, ToolMessage
     by_id = {r.get("tool_call_id"): r for r in records if r.get("tool_call_id")}
     background = {str(item) for item in (background_ids or ()) if str(item or "")}
@@ -676,8 +698,10 @@ def close_unfinished_calls(messages: list, records: list, *, reason="user_steer"
             identity = str(call.get("id") or "")
             if identity and identity not in seen:
                 record = by_id.get(identity)
-                text = (record or {}).get("result") or interrupted_tool_text(
-                    record, reason=reason, background=identity in background)
+                job_id = (background_jobs or {}).get(identity) or (record or {}).get("background_job_id")
+                text = (background_job_receipt(job_id) if job_id else
+                        (record or {}).get("result") or interrupted_tool_text(
+                            record, reason=reason, background=identity in background))
                 result = ToolMessage(content=text, tool_call_id=identity)
                 results.append(result)
                 added.append(result)

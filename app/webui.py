@@ -6356,6 +6356,7 @@ async def post_session_steer(session_id: str, request: Request):
         source_run_id=source_run_id,
         mode=steer_mode,
         source="desktop",
+        promote_after_turn=True,
         user_content=user_content,
         attachments=attachments,
         ui_attachments=ui_attachments,
@@ -6363,17 +6364,9 @@ async def post_session_steer(session_id: str, request: Request):
     if not result.get("ok"):
         return JSONResponse(content=result, status_code=400)
     item = result.get("item") if isinstance(result.get("item"), dict) else {}
-    if item.get("after_turn"):
-        promote_updates: Dict[str, Any] = {"after_turn": False, "mode": steer_mode}
-        if not item.get("source"):
-            promote_updates["source"] = "desktop"
-        promoted = transition_session_steer(
-            sid, str(item.get("id") or ""), {"queued"}, "queued",
-            **promote_updates,
-        ) if item.get("state") == "queued" else {"ok": False}
-        if not promoted.get("ok"):
-            return JSONResponse({**result, "restart": False, "aborted": False})
-        item = result["item"] = promoted["item"]
+    if result.get("deduplicated"):
+        return JSONResponse({**result, "restart": False, "aborted": False,
+                             "replacement_run_id": item.get("replacement_run_id") or ""})
     if str(item.get("mode") or steer_mode) == "append":
         # Append mode never aborts the active LLM/tool operation. The running
         # ReAct loop claims it after the current round is durably complete and
@@ -6430,14 +6423,20 @@ async def post_session_steer(session_id: str, request: Request):
         "restarting",
         replacement_run_id=replacement_run_id,
     )
-    steer_item = transitioned.get("item") if transitioned.get("ok") else item
+    if not transitioned.get("ok"):
+        # A concurrent claim or cancellation won while the old stream closed.
+        # Never advertise a replacement id that the inbox did not accept.
+        current = get_session_steer(sid, steer_id=str(item.get("id") or ""))
+        return JSONResponse({**current, "restart": False, "aborted": bool(aborted or interrupted_run_ids)},
+                            status_code=200 if current.get("ok") else 409)
+    steer_item = transitioned["item"]
     return JSONResponse(
         content={
             "ok": True,
             "restart": True,
             "aborted": bool(aborted or interrupted_run_ids),
             "item": steer_item,
-            "replacement_run_id": replacement_run_id,
+            "replacement_run_id": steer_item["replacement_run_id"],
         }
     )
 
@@ -6476,6 +6475,8 @@ async def recover_session_steer(session_id: str, steer_id: str):
         return JSONResponse(content=current)
     if state_name == "restarting" and item.get("replacement_run_id"):
         return JSONResponse(content=current)
+    if state_name == "deferred" and _has_local_run_activity(session_id):
+        return JSONResponse(content={"ok": False, "error": "steer is still deferred"}, status_code=409)
     stale_claim = state_name == "claimed" and time.time() - float(item.get("claimed_at") or 0.0) >= 30.0
     if state_name == "claimed" and not stale_claim:
         return JSONResponse(content={"ok": False, "error": "steer claim is still active"}, status_code=409)
@@ -6483,7 +6484,7 @@ async def recover_session_steer(session_id: str, steer_id: str):
     result = transition_session_steer(
         session_id,
         steer_id,
-        {"queued", "interrupting", "restarting", "claimed"},
+        {state_name} & {"queued", "interrupting", "restarting", "claimed", "deferred"},
         "restarting",
         replacement_run_id=replacement_run_id,
     )
@@ -7340,6 +7341,8 @@ async def chat(
                 expected_run_id = str(steer_item.get("replacement_run_id") or "").strip()
                 if expected_run_id and run_id and expected_run_id != run_id:
                     return JSONResponse(content={"ok": False, "reason": "replacement_run_mismatch"}, status_code=409)
+                if expected_run_id:
+                    run_id = expected_run_id
                 claimed = await asyncio.to_thread(
                     transition_session_steer,
                     sid,

@@ -209,6 +209,58 @@ def test_adopted_followup_receipt_removes_the_queue_before_the_answer_finishes(u
     page.evaluate("async () => {__receiptWriter.close();await __receiptPromise;}")
 
 
+def test_steer_shows_a_job_receipt_without_in_place_completion(ui):
+    page, state = ui
+    page.evaluate("""() => {
+      __stateTest.beginReceiptStream();
+      window.pushJobEvent = event => __receiptWriter.enqueue(new TextEncoder().encode(
+        'data: '+JSON.stringify({run_id:'adopted',react_iter:1,...event})+'\\n\\n'));
+      pushJobEvent({type:'tool_execution_state',ephemeral:true,execution_id:'exec',
+        tool_call_id:'cmd',tool:'run_shell',status:'running',executed:true,execution_runtime_seq:1});
+      pushJobEvent({type:'llm_stream_aborted',ephemeral:true,reason:'user_steer',
+        preserve_execution_records:true,preserve_tool_call_ids:['cmd'],background_job_ids:{cmd:'job123'}});
+    }""")
+    row = page.locator('[data-execution-id="exec"]')
+    page.wait_for_function("""document.querySelector('[data-execution-id="exec"]')
+        ?.textContent.includes('[已转为后台任务] job123')""", timeout=3000)
+    page.evaluate("""() => pushJobEvent({type:'tool_call',execution_id:'exec',
+      tool_call_id:'cmd',tool:'run_shell',execution_status:'completed',background_job_id:'job123',
+      execution_runtime_seq:3,result:'job_output(job_id="job123")'})""")
+    page.wait_for_function("""document.querySelector('[data-execution-id="exec"]')
+        ?.dataset.executionRenderedSeq === '3'""", timeout=3000)
+    assert row.count() == 1 and row.text_content().count("job123") == 1
+    assert "[后台执行完成]" not in row.text_content() and "[已中断]" not in row.text_content()
+    page.evaluate("async () => {__receiptWriter.close();await __receiptPromise;}")
+    assert not state["errors"]
+
+
+def test_interrupt_updates_the_same_shell_row_through_background_completion(ui):
+    page, state = ui
+    page.evaluate("""() => {
+      __stateTest.beginReceiptStream();
+      window.pushShellEvent = event => __receiptWriter.enqueue(new TextEncoder().encode(
+        'data: '+JSON.stringify({run_id:'adopted',react_iter:1,...event})+'\\n\\n'));
+      pushShellEvent({type:'tool_execution_state',ephemeral:true,execution_id:'shell-exec',
+        tool_call_id:'cmd',tool:'run_shell',status:'running',executed:true,execution_runtime_seq:1});
+      pushShellEvent({type:'llm_stream_aborted',ephemeral:true,reason:'user_steer',
+        preserve_execution_records:true,preserve_tool_call_ids:['cmd']});
+    }""")
+    row = page.locator('[data-execution-id="shell-exec"]')
+    page.locator('[data-execution-id="shell-exec"][data-execution-status="background"]').wait_for(
+        state="attached", timeout=3000)
+    assert row.count() == 1 and "[已转入后台，继续执行]" in row.text_content()
+    assert "[已中断]" not in row.text_content()
+    page.evaluate("""() => pushShellEvent({type:'tool_call',execution_id:'shell-exec',
+      tool_call_id:'cmd',tool:'run_shell',execution_status:'completed',background_execution:true,
+      execution_runtime_seq:3,status:{ok:true,exit_code:0},result:'shell-finished-once'})""")
+    page.wait_for_function("""document.querySelector('[data-execution-id="shell-exec"]')
+        ?.dataset.executionStatus === 'completed'""", timeout=3000)
+    assert row.count() == 1 and "[后台执行完成]" in row.text_content()
+    assert "shell-finished-once" in row.text_content()
+    page.evaluate("async () => {__receiptWriter.close();await __receiptPromise;}")
+    assert not state["errors"]
+
+
 def test_model_refresh_failure_preserves_known_binding_and_recovers_on_focus(ui):
     page, state = ui
     assert page.evaluate("() => __stateTest.refreshModels('a')") is True

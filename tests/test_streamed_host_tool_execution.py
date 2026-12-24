@@ -45,6 +45,8 @@ def _scope(parallel_safe=True):
         "state": {"session_id": "stream-test"},
         "emit": None,
         "iter_count": 1,
+        "llm_stream_seq": 1,
+        "early_tool_cancel_events": {},
         "session_meta": {},
         "session_work_root": lambda meta: ROOT,
         "tool_registry": SimpleNamespace(resolve=lambda name: descriptor),
@@ -143,7 +145,7 @@ def test_unexpected_tool_error_keeps_call_id_through_checkpoint(execution_path):
                  checkpoint_ready_tool_results=checkpoint_ready)
     functions = [_nested(tree, name) for name in (
         "_run_early_tool_call", "is_read_only_tool", "_batch_barrier_positions",
-        "_early_task_for", "run_tool_batch", "checkpoint_completed_tool_result")]
+        "_early_task_for", "_early_cancel_event_for", "run_tool_batch", "checkpoint_completed_tool_result")]
     exec(compile(ast.Module(body=functions, type_ignores=[]), "stream_error_regression", "exec"), scope)
     calls = [
         {"name": "history_context", "id": "call-first", "index": 0, "args": {"action": "search"}},
@@ -260,7 +262,7 @@ def test_read_only_tools_run_parallel_with_serial_tools():
                  _emit_tool_call_sse=emit_result,
                  checkpoint_ready_tool_results=checkpoint_ready)
     functions = [_nested(tree, name) for name in (
-        "is_read_only_tool", "_batch_barrier_positions", "_early_task_for",
+        "is_read_only_tool", "_batch_barrier_positions", "_early_task_for", "_early_cancel_event_for",
         "run_tool_batch", "checkpoint_completed_tool_result")]
     exec(compile(ast.Module(body=functions, type_ignores=[]), "batch_overlap", "exec"), scope)
 

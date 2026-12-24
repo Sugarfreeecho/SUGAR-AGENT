@@ -753,14 +753,45 @@ def test_runtime_lifecycle_accepts_only_one_concurrent_terminal(monkeypatch):
     assert marked == [("s1", "r1")]
 
 
-def test_stream_detach_does_not_request_user_interrupt():
+@pytest.mark.parametrize("mode", ["chat", "continuation"])
+def test_stream_detach_does_not_request_user_interrupt(monkeypatch, mode):
     import agent_loop
+    import session_lifecycle
 
-    chat_source = inspect.getsource(agent_loop.astream_events)
-    continuation_source = inspect.getsource(agent_loop.astream_events_continuation)
-    for source in (chat_source, continuation_source):
-        assert 'reason="disconnect"' not in source
-        assert "task.add_done_callback(_discard_task_result)" in source
+    async def scenario():
+        queue = asyncio.Queue()
+        release = asyncio.Event()
+        detached = asyncio.Event()
+        registered, completed = [], []
+
+        async def run_body():
+            await queue.put("streaming")
+            await release.wait()
+
+        async def finalize(**kwargs):
+            completed.append((kwargs["completed"], kwargs["consumer_attached"]))
+
+        monkeypatch.setattr(session_lifecycle, "register_run_task",
+                            lambda sid, task, **kwargs: registered.append(task))
+        monkeypatch.setattr(agent_loop, "_finalize_agent_run_lifecycle", finalize)
+        stream = agent_loop._stream_managed_agent_run(
+            run_body=run_body, get_state=lambda: {}, session_id="detach", run_id="run",
+            mode=mode, continuation=mode == "continuation", runtime_lifecycle=None,
+            power_guard=None, steer_control=None, emit=None, queue=queue, should_stop=None,
+            is_consumer_attached=lambda: not detached.is_set(), detach_consumer=detached.set,
+        )
+        assert await anext(stream) == "streaming"
+        await asyncio.wait_for(stream.aclose(), 2)
+        assert detached.is_set() and not registered[0].done()
+        release.set()
+        await registered[0]
+        assert completed == [(True, False)]
+
+    asyncio.run(scenario())
+
+
+def test_stream_recovers_closed_tool_calls():
+    import agent_loop
 
     react_source = inspect.getsource(agent_loop._react_node_once)
     assert "not _can_execute_closed_stream_tool" in react_source
@@ -924,7 +955,7 @@ def test_early_tool_completion_waits_for_llm_commit_before_ui_emit():
 
     # Execution still starts early, but a completed tool row can no longer be
     # persisted/published ahead of this react iteration's LLM rows.
-    assert "asyncio.create_task(_run_early_tool_call" in react_source
+    assert re.search(r"asyncio\.create_task\(\s*_run_early_tool_call\(", react_source)
     assert "_emit_tool_call_sse" not in early_runner
     assert "_emit_tool_call_sse" in checkpoint
     assert interrupted_commit.index('"type": "llm_response"') < interrupted_commit.index(
@@ -945,7 +976,7 @@ def test_consecutive_side_effecting_tools_reuse_the_previous_workspace_snapshot(
     import agent_loop
 
     react_source = inspect.getsource(agent_loop._react_node_once)
-    execute_wrapper = react_source.split("async def execute_one(tool_call)", 1)[1].split(
+    execute_wrapper = react_source.split("async def _execute_one_impl(", 1)[1].split(
         "# ---------- 2.6", 1
     )[0]
 

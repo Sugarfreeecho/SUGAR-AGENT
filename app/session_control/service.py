@@ -1110,26 +1110,15 @@ class SessionControlService:
             source_run_id=str(params.get("source_run_id") or ""),
             mode=mode,
             source=source,
+            promote_after_turn=True,
             user_content=user_content,
             ui_attachments=ui_attachments,
         )
         if not result.get("ok"):
             raise ControlError("steer_rejected", str(result.get("error") or "steer rejected"), details=result)
         item = result.get("item") if isinstance(result.get("item"), dict) else {}
-        if item.get("after_turn"):
-            promote_updates = {"after_turn": False, "mode": mode}
-            if source and not item.get("source"):
-                promote_updates["source"] = source
-            promoted = (
-                transition_session_steer(
-                    sid, str(item.get("id") or ""), {"queued"}, "queued", **promote_updates
-                )
-                if item.get("state") == "queued"
-                else {"ok": False}
-            )
-            if not promoted.get("ok"):
-                return {**result, "restart": False, "aborted": False}
-            item = result["item"] = promoted["item"]
+        if result.get("deduplicated"):
+            return {**result, "restart": False, "aborted": False}
         if str(item.get("mode") or mode) == "append":
             return {**result, "aborted": False, "restart": False}
         try:

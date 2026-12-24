@@ -86,6 +86,10 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
         await report("running", "", snapshot)
         while True:
             snapshot = await service.call(service.foreground_snapshot, identifier)
+            if snapshot["visible"]:
+                # A steer promoted this process. Only the service monitor owns
+                # its remaining lifetime, output and completion notification.
+                return f'started background job {identifier}\nCollect with job_output(job_id="{identifier}").'
             if sink:
                 for name in emitted:
                     raw = snapshot[name]
@@ -110,8 +114,6 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
             if snapshot["done"]:
                 break
             if interrupt_check and interrupt_check():
-                await service.call(service.foreground_snapshot, identifier, promote=True)
-                await service.call(service.kill, owner, identifier, "run interrupted")
                 raise asyncio.CancelledError()
             if time.monotonic() >= deadline:
                 from session_control.integration import shell_background_allowed
@@ -127,8 +129,13 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
                 return text
             await asyncio.sleep(.1)
     except BaseException as exc:
-        await service.call(service.foreground_snapshot, identifier, promote=True)
-        await service.call(service.kill, owner, identifier, "foreground call interrupted")
+        if background:
+            await service.call(service.kill, owner, identifier, "background launch interrupted")
+        elif await service.call(service.kill_foreground, owner, identifier,
+                                "foreground call interrupted", publish=True) is None:
+            # Already transferred. The old caller may no longer cancel or
+            # report this job, even if it exits before its next poll.
+            raise
         snapshot = await service.call(service.foreground_snapshot, identifier)
         await report("interrupted" if isinstance(exc, asyncio.CancelledError) else "failed",
             redact_sensitive_tool_text(_decode_cli_subprocess_bytes(snapshot["stdout"]) +

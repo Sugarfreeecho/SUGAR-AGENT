@@ -473,11 +473,18 @@ class ExecutionService:
         job = self.owned(owner, job_id)
         return await self._kill_job(job, reason, suppress=suppress)
 
-    async def kill_foreground(self, owner, job_id, reason=""):
+    async def kill_foreground(self, owner, job_id, reason="", *, publish=False):
         job = self.jobs.get(str(job_id))
         if job is None or job.owner != owner:
             raise ValueError("foreground job not found for this Agent")
-        return await self._kill_job(job, reason, suppress=True)
+        # Check on the service loop. A steer can transfer ownership while
+        # the former foreground caller is unwinding or losing its run fence.
+        if job.visible:
+            return None
+        result = await self._kill_job(job, reason, suppress=True)
+        if publish:
+            await self.foreground_snapshot(job_id, promote=True)
+        return result
 
     async def _kill_job(self, job, reason, *, suppress):
         if job.status not in ACTIVE:
@@ -560,6 +567,42 @@ class ExecutionService:
             job = self.owned(owner, identifier)
             job.notice_pending = False
             await self._persist_job(job)
+
+    async def promote_shell(self, owner, identifier):
+        """Transfer the existing process, including already buffered output."""
+        job = self.jobs.get(identifier)
+        if job is None or job.owner != owner or job.kind != "process":
+            raise ValueError("foreground process not found for this Agent")
+        if self._closing or owner in self.suppressed or job.notice_suppressed or job.status == "stopping":
+            raise RuntimeError("session execution is stopped")
+        await self.foreground_snapshot(identifier, promote=True)
+        return job.id
+
+    async def adopt_tool(self, owner, label, completion, cancel, permission_mode):
+        """Track work already executing on another loop without invoking it again."""
+        job = await self.admit(owner, "tool", label, visible=False, permission_mode=permission_mode)
+        job.cancel = cancel
+        job.visible = True
+        try:
+            await self._persist_job(job)
+        except BaseException:
+            self.jobs.pop(job.id, None)
+            raise
+
+        async def monitor():
+            try:
+                status, output, code = await asyncio.wrap_future(completion)
+                if output:
+                    await self.append(job, output.encode("utf-8", errors="replace"))
+                await self.settle(job, status, exit_code=code)
+            except Exception:
+                log.exception("could not record background tool result job=%s", job.id)
+                await self.settle(job, "failed", "Could not record tool result")
+            finally:
+                job.cancel = None
+
+        job.task = asyncio.create_task(monitor())
+        return job.id
 
     async def spawn_process(self, owner, spec, *, visible):
         job = await self.admit(owner, "process", spec["label"], visible=visible,
@@ -700,7 +743,7 @@ class ExecutionService:
                     await asyncio.to_thread((path / "output.bin").write_bytes, raw)
                     await asyncio.to_thread((path / "output.offset").write_text, str(end), encoding="ascii")
             await self._persist_job(job)
-        return {"done": job.done.is_set(), "job": job.public(),
+        return {"done": job.done.is_set(), "visible": job.visible, "job": job.public(),
                 "stdout": bytes(job.stdout.data), "stderr": bytes(job.stderr.data),
                 "truncated": {"stdout": job.stdout.begin > 0, "stderr": job.stderr.begin > 0}}
 

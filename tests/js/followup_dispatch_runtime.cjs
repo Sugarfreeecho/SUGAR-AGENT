@@ -731,7 +731,7 @@ function testStreamingFramesKeepFollowupRenderSignatureStable() {
     pendingHumanQuestions: () => [],
   });
   vm.runInContext(
-    between('function followupQueueRenderSignature', 'function refreshFollowupQueueRenderSignature'),
+    between('function followupQueueRenderSignature', 'function renderFollowupQueue('),
     ctx,
   );
 
@@ -979,7 +979,7 @@ async function testQueuedTurnsPublishInOrderWithoutEndingTheRun() {
   assert.ok(requests.every(request => request.source_run_id === 'same-run'));
 }
 
-async function testQueuedTurnWithdrawalWaitsForItsRegistration() {
+async function testQueuedTurnWithdrawalWaitsForItsRegistration(receiptLost = false) {
   const queue = [{id: 'a', text: 'a', awaitingRunEnd: true}];
   let release;
   const cancellations = [];
@@ -989,11 +989,13 @@ async function testQueuedTurnWithdrawalWaitsForItsRegistration() {
     isSessionRunning: () => true, isServerStreamActive: () => true,
     getSessionRunState: () => ({runId: 'same-run'}), getFollowupQueue: () => queue,
     persistFollowupQueue() {}, renderFollowupQueue() {},
-    cancelSteerMessage: async (sid, item) => { cancellations.push(item.steerId); },
+    cancelSteerMessage: async (sid, item) => { cancellations.push([item.steerId, item.clientId]); },
     returnFollowupToInput: (sid, item) => { restored.push(item.text); },
+    console: {warn() {}},
     fetch: async (url, options) => {
       const item = JSON.parse(options.body).items[0];
       await new Promise(resolve => { release = resolve; });
+      if (receiptLost) throw new Error('registration receipt lost');
       return {ok: true, json: async () => ({ok: true, items: [{id: 'server-a', client_id: item.client_id, state: 'queued', after_turn: true}]})};
     },
   });
@@ -1003,14 +1005,93 @@ async function testQueuedTurnWithdrawalWaitsForItsRegistration() {
   vm.runInContext(between('function withdrawFollowup', 'function returnFollowupToInput'), ctx);
   const registering = ctx.publishFollowupQueueToRun('s');
   await Promise.resolve(); await Promise.resolve();
+  const clientId = queue[0].clientId;
+  assert.ok(clientId);
   ctx.withdrawFollowup('a');
   assert.strictEqual(queue[0].status, 'withdrawing');
   release();
   await registering;
   await ctx.withFollowupDispatch('s', async () => {});
-  assert.deepStrictEqual(cancellations, ['server-a']);
+  assert.deepStrictEqual(cancellations, [[receiptLost ? undefined : 'server-a', clientId]]);
   assert.deepStrictEqual(restored, ['a']);
   assert.strictEqual(queue.length, 0);
+}
+
+async function testWithdrawalDuringSteerPromotion() {
+  for (const outcome of ['cancelled', 'claimed', 'offline']) {
+    const claimed = outcome !== 'cancelled';
+    const item = {id:'a', clientId:'client-a', steerId:'server-a', text:'change plan',
+      serverQueued:true, steerMode:'interrupt', status:'', awaitingRunEnd:true};
+    const queue = [item], cancellations = [], restored = [], errors = [], watches = [];
+    let releasePost, finishDelete;
+    const ctx = context({
+      currentSessionId:'s', followupDispatchChain:{}, followupManualDispatchEpochBySession:{},
+      getFollowupQueue: () => queue, isSessionRunning: () => true, isServerStreamActive: () => true,
+      nowPipelineMs: () => 0, reportClientPipelineStep() {}, cancelFollowupQueueDrain() {},
+      persistFollowupQueue() {}, renderFollowupQueue() {},
+      scheduleAcceptedFollowupWatch(sid, id) { watches.push(id); },
+      appendLogVisible: text => errors.push(text),
+      returnFollowupToInput: (sid, row) => restored.push(row.text),
+      sendSteerMessage: async () => {
+        return new Promise(resolve => { releasePost = resolve; });
+      },
+      cancelSteerMessage: async (sid, row) => {
+        cancellations.push(row.steerId);
+        await new Promise(resolve => { finishDelete = resolve; });
+        if (outcome === 'offline') throw new Error('connection lost');
+        if (claimed) throw new Error('already claimed');
+      },
+      syncFollowupQueueFromServer: async () => {
+        if (outcome !== 'offline') item.status = 'accepted';
+      },
+    });
+    vm.runInContext(between('function withFollowupDispatch', 'function isFollowupDispatchBusy'), ctx);
+    vm.runInContext(between('function takeFollowupItem', 'function moveFollowupQueueItem'), ctx);
+    vm.runInContext(between('function withdrawFollowup', 'function returnFollowupToInput'), ctx);
+    vm.runInContext(between('async function sendFollowupNowImpl', 'async function sendMessage('), ctx);
+    const sending = ctx.sendFollowupNow('a', 's', {manual:true});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof releasePost, 'function');
+    ctx.withdrawFollowup('a');
+    releasePost({ok:true, item:{id:'server-a', mode:'interrupt', state:'interrupting', after_turn:false}});
+    await sending;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(item.serverQueued, false);
+    assert.deepStrictEqual(cancellations, ['server-a']);
+    assert.equal(queue.length, 1);
+    assert.deepStrictEqual(restored, [], 'do not restore the draft before DELETE succeeds');
+    finishDelete();
+    await ctx.withFollowupDispatch('s', async () => {});
+    assert.deepStrictEqual(restored, claimed ? [] : ['change plan']);
+    assert.equal(queue.length, claimed ? 1 : 0);
+    assert.equal(errors.length, claimed ? 1 : 0);
+    if (outcome === 'offline') assert.deepStrictEqual(watches, ['a']);
+  }
+}
+
+async function testDeferredSteerRecoveryOnlyWhenIdle() {
+  for (const active of [true, false]) {
+    const item = {id:'a', steerId:'server-a', status:'accepted', steerMode:'interrupt'};
+    let fire, dispatched, recoveries = 0;
+    const ctx = context({
+      followupWatchTimers:{}, setTimeout(fn) { fire = fn; return 1; },
+      getFollowupQueue: () => [item], refreshFollowupRunState: async () => {},
+      withFollowupDispatch(sid, fn) { dispatched = fn(); return dispatched; },
+      fetchSteerStatus: async () => ({state:'deferred'}),
+      isSessionRunning: () => active, isServerStreamActive: () => false,
+      scheduleActiveSessionReconnect() {}, persistFollowupQueue() {}, renderFollowupQueue() {},
+      recoverSteerForRestart: async () => {
+        recoveries++;
+        return {state:'restarting', replacement_run_id:'replacement'};
+      },
+    });
+    vm.runInContext(between('function scheduleAcceptedFollowupWatch', 'async function ensureQueuedFollowupRegistered'), ctx);
+    ctx.scheduleAcceptedFollowupWatch('s', 'a');
+    fire();
+    await dispatched;
+    assert.equal(recoveries, active ? 0 : 1);
+    assert.equal(item.status, active ? 'accepted' : 'restarting');
+  }
 }
 
 async function testLateQueueAcknowledgementCannotResendAConsumedTurn() {
@@ -1083,6 +1164,9 @@ async function testAttachmentFollowupsCanSendNowAndPreserveAskDeferral() {
   await testAttachmentFollowupsCanSendNowAndPreserveAskDeferral();
   await testQueuedTurnsPublishInOrderWithoutEndingTheRun();
   await testQueuedTurnWithdrawalWaitsForItsRegistration();
+  await testQueuedTurnWithdrawalWaitsForItsRegistration(true);
+  await testWithdrawalDuringSteerPromotion();
+  await testDeferredSteerRecoveryOnlyWhenIdle();
   await testLateQueueAcknowledgementCannotResendAConsumedTurn();
   await testDispatcherDoesNotConsumePendingRows();
   await testAutoDrainRequiresACompleteIdleBoundary();

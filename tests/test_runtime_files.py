@@ -50,6 +50,7 @@ def test_run_failure_and_cancellation_release_scratch(tmp_path):
 def test_react_node_owns_threaded_tools_and_retains_results(tmp_path, monkeypatch, outcome):
     import agent_loop
     import agent_tools
+    monkeypatch.setattr(agent_loop, "session_manager", SimpleNamespace(_load_metadata=lambda sid: {}))
     monkeypatch.setattr(agent_loop, "WORK_DIR", tmp_path)
     monkeypatch.setattr(agent_tools, "WORK_DIR", tmp_path)
     saved = {}
@@ -68,10 +69,10 @@ def test_react_node_owns_threaded_tools_and_retains_results(tmp_path, monkeypatc
     async def run():
         state = {"session_id": "session", "_runtime_v2_run_id": "run"}
         if outcome == "success":
-            assert await agent_loop.react_node(state) is state
+            assert await agent_loop._run_react_node_off_loop(state, emit=None) is state
         else:
             with pytest.raises(RuntimeError if outcome == "failure" else asyncio.CancelledError):
-                await agent_loop.react_node(state)
+                await agent_loop._run_react_node_off_loop(state, emit=None)
     asyncio.run(run())
     assert not saved["scratch"].exists()
     assert saved["result"].read_text() == "retained"

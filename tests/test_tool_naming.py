@@ -189,7 +189,7 @@ def test_execution_authorizes_and_invokes_source_but_reports_model_name(
     async def noop(*args, **kwargs):
         pass
 
-    async def await_call(state, pending, *args):
+    async def await_call(state, pending, *args, **kwargs):
         return await pending
 
     monkeypatch.setattr(mcp, "invoke_tool_by_fname", invoke)
@@ -204,7 +204,8 @@ def test_execution_authorizes_and_invokes_source_but_reports_model_name(
         _workflow_callbacks=lambda: SimpleNamespace(call=lambda *_: None),
         _tool_result_details_for_views=lambda value, *_: (value, value, value))
     exec(compile(ast.Module(body=[core], type_ignores=[]), str(APP / "agent_loop.py"), "exec"), scope)
-    result = asyncio.run(scope["_execute_one_core"]({"id": "call-1", "name": name, "args": {}}))
+    result = asyncio.run(scope["_execute_one_core"](
+        {"id": "call-1", "name": name, "args": {}}, scope["state"], scope["emit"]))
     assert calls == [("authorize", source), ("invoke", source)]
     assert result["tool_name"] == name and result["tool_failed"] is False
     assert registry.require(name).invocation_kind.value == kind

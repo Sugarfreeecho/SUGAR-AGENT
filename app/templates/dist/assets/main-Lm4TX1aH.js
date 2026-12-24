@@ -6383,8 +6383,10 @@ var backgroundTaskUi = (function () {
             put(item.state, jobStatus(job));
             var owner = job.owner_session_id === activeSessionId ? text('当前会话', 'Current conversation')
                 : text('子代理：', 'Subagent: ') + (job.owner_label || job.owner_session_id.slice(0, 12));
-            put(item.meta, owner + ' · ' + (job.kind === 'pty-send' ? text('终端', 'Terminal') : text('进程', 'Process')) + ' · ' + duration(job));
-            item.meta.title = owner;
+            var kind = job.kind === 'pty-send' ? text('终端', 'Terminal')
+                : job.kind === 'tool' ? text('工具', 'Tool') : text('进程', 'Process');
+            put(item.meta, owner + ' · ' + kind + ' · ' + duration(job));
+            item.meta.title = owner + ' · ' + job.id;
             item.stop.disabled = job.status !== 'running' || stopping.has(key);
             put(item.stop, stopping.has(key) ? text('停止中…', 'Stopping…') : text('停止', 'Stop'));
             put(item.error, errors.get(key) || ''); item.error.hidden = !errors.has(key);
@@ -17139,14 +17141,16 @@ function renderExecutionRecord(ctx, record, sessionId, opts) {
             ? formatToolDraftLine(record.tool, record.arguments_raw)
             : isExecuting ? String(record.command_preview || '')
             : record.command_preview || String(record.tool || '工具') + '(' + (record.arguments_raw || JSON.stringify(record.args || {})) + ')';
-        var result = String(record.result || '');
+        var result = record.background_job_id
+            ? '[已转为后台任务] ' + record.background_job_id
+            : String(record.result || '');
         var output = String(record.output || '');
         if (output && result.indexOf(output) < 0) text += '\\n实时输出\\n' + output;
         if (result) text += '\\n' + result;
         if (isExecuting) text = formatToolPendingLine(record.tool, record.args, text);
     }
     if (labels[record.status]) text += '\\n[' + labels[record.status] + ']';
-    if (record.kind === 'tool' && record.background_execution && record.status === 'completed') {
+    if (record.kind === 'tool' && !record.background_job_id && record.background_execution && record.status === 'completed') {
         text += '\\n[后台执行完成]';
     }
     // Animate live text only. History and recovery snapshots install their
@@ -17237,6 +17241,7 @@ function renderExecutionEvent(ctx, event, sessionId) {
     var update = {execution_id:event.execution_id, process_group_id:event.process_group_id,
         kind:category, run_id:event.run_id, react_iter:event.react_iter, stream_seq:event.stream_seq,
         last_runtime_seq:event.execution_runtime_seq};
+    if (event.background_job_id) update.background_job_id = event.background_job_id;
     if (type === 'tool_call_delta') Object.assign(update, event.replayed_snapshot
         ? {status:'generating', tool_call_id:event.id, tool:event.name_delta || '', arguments_raw:event.arguments_delta || ''}
         : {status:'generating', tool_call_id:event.id, name_delta:event.name_delta || '', arguments_delta:event.arguments_delta || ''});
@@ -31739,6 +31744,13 @@ async function consumeAgentSseResponseInner(response, runCtx, runSessionId, stre
                             if (savedRecords) savedRecords.forEach(function (record) {
                                 if (record.run_id === parsed.run_id && ['completed','failed','timed_out','interrupted','unknown'].indexOf(record.status) < 0) {
                                     if (movedToolCalls[String(record.tool_call_id || '')] || record.status === 'background') {
+                                        var jobId = (parsed.background_job_ids || {})[record.tool_call_id];
+                                        if (jobId) {
+                                            record.status = 'completed';
+                                            record.background_job_id = jobId;
+                                            renderExecutionRecord(runCtx, record, runSessionId);
+                                            return;
+                                        }
                                         // The tool left this run but keeps
                                         // executing; do not label it as stopped.
                                         record.status = 'background';
@@ -32218,8 +32230,7 @@ function isClientPipelineTerminalStep(label, step) {
         return s === 'release_send_lock';
     }
     if (l.indexOf('client_followup') >= 0) {
-        return s === 'followup_cancel_after_steer'
-            || s === 'followup_restart_takeover'
+        return s === 'followup_restart_takeover'
             || s === 'followup_accepted_by_running_agent'
             || s === 'followup_steer_error'
             || s === 'followup_fallback_to_chat';
@@ -33273,7 +33284,6 @@ function publishFollowupQueueToRun(sessionId) {
     getFollowupQueue(sid).forEach(function (item) {
         if (!item.status && item.awaitingRunEnd !== false) {
             item.clientId = item.clientId || ('followup-' + item.id + '-' + Date.now() + '-' + Math.random().toString(36).slice(2));
-            item.queueRegistrationPending = true;
         }
     });
     persistFollowupQueue(sid);
@@ -33284,6 +33294,9 @@ function publishFollowupQueueToRun(sessionId) {
         if (!pending.length) return;
         try {
             var active = getSessionRunState(sid);
+            // Once the POST starts, withdrawal must cancel by client_id even
+            // if the server receipt never makes it back to this dispatcher.
+            pending.forEach(function (item) { item.queueRegistrationPending = true; });
             var response = await fetch('/sessions/' + encodeURIComponent(sid) + '/followup_queue', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({source_run_id: active && active.runId || '', items: pending.map(function (item) {
@@ -33519,38 +33532,33 @@ function withdrawFollowup(itemId) {
     const sid = currentSessionId;
     var q = getFollowupQueue(sid);
     var pendingItem = q.find(function (entry) { return String(entry.id) === String(itemId); });
-    if (pendingItem && (pendingItem.serverQueued || pendingItem.queueRegistrationPending)) {
+    if (!pendingItem || pendingItem.status === 'withdrawing') return;
+    var needsCancel = pendingItem.queueRegistrationPending || pendingItem.serverQueued
+        || !!pendingItem.steerId || pendingItem.steerInFlight
+        || ['submitting', 'sending', 'accepted', 'restarting'].includes(pendingItem.status);
+    if (needsCancel) {
+        // Promotion can clear serverQueued while the POST is in flight. Keep
+        // the cancellation intent until the dispatcher has the final receipt.
+        pendingItem.cancelRequested = true;
         pendingItem.status = 'withdrawing';
         persistFollowupQueue(sid);
         renderFollowupQueue(sid);
         void withFollowupDispatch(sid, async function () {
             try {
-                if (pendingItem.serverQueued) await cancelSteerMessage(sid, pendingItem);
+                if (!getFollowupQueue(sid).includes(pendingItem)) return;
+                await cancelSteerMessage(sid, pendingItem);
                 var withdrawn = takeFollowupItem(sid, itemId);
                 if (withdrawn) returnFollowupToInput(sid, withdrawn);
             } catch (error) {
-                pendingItem.status = '';
-                await syncFollowupQueueFromServer(sid);
-                appendLogVisible('追问已开始处理，无法撤回: ' + ((error && error.message) || String(error)), 'error-log');
+                pendingItem.cancelRequested = false;
+                pendingItem.status = 'sending';
+                persistFollowupQueue(sid);
+                renderFollowupQueue(sid);
+                appendLogVisible('未能确认追问已撤回: ' + ((error && error.message) || String(error)), 'error-log');
+                // HTTP failures can also resolve without a snapshot.
+                scheduleAcceptedFollowupWatch(sid, itemId);
+                await syncFollowupQueueFromServer(sid).catch(function () {});
             }
-        });
-        return;
-    }
-    if (pendingItem && (pendingItem.status === 'sending' || pendingItem.status === 'submitting' || pendingItem.status === 'accepted' || pendingItem.status === 'restarting')) {
-        pendingItem.cancelRequested = true;
-        pendingItem.status = 'withdrawing';
-        persistFollowupQueue(sid);
-        renderFollowupQueue(sid);
-        if (pendingItem.steerInFlight && !pendingItem.steerId) return;
-        cancelSteerMessage(sid, pendingItem).then(function () {
-            var item = takeFollowupItem(sid, itemId);
-            if (item) returnFollowupToInput(sid, item);
-        }).catch(function (e) {
-            var item = q.find(function (entry) { return String(entry.id) === String(itemId); });
-            if (item) item.status = 'sending';
-            persistFollowupQueue(sid);
-            renderFollowupQueue(sid);
-            appendLogVisible('追问已被接收，无法撤回: ' + ((e && e.message) || String(e)), 'error-log');
         });
         return;
     }
@@ -33856,6 +33864,7 @@ async function syncFollowupQueueFromServer(sessionId) {
                 local.replacementRunId = String(serverItem.replacement_run_id || local.replacementRunId || '');
                 local.steerMode = String(serverItem.mode || local.steerMode || '') === 'append' ? 'append' : 'interrupt';
                 local.serverQueued = !!serverItem.after_turn;
+                if (local.cancelRequested) return;
                 if (local.serverQueued) {
                     if (local.status !== 'withdrawing') local.status = state === 'claimed' ? 'accepted' : '';
                     return;
@@ -34077,7 +34086,7 @@ function scheduleAcceptedFollowupWatch(sid, itemId) {
             var latest = getFollowupQueue(sid).find(function (entry) {
                 return String(entry.id) === String(itemId);
             });
-            if (!latest) return;
+            if (!latest || latest.cancelRequested) return;
             var serverItem = latest.steerId ? await fetchSteerStatus(sid, latest) : null;
             // A request may have reached the server immediately before refresh,
             // leaving only client_id locally. Reconcile first, then resolve the
@@ -34090,6 +34099,7 @@ function scheduleAcceptedFollowupWatch(sid, itemId) {
                 if (!latest) return;
                 if (latest.steerId) serverItem = await fetchSteerStatus(sid, latest);
             }
+            if (latest.cancelRequested) return;
             var serverState = String(serverItem && serverItem.state || '');
             if (latest.steerMode === 'append'
                 && (serverState === 'queued' || serverState === 'claimed')) {
@@ -34121,8 +34131,9 @@ function scheduleAcceptedFollowupWatch(sid, itemId) {
                 refreshPendingFollowupQueue(sid);
                 return;
             }
-            if ((serverState === 'queued' || serverState === 'interrupting' || serverState === 'claimed') && !isSessionRunning(sid) && !isServerStreamActive(sid)) {
+            if (['queued', 'interrupting', 'claimed', 'deferred'].includes(serverState) && !isSessionRunning(sid) && !isServerStreamActive(sid)) {
                 var recovered = await recoverSteerForRestart(sid, latest);
+                if (latest.cancelRequested) return;
                 if (recovered && recovered.state === 'restarting') {
                     latest.status = 'restarting';
                     latest.replacementRunId = String(recovered.replacement_run_id || '');
@@ -34137,6 +34148,7 @@ function scheduleAcceptedFollowupWatch(sid, itemId) {
                 // takeover while task() is still running, or keep restarting
                 // only after that task has actually ended.
                 var childRecovery = await recoverSteerForRestart(sid, latest);
+                if (latest.cancelRequested) return;
                 if (childRecovery && childRecovery.state !== 'restarting') {
                     latest.status = 'accepted';
                     latest.replacementRunId = '';
@@ -34314,6 +34326,7 @@ async function sendQueuedFollowupAsChat(sessionId, item, itemId, dispatchEpoch, 
         renderFollowupQueue(sid);
         return false;
     }
+    if (item.cancelRequested) return false;
     var previousAwaitingRunEnd = item.awaitingRunEnd;
     item.awaitingRunEnd = false;
     item.status = 'sending';
@@ -34322,6 +34335,7 @@ async function sendQueuedFollowupAsChat(sessionId, item, itemId, dispatchEpoch, 
     var started = false;
     try {
         var lockReady = await waitForSendPipelineIdle(sid, 4000);
+        if (item.cancelRequested) return false;
         if (isFollowupAutoDispatchSuperseded(sid, dispatchEpoch)) {
             item.status = '';
             item.awaitingRunEnd = previousAwaitingRunEnd;
@@ -34345,6 +34359,7 @@ async function sendQueuedFollowupAsChat(sessionId, item, itemId, dispatchEpoch, 
         // Registration and lock waits can overlap recovery. Revalidate after
         // those awaits, then let /chat enforce the same durable boundary.
         if (await isSessionAutoResumePending(sid, manualStart)
+            || item.cancelRequested
             || isSessionRunning(sid) || isServerStreamActive(sid)
             || (typeof pendingHumanQuestions === 'function' && pendingHumanQuestions(sid).length)
             || (!manualStart && typeof isSessionStreamStopSuppressed === 'function' && isSessionStreamStopSuppressed(sid))
@@ -34374,7 +34389,7 @@ async function sendQueuedFollowupAsChat(sessionId, item, itemId, dispatchEpoch, 
         await isSessionAutoResumePending(sid, manualStart);
         return false;
     } finally {
-        if (!started) {
+        if (!started && !item.cancelRequested) {
             item.status = '';
             if (!isFollowupAutoDispatchSuperseded(sid, dispatchEpoch)) item.awaitingRunEnd = true;
             persistFollowupQueue(sid);
@@ -34449,7 +34464,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
             item.attachments || []
         );
         item.steerInFlight = false;
-        item.steerId = steerResult && steerResult.item && steerResult.item.id ? String(steerResult.item.id) : '';
+        item.steerId = steerResult && steerResult.item && steerResult.item.id ? String(steerResult.item.id) : item.steerId || '';
         item.serverQueued = !!(steerResult && steerResult.item && steerResult.item.after_turn);
         if (steerResult && steerResult.item && steerResult.item.mode) {
             item.steerMode = String(steerResult.item.mode) === 'append' ? 'append' : 'interrupt';
@@ -34458,14 +34473,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
             restart: !!(steerResult && steerResult.restart),
             steerId: item.steerId || ''
         });
-        if (item.cancelRequested) {
-            _followupStepStart = nowPipelineMs();
-            await cancelSteerMessage(sid, item);
-            reportClientPipelineStep(followupTimingCtx, 'followup_cancel_after_steer', _followupStepStart);
-            var withdrawn = takeFollowupItem(sid, item.id);
-            if (withdrawn) returnFollowupToInput(sid, withdrawn);
-            return;
-        }
+        if (item.cancelRequested) return;
         if (steerResult && steerResult.restart && isMyAgentFeatureEnabled('followupRestart', false)) {
             _followupStepStart = nowPipelineMs();
             var previousRun = getSessionRunState(sid);
@@ -34484,6 +34492,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
                 hadPreviousRun: !!previousRun
             });
             var restartLockReady = await waitForSendPipelineIdle(sid, 4000);
+            if (item.cancelRequested) return;
             if (!restartLockReady || isSendPipelineLocked(sid)) {
                 appendLogVisible('追问接管已保留，等待发送通道释放。', 'error-log');
                 scheduleAcceptedFollowupWatch(sid, itemId);
@@ -34531,6 +34540,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
             error: (e && e.message) ? String(e.message) : String(e)
         });
         item.steerInFlight = false;
+        if (item.cancelRequested) return;
         var msg = (e && e.message) ? String(e.message) : String(e);
         var canFallbackToChat = /session is not running/i.test(msg);
         if (canFallbackToChat && !item.steerRetryAfterSync) {
@@ -34540,6 +34550,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
             renderFollowupQueue(sid);
             await refreshFollowupRunState(sid);
             await sleepMs(250);
+            if (item.cancelRequested) return;
             if (isSessionRunning(sid) || isServerStreamActive(sid)) {
                 try {
                     item.steerInFlight = true;
@@ -34553,7 +34564,9 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
                         item.attachments || []
                     );
                     item.steerInFlight = false;
-                    item.steerId = retrySteerResult && retrySteerResult.item && retrySteerResult.item.id ? String(retrySteerResult.item.id) : '';
+                    item.steerId = retrySteerResult && retrySteerResult.item && retrySteerResult.item.id ? String(retrySteerResult.item.id) : item.steerId || '';
+                    item.serverQueued = !!(retrySteerResult && retrySteerResult.item && retrySteerResult.item.after_turn);
+                    if (item.cancelRequested) return;
                     if (retrySteerResult && retrySteerResult.item && retrySteerResult.item.mode) {
                         item.steerMode = String(retrySteerResult.item.mode) === 'append' ? 'append' : 'interrupt';
                     }
@@ -34570,6 +34583,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
                     return;
                 } catch (retryError) {
                     item.steerInFlight = false;
+                    if (item.cancelRequested) return;
                     msg = (retryError && retryError.message) ? String(retryError.message) : String(retryError);
                     canFallbackToChat = /session is not running/i.test(msg);
                 }
@@ -34584,14 +34598,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
                 scheduleAcceptedFollowupWatch(sid, itemId);
                 return;
             }
-            if (item.cancelRequested) {
-                item.status = 'sending';
-                item.cancelRequested = false;
-                persistFollowupQueue(sid);
-                renderFollowupQueue(sid);
-                appendLogVisible('追问已被接收，无法撤回: ' + msg, 'error-log');
-                return;
-            }
+            if (item.cancelRequested) return;
             item.status = '';
             persistFollowupQueue(sid);
             renderFollowupQueue(sid);
@@ -34604,6 +34611,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
     // 降级 /chat 前必须等待发送锁释放，否则 sendMessage 会因锁未释放而静默返回，
     // 随后定时器无条件删除条目 → 表现为「点了立即发送却没反应」「发送后内容被删」。
     var lockAcquired = await waitForSendPipelineIdle(sid, 4000);
+    if (item.cancelRequested) return;
     if (!lockAcquired || isSendPipelineLocked(sid)) {
         // 锁迟迟未释放：恢复为 pending，交由后续 drain 或手动重试，绝不删除。
         item.status = '';
@@ -34622,6 +34630,7 @@ async function sendFollowupNowImpl(itemId, sessionId, options) {
         renderFollowupQueue(sid);
         return;
     }
+    if (item.cancelRequested) return;
     item.status = 'sending';
     persistFollowupQueue(sid);
     renderFollowupQueue(sid);

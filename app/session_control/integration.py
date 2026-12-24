@@ -89,12 +89,15 @@ def consume_tool_budget(state):
     state["_control_tool_calls"] = count + 1
 
 
-def shell_background_allowed():
+def shell_background_allowed(descriptor=None):
     current = config._active.get()
     if not current:
         return True
+    # The dispatcher decides whether to allocate a background scope before
+    # constrain_call() sets the executing tool in the invocation's context.
+    key = config.ref_key(config.tool_ref(descriptor)) if descriptor is not None else config._executing_tool.get()
     for binding in current[1]["tools"]["bindings"]:
-        if config.ref_key(binding["tool_ref"]) != config._executing_tool.get():
+        if config.ref_key(binding["tool_ref"]) != key:
             continue
         if binding.get("fixed", {}).get("run_in_background") is False:
             return False
