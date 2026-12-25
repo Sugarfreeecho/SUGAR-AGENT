@@ -237,6 +237,66 @@ function dockRightBasename(path) {
     return index < 0 ? text : text.slice(index + 1);
 }
 
+let dockRightCacheBustSeq = 0;
+
+/** Monotonic cache-buster so consecutive refreshes within the same millisecond never collide. */
+function dockRightCacheBust() {
+    dockRightCacheBustSeq += 1;
+    return String(Date.now()) + '-' + String(dockRightCacheBustSeq);
+}
+
+/** Normalize slashes and dot segments while preserving Windows drive, UNC, and POSIX roots. */
+function dockRightNormalizePathString(rawPath) {
+    const text = String(rawPath || '').trim().replace(/\\/g, '/');
+    if (!text) return '';
+    let prefix = '';
+    let body = text;
+    const drive = /^([A-Za-z]:)(\/|$)/.exec(body);
+    if (drive) {
+        prefix = drive[1] + '/';
+        body = body.slice(drive[0].length);
+    } else if (body.startsWith('//')) {
+        prefix = '//';
+        body = body.slice(2);
+    } else if (body.startsWith('/')) {
+        prefix = '/';
+        body = body.slice(1);
+    }
+    const parts = [];
+    const rawParts = body.split('/');
+    for (let i = 0; i < rawParts.length; i += 1) {
+        const segment = rawParts[i];
+        if (!segment || segment === '.') continue;
+        if (segment === '..') {
+            if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop();
+            else if (!prefix) parts.push('..');
+            continue;
+        }
+        parts.push(segment);
+    }
+    return prefix + parts.join('/');
+}
+
+/** Decode a `myagent-resource://file/…` address to its normalized workspace/native path. */
+function dockRightFilePathFromAddress(address, context) {
+    const text = String(address || '');
+    if (!text.startsWith(DOCK_RIGHT_FILE_PREFIX)) return '';
+    let raw = text.slice(DOCK_RIGHT_FILE_PREFIX.length);
+    try { raw = decodeURIComponent(raw); } catch (error) { /* keep raw */ }
+    const cleaned = dockRightNormalizePathString(raw);
+    if (!cleaned) return '';
+    const ctx = context || (typeof getWorkspaceRequestContext === 'function' ? getWorkspaceRequestContext() : undefined);
+    const resolved = typeof workspaceAbsolutePath === 'function' ? workspaceAbsolutePath(cleaned, ctx) : cleaned;
+    return dockRightNormalizePathString(resolved);
+}
+
+/** Case-aware comparison key for two normalized file paths (Windows paths are case-insensitive). */
+function dockRightFileCompareKey(normalizedPath) {
+    const text = String(normalizedPath || '');
+    if (!text) return '';
+    return (/^[A-Za-z]:\//.test(text) || text.startsWith('//')) ? text.toLowerCase() : text;
+}
+
 /**
  * Remember one page's scroll position per tab, so switching tabs away and
  * back lands where the reader left it (feedback #4). The positions live in
@@ -276,7 +336,9 @@ async function dockRightFetchJSON(url, timeoutMs, options) {
         }
     }, Math.max(1000, Number(timeoutMs) || 15000));
     try {
-        const response = await fetch(url, controller ? { signal: controller.signal } : undefined);
+        const fetchOptions = { cache: 'no-store' };
+        if (controller) fetchOptions.signal = controller.signal;
+        const response = await fetch(url, fetchOptions);
         let data = null;
         try { data = await response.json(); } catch (error) { data = null; }
         return { response: response, data: data };
@@ -683,10 +745,9 @@ function dockRightStartResize(event) {
 
 /**
  * The refresh hook behind a tab, or null when the page has none.
- * Plugin pages reload their frame (`DockPluginPage.reload`); the plugin
- * catalogue re-renders from the current contributions (`__dockRefresh`).
- * Both are only offered through the tab menu when this returns a hook, so
- * ordinary pages never show a dead 刷新 item.
+ * Retained pages (plugin frames, browser pages, `show_user` file documents)
+ * expose `reload`; inline document tabs and the plugin catalogue expose
+ * `__dockRefresh`. Only tabs with a real hook offer 刷新 in the tab menu.
  */
 function dockRightTabRefresh(tabId) {
     const surfaceId = dockRightState.sessionId;
@@ -696,12 +757,15 @@ function dockRightTabRefresh(tabId) {
     const page = dockRightPageHost?.page(surfaceId, tabId);
     if (page && typeof page.reload === 'function') return () => page.reload();
     // Docked panes cache bodies by tab id; floating panes rebuild one body per panel.
+    const pane = dockFindTabPane(surface.layout, tabId);
     const dockedBody = dockRightState.surface && dockRightState.surface.tabBodies
         ? dockRightState.surface.tabBodies[tabId] : null;
-    const floatEntry = Object.values(dockRightState.floats?.entries || {})
-        .find(entry => entry.tabId === tabId);
+    const floatEntry = pane && pane.host === 'float'
+        ? dockRightState.floats?.entries?.[pane.id]
+        : Object.values(dockRightState.floats?.entries || {}).find(entry => entry.tabId === tabId);
     const floatBody = floatEntry && floatEntry.body ? floatEntry.body.firstElementChild : null;
-    for (const body of [dockedBody, floatBody]) {
+    const bodies = pane && pane.host === 'float' ? [floatBody, dockedBody] : [dockedBody, floatBody];
+    for (const body of bodies) {
         const hook = body && (body.__dockRefresh || body.__dockRefreshPlugins);
         if (typeof hook === 'function') return () => hook();
     }
@@ -917,8 +981,10 @@ function dockRightRenderTabBody(tab) {
         if (dockTabRegistry.get(tab.kind)?.keepMounted) {
             return dockRightPageHost.seat(tab, () => {
                 const element = renderer(tab);
-                return { element, dispose: () => element.__dockDispose?.(),
+                const page = { element, dispose: () => element.__dockDispose?.(),
                     setVisible: visible => element.__dockVisibility?.(visible) };
+                if (typeof element.__dockRefresh === 'function') page.reload = () => element.__dockRefresh();
+                return page;
             });
         }
         return renderer(tab);
@@ -1220,26 +1286,77 @@ function dockRightFileRow(item, depth, options) {
     return wrap;
 }
 
-/** Open a resource address in the column (expanding it), focusing it if open. */
+/** Find an already-opened tab for a resource claim, matching file tabs by canonical path as well. */
+function dockRightFindExistingResourceTab(layout, claim, normalizedFilePath) {
+    if (!layout || !claim) return undefined;
+    const exact = dockFindContentTab(layout, claim.contentId, claim.kind);
+    if (exact !== undefined) return exact;
+    const targetKey = normalizedFilePath ? dockRightFileCompareKey(normalizedFilePath) : '';
+    if (!targetKey) return undefined;
+    const order = dockPaneIds(layout).concat(layout.floats || []);
+    for (let i = 0; i < order.length; i += 1) {
+        const pane = dockGetPane(layout, order[i]);
+        for (let j = 0; j < pane.tabs.length; j += 1) {
+            const tabId = pane.tabs[j];
+            const tab = layout.tabs[tabId];
+            if (!tab || tab.kind !== claim.kind) continue;
+            const tabPath = dockRightFilePathFromAddress(tab.contentId);
+            if (tabPath && dockRightFileCompareKey(tabPath) === targetKey) return tabId;
+        }
+    }
+    return undefined;
+}
+
+/** Whether a tab already has a mounted/cached body that `dockRightRender` will reuse instead of rebuilding. */
+function dockRightHasLiveTabBody(surfaceId, layout, tabId) {
+    if (!tabId || !layout || !layout.tabs || !layout.tabs[tabId]) return false;
+    if (dockRightPageHost?.page(surfaceId, tabId)) return true;
+    if (dockRightState.renderedSurfaceId !== surfaceId) return false;
+    const pane = dockFindTabPane(layout, tabId);
+    if (pane && pane.host === 'float') {
+        const entry = dockRightState.floats?.entries?.[pane.id];
+        return !!(entry && entry.tabId === tabId && entry.body && entry.body.firstElementChild);
+    }
+    return !!(dockRightState.surface && dockRightState.surface.tabBodies && dockRightState.surface.tabBodies[tabId]);
+}
+
+/** Open a resource address in the column (expanding it), focusing and refreshing it if already open. */
 function dockRightOpenResource(address) {
     dockRightEnsureMounted();
     const sessionId = dockRightSurfaceKey(dockRightState.sessionId || currentSessionId);
     if (!sessionId) return;
+    const rawAddress = String(address || '');
+    const isFileAddress = rawAddress.startsWith(DOCK_RIGHT_FILE_PREFIX);
+    const normalizedFilePath = isFileAddress ? dockRightFilePathFromAddress(rawAddress) : '';
+    const resolvedAddress = normalizedFilePath
+        ? DOCK_RIGHT_FILE_PREFIX + encodeURIComponent(normalizedFilePath)
+        : rawAddress;
     let claim;
     try {
-        claim = dockTabRegistry.claim(address);
+        claim = dockTabRegistry.claim(resolvedAddress);
     } catch (error) {
         console.warn('dock details: no tab type claims', address, error && error.message);
         return;
     }
+    const existingLayout = dockSurfaceExists(sessionId, DOCK_RIGHT_AREA)
+        ? dockSurfaceOf(sessionId, DOCK_RIGHT_AREA).layout : null;
+    const existingTabId = dockRightFindExistingResourceTab(existingLayout, claim, normalizedFilePath);
+    const hadLiveBody = existingTabId ? dockRightHasLiveTabBody(sessionId, existingLayout, existingTabId) : false;
+    const targetContentId = existingTabId && existingLayout.tabs[existingTabId]
+        ? existingLayout.tabs[existingTabId].contentId
+        : claim.contentId;
+    let settledTabId;
     dockActionOpenContent(sessionId, {
         kind: claim.kind,
-        contentId: claim.contentId,
+        contentId: targetContentId,
         title: claim.title,
-    }, dockRightSeed(), null, DOCK_RIGHT_AREA);
+    }, dockRightSeed(), (tabId) => { settledTabId = tabId; }, DOCK_RIGHT_AREA);
     dockRightState.sessionId = sessionId;
     dockRightEnsureWidthMode(sessionId);
     dockRightRender();
+    if (existingTabId && settledTabId === existingTabId && hadLiveBody) {
+        dockRightTabRefresh(settledTabId)?.();
+    }
 }
 
 // ── document page ────────────────────────────────────────────────────────────
@@ -1253,7 +1370,9 @@ function dockRightDocumentBody(tab) {
     // own directory, independently of the chat workspace (which may be gone).
     const localFile = tab.localFilePath ? String(tab.localFilePath).replace(/\\/g, '/') : '';
     const context = localFile ? { work_dir: localFile.replace(/[^/]*$/, '') } : getWorkspaceRequestContext();
-    const rel = localFile || workspaceAbsolutePath(decodeURIComponent(String(tab.contentId || '').slice(DOCK_RIGHT_FILE_PREFIX.length)), context);
+    let decodedContentPath = String(tab.contentId || '').slice(DOCK_RIGHT_FILE_PREFIX.length);
+    try { decodedContentPath = decodeURIComponent(decodedContentPath); } catch (error) { /* keep raw */ }
+    const rel = localFile || workspaceAbsolutePath(decodedContentPath, context);
     el.setAttribute('data-dock-file-rel', rel);
     const suffix = dockRightSuffix(rel);
     const state = { abort: null, released: false, rel: rel, suffix: suffix, context };
@@ -1314,6 +1433,11 @@ function dockRightDocumentBody(tab) {
     // keep the deck's edge-to-edge padding).
     content.style.padding = '';
 
+    const bindRefresh = (handler) => {
+        refresh.addEventListener('click', handler);
+        el.__dockRefresh = handler;
+    };
+
     if (DOCK_RIGHT_IMAGE_SUFFIXES.indexOf(suffix) >= 0) {
         const image = document.createElement('img');
         image.className = 'dock-doc-image';
@@ -1323,8 +1447,9 @@ function dockRightDocumentBody(tab) {
             content.replaceChildren(dockRightSystemCard(rel, context));
         });
         content.appendChild(image);
-        refresh.addEventListener('click', () => {
-            image.src = workspaceApiUrl('/api/workspace-image', { rel: rel, _: String(Date.now()) }, context);
+        bindRefresh(() => {
+            if (image.parentNode !== content) content.replaceChildren(image);
+            image.src = workspaceApiUrl('/api/workspace-image', { rel: rel, _: dockRightCacheBust() }, context);
         });
     } else if (DOCK_RIGHT_AUDIO_SUFFIXES.indexOf(suffix) >= 0 || DOCK_RIGHT_VIDEO_SUFFIXES.indexOf(suffix) >= 0) {
         const media = document.createElement(DOCK_RIGHT_VIDEO_SUFFIXES.indexOf(suffix) >= 0 ? 'video' : 'audio');
@@ -1332,17 +1457,18 @@ function dockRightDocumentBody(tab) {
         media.controls = true;
         media.src = workspaceApiUrl('/api/workspace-media', { rel: rel }, context);
         content.appendChild(media);
-        refresh.addEventListener('click', () => {
+        bindRefresh(() => {
+            media.src = workspaceApiUrl('/api/workspace-media', { rel: rel, _: dockRightCacheBust() }, context);
             try { media.load(); } catch (error) { /* ignore */ }
         });
     } else if (dockRightPreviewKind(rel) === 'pdf') {
         // The browser's own viewer keeps PDF text, links and zoom; the asset
         // route serves the file inline, so no PDF engine ships with the app.
-        dockRightRenderPdfPreview(content, state, refresh);
+        el.__dockRefresh = dockRightRenderPdfPreview(content, state, refresh);
     } else if (dockRightPreviewKind(rel)) {
         // Word / PowerPoint / Excel: the backend parses the package into
         // escaped HTML and layout data, images arrive part by part.
-        dockRightRenderOfficePreview(content, state, refresh);
+        el.__dockRefresh = dockRightRenderOfficePreview(content, state, refresh);
     } else if (DOCK_RIGHT_BINARY_SUFFIXES.indexOf(suffix) >= 0) {
         // Feedback #5: a non-text file goes straight to the system-app card
         // instead of showing mojibake.
@@ -1360,6 +1486,10 @@ function dockRightDocumentBody(tab) {
         const assetUrl = workspaceAssetUrl(rel, context);
         const renderPreview = () => {
             mode = 'preview';
+            if (state.abort) {
+                try { state.abort.abort(); } catch (error) { /* ignore */ }
+                state.abort = null;
+            }
             content.style.padding = '0';
             const frame = document.createElement('iframe');
             frame.className = 'dock-doc-frame';
@@ -1367,7 +1497,7 @@ function dockRightDocumentBody(tab) {
             frame.setAttribute('sandbox', 'allow-scripts');
             frame.setAttribute('referrerpolicy', 'no-referrer');
             frame.title = name.textContent;
-            frame.src = assetUrl + '?_=' + String(Date.now());
+            frame.src = assetUrl + '?_=' + dockRightCacheBust();
             content.replaceChildren(frame);
             toggle.textContent = dockRightText('viewSource');
         };
@@ -1382,7 +1512,7 @@ function dockRightDocumentBody(tab) {
             else renderPreview();
         });
         head.insertBefore(toggle, openSystem);
-        refresh.addEventListener('click', () => {
+        bindRefresh(() => {
             if (mode === 'preview') renderPreview();
             else void dockRightLoadText(content, state);
         });
@@ -1404,15 +1534,20 @@ function dockRightDocumentBody(tab) {
         );
         const renderDoc = async () => {
             mode = 'rendered';
+            if (state.abort) {
+                try { state.abort.abort(); } catch (error) { /* ignore */ }
+            }
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            state.abort = controller;
             content.style.padding = '';
             content.replaceChildren(dockRightNote(dockRightText('loading')));
             try {
                 const scanned = await dockRightFetchJSON(workspaceApiUrl('/api/workspace-file-text', {
                     rel: rel,
                     max_bytes: String(DOCK_RIGHT_TEXT_MAX_BYTES),
-                }, context));
+                }, context), 15000, controller ? { signal: controller.signal } : undefined);
                 const data = scanned.data;
-                if (state.released) return;
+                if (state.released || state.abort !== controller) return;
                 if (!scanned.response.ok || !data || data.ok !== true) {
                     throw new Error((data && data.error) || ('HTTP ' + scanned.response.status));
                 }
@@ -1430,7 +1565,7 @@ function dockRightDocumentBody(tab) {
                 if (data.truncated) content.appendChild(dockRightNote(dockRightText('truncated')));
                 toggle.textContent = dockRightText('viewSource');
             } catch (error) {
-                if (state.released) return;
+                if (state.released || state.abort !== controller || (error && error.name === 'AbortError')) return;
                 content.replaceChildren(dockRightNote(dockRightText('loadFailed') + ': ' + (error && error.message ? error.message : error)));
             }
         };
@@ -1445,14 +1580,14 @@ function dockRightDocumentBody(tab) {
             else void renderDoc();
         });
         head.insertBefore(toggle, openSystem);
-        refresh.addEventListener('click', () => {
+        bindRefresh(() => {
             if (mode === 'rendered') void renderDoc();
             else void dockRightLoadText(content, state);
         });
         void renderDoc();
     } else {
         void dockRightLoadText(content, state);
-        refresh.addEventListener('click', () => { void dockRightLoadText(content, state); });
+        bindRefresh(() => { void dockRightLoadText(content, state); });
     }
     dockRightTrackScroll(tab.id, content);
     el.__dockRestore = content.__dockRestore;
@@ -1461,17 +1596,22 @@ function dockRightDocumentBody(tab) {
 
 /** Read a text file into a `<pre>`. */
 async function dockRightLoadText(content, state) {
+    if (state.abort) {
+        try { state.abort.abort(); } catch (error) { /* ignore */ }
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.abort = controller;
     const loading = dockRightNote(dockRightText('loading'));
     content.replaceChildren(loading);
     try {
-        const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        state.abort = controller;
+        const fetchOptions = { cache: 'no-store' };
+        if (controller) fetchOptions.signal = controller.signal;
         const response = await fetch(workspaceApiUrl('/api/workspace-file-text', {
             rel: state.rel,
             max_bytes: String(DOCK_RIGHT_TEXT_MAX_BYTES),
-        }, state.context), controller ? { signal: controller.signal } : undefined);
+        }, state.context), fetchOptions);
         const data = await response.json().catch(() => null);
-        if (state.released) return;
+        if (state.released || state.abort !== controller) return;
         if (!response.ok || !data || data.ok !== true) {
             if (response.status === 404 || response.status === 405 || response.status === 501) {
                 content.replaceChildren(dockRightNote(dockRightText('textUnavailable')));
@@ -1494,7 +1634,7 @@ async function dockRightLoadText(content, state) {
         if (data.truncated) nodes.push(dockRightNote(dockRightText('truncated')));
         content.replaceChildren.apply(content, nodes);
     } catch (error) {
-        if (error && error.name === 'AbortError') return;
+        if (state.released || state.abort !== controller || (error && error.name === 'AbortError')) return;
         content.replaceChildren(dockRightNote(dockRightText('loadFailed') + ': ' + (error && error.message ? error.message : error)));
     }
 }
@@ -2246,10 +2386,23 @@ function dockRightInit() {
                 dockRightEnsureMounted();
                 const surfaceId = dockRightSurfaceKey(currentSessionId);
                 if (!surfaceId) return false;
+                const existingLayout = dockSurfaceExists(surfaceId, DOCK_RIGHT_AREA)
+                    ? dockSurfaceOf(surfaceId, DOCK_RIGHT_AREA).layout : null;
+                const existingTabId = existingLayout
+                    ? dockFindContentTab(existingLayout, request.contentId, 'user-presentation') : undefined;
+                const hadLiveBody = existingTabId ? dockRightHasLiveTabBody(surfaceId, existingLayout, existingTabId) : false;
+                let settledTabId;
                 dockRightState.sessionId = surfaceId;
                 dockActionOpenContent(surfaceId, { kind: 'user-presentation', contentId: request.contentId,
-                    title: String(request.title || '').slice(0, 100), revealIfOpened: true }, dockRightSeed(), null, DOCK_RIGHT_AREA);
+                    title: String(request.title || '').slice(0, 100), revealIfOpened: true },
+                    dockRightSeed(), (tabId) => { settledTabId = tabId; }, DOCK_RIGHT_AREA);
                 dockRightEnsureWidthMode(surfaceId); dockRightRender();
+                if (existingTabId && settledTabId === existingTabId && hadLiveBody) {
+                    const page = dockRightPageHost?.page(surfaceId, settledTabId);
+                    if (page && page.element && page.element.hasAttribute('data-dock-document')) {
+                        dockRightTabRefresh(settledTabId)?.();
+                    }
+                }
                 return true;
             },
             openTab: (kind, options = {}) => kind === 'browser'

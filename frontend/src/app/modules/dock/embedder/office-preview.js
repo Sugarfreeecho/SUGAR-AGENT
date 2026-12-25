@@ -48,7 +48,9 @@ function dockRightCanPreviewPath(path) {
 
 /** Build a URL for one embedded package part. */
 function dockRightDocMediaUrl(state, part) {
-    return workspaceApiUrl('/api/workspace-doc-media', { rel: state.rel, part: String(part) }, state.context);
+    const params = { rel: state.rel, part: String(part) };
+    if (state && state.mediaVersion) params._ = state.mediaVersion;
+    return workspaceApiUrl('/api/workspace-doc-media', params, state.context);
 }
 
 /** Point every `data-doc-part` image at the media endpoint. */
@@ -113,11 +115,12 @@ function dockRightRenderPdfPreview(content, state, refresh) {
     frame.setAttribute('title', dockRightText('pdfPreview'));
     const base = workspaceAssetUrl(state.rel, state.context);
     const load = () => {
-        try { frame.src = base + '?_=' + String(Date.now()); } catch (error) { /* ignore */ }
+        try { frame.src = base + '?_=' + dockRightCacheBust(); } catch (error) { /* ignore */ }
     };
     content.replaceChildren(frame);
     load();
     refresh.addEventListener('click', load);
+    return load;
 }
 
 // ── office documents ────────────────────────────────────────────────────────
@@ -132,12 +135,16 @@ function dockRightRenderOfficePreview(content, state, refresh) {
         content.replaceChildren(dockRightNote(dockRightText('loading')));
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         state.abort = controller;
+        const token = dockRightCacheBust();
+        state.mediaVersion = token;
+        const fetchOptions = { cache: 'no-store' };
+        if (controller) fetchOptions.signal = controller.signal;
         fetch(workspaceApiUrl('/api/workspace-doc-preview', {
             rel: state.rel,
-            _: String(Date.now()),
-        }, state.context), controller ? { signal: controller.signal } : undefined)
+            _: token,
+        }, state.context), fetchOptions)
             .then((response) => response.json().catch(() => null).then((data) => {
-                if (state.released) return;
+                if (state.released || state.abort !== controller) return;
                 if (!response.ok || !data || data.ok !== true) {
                     if (response.status === 404 || response.status === 405 || response.status === 501) {
                         throw new Error(dockRightText('previewUnavailable'));
@@ -147,13 +154,14 @@ function dockRightRenderOfficePreview(content, state, refresh) {
                 dockRightRenderPreviewPayload(content, data, state);
             }))
             .catch((error) => {
-                if (state.released || (error && error.name === 'AbortError')) return;
+                if (state.released || state.abort !== controller || (error && error.name === 'AbortError')) return;
                 dockRightPreviewFailure(content, state,
                     dockRightText('loadFailed') + ': ' + (error && error.message ? error.message : error));
             });
     };
     refresh.addEventListener('click', load);
     load();
+    return load;
 }
 
 /** Dispatch a preview payload to its renderer. */
@@ -266,11 +274,12 @@ function dockRightRenderDeck(content, payload, state) {
     let current = 0;
     let observer = null;
     const fit = () => {
-        if (!content.isConnected) {
+        if (state.released || root.parentNode !== content) {
             if (observer) { observer.disconnect(); observer = null; }
             window.removeEventListener('resize', fit);
             return;
         }
+        if (!stageWrap.isConnected) return;
         const available = stageWrap.clientWidth - 20;
         if (!available || available < 80) return;
         const scale = Math.max(0.2, Math.min(1, available / width));
@@ -395,9 +404,10 @@ function dockRightRenderCsv(content, payload, state) {
     toggle.setAttribute('data-dock-csv-toggle', '1');
     const body = document.createElement('div');
     body.className = 'dock-sheet-body dock-csv-body';
-    let mode = 'table';
+    let mode = state && state.csvMode === 'source' ? 'source' : 'table';
     const showTable = () => {
         mode = 'table';
+        if (state) state.csvMode = 'table';
         body.classList.remove('is-source');
         toggle.textContent = dockRightText('viewSource');
         if (String(table.html || '').trim()) body.innerHTML = String(table.html || '');
@@ -405,6 +415,7 @@ function dockRightRenderCsv(content, payload, state) {
     };
     const showSource = () => {
         mode = 'source';
+        if (state) state.csvMode = 'source';
         body.classList.add('is-source');
         toggle.textContent = dockRightText('previewTable');
         void dockRightLoadCsvSource(body, state);
@@ -417,18 +428,26 @@ function dockRightRenderCsv(content, payload, state) {
     const foot = dockRightPreviewFooter(payload, true);
     if (foot) root.appendChild(foot);
     content.appendChild(root);
-    showTable();
+    if (mode === 'source') showSource();
+    else showTable();
 }
 
 /** The raw text behind a CSV preview, kept inside the same toolbar shell. */
 function dockRightLoadCsvSource(body, state) {
+    if (state.abort) {
+        try { state.abort.abort(); } catch (error) { /* ignore */ }
+    }
     body.replaceChildren(dockRightNote(dockRightText('loading')));
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.abort = controller;
+    const fetchOptions = { cache: 'no-store' };
+    if (controller) fetchOptions.signal = controller.signal;
     fetch(workspaceApiUrl('/api/workspace-file-text', {
         rel: state.rel,
         max_bytes: String(DOCK_RIGHT_TEXT_MAX_BYTES),
-    }, state.context), controller ? { signal: controller.signal } : undefined)
+    }, state.context), fetchOptions)
         .then((response) => response.json().catch(() => null).then((data) => {
+            if (state.released || state.abort !== controller) return;
             if (!response.ok || !data || data.ok !== true) {
                 throw new Error((data && data.error) || ('HTTP ' + response.status));
             }
@@ -440,7 +459,7 @@ function dockRightLoadCsvSource(body, state) {
             body.replaceChildren.apply(body, nodes);
         }))
         .catch((error) => {
-            if (error && error.name === 'AbortError') return;
+            if (state.released || state.abort !== controller || (error && error.name === 'AbortError')) return;
             body.replaceChildren(dockRightNote(
                 dockRightText('loadFailed') + ': ' + (error && error.message ? error.message : error)));
         });
