@@ -117,6 +117,8 @@
     --code-surface-bg: #1c1d2e;
     /* 侧栏统一内容内缩：主按钮 / 列表头 / 列表行 / 菜单共用同一条右基准线 */
     --sidebar-inset: 0.75rem;
+    --msg-tb-bg: rgba(62, 63, 86, 0.28);
+    --msg-tb-border: rgba(var(--text-primary-rgb), 0.08);
     --table-header-bg: #2a2c44;
     --panel-bg: #181825;
     --modal-bg: #26263a;
@@ -156,6 +158,8 @@
     --border-glass: rgba(0, 0, 0, 0.09);
     --border-accent: rgba(var(--brand-accent-rgb), 0.38);
     --border-hover: rgba(0, 0, 0, 0.14);
+    --msg-tb-bg: var(--surface-glass3);
+    --msg-tb-border: var(--border-glass);
     --text-primary: #0e0f1a;
     --text-secondary: #282a3a;
     --text-tertiary: #484a5e;
@@ -214,6 +218,8 @@
     --border-glass: rgba(255, 255, 255, 0.06);
     --border-accent: rgba(103, 158, 254, 0.3);
     --border-hover: rgba(255, 255, 255, 0.12);
+    --msg-tb-bg: rgba(255, 255, 255, 0.045);
+    --msg-tb-border: rgba(255, 255, 255, 0.075);
     --text-primary: #f9fafb;
     --text-secondary: #cfd3d6;
     --text-tertiary: #81858c;
@@ -491,10 +497,10 @@ button, input, select, textarea { font-family: var(--sans);
     box-shadow: none;
 }
 
-.sidebar-brand { padding: 1rem 1rem 0.7rem; border-bottom: 1px solid var(--border-glass); }
+.sidebar-brand { padding: 0.6rem 1rem; border-bottom: 1px solid var(--border-glass); }
 .sidebar-brand-line { display: flex; align-items: center; gap: 0.7rem; }
-.sidebar-brand-actions { display: flex; flex-direction: column; align-items: center; gap: 0; flex-shrink: 0; transform: translateY(4px); }
-.sidebar-brand-actions .sidebar-settings-btn { width: 28px; height: 22px; border-radius: 7px; }
+.sidebar-brand-actions { display: flex; flex-direction: column; align-items: center; gap: 2px; flex-shrink: 0; transform: translateY(1px); }
+.sidebar-brand-actions .sidebar-settings-btn { width: 28px; height: 21px; border-radius: 7px; }
 .sidebar-brand-copy { flex: 1; min-width: 0; overflow: hidden; }
 
 .sidebar-settings-btn {
@@ -2392,8 +2398,8 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 .msg-tb {
     font-size: 0.62rem; font-family: var(--sans); font-weight: 400;
     padding: 0.18rem 0.4rem; border-radius: 6px;
-    border: 1px solid var(--border-glass);
-    background: var(--surface-glass3); backdrop-filter: none;
+    border: 1px solid var(--msg-tb-border, var(--border-glass));
+    background: var(--msg-tb-bg, var(--surface-glass3)); backdrop-filter: none;
     color: var(--text-secondary); cursor: pointer;
     transition: all 0.18s var(--ease-out-expo);
     /* Preserve the compact message controls independently of the form scale. */
@@ -7779,9 +7785,9 @@ textarea.plugin-setting-control { resize: vertical; }
 .path-browse-btn .ms-icon { font-size: 1.1rem; }
 .msg-tb--icon {
     display: inline-flex; align-items: center; justify-content: center;
-    width: 1.55rem; height: 1.5rem; padding: 0;
+    width: 1.32rem; height: 1.28rem; padding: 0; border-radius: 5px;
 }
-.msg-tb--icon .ms-icon { font-size: 0.96rem; }
+.msg-tb--icon .ms-icon { font-size: 0.82rem; }
 .followup-queue-action--icon {
     display: inline-flex; align-items: center; justify-content: center;
     width: 1.55rem; padding: 0;
