@@ -1083,3 +1083,83 @@ def test_pending_append_steer_stays_as_tail_anchor_until_committed():
     assert "appendPendingSteerToProcess(sid, local);" in sse_source
     assert "appendPendingSteerToProcess(sid, latest);" in sse_source
     assert "serverState === 'queued' || serverState === 'claimed'" in sse_source
+
+
+def test_event_bus_clears_replayed_thinking_status_on_durable_business_events():
+    import session_event_bus as bus
+
+    async def scenario():
+        sid = "stream-replay-clear-thinking-status"
+        await bus.close_session_stream(sid)
+
+        async def publish_waiting():
+            await bus.publish_session_event(
+                sid,
+                {"type": "status", "ephemeral": True, "content": "正在思考中..."},
+            )
+
+        def cached_status_events():
+            return [
+                ev
+                for ev in bus._recent_ephemeral.get(sid, ())
+                if ev.get("type") == "status"
+            ]
+
+        # Metadata-only events and forwarded subagent events must not clear parent waiting status.
+        await publish_waiting()
+        assert len(cached_status_events()) == 1
+        await bus.publish_session_event(sid, {"type": "context_tokens", "tokens": 123})
+        await bus.publish_session_event(sid, {"type": "cache_stats", "hits": 1})
+        await bus.publish_session_event(
+            sid,
+            {"type": "llm_response", "content": "child", "_subagent_forward": True, "agent_id": "sub-1"},
+        )
+        assert len(cached_status_events()) == 1
+
+        # Durable business events and stream aborts/resumes must clear stale cached waiting status.
+        for clearing_event in (
+            {"type": "llm_reasoning", "content": "thinking body"},
+            {"type": "llm_response", "content": "assistant body"},
+            {"type": "tool_call", "tool_call_id": "call-1", "tool": "read_file"},
+            {"type": "status", "content": "已切换模型"},
+            {"type": "final", "content": "done"},
+            {"type": "llm_stream_aborted", "ephemeral": True},
+            {"type": "runtime_resumed", "ephemeral": True, "suspended_seconds": 5},
+        ):
+            await publish_waiting()
+            assert len(cached_status_events()) == 1
+            await bus.publish_session_event(sid, clearing_event)
+            assert cached_status_events() == [], (
+                f"{clearing_event['type']} must clear cached ephemeral status"
+            )
+
+        await bus.close_session_stream(sid)
+
+    asyncio.run(scenario())
+
+
+def test_thinking_timer_respects_should_emit_guard_and_cancels_on_stream_events():
+    import agent_loop
+
+    async def scenario():
+        emitted = []
+
+        async def emit(ev):
+            emitted.append(ev)
+
+        await agent_loop._thinking_timer(emit, {"stream_events": []}, delay=0.01, should_emit=lambda: False)
+        assert emitted == []
+
+        await agent_loop._thinking_timer(emit, {"stream_events": []}, delay=0.01, should_emit=lambda: True)
+        assert len(emitted) == 1
+        assert emitted[0]["type"] == "status"
+        assert emitted[0]["ephemeral"] is True
+        assert "正在思考中" in emitted[0]["content"]
+
+    asyncio.run(scenario())
+
+    react_source = inspect.getsource(agent_loop._react_node_once)
+    assert "def _cancel_thinking_timer()" in react_source
+    assert "def _reset_thinking_timer()" in react_source
+    assert "should_emit=lambda _tok=token:" in react_source
+    assert react_source.count("_cancel_thinking_timer()") >= 7

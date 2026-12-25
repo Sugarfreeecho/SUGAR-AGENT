@@ -1890,9 +1890,11 @@ def _filter_kwargs_for_callable(func: Callable[..., Any], kwargs: Dict[str, Any]
 # ============================================================
 # 定时器：检测 reasoning/content 停止后发送"正在思考中..."
 # ============================================================
-async def _thinking_timer(emit, state, delay=8):
+async def _thinking_timer(emit, state, delay=8, should_emit=None):
     """等待 delay 秒后，发送'正在思考中...'状态"""
     await asyncio.sleep(delay)
+    if should_emit is not None and not should_emit():
+        return
     if emit:
         await _push_stream_event(state, {"type": "status", "content": "正在思考中...", "ephemeral": True}, emit=emit)
         await asyncio.sleep(0)
@@ -9606,6 +9608,30 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     else None
                 )
                 steer_fallback_task: Optional[asyncio.Task] = asyncio.create_task(asyncio.sleep(0.25))
+                thinking_timer_token = 0
+
+                def _cancel_thinking_timer() -> None:
+                    nonlocal thinking_timer_task, thinking_timer_token
+                    thinking_timer_token += 1
+                    if thinking_timer_task and not thinking_timer_task.done():
+                        thinking_timer_task.cancel()
+                    thinking_timer_task = None
+
+                def _reset_thinking_timer() -> None:
+                    nonlocal thinking_timer_task
+                    _cancel_thinking_timer()
+                    token = thinking_timer_token
+                    thinking_timer_task = asyncio.create_task(
+                        _thinking_timer(
+                            emit,
+                            state,
+                            should_emit=lambda _tok=token: (
+                                thinking_timer_token == _tok
+                                and not stream_abort_event.is_set()
+                            ),
+                        )
+                    )
+
                 try:
                     while True:
                         if stream_steer_poller.requested():
@@ -9652,9 +9678,11 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             break
                         tag, payload = item[0], item[1]
                         if tag == "err":
+                            _cancel_thinking_timer()
                             stream_error = payload
                             continue
                         if tag == "status":
+                            _cancel_thinking_timer()
                             if isinstance(payload, dict):
                                 status_event = dict(payload)
                             else:
@@ -9695,6 +9723,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                     # 同一份 transport_breakdown 已随 llm_stream_timing 输出，不再单独记一行。
                             continue
                         if tag == "usage":
+                            _cancel_thinking_timer()
                             llm_call_usage = payload
                             usage_timing = dict((payload or {}).get("_timing") or {})
                             # Token/s 以纯生成段（首 token → 末 token 的可见 delta 区间）为分母，排除首 token 等待与网络往返；
@@ -9750,6 +9779,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 await asyncio.sleep(0)
                             continue
                         if tag == "finish" and isinstance(payload, dict):
+                            _cancel_thinking_timer()
                             actual_response_model = str(payload.get("model") or actual_response_model or "").strip()
                             llm_call_finish = {
                                 "finish_reason": payload.get("finish_reason"),
@@ -9758,6 +9788,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             }
                             continue
                         if tag == "turn":
+                            _cancel_thinking_timer()
                             turn = payload
                             continue
                         if tag == "tool_call_delta" and payload:
@@ -9771,8 +9802,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 )
                             tool_delta_seq += 1
                             # 取消定时器
-                            if thinking_timer_task and not thinking_timer_task.done():
-                                thinking_timer_task.cancel()
+                            _cancel_thinking_timer()
                             payload_dict = payload if isinstance(payload, dict) else {}
                             tool_delta_id = str(payload_dict.get("id", "") or "").strip()
                             if tool_delta_id and tool_delta_id not in seen_tool_call_ids:
@@ -9810,9 +9840,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             streamed_reasoning_parts.append(str(payload))
                             llm_delta_seq += 1
                             # 启动/重置定时器
-                            if thinking_timer_task and not thinking_timer_task.done():
-                                thinking_timer_task.cancel()
-                            thinking_timer_task = asyncio.create_task(_thinking_timer(emit, state))
+                            _reset_thinking_timer()
                             r = emit(
                                 {
                                     "type": "llm_reasoning_delta",
@@ -9839,9 +9867,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             streamed_response_parts.append(str(payload))
                             llm_delta_seq += 1
                             # 启动/重置定时器
-                            if thinking_timer_task and not thinking_timer_task.done():
-                                thinking_timer_task.cancel()
-                            thinking_timer_task = asyncio.create_task(_thinking_timer(emit, state))
+                            _reset_thinking_timer()
                             r = emit(
                                 {
                                     "type": "llm_response_delta",
@@ -9870,8 +9896,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     if steer_control is not None and steer_signal is not None:
                         steer_control.unsubscribe_abort(stream_loop, steer_signal)
                     # 取消定时器
-                    if thinking_timer_task and not thinking_timer_task.done():
-                        thinking_timer_task.cancel()
+                    _cancel_thinking_timer()
                     try:
                         if steer_interrupted_this_call or stream_abort_event.is_set():
                             stream_abort_event.set()

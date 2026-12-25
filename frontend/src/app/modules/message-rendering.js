@@ -2052,10 +2052,18 @@ function renderExecutionRecord(ctx, record, sessionId, opts) {
     if (record.kind === 'continuation') return;
     var row = findIndexedExecutionRow(ctx.stream, record.execution_id);
     var runtimeSeq = Number(record.last_runtime_seq || 0);
+    var hasContent = record.kind === 'tool'
+        ? !!(record.tool || record.arguments_raw || record.args || record.command_preview || record.output || record.result)
+        : !!record.content;
+    var hasRenderableProgress = hasContent || (record.kind === 'tool' && !!record.status && record.status !== 'generating');
+    var rowIsHistorical = !!(row && row.dataset.reactGeneration != null && Number(row.dataset.reactGeneration) < reactGenerationForContext(ctx));
     // The journal replay and event bus can deliver the same token. Do not
     // rewrite its text or move the follow target a second time.
     if (row && runtimeSeq > 0 && row.dataset.executionRenderedSeq === String(runtimeSeq)
-        && row.dataset.executionStatus === String(record.status || '') && !opts.snapshot) return;
+        && row.dataset.executionStatus === String(record.status || '') && !opts.snapshot) {
+        if (hasRenderableProgress && !rowIsHistorical && !replayingMessages) removeTemporaryStatus(ctx);
+        return;
+    }
     var background = ctx.stream.classList && ctx.stream.classList.contains('is-offscreen');
     if (!opts.backgroundFlush && typeof flushPendingExecutionRenders === 'function') {
         // The reducer already owns every delta. Only coalesce presentation of
@@ -2065,6 +2073,7 @@ function renderExecutionRecord(ctx, record, sessionId, opts) {
                 && row.dataset.executionStatus === 'running'))
             && (record.kind !== 'tool' || String(row.dataset.toolCallId || '') === String(record.tool_call_id || ''))
             && ['reasoning','response','tool'].indexOf(record.kind) >= 0) {
+            if (hasRenderableProgress && !rowIsHistorical) removeTemporaryStatus(ctx);
             queueBackgroundExecutionRender(ctx, row, record, sessionId);
             return;
         }
@@ -2088,11 +2097,8 @@ function renderExecutionRecord(ctx, record, sessionId, opts) {
     }
     selectExecutionProcessGroup(ctx, record.process_group_id);
     // Live deltas and durable replay share this entry point. Clear the wait
-    // placeholder only when this execution has received actual content.
-    var hasContent = record.kind === 'tool'
-        ? !!(record.tool || record.arguments_raw || record.args || record.command_preview || record.output || record.result)
-        : !!record.content;
-    if (hasContent && !historicalRun) removeTemporaryStatus(ctx);
+    // placeholder once this execution has real content or a non-generating state.
+    if (hasRenderableProgress && !historicalRun && !replayingMessages) removeTemporaryStatus(ctx);
     if (!row && record.tool_call_id) {
         row = findToolCallRow(ctx, String(record.tool_call_id));
         if (row && row.dataset.executionId && row.dataset.executionId !== String(record.execution_id)) row = null;
@@ -2130,7 +2136,8 @@ function renderExecutionRecord(ctx, record, sessionId, opts) {
         var sc = createProcessFeedRow(ctx, type, smoothText ? '' : text, {reactIter:record.react_iter,
             reactGeneration:generation, runId:record.run_id, streaming:record.status === 'generating',
             firstRuntimeSeq:record.first_runtime_seq,
-            historyHydrate:historicalRun, suppressFollow:historicalRun}, sessionId, record.tool_call_id || '');
+            historyHydrate:historicalRun, suppressFollow:historicalRun,
+            keepTemporaryStatus:!hasRenderableProgress}, sessionId, record.tool_call_id || '');
         row = sc && sc.closest ? sc.closest('.feed-item') : null;
     }
     if (!row) return;
@@ -5177,13 +5184,36 @@ function removeTemporaryStatus(ctx) {
     // Cleanup must never create a new process group. Terminal signals can be
     // delivered more than once (final, run_finished, and [DONE]).
     if (!ctx) return;
-    var bodies = new Set();
-    var body = getExistingProcessBody(ctx);
-    if (body) bodies.add(body);
+    var stream = ctx.stream;
     var tracked = ctx._temporaryStatusScroller;
-    if (tracked && tracked.isConnected && ctx.stream && ctx.stream.contains(tracked)) {
-        var trackedBody = tracked.closest('.process-aggregate-body');
-        if (trackedBody) bodies.add(trackedBody);
+    if (tracked && !tracked.isConnected) {
+        ctx._temporaryStatusScroller = null;
+        tracked = null;
+    }
+    var streamTracked = stream && stream._temporaryStatusScrollers;
+    var hasStreamTracked = !!(streamTracked && streamTracked.size > 0);
+    var body = getExistingProcessBody(ctx);
+    // Fast O(1) exit on the token hot path when no temporary status is active.
+    if (!tracked && !hasStreamTracked && (!body || (body.dataset && body.dataset.hasTemporaryStatus !== '1'))) {
+        return;
+    }
+    var bodies = new Set();
+    if (body) bodies.add(body);
+    var collectNode = function (node) {
+        if (!node || !node.isConnected) return;
+        if (stream && typeof stream.contains === 'function' && !stream.contains(node)) return;
+        var nodeBody = node.closest ? node.closest('.process-aggregate-body') : null;
+        if (nodeBody) bodies.add(nodeBody);
+        else {
+            var orphanRow = node.closest ? node.closest('.feed-item') : null;
+            if (orphanRow) { unregisterProcessAggregateRow(orphanRow); orphanRow.remove(); }
+            else if (node.remove) node.remove();
+        }
+    };
+    collectNode(tracked);
+    if (hasStreamTracked) {
+        streamTracked.forEach(collectNode);
+        streamTracked.clear();
     }
     bodies.forEach(function (existingBody) {
         existingBody.querySelectorAll('[data-temporary-status="1"]').forEach(function(el) {
@@ -5191,11 +5221,14 @@ function removeTemporaryStatus(ctx) {
             if (row) { unregisterProcessAggregateRow(row); row.remove(); }
             else el.remove();
         });
+        if (existingBody.dataset) delete existingBody.dataset.hasTemporaryStatus;
         // Group selection may already have moved to the authoritative record.
         // Remove an abandoned placeholder frame, while keeping the active
         // empty group available for the real row that is about to be appended.
         var owner = existingBody.closest('.process-aggregate');
-        if (owner !== ctx.currentProcessGroup) discardEmptyTemporaryProcessGroup(owner, ctx);
+        if (owner !== ctx.currentProcessGroup && typeof discardEmptyTemporaryProcessGroup === 'function') {
+            discardEmptyTemporaryProcessGroup(owner, ctx);
+        }
     });
     ctx._temporaryStatusScroller = null;
 }
@@ -5224,6 +5257,11 @@ function upsertTemporaryStatus(ctx, content, runSessionId) {
             var chunk = scroller.closest('.feed-chunk');
             if (chunk) refreshFeedChunkOverflow(chunk);
         }
+        if (body && body.dataset) body.dataset.hasTemporaryStatus = '1';
+        if (ctx.stream) {
+            if (!ctx.stream._temporaryStatusScrollers) ctx.stream._temporaryStatusScrollers = new Set();
+            ctx.stream._temporaryStatusScrollers.add(scroller);
+        }
         ctx._temporaryStatusScroller = scroller;
         return scroller;
     }
@@ -5231,8 +5269,14 @@ function upsertTemporaryStatus(ctx, content, runSessionId) {
     scroller = appendLog(ctx, content, 'status', runSessionId);
     if (scroller) {
         scroller.dataset.temporaryStatus = '1';
+        var scrollerBody = scroller.closest ? scroller.closest('.process-aggregate-body') : null;
+        if (scrollerBody && scrollerBody.dataset) scrollerBody.dataset.hasTemporaryStatus = '1';
         var owner = scroller.closest('.process-aggregate');
         if (owner) owner.dataset.temporaryStatusGroup = '1';
+        if (ctx.stream) {
+            if (!ctx.stream._temporaryStatusScrollers) ctx.stream._temporaryStatusScrollers = new Set();
+            ctx.stream._temporaryStatusScrollers.add(scroller);
+        }
         ctx._temporaryStatusScroller = scroller;
     }
     return scroller;
@@ -5242,10 +5286,11 @@ function appendToolCallDelta(ctx, parsed, runSessionId) {
     if (hasSeenStreamDelta(ctx, parsed, 'tool_call_delta')) return;
     var key = toolCallDraftKey(ctx, parsed);
     if (!key) return;
+    var hasDeltaContent = !!(parsed.name_delta || parsed.arguments_delta);
     var row = findToolDraftRow(ctx, parsed);
     if (!row) {
-        var so = null;
-        if (parsed.react_iter != null && Number.isFinite(Number(parsed.react_iter))) so = { reactIter: Number(parsed.react_iter) };
+        var so = hasDeltaContent ? {} : { keepTemporaryStatus: true };
+        if (parsed.react_iter != null && Number.isFinite(Number(parsed.react_iter))) so.reactIter = Number(parsed.react_iter);
         var scNew = createProcessFeedRow(ctx, 'tool-call', '工具调用生成中...', so, runSessionId, '');
         row = scNew && scNew.closest ? scNew.closest('.feed-item') : null;
         if (row) {
@@ -5259,12 +5304,12 @@ function appendToolCallDelta(ctx, parsed, runSessionId) {
     // "generating" or create a duplicate draft.
     if (row.getAttribute('data-tool-pending') === '1') return;
     if (parsed.id) row.dataset.pendingToolCallId = String(parsed.id);
-    
+    if (hasDeltaContent) removeTemporaryStatus(ctx);
+
     // Tool-call generation should still reveal the process group; only the later
     // "executing" placeholder should avoid forcing expand/collapse changes.
     if (row.dataset.toolDraftActivated !== '1') {
         row.dataset.toolDraftActivated = '1';
-        removeTemporaryStatus(ctx);
         var agg = row.closest('.process-aggregate');
         if (agg && agg.classList.contains('is-collapsed')) {
             agg.classList.remove('is-collapsed');
@@ -5465,6 +5510,7 @@ function preferredToolPendingCommandPreview(row, parsed) {
 }
 
 function appendToolPendingRow(ctx, parsed, runSessionId) {
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     // A durable human-interaction record can restore a placeholder before the
     // ephemeral tool_pending event is replayed.  tool_call_id is the stable
     // identity across those two representations; the draft key is only a
@@ -5536,6 +5582,7 @@ function appendToolPendingRow(ctx, parsed, runSessionId) {
 
 function appendToolCommandDelta(ctx, parsed, runSessionId) {
     if (hasSeenStreamDelta(ctx, parsed, 'tool_command_delta')) return;
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     var tid = parsed.tool_call_id != null ? String(parsed.tool_call_id) : '';
     if (!tid) return;
     var row = findToolCallRow(ctx, tid);
@@ -5544,6 +5591,7 @@ function appendToolCommandDelta(ctx, parsed, runSessionId) {
     scheduleToolRowRender(ctx, row, runSessionId, 'command', parsed);
 }
 function upsertToolCallResult(ctx, parsed, runSessionId) {
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     var tid = parsed.tool_call_id != null ? String(parsed.tool_call_id) : '';
     var body = getProcessBody(ctx);
     var row = findToolCallRow(ctx, tid);
@@ -5796,6 +5844,11 @@ function createProcessFeedRow(ctx, type, initialText, streamOpts, runSessionId, 
     streamOpts = streamOpts || {};
     if (type == null) type = 'log-entry';
     stripWelcome(ctx);
+    if (!streamOpts.historyHydrate && !streamOpts.keepTemporaryStatus
+        && typeof removeTemporaryStatus === 'function'
+        && (typeof replayingMessages === 'undefined' || !replayingMessages)) {
+        removeTemporaryStatus(ctx);
+    }
     const body = getProcessBody(ctx);
     if (!body) return;
     const meta = TRACE_ROW[type] || TRACE_ROW['log-entry'];
@@ -6005,6 +6058,7 @@ function finalizeActiveLlmReasoningRow(ctx) {
 
 function upsertLlmFeedRow(ctx, content, logType, runSessionId, reactIter) {
     if (!ctx) return null;
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     if (logType === 'llm-response') {
         var split = splitThinkTagsForUi(content);
         if (split.reasoning && split.reasoning.trim()) upsertLlmFeedRow(ctx, split.reasoning, 'llm-reasoning', runSessionId, reactIter);
@@ -6355,6 +6409,7 @@ function appendModelSwitchStatus(ctx, event, runSessionId) {
     if (!ctx) return null;
     var content = String((event && event.content) || '').trim();
     if (!content) return null;
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     var sc = ctx._modelSwitchStatusScroller;
     var body = getProcessBody(ctx);
     var lastRow = getLastProcessFeedItem(body);
@@ -6578,6 +6633,7 @@ function createCompressionReasoningScroller(ctx, runSessionId) {
 /** 压缩推理只在当前执行过程的压缩行内显示，与主模型思考状态独立。 */
 function appendCompressionReasoningDelta(ctx, event, runSessionId) {
     if (!ctx || !event || !event.delta) return;
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     prepareContextProgressRows(ctx);
     var logType = 'context-summary-reasoning';
     if (!ctx.progressScrollers) ctx.progressScrollers = {};
@@ -6627,6 +6683,7 @@ function finishCompressionReasoning(ctx, requestEnded) {
 /** 落盘正文：替换流式段或追加到状态行后，与刷新后 ui_events 回放一致 */
 function applyProgressPersistedBody(ctx, content, logType, runSessionId) {
     if (!ctx) return;
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     prepareContextProgressRows(ctx);
     var text = String(content || '').trim();
     if (!text) return;
@@ -6656,6 +6713,7 @@ function applyProgressPersistedBody(ctx, content, logType, runSessionId) {
 /** 压缩/要点执行端输出：在同一 feed 内流式追加正文（不另起 feed 块） */
 function appendProgressStreamDelta(ctx, delta, logType, runSessionId, opts) {
     if (!ctx || !delta) return;
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     prepareContextProgressRows(ctx);
     if (!ctx.progressStream) ctx.progressStream = {};
     var piece = String(delta);
@@ -6697,6 +6755,7 @@ function appendProgressLog(ctx, content, logType, runSessionId) {
     if (!ctx) return;
     var line = String(content || '');
     if (!line.trim()) return;
+    if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
     var sc = ensureProgressScroller(ctx, logType, runSessionId);
     if (!sc) return;
     if (sc._contextProgressStatus === line) return;

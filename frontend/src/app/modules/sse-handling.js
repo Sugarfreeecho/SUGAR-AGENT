@@ -869,6 +869,7 @@ async function consumeAgentSseResponseInner(response, runCtx, runSessionId, stre
                         continue;
                     }
                     if (parsed.type === 'tool_approval_required') {
+                        if (typeof removeTemporaryStatus === 'function') removeTemporaryStatus(runCtx);
                         finalizeLlmStreamChunks(runCtx);
                         var aidApr = parsed.approval_id != null ? String(parsed.approval_id) : '';
                         var ttlApr = parsed.title != null ? String(parsed.title) : '需要确认';
@@ -983,6 +984,7 @@ async function consumeAgentSseResponseInner(response, runCtx, runSessionId, stre
                     var finalStream = runCtx && runCtx.stream && runCtx.stream.isConnected ? runCtx.stream : getVisibleChatStream();
                     var finalLastUserIdx = latestVisibleUserEventIndex(finalStream);
                     if (hasDuplicateVisibleFinal(finalStream, finalLastUserIdx, parsed.content)) {
+                        if (typeof removeTemporaryStatus === 'function') removeTemporaryStatus(runCtx);
                         if (eventSessionId === runSessionId) markRunFinalSeen(runCtx);
                         streamEventIdx += 1;
                         continue;
@@ -2752,6 +2754,7 @@ function appendSteerProcessMessage(sessionId, ctx, content, operationId, steerMo
     var existing = findSteerProcessRow(ctx, key);
     if (existing) {
         if (!pending) {
+            if (typeof removeTemporaryStatus === 'function' && (typeof replayingMessages === 'undefined' || !replayingMessages)) removeTemporaryStatus(ctx);
             var existingScroller = existing.querySelector('.feed-chunk-scroller');
             if (existingScroller && String(content || '').trim()) {
                 existingScroller.textContent = truncateLogTextForUi(String(content || ''));

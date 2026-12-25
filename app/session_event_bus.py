@@ -116,14 +116,17 @@ async def publish_session_event(session_id: str, event: Dict[str, Any]) -> None:
                 run_id=event.get("run_id") or event.get("runId"),
             )
         elif event.get("ephemeral"):
+            is_child_forward = bool(event.get("_subagent_forward"))
             if event_type in _SNAPSHOT_DELTA_FIELDS:
                 # Delta events already have an accumulated reconnect snapshot.
                 # Keeping every raw chunk in the bounded recent deque used to
                 # evict the earlier tool_pending row during verbose tools.
-                _clear_replayed_status_unlocked(sid)
+                if not is_child_forward:
+                    _clear_replayed_status_unlocked(sid)
                 _accumulate_live_delta_unlocked(sid, event)
             elif event_type in _LIVE_STATE_TYPES:
-                _clear_replayed_status_unlocked(sid)
+                if not is_child_forward:
+                    _clear_replayed_status_unlocked(sid)
                 if event_type == "tool_execution_state" and event.get("status") in _TOOL_TERMINAL_STATES:
                     _prune_recent_ephemeral_unlocked(
                         sid,
@@ -134,7 +137,7 @@ async def publish_session_event(session_id: str, event: Dict[str, Any]) -> None:
                     )
                 _store_live_state_unlocked(sid, event)
             else:
-                if event_type == "status":
+                if event_type in {"status", "llm_stream_aborted", "runtime_resumed"} and not is_child_forward:
                     # A reconnect needs the current transient status, not every
                     # historical "Thinking..." heartbeat. Replaying all of
                     # them causes remove/append flicker in the frontend.
@@ -144,42 +147,55 @@ async def publish_session_event(session_id: str, event: Dict[str, Any]) -> None:
                 # whichever process group the preceding cached frame selected.
                 if event_type != "runtime_resumed":
                     _recent_ephemeral[sid].append(dict(event))
-        elif event.get("type") == "tool_call" and str(event.get("tool_call_id") or "").strip():
-            _prune_recent_ephemeral_unlocked(
-                sid,
-                types={"tool_pending", "tool_execution_state", "tool_call_delta", "tool_command_delta"},
-                run_id=event.get("run_id") or event.get("runId"),
-                react_iter=event.get("react_iter"),
-                tool_call_id=event.get("tool_call_id"),
-            )
-        elif event_type in _PROGRESS_STATE_TYPES:
-            # A durable progress update replaces earlier waiting heartbeats,
-            # including completion/failure paths which have no streamed body.
-            _prune_recent_ephemeral_unlocked(
-                sid, types={event_type}, run_id=event.get("run_id") or event.get("runId"),
-            )
-        elif event.get("type") in {"llm_reasoning", "llm_response"}:
-            completed_type = (
-                "llm_reasoning_delta"
-                if event.get("type") == "llm_reasoning"
-                else "llm_response_delta"
-            )
-            _prune_recent_ephemeral_unlocked(
-                sid,
-                types={completed_type},
-                react_iter=event.get("react_iter"),
-            )
-        elif event.get("type") in {
-            "context_trim_body",
-            "context_summary_body",
-            "key_context_body",
-        }:
-            completed_type = str(event.get("type") or "").replace("_body", "_delta")
-            _prune_recent_ephemeral_unlocked(
-                sid,
-                types={completed_type, str(event.get("type") or "").replace("_body", "_progress")},
-                run_id=event.get("run_id") or event.get("runId"),
-            )
+        else:
+            if (
+                not event.get("_subagent_forward")
+                and event_type not in {
+                    "context_tokens",
+                    "cache_stats",
+                    "process_metrics",
+                    "todo_plan",
+                    "extension_state_changed",
+                    "permission_mode_changed",
+                }
+            ):
+                _clear_replayed_status_unlocked(sid)
+            if event_type == "tool_call" and str(event.get("tool_call_id") or "").strip():
+                _prune_recent_ephemeral_unlocked(
+                    sid,
+                    types={"tool_pending", "tool_execution_state", "tool_call_delta", "tool_command_delta"},
+                    run_id=event.get("run_id") or event.get("runId"),
+                    react_iter=event.get("react_iter"),
+                    tool_call_id=event.get("tool_call_id"),
+                )
+            elif event_type in _PROGRESS_STATE_TYPES:
+                # A durable progress update replaces earlier waiting heartbeats,
+                # including completion/failure paths which have no streamed body.
+                _prune_recent_ephemeral_unlocked(
+                    sid, types={event_type}, run_id=event.get("run_id") or event.get("runId"),
+                )
+            elif event_type in {"llm_reasoning", "llm_response"}:
+                completed_type = (
+                    "llm_reasoning_delta"
+                    if event_type == "llm_reasoning"
+                    else "llm_response_delta"
+                )
+                _prune_recent_ephemeral_unlocked(
+                    sid,
+                    types={completed_type},
+                    react_iter=event.get("react_iter"),
+                )
+            elif event_type in {
+                "context_trim_body",
+                "context_summary_body",
+                "key_context_body",
+            }:
+                completed_type = event_type.replace("_body", "_delta")
+                _prune_recent_ephemeral_unlocked(
+                    sid,
+                    types={completed_type, event_type.replace("_body", "_progress")},
+                    run_id=event.get("run_id") or event.get("runId"),
+                )
         subscribers = list(_subscribers.get(sid, ()))
     listeners = list(_event_listeners)
     for listener in listeners:
@@ -308,7 +324,7 @@ def _store_live_state_unlocked(sid: str, event: Dict[str, Any]) -> None:
 
 def _clear_replayed_status_unlocked(sid: str) -> None:
     bucket = _recent_ephemeral.get(sid)
-    if not bucket:
+    if not bucket or not any(str(ev.get("type") or "") == "status" for ev in bucket):
         return
     kept = [ev for ev in bucket if str(ev.get("type") or "") != "status"]
     bucket.clear()

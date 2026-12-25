@@ -44,7 +44,8 @@ function createRow(ctx, type, text) {
   const chunk = {classList: classList('feed-chunk')};
   const scroller = {dataset: {}, textContent: text, isConnected: true,
     closest: selector => selector === '.feed-chunk' ? chunk
-      : selector === '.process-aggregate-body' ? body : row};
+      : selector === '.process-aggregate-body' ? body
+      : selector === '.process-aggregate' ? ctx.currentProcessGroup : row};
   row.scroller = scroller;
   row.querySelector = selector => selector === '.feed-chunk-scroller' ? scroller : selector === '.feed-chunk' ? chunk : null;
   body.children.push(row);
@@ -212,6 +213,136 @@ async function main() {
   assert.equal(parent.pending(), 0);
   assert.equal(parent.rows().length, 1);
   assert.equal(parent.row('parent-text').scroller.textContent, '父会话正文');
+
+  // Non-generating tool state without tool/args still clears temporary status.
+  {
+    const stRt = runtime(), stUi = display();
+    await send(stRt, stUi, [waiting, event('tool_execution_state', 'tool-wait', {tool_call_id: 'call-wait', status: 'waiting_approval'})]);
+    assert.equal(stUi.pending(), 0, 'non-generating tool_execution_state must clear temporary status');
+  }
+
+  // Duplicate runtimeSeq and offscreen background coalescing still clear a re-shown wait row.
+  {
+    const dupRt = runtime(), dupUi = display();
+    dupUi.ctx.stream.classList = classList('chat-stream');
+    await send(dupRt, dupUi, [event('llm_response_delta', 'dup-text', {execution_runtime_seq: 2, delta: '已有内容'})]);
+    await send(dupRt, dupUi, [waiting]);
+    assert.equal(dupUi.pending(), 1);
+    await send(dupRt, dupUi, [update(2, {execution_id: 'dup-text', kind: 'response', status: 'generating', text_delta: '已有内容'})]);
+    assert.equal(dupUi.pending(), 0, 'duplicate runtimeSeq on active row must still clear temporary status');
+
+    let queuedBackground = 0;
+    dupRt.flushPendingExecutionRenders = () => {};
+    dupRt.queueBackgroundExecutionRender = () => { queuedBackground += 1; };
+    dupUi.ctx.stream.classList.add('is-offscreen');
+    await send(dupRt, dupUi, [waiting]);
+    assert.equal(dupUi.pending(), 1);
+    await send(dupRt, dupUi, [event('llm_response_delta', 'dup-text', {execution_runtime_seq: 3, delta: '后台增量'})]);
+    assert.equal(queuedBackground, 1);
+    assert.equal(dupUi.pending(), 0, 'offscreen background coalescing must clear temporary status before returning');
+  }
+
+  // Cross-ctx cleanup removes an orphaned wait row and discards its empty temporary group,
+  // while the O(1) hot path avoids DOM queries once no temporary status is active.
+  {
+    const crossRt = runtime();
+    vm.runInContext(fn(rendering, 'discardEmptyTemporaryProcessGroup'), crossRt);
+    let qsaCalls = 0;
+    const makeGroup = (id) => {
+      const grp = {
+        dataset: {processGroupId: id},
+        classList: classList('process-aggregate'),
+        isConnected: true,
+        removed: false,
+        remove() { grp.removed = true; grp.isConnected = false; },
+      };
+      const grpBody = {
+        dataset: {},
+        children: [],
+        closest: () => grp,
+        querySelectorAll(selector) {
+          qsaCalls += 1;
+          return selector === '[data-temporary-status="1"]'
+            ? grpBody.children.map(row => row.scroller).filter(sc => sc.dataset.temporaryStatus === '1')
+            : grpBody.children;
+        },
+        querySelector(selector) { return grpBody.querySelectorAll(selector)[0] || null; },
+      };
+      grp.body = grpBody;
+      grp.querySelector = () => grpBody;
+      return {grp, grpBody};
+    };
+    const g1 = makeGroup('turn:1');
+    const g2 = makeGroup('turn:2');
+    const stream = {
+      children: [g1.grp, g2.grp],
+      isConnected: true,
+      querySelectorAll(selector) {
+        if (selector === '.process-aggregate') return [g1.grp, g2.grp].filter(g => g.isConnected);
+        if (selector === '[data-execution-id]') return g1.grpBody.children.concat(g2.grpBody.children).filter(r => r.dataset.executionId);
+        return [];
+      },
+      contains(node) {
+        return [g1.grpBody, g2.grpBody].some(b => b.children.some(r => r === node || r.scroller === node));
+      },
+    };
+    const oldCtx = {stream, currentProcessGroup: g1.grp, lastRuntimeSeq: 0, streamEventIndex: 0};
+    crossRt.upsertTemporaryStatus(oldCtx, '正在思考中...', 'parent');
+    assert.equal(g1.grpBody.children.length, 1);
+    assert.equal(g1.grpBody.dataset.hasTemporaryStatus, '1');
+    assert.equal(g1.grp.dataset.temporaryStatusGroup, '1');
+
+    // A fresh ctx (e.g. after SSE reconnect) has no _temporaryStatusScroller and points to another group.
+    const newCtx = {stream, currentProcessGroup: g2.grp, lastRuntimeSeq: 0, streamEventIndex: 0};
+    crossRt.removeTemporaryStatus(newCtx);
+    assert.equal(g1.grpBody.children.length, 0, 'fresh ctx must clear wait row created by previous ctx');
+    assert.equal(g1.grp.removed, true, 'empty abandoned temporary process group must be discarded');
+
+    // Subsequent hot-path removeTemporaryStatus calls must exit in O(1) without querying DOM.
+    qsaCalls = 0;
+    crossRt.removeTemporaryStatus(newCtx);
+    crossRt.removeTemporaryStatus(oldCtx);
+    assert.equal(qsaCalls, 0, 'hot-path removeTemporaryStatus must skip querySelectorAll when inactive');
+  }
+
+  // Non-execution process rows (ordinary status/log, model switch, progress log) clear temporary status,
+  // while keepTemporaryStatus preserves it.
+  {
+    let removeCalls = 0;
+    const realRowCtx = vm.createContext({
+      console, Date, Number, String, Array, Object, Map, Set,
+      replayingMessages: false,
+      stripWelcome() {},
+      removeTemporaryStatus() { removeCalls += 1; },
+      getProcessBody: () => null,
+      getLastProcessFeedItem: () => null,
+      ensureProgressScroller: () => null,
+      prepareContextProgressRows() {},
+      trimSurroundingBlankLines: text => text,
+      splitThinkTagsForUi: text => ({content: text}),
+      findExistingLlmFeedRow: () => null,
+      removeDuplicateLlmFeedRows() {},
+      scrollContentAreaIfFollow() {},
+      appendLog: () => null,
+    });
+    for (const name of ['createProcessFeedRow', 'appendModelSwitchStatus', 'appendProgressLog', 'upsertLlmFeedRow']) {
+      vm.runInContext(fn(rendering, name), realRowCtx);
+    }
+    const stubCtx = {};
+    realRowCtx.createProcessFeedRow(stubCtx, 'status', '普通状态', {}, 'parent');
+    assert.equal(removeCalls, 1, 'ordinary process row must clear temporary status');
+    realRowCtx.createProcessFeedRow(stubCtx, 'tool-call', '工具调用生成中...', {keepTemporaryStatus: true}, 'parent');
+    assert.equal(removeCalls, 1, 'keepTemporaryStatus must preserve wait row');
+    realRowCtx.createProcessFeedRow(stubCtx, 'status', '历史回放', {historyHydrate: true}, 'parent');
+    assert.equal(removeCalls, 1, 'historyHydrate must not clear live temporary status');
+    realRowCtx.appendModelSwitchStatus(stubCtx, {content: '已切换模型'}, 'parent');
+    assert.equal(removeCalls, 2, 'model switch status must clear temporary status');
+    realRowCtx.appendProgressLog(stubCtx, '正在压缩上下文...', 'context-summary', 'parent');
+    assert.equal(removeCalls, 3, 'progress log must clear temporary status');
+    realRowCtx.upsertLlmFeedRow(stubCtx, '最终思考', 'llm-reasoning', 'parent', 1);
+    assert.equal(removeCalls, 4, 'upsertLlmFeedRow must clear temporary status');
+  }
+
   console.log('execution display compatibility SSE checks passed');
 }
 main().catch(error => {console.error(error); process.exitCode = 1;});
