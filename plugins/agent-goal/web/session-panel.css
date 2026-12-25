@@ -47,7 +47,9 @@
 }
 .agent-goal-panel-host .chat-goal-stats-btn { color:var(--accent-2); margin-right:auto; }
 .agent-goal-panel-host .chat-goal-icon-btn svg { width:.82rem; height:.82rem; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
-.agent-goal-panel-host .chat-goal-icon-btn svg[hidden] { display:none; }
+.agent-goal-panel-host .chat-goal-icon-btn .ms-icon { font-size:.95rem; }
+.agent-goal-panel-host .chat-goal-icon-btn svg[hidden],
+.agent-goal-panel-host .chat-goal-icon-btn .ms-icon[hidden] { display:none; }
 .agent-goal-panel-host .chat-goal-icon-btn:disabled,
 .agent-goal-panel-host .chat-goal-icon-btn:disabled:hover { opacity:.6; cursor:wait; transform:none; }
 .agent-goal-panel-host .chat-goal-action-spinner {

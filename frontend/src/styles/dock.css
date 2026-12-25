@@ -489,10 +489,12 @@ body.dock-right-resizing, body.dock-right-resizing * {
     cursor: pointer;
 }
 .dock-expand-btn svg { width: 15px; height: 15px; }
+.dock-expand-btn .ms-icon { font-size: 18px; }
 .dock-expand-btn[hidden] { display: none; }
 .dock-expand-btn:hover { color: var(--text-primary); background: var(--surface-glass2); }
 .dock-expand-btn[aria-pressed='true'] { color: var(--text-primary); background: var(--surface-glass2); }
-.dock-expand-icon { transform: scaleX(-1); }
+.dock-expand-icon,
+.dock-collapse-icon { transform: none; }
 
 /* ── files page ───────────────────────────────────────────────────────────── */
 .dock-files,
@@ -1055,14 +1057,26 @@ body.dock-right-resizing, body.dock-right-resizing * {
 }
 .dock-change-head:hover { background: var(--surface-glass2); }
 .dock-change-toggle {
-    flex: none; width: 12px; color: var(--text-tertiary); font-size: 0.9rem; line-height: 1;
+    flex: none; display: inline-flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; padding: 0; color: var(--text-tertiary); font-size: 0.9rem; line-height: 1;
     background: transparent; border: none; cursor: pointer; transform: rotate(0deg);
     transition: transform 170ms var(--ease-out-expo), color 120ms ease-out;
 }
+.dock-change-toggle .ms-icon { font-size: 16px; }
 .dock-change-toggle.is-open { color: var(--text-secondary); transform: rotate(90deg); }
 .dock-change-name { grid-column: 2; min-width: 0; overflow: hidden; color: var(--text-primary); font-size: var(--ui-text-sm); direction: rtl; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 .dock-change-stats { grid-column: 3; display: flex; flex-wrap: nowrap; gap: 4px; font-family: var(--mono); font-size: var(--ui-text-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .dock-change-action { grid-column: 4; white-space: nowrap; }
+.dock-icon-button .ms-icon,
+.dock-browser-tool .ms-icon,
+.dock-scope-pill .ms-icon { font-size: 17px; }
+.dock-chip-close .ms-icon { font-size: 14px; }
+.dock-page-title-icon .ms-icon,
+.dock-files-icon.ms-icon { font-size: 16px; }
+.dock-guide-card-icon .ms-icon,
+.dock-plugin-catalog-icon .ms-icon { font-size: 18px; }
+.dock-plugin-catalog-arrow .ms-icon { font-size: 16px; }
+.dock-browser-placeholder-icon .ms-icon { font-size: 28px; }
 .dock-change-added { color: var(--green-accent); }
 .dock-change-removed { color: var(--red-accent); }
 .dock-change-reverted { margin-left: 2px; padding: 1px 5px; border: 1px solid var(--border-glass); border-radius: 999px; color: var(--text-tertiary); font-family: var(--sans); font-size: var(--ui-text-xs); }

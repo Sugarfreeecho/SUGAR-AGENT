@@ -129,7 +129,8 @@ class DockFloatLayerView {
             dockButton.className = 'dock-icon-button';
             dockButton.setAttribute('data-dock-float-dock', paneId);
             dockButton.setAttribute('aria-label', this.labels.dockFloat || '放回主区');
-            dockButton.innerHTML = '<span aria-hidden="true">⇤</span>';
+            dockButton.title = this.labels.dockFloat || '放回主区';
+            dockButton.innerHTML = dockMsIcon('dock_to_right');
             dockButton.addEventListener('pointerdown', (event) => event.stopPropagation());
             dockButton.addEventListener('click', () => this.intents.unfloatPane(paneId));
             const closeButton = document.createElement('button');
@@ -137,7 +138,8 @@ class DockFloatLayerView {
             closeButton.className = 'dock-icon-button';
             closeButton.setAttribute('data-dock-float-close', paneId);
             closeButton.setAttribute('aria-label', this.labels.closeFloat || '关闭浮窗');
-            closeButton.innerHTML = '<span aria-hidden="true">×</span>';
+            closeButton.title = this.labels.closeFloat || '关闭浮窗';
+            closeButton.innerHTML = dockMsIcon('close');
             closeButton.addEventListener('pointerdown', (event) => event.stopPropagation());
             closeButton.addEventListener('click', () => this.intents.closeTab(tab.id));
             header.appendChild(title);

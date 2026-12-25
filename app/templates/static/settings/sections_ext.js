@@ -86,17 +86,19 @@
           W.sw('plugin:' + pluginId(p), p.enabled !== false,
             envLocked ? 'disabled aria-disabled="true" title="' + t('由环境变量控制', 'Controlled by environment variable') + '"' : '') +
           (envLocked ? W.chip('ENV ' + esc(p.env_var || '')) : '') +
-          '<button type="button" class="st-btn sm' + (needsCheck ? ' is-pending' : '') + '" data-act="plugin-check" data-id="' + esc(pluginId(p)) + '"' +
+          '<button type="button" class="st-icon-btn' + (needsCheck ? ' is-pending' : '') + '" data-act="plugin-check" data-id="' + esc(pluginId(p)) + '"' +
             (needsCheck ? ' style="border-color:#d97706;color:#f59e0b"' : '') +
-            ' title="' + t('拉起一个会话，检查这个插件是否真实可用', 'Open a session that verifies whether this plugin really works') + '">' +
-            t('检查可用性', 'Check') + '</button>' +
+            ' aria-label="' + esc(t('检查可用性', 'Check')) + '"' +
+            ' title="' + esc(t('拉起一个会话，检查这个插件是否真实可用', 'Open a session that verifies whether this plugin really works')) + '">' +
+            '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="fact_check"></span></button>' +
           (p.enabled !== false
-            ? '<button type="button" class="st-btn sm text" data-act="plugin-reload-one" data-id="' + esc(pluginId(p)) + '"' +
-              ' title="' + t('无损热重载该插件代码与服务，不中断运行中的会话', 'Hot reload this plugin without interrupting running sessions') + '">' +
-              t('热重载', 'Reload') + '</button>'
+            ? '<button type="button" class="st-icon-btn" data-act="plugin-reload-one" data-id="' + esc(pluginId(p)) + '"' +
+              ' aria-label="' + esc(t('热重载', 'Reload')) + '"' +
+              ' title="' + esc(t('无损热重载该插件代码与服务，不中断运行中的会话', 'Hot reload this plugin without interrupting running sessions')) + '">' +
+              '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="refresh"></span></button>'
             : '') +
-          '<button type="button" class="st-btn sm text" data-act="plugin-settings" data-id="' + esc(pluginId(p)) + '">' + t('设置', 'Settings') + '</button>' +
-          '<button type="button" class="st-btn sm text danger" data-act="plugin-del" data-id="' + esc(pluginId(p)) + '" data-name="' + esc(pluginName(p)) + '">' + t('移除', 'Remove') + '</button>'
+          '<button type="button" class="st-icon-btn" data-act="plugin-settings" data-id="' + esc(pluginId(p)) + '" aria-label="' + esc(t('设置', 'Settings')) + '" title="' + esc(t('设置', 'Settings')) + '"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="settings"></span></button>' +
+          '<button type="button" class="st-icon-btn st-danger-subtle" data-act="plugin-del" data-id="' + esc(pluginId(p)) + '" data-name="' + esc(pluginName(p)) + '" aria-label="' + esc(t('移除', 'Remove')) + '" title="' + esc(t('移除', 'Remove')) + '"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="delete"></span></button>'
         );
       }).join('');
       const errors = d.plugin_errors || [];
@@ -353,9 +355,9 @@
           tool.managed_by
             ? W.status(tool.enabled !== false ? 'ok' : 'warn', tool.enabled !== false ? t('已启用', 'Enabled') : t('已禁用', 'Disabled'))
             : W.sw('mcp:' + tool.function_name, tool.enabled !== false) +
-              '<button type="button" class="st-btn sm" data-act="mcp-pin" data-id="' + esc(tool.function_name) +
-              '" data-server="' + esc(s.server) + '" data-pinned="' + (tool.pinned ? '1' : '0') + '">' +
-              (tool.pinned ? t('常驻 ✓', 'Pinned ✓') : t('常驻', 'Pin')) + '</button>'
+              '<button type="button" class="st-icon-btn' + (tool.pinned ? ' is-active' : '') + '" data-act="mcp-pin" data-id="' + esc(tool.function_name) +
+              '" data-server="' + esc(s.server) + '" data-pinned="' + (tool.pinned ? '1' : '0') + '" aria-pressed="' + (tool.pinned ? 'true' : 'false') + '" aria-label="' + esc(tool.pinned ? t('取消常驻', 'Unpin') : t('常驻工具', 'Pin tool')) + '" title="' + esc(tool.pinned ? t('取消常驻', 'Unpin') : t('常驻工具', 'Pin tool')) + '">' +
+              '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="keep"></span></button>'
         )).join('');
         return '<section class="st-mcp-group" data-mcp-server="' + esc(s.server) + '">' + head +
           (!managed && tools.length ? '<div class="st-row-actions">' +

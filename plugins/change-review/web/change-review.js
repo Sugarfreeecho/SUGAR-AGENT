@@ -692,7 +692,7 @@ function buildCard() {
     card.innerHTML = `<header class="change-review-head">`
         + `<strong>${t('改动审查', 'Change review')}</strong>`
         + `<div class="change-review-summary"></div>`
-        + `<button type="button" class="change-review-view">${t('查看', 'View')}</button>`
+        + `<button type="button" class="change-review-view" aria-label="${t('查看', 'View')}"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="open_in_new"></span></button>`
         + `</header><div class="change-review-list"></div>`;
     globalThis.setUiHoverTip?.(card.querySelector('.change-review-view'), t('查看本轮改动', 'View changes for this turn'));
     return card;
@@ -998,7 +998,7 @@ function mount() {
     }
     bar = document.createElement('div'); bar.className = 'change-review-bar'; bar.hidden = true;
     bar.innerHTML = `<strong>${t('改动审查', 'Change review')}</strong>`
-        + `<span class="change-review-bar-summary"></span><button type="button" class="change-review-view">${t('查看', 'View')}</button>`;
+        + `<span class="change-review-bar-summary"></span><button type="button" class="change-review-view" aria-label="${t('查看', 'View')}" title="${t('查看本轮改动', 'View changes for this turn')}"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="open_in_new"></span></button>`;
     inner.insertBefore(bar, inner.querySelector('.composer-row'));
     bar.querySelector('.change-review-view').addEventListener('click', function () { openDetails(); });
     // Resizing only changes drawer-vs-bar placement; rebuilding the complete

@@ -17,6 +17,22 @@ var backgroundTaskUi = (function () {
         return el;
     }
     function put(el, value) { if (el.textContent !== value) el.textContent = value; }
+    function iconHtml(name, extra) {
+        return window.MyAgentIcons
+            ? window.MyAgentIcons.icon(name, extra)
+            : '<span class="ms-icon' + (extra ? ' ' + extra : '') + '" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
+    }
+    function iconButton(iconName, tip, action, className) {
+        var el = document.createElement('button');
+        el.type = 'button';
+        el.className = className || 'background-task-action background-task-action--icon';
+        el.innerHTML = iconHtml(iconName);
+        el.setAttribute('aria-label', tip);
+        el.title = tip;
+        if (typeof setUiHoverTip === 'function') setUiHoverTip(el, tip);
+        el.addEventListener('click', action);
+        return el;
+    }
     function button(label, action, className) {
         var el = node('button', label, className || 'background-task-action');
         el.type = 'button'; el.addEventListener('click', action); return el;
@@ -68,8 +84,7 @@ var backgroundTaskUi = (function () {
         });
         var header = node('header', null, 'background-task-head');
         heading = node('strong'); heading.id = 'background-task-heading';
-        var closeButton = button('×', function () { close(); });
-        closeButton.setAttribute('aria-label', text('关闭后台任务', 'Close background tasks'));
+        var closeButton = iconButton('close', text('关闭后台任务', 'Close background tasks'), function () { close(); });
         header.append(heading, closeButton);
         status = node('div', '', 'background-task-error'); status.setAttribute('role', 'status');
         retry = button(text('重试', 'Retry'), function () { void refresh(); });
@@ -87,7 +102,7 @@ var backgroundTaskUi = (function () {
         logOutput = node('pre', '', 'background-task-output'); logOutput.tabIndex = 0;
         logOutput.setAttribute('aria-label', text('任务输出', 'Task output'));
         logOutput.setAttribute('data-i18n-skip', 'true');
-        logView.append(button(text('← 返回列表', '← Back to list'), backToList), logTitle, logStatus,
+        logView.append(iconButton('arrow_back', text('返回列表', 'Back to list'), backToList), logTitle, logStatus,
             logTerminal, logError, logRetry, logOutput);
         var footer = node('footer', null, 'background-task-footer');
         footer.append(button(text('打开执行与终端 →', 'Open execution and terminals →'), function () {
@@ -170,8 +185,8 @@ var backgroundTaskUi = (function () {
         var meta = node('span', '', 'background-task-meta');
         var actions = node('span', null, 'background-task-actions');
         var item = { el: row, name: name, state: state, meta: meta, job: null, stop: null, error: null };
-        var output = button(text('日志', 'Output'), function () { showOutput(item.job); });
-        item.stop = button(text('停止', 'Stop'), async function () {
+        var output = iconButton('terminal', text('日志', 'Logs'), function () { showOutput(item.job); });
+        item.stop = iconButton('stop_circle', text('停止', 'Stop'), async function () {
             if (stopping.has(key) || !item.job || item.job.status !== 'running') return;
             var epoch = viewGeneration;
             stopping.add(key); errors.delete(key); render();
@@ -224,7 +239,12 @@ var backgroundTaskUi = (function () {
             put(item.meta, owner + ' · ' + kind + ' · ' + duration(job));
             item.meta.title = owner + ' · ' + job.id;
             item.stop.disabled = job.status !== 'running' || stopping.has(key);
-            put(item.stop, stopping.has(key) ? text('停止中…', 'Stopping…') : text('停止', 'Stop'));
+            var stopLabel = stopping.has(key) ? text('停止中…', 'Stopping…') : text('停止', 'Stop');
+            var stopIcon = stopping.has(key) ? iconHtml('progress_activity', 'ms-icon--spin') : iconHtml('stop_circle');
+            if (item.stop.innerHTML !== stopIcon) item.stop.innerHTML = stopIcon;
+            item.stop.setAttribute('aria-label', stopLabel);
+            item.stop.title = stopLabel;
+            if (typeof setUiHoverTip === 'function') setUiHoverTip(item.stop, stopLabel);
             put(item.error, errors.get(key) || ''); item.error.hidden = !errors.has(key);
             if (list.children[index] !== item.el) list.insertBefore(item.el, list.children[index] || null);
         });

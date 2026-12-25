@@ -6,6 +6,7 @@
     <title>SugarAgent · 智能会话</title>
     <link rel="icon" type="image/png" href="/assets/sugar-logo.png">
     <link rel="apple-touch-icon" href="/assets/sugar-logo.png">
+    <link rel="stylesheet" href="/assets/material-symbols.css">
     <script>try {
         /* 首帧防闪：主题 / 字号 / 会话列表模式在解析阶段即应用（与 app/modules/settings.js 的 restoreUiPreferences 同一语义） */
         var savedTheme = localStorage.getItem('myagent-theme');
@@ -42,7 +43,7 @@
                 <div class="sidebar-brand-icon-wrap">
                     <div class="sidebar-brand-icon" aria-hidden="true"><img src="/assets/sugar-logo.png" alt="" draggable="false"></div>
                     <button type="button" id="sidebar-brand-notice" class="sidebar-brand-notice hidden" aria-label="待处理事项" data-ui-tip="待处理事项">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>
+                        <span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="notifications"></span>
                         <span class="sidebar-brand-notice-dot" aria-hidden="true"></span>
                     </button>
                 </div>
@@ -55,20 +56,17 @@
                 </div>
                 <div class="sidebar-brand-actions">
                 <button type="button" id="sidebar-settings-btn" class="sidebar-settings-btn" aria-label="界面设置" data-ui-tip="界面设置">
-                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path>
-                        <circle cx="12" cy="12" r="3"></circle>
-                    </svg>
+                    <span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="settings"></span>
                 </button>
-                <button type="button" id="sidebar-language-btn" class="sidebar-settings-btn sidebar-language-btn" aria-label="切换为英文" data-ui-tip="切换语言" title="切换语言">中/EN</button>
+                <button type="button" id="sidebar-language-btn" class="sidebar-settings-btn sidebar-language-btn" aria-label="切换为英文" data-ui-tip="切换语言" title="切换语言"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="translate"></span></button>
                 </div>
             </div>
         </div>
         <div class="sidebar-new-chat-wrap">
             <div class="sidebar-new-chat-row">
-                <button id="new-session-btn" type="button" class="new-session-btn" data-ui-tip="新建会话（在当前工作目录中）"><span class="new-session-btn-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.2"></circle><path d="M12 8.6v6.8M8.6 12h6.8"></path></svg></span><span class="new-session-btn-label">新建会话</span></button>
+                <button id="new-session-btn" type="button" class="new-session-btn" data-ui-tip="新建会话（在当前工作目录中）"><span class="new-session-btn-icon" aria-hidden="true"><span class="ms-icon" data-i18n-skip="1" data-icon="add_circle"></span></span><span class="new-session-btn-label">新建会话</span></button>
                 <div class="sidebar-popup sidebar-new-chat-options" id="new-session-options" data-sidebar-popup="1">
-                    <button type="button" id="new-session-menu-btn" class="new-session-menu-btn" aria-label="新建会话选项：当前工作目录 / 默认工作目录 / 新工作目录" aria-haspopup="menu" aria-expanded="false" data-popup-trigger data-ui-tip="新建会话选项"><span aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 10 5 5 5-5"></path></svg></span></button>
+                    <button type="button" id="new-session-menu-btn" class="new-session-menu-btn" aria-label="新建会话选项：当前工作目录 / 默认工作目录 / 新工作目录" aria-haspopup="menu" aria-expanded="false" data-popup-trigger data-ui-tip="新建会话选项"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_down"></span></button>
                     <div id="new-session-menu" class="sidebar-popup-menu new-session-menu" role="menu" aria-label="新建会话选项">
                         <button type="button" class="new-session-menu-item" role="menuitem" data-new-session-scope="current">在当前工作目录新建会话</button>
                         <button type="button" class="new-session-menu-item" role="menuitem" data-new-session-scope="default">在默认工作目录新建对话</button>
@@ -81,32 +79,29 @@
             <button type="button" id="session-head-toggle" class="session-list-head-toggle" aria-expanded="true" aria-label="会话列表" data-ui-tip="折叠或展开列表">
                 <span class="session-list-head-label" id="session-head-label">会话</span>
                 <span class="session-list-head-count" id="session-head-count">0</span>
-                <span class="session-list-head-chev" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 10 5 5 5-5"></path></svg></span>
+                <span class="session-list-head-chev" aria-hidden="true"><span class="ms-icon" data-i18n-skip="1" data-icon="keyboard_arrow_down"></span></span>
             </button>
             <div class="session-list-head-actions">
-                <button type="button" id="session-search-btn" class="session-head-icon" aria-label="搜索会话" aria-expanded="false" data-ui-tip="搜索会话"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg></button>
+                <button type="button" id="session-search-btn" class="session-head-icon" aria-label="搜索会话" aria-expanded="false" data-ui-tip="搜索会话"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="search"></span></button>
                 <div class="sidebar-popup" id="session-view-options" data-sidebar-popup="1">
-                    <button type="button" class="session-head-icon" data-popup-trigger aria-haspopup="menu" aria-expanded="false" aria-label="视图选项" data-ui-tip="视图选项"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5v14M12 5v14M19 5v14"></path><circle cx="5" cy="14" r="2"></circle><circle cx="12" cy="9" r="2"></circle><circle cx="19" cy="15" r="2"></circle></svg></button>
+                    <button type="button" class="session-head-icon" data-popup-trigger aria-haspopup="menu" aria-expanded="false" aria-label="视图选项" data-ui-tip="视图选项"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="tune"></span></button>
                     <div class="sidebar-popup-menu session-view-menu" id="session-view-menu" role="menu" aria-label="视图选项"></div>
                 </div>
-                <!-- 第三个按钮：导入会话（原「在新文件夹中新建会话」的文件夹+字形，功能改为导入）。
+                <!-- 第三个按钮：导入会话。
                      内容由 session-management.js 的 mountSessionImportOnce() 填充：
                      压缩包 / 文件夹 / 手输路径 / 拖拽四条途径，落到 POST /api/sessions/import[-upload]。 -->
                 <div class="sidebar-popup" id="session-import" data-sidebar-popup="1">
-                    <button type="button" class="session-head-icon" data-popup-trigger aria-haspopup="dialog" aria-expanded="false" aria-label="导入会话" data-ui-tip="导入会话"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g transform="translate(0 -0.5)"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"></path><path d="M12 11v6M9 14h6"></path></g></svg></button>
+                    <button type="button" class="session-head-icon" data-popup-trigger aria-haspopup="dialog" aria-expanded="false" aria-label="导入会话" data-ui-tip="导入会话"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="drive_folder_upload"></span></button>
                     <div class="sidebar-popup-menu session-import-menu" id="session-import-menu" role="dialog" aria-label="导入会话"></div>
                 </div>
-                <!-- 第四个按钮：刷新会话列表 + 整页（桌面端没有浏览器刷新按钮，这是唯一入口）。
-                     原「在新文件夹中新建会话」仍在「新建会话 ▾」菜单里。
-                     字形 = 右侧详情栏刷新钮同一枚 dsh 圆形箭头
-                     （dock/embedder/right-column.js::DOCK_ICON_REFRESH：16×16 视框 / stroke 1.4 / 15px）。 -->
-                <button type="button" id="session-refresh-btn" class="session-head-icon" aria-label="刷新会话列表和页面" data-ui-tip="刷新会话列表和页面"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.62-3.76" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none"/><path d="M13.4 2.6v3.1h-3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg></button>
+                <!-- 第四个按钮：刷新会话列表 + 整页（桌面端没有浏览器刷新按钮，这是唯一入口）。 -->
+                <button type="button" id="session-refresh-btn" class="session-head-icon" aria-label="刷新会话列表和页面" data-ui-tip="刷新会话列表和页面"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="refresh"></span></button>
             </div>
             <div class="session-search-box" id="session-search-box" hidden>
-                <span class="session-search-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg></span>
+                <span class="session-search-ico" aria-hidden="true"><span class="ms-icon" data-i18n-skip="1" data-icon="search"></span></span>
                 <input id="session-search-input" class="session-search-input" type="text" placeholder="搜索会话名称" aria-label="搜索会话名称" autocomplete="off" spellcheck="false" maxlength="120" aria-controls="sessions-list">
-                <button type="button" id="session-advanced-search-btn" class="session-head-icon session-search-advanced" aria-label="高级搜索" aria-haspopup="dialog" data-ui-tip="高级搜索">高级搜索</button>
-                <button type="button" id="session-search-clear" class="session-head-icon" aria-label="清除搜索" data-ui-tip="清除搜索"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"></path></svg></button>
+                <button type="button" id="session-advanced-search-btn" class="session-head-icon session-search-advanced" aria-label="高级搜索" aria-haspopup="dialog" data-ui-tip="高级搜索"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="manage_search"></span></button>
+                <button type="button" id="session-search-clear" class="session-head-icon" aria-label="清除搜索" data-ui-tip="清除搜索"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span></button>
             </div>
         </div>
             <div id="sessions-list" class="sessions-list" role="listbox"></div>
@@ -125,7 +120,7 @@
     <section class="main" aria-label="聊天">
         <div class="main-center">
             <div id="human-interaction-banner" class="human-interaction-banner hidden" role="status" aria-live="polite">
-                <svg class="human-todo-floater-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                <span class="ms-icon human-todo-floater-ico" aria-hidden="true" data-i18n-skip="1" data-icon="schedule"></span>
                 <span class="human-todo-floater-title">待处理事项</span>
                 <span class="human-todo-floater-chips">
                     <span class="human-todo-chip"><span class="human-todo-row-label">全局待办</span><b class="human-todo-count" data-scope="global">0 项</b></span>
@@ -135,8 +130,8 @@
                 <span class="human-todo-detail" data-scope="session"></span>
                 <span class="human-todo-floater-spacer"></span>
                 <button type="button" id="human-interaction-banner-btn" class="human-todo-floater-btn">立即处理</button>
-                <button type="button" id="human-interaction-banner-close" class="human-todo-floater-close" aria-label="关闭">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+                <button type="button" id="human-interaction-banner-close" class="human-todo-floater-close" aria-label="关闭" data-ui-tip="关闭">
+                    <span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>
                 </button>
             </div>
             <header class="titlebar">
@@ -209,8 +204,8 @@
                             </div>
                         </div>
                     </aside>
-                    <button type="button" class="panel-edge-handle todo-handle" id="todo-edge-tab" onclick="toggleTodoPlanPanel()" aria-label="折叠会话状态面板">▶</button>
-                    <button type="button" class="panel-edge-handle toc-handle" id="toc-edge-tab" onclick="toggleTocPanel()" aria-label="折叠历史面板">◀</button>
+                    <button type="button" class="panel-edge-handle todo-handle" id="todo-edge-tab" onclick="toggleTodoPlanPanel()" aria-label="折叠会话状态面板"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="chevron_right"></span></button>
+                    <button type="button" class="panel-edge-handle toc-handle" id="toc-edge-tab" onclick="toggleTocPanel()" aria-label="折叠历史面板"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="chevron_left"></span></button>
                 </div>
             </div>
 
@@ -224,16 +219,16 @@
                     <div id="pubar-narrow-slot" class="pubar-narrow-slot">
                         <div id="pubar-narrow-strip" class="pubar-narrow-strip" role="toolbar" aria-label="会话状态条目" hidden></div>
                         <div id="pubar-narrow-popover" class="pubar-narrow-popover" role="dialog" aria-label="会话状态面板" hidden>
-                            <header class="pnp-head"><strong class="pnp-title"></strong><button type="button" class="pnp-close" aria-label="关闭">×</button></header>
+                            <header class="pnp-head"><strong class="pnp-title"></strong><button type="button" class="pnp-close" aria-label="关闭" data-ui-tip="关闭"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span></button></header>
                             <div class="pnp-body"></div>
                         </div>
                     </div>
                     <div class="composer-row">
                         <div class="input-wrapper">
-                            <button type="button" id="skill-picker-btn" class="skill-picker-btn" aria-label="选择 Skill" aria-haspopup="dialog" aria-expanded="false" data-ui-tip="选择 Skill"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+                            <button type="button" id="skill-picker-btn" class="skill-picker-btn" aria-label="选择 Skill" aria-haspopup="dialog" aria-expanded="false" data-ui-tip="选择 Skill"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="add"></span></button>
                             <textarea id="message-input" rows="1" placeholder="说说你想做什么…（Enter 发送 · Shift/Ctrl/Cmd + Enter 换行）" spellcheck="false" autocomplete="off"></textarea>
                             <button type="button" id="pick-path-btn" class="path-browse-btn path-browse-btn--ghost" aria-label="选择文件" data-ui-tip="选择文件"></button>
-                            <button type="button" id="send-btn" data-ui-tip="发送 / 停止">发送</button>
+                            <button type="button" id="send-btn" aria-label="发送" data-ui-tip="发送"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="arrow_upward"></span></button>
                         </div>
                         <div id="skill-picker-popover" class="skill-picker-popover" role="dialog" aria-label="选择 Skill"></div>
                     </div>
@@ -242,34 +237,34 @@
                     <button type="button" class="composer-model-trigger" id="model-profile-trigger" aria-haspopup="menu" aria-expanded="false">
                         <span class="composer-model-k">模型</span>
                         <span class="composer-model-v" id="model-profile-current">正在加载模型配置</span>
-                        <span class="composer-model-caret" aria-hidden="true"></span>
+                        <span class="ms-icon composer-model-caret" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_down"></span>
                     </button>
                     <div class="composer-model-menu" id="model-profile-menu" role="menu" aria-label="模型与推理强度"></div>
                 </div>
                 <div class="composer-permission-bar" id="permission-mode-control">
                     <button type="button" class="composer-permission-trigger" id="permission-mode-trigger" aria-haspopup="listbox" aria-expanded="false" title="更改权限" data-ui-tip="更改权限">
-                        <svg class="composer-permission-ico" id="permission-mode-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/></svg>
+                        <span class="ms-icon composer-permission-ico" id="permission-mode-ico" aria-hidden="true" data-i18n-skip="1" data-icon="shield"></span>
                         <span class="composer-permission-label" id="permission-mode-current">请求批准</span>
-                        <span class="composer-permission-caret" aria-hidden="true"></span>
+                        <span class="ms-icon composer-permission-caret" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_down"></span>
                     </button>
                     <div class="composer-permission-menu" id="permission-mode-menu" role="listbox" aria-label="权限模式">
                         <div class="permission-mode-title">Agent 的操作应如何获得审批？</div>
                         <button type="button" class="permission-mode-option" data-permission-mode="ask_for_approval" role="option">
-                            <svg class="permission-mode-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/></svg>
+                            <span class="ms-icon permission-mode-ico" aria-hidden="true" data-i18n-skip="1" data-icon="shield"></span>
                             <span class="permission-mode-body">
                                 <span class="permission-mode-label">请求批准</span>
                                 <span class="permission-mode-desc">工作区内写入自动执行；删除、联网、出项目按普通审批</span>
                             </span>
                         </button>
                         <button type="button" class="permission-mode-option" data-permission-mode="approve_for_me" role="option">
-                            <svg class="permission-mode-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/><path d="M9.2 11.8l2 2 3.8-4"/></svg>
+                            <span class="ms-icon permission-mode-ico" aria-hidden="true" data-i18n-skip="1" data-icon="gpp_good"></span>
                             <span class="permission-mode-body">
                                 <span class="permission-mode-label">替我审批</span>
                                 <span class="permission-mode-desc">低风险自动放行，高风险仍转给你确认</span>
                             </span>
                         </button>
                         <button type="button" class="permission-mode-option" data-permission-mode="full_access" role="option">
-                            <svg class="permission-mode-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/><path d="M12 8v4"/><circle cx="12" cy="16" r="0.9" fill="currentColor" stroke="none"/></svg>
+                            <span class="ms-icon permission-mode-ico" aria-hidden="true" data-i18n-skip="1" data-icon="gpp_maybe"></span>
                             <span class="permission-mode-body">
                                 <span class="permission-mode-label">完全访问权限</span>
                                 <span class="permission-mode-desc">普通操作和工作区删除免审批；高危系统命令仍确认</span>
@@ -308,7 +303,7 @@
                     <span id="ui-modal-select-current" class="ui-modal-select-current"></span>
                     <span id="ui-modal-select-current-meta" class="ui-modal-select-current-meta"></span>
                 </span>
-                <svg class="ui-modal-select-chevron" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+                <span class="ms-icon ui-modal-select-chevron" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_down"></span>
             </button>
             <div id="ui-modal-select-menu" class="ui-modal-select-menu" role="listbox" hidden></div>
         </div>

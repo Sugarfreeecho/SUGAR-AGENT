@@ -2324,16 +2324,22 @@ function renderFollowupQueue(sessionId) {
         status.textContent = getFollowupStatusText(item);
         var sendNow = document.createElement('button');
         sendNow.type = 'button';
-        sendNow.className = 'followup-queue-action followup-queue-send';
-        sendNow.textContent = '立即发送';
+        sendNow.className = 'followup-queue-action followup-queue-action--icon followup-queue-send';
+        sendNow.setAttribute('aria-label', '立即发送');
+        sendNow.setAttribute('data-ui-tip', '立即发送');
+        sendNow.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('send') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="send"></span>';
+        if (typeof bindUiHoverTip === 'function') bindUiHoverTip(sendNow);
         sendNow.disabled = !!item.status || !!(
             (typeof pendingHumanQuestions === 'function' && pendingHumanQuestions(sid).length)
             || (item.deferUntilRunEnd && (isSessionRunning(sid) || isServerStreamActive(sid)))
         );
         var undo = document.createElement('button');
         undo.type = 'button';
-        undo.className = 'followup-queue-action followup-queue-undo';
-        undo.textContent = '撤回';
+        undo.className = 'followup-queue-action followup-queue-action--icon followup-queue-undo';
+        undo.setAttribute('aria-label', '撤回');
+        undo.setAttribute('data-ui-tip', '撤回');
+        undo.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('undo') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="undo"></span>';
+        if (typeof bindUiHoverTip === 'function') bindUiHoverTip(undo);
         undo.disabled = item.status === 'sent' || item.status === 'withdrawing';
         sendNow.addEventListener('click', function (ev) {
             ev.preventDefault();

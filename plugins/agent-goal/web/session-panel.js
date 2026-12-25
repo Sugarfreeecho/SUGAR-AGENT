@@ -10,17 +10,13 @@ function element(tag, className, text) {
     return node;
 }
 
-function icon(paths, className) {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('aria-hidden', 'true');
-    if (className) svg.setAttribute('class', className);
-    paths.forEach(function (definition) {
-        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', definition);
-        svg.appendChild(path);
-    });
-    return svg;
+function msIconEl(name, className) {
+    const span = document.createElement('span');
+    span.className = className ? `ms-icon ${className}` : 'ms-icon';
+    span.setAttribute('aria-hidden', 'true');
+    span.setAttribute('data-i18n-skip', '1');
+    span.setAttribute('data-icon', name);
+    return span;
 }
 
 function fieldValue(item, label) {
@@ -69,9 +65,10 @@ function modalShell(kind, title, subtitle) {
     const head = element('div', `${kind}-modal__head`);
     const copy = element('div');
     copy.append(element('h2', `${kind}-modal__title`, title), element('p', `${kind}-modal__subtitle`, subtitle));
-    const close = element('button', `${kind}-modal__close`, '×');
+    const close = element('button', `${kind}-modal__close`);
     close.type = 'button';
     close.setAttribute('aria-label', t('关闭'));
+    close.appendChild(msIconEl('close'));
     head.append(copy, close);
     modal.appendChild(head);
     overlay.appendChild(modal);
@@ -141,10 +138,10 @@ export function renderSessionPanel(context) {
     actions.setAttribute('aria-label', t('Goal 操作'));
     const stats = element('button', 'chat-goal-icon-btn chat-goal-stats-btn');
     stats.type = 'button';
-    stats.appendChild(icon(['M5 20V10', 'M12 20V4', 'M19 20v-7']));
+    stats.appendChild(msIconEl('bar_chart'));
     const toggle = element('button', 'chat-goal-icon-btn');
     toggle.type = 'button';
-    toggle.append(icon(['M9 5v14', 'M15 5v14'], 'chat-goal-icon-pause'), icon(['m8 5 11 7-11 7Z'], 'chat-goal-icon-play'));
+    toggle.append(msIconEl('pause', 'chat-goal-icon-pause'), msIconEl('play_arrow', 'chat-goal-icon-play'));
     const spinner = element('span', 'chat-goal-action-spinner');
     spinner.hidden = true;
     spinner.setAttribute('aria-hidden', 'true');
@@ -152,11 +149,11 @@ export function renderSessionPanel(context) {
     const edit = element('button', 'chat-goal-icon-btn');
     edit.type = 'button'; edit.setAttribute('aria-label', t('编辑 Goal'));
     globalThis.setUiHoverTip?.(edit, t('编辑 Goal'));
-    edit.appendChild(icon(['m4 20 4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10Z', 'm14 7 3 3']));
+    edit.appendChild(msIconEl('edit'));
     const remove = element('button', 'chat-goal-icon-btn chat-goal-icon-btn--danger');
     remove.type = 'button'; remove.setAttribute('aria-label', t('删除 Goal'));
     globalThis.setUiHoverTip?.(remove, t('删除 Goal'));
-    remove.appendChild(icon(['M4 7h16', 'M9 7V4h6v3', 'M7 7l1 13h8l1-13', 'M10 11v5', 'M14 11v5']));
+    remove.appendChild(msIconEl('delete'));
     const review = element('button', 'chat-goal-review-btn', t('结果审核'));
     review.type = 'button';
     globalThis.setUiHoverTip?.(review, t('结果审核'));

@@ -52,7 +52,7 @@
         behaviorLabel(r.behavior) + (r.enabled === false ? ' ' + W.chip(t('已停用', 'Off')) : ''),
         esc(actionLabel(r.action)) + ' · <span class="st-mono">' + esc(r.pattern) + '</span>' +
           (r.source ? ' · ' + esc(r.source) : ''),
-        '<button type="button" class="st-btn sm text danger" data-act="rule-del" data-id="' + esc(r.id) + '">' + t('删除', 'Delete') + '</button>'
+        '<button type="button" class="st-icon-btn st-danger-subtle" data-act="rule-del" data-id="' + esc(r.id) + '" aria-label="' + esc(t('删除', 'Delete')) + '" title="' + esc(t('删除', 'Delete')) + '"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="delete"></span></button>'
       )).join('');
       const extensions = (d.extensions && d.extensions.extensions) || [];
       const extRows = extensions.map((x) => W.lrow(
@@ -186,7 +186,7 @@
               (v.path_kind ? ' data-path-kind="' + esc(v.path_kind) + '"' : '') + '>';
           return W.row('<span class="st-mono">' + esc(v.key) + '</span>',
             hint || (overridden ? t('已覆盖默认值', 'Overridden') : t('使用默认值', 'Default')),
-            control + '<button type="button" class="st-btn sm text" data-act="env-reset" data-key="' + esc(v.key) + '">' + t('恢复默认', 'Reset') + '</button>',
+            control + '<button type="button" class="st-icon-btn" data-act="env-reset" data-key="' + esc(v.key) + '" aria-label="' + esc(t('恢复默认', 'Reset')) + '" title="' + esc(t('恢复默认', 'Reset')) + '"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="restart_alt"></span></button>',
             '', v.key + ' ' + (v.hint || ''));
         }).join(''))).join('');
       return W.search(t('搜索变量名', 'Search variable'), A.search) +

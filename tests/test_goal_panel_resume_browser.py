@@ -121,7 +121,7 @@ def test_blocked_goal_can_resume_from_both_entries(consoles, entry, exhausted):
     button = page.locator('#' + entry).get_by_role('button', name='继续 Goal', exact=True)
     assert button.is_visible()
     if entry == 'strip':
-        assert button.locator('svg path').get_attribute('d') == 'm8 5 11 7-11 7Z'
+        assert button.locator('.ms-icon').get_attribute('data-icon') == 'play_arrow'
     else:
         assert button.locator('.chat-goal-icon-play').get_attribute('hidden') is None
         assert button.locator('.chat-goal-icon-pause').get_attribute('hidden') is not None

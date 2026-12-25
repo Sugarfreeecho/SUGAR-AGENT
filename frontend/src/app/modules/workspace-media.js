@@ -530,21 +530,21 @@ function ensureDurableAttachmentPreviewDialog() {
     caption.className = 'attachment-image-viewer-caption';
     var controls = document.createElement('div');
     controls.className = 'attachment-image-viewer-controls';
-    var zoomOut = createDurableAttachmentPreviewButton('−', '缩小图片', function () {
+    var zoomOut = createDurableAttachmentPreviewButton('zoom_out', '缩小图片', function () {
         zoomDurableAttachmentPreview(dialog, dialog._previewScale / 1.25);
-    });
+    }, true);
     var zoomLabel = document.createElement('output');
     zoomLabel.className = 'attachment-image-viewer-zoom';
     zoomLabel.setAttribute('aria-label', '图片缩放比例');
-    var zoomIn = createDurableAttachmentPreviewButton('+', '放大图片', function () {
+    var zoomIn = createDurableAttachmentPreviewButton('zoom_in', '放大图片', function () {
         zoomDurableAttachmentPreview(dialog, dialog._previewScale * 1.25);
-    });
-    var actualSize = createDurableAttachmentPreviewButton('100%', '原始尺寸', function () {
+    }, true);
+    var actualSize = createDurableAttachmentPreviewButton('view_real_size', '原始尺寸', function () {
         if (dialog._previewFitSize) zoomDurableAttachmentPreview(dialog, 1 / dialog._previewFitSize.scale, null, true);
-    });
-    var fit = createDurableAttachmentPreviewButton('适应窗口', '适应窗口', function () {
+    }, true);
+    var fit = createDurableAttachmentPreviewButton('fit_screen', '适应窗口', function () {
         zoomDurableAttachmentPreview(dialog, 1, null, true);
-    });
+    }, true);
     controls.appendChild(zoomOut);
     controls.appendChild(zoomLabel);
     controls.appendChild(zoomIn);
@@ -554,7 +554,8 @@ function ensureDurableAttachmentPreviewDialog() {
     close.type = 'button';
     close.className = 'attachment-image-viewer-close';
     close.setAttribute('aria-label', '关闭图片预览');
-    close.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>';
+    close.setAttribute('data-ui-tip', '关闭');
+    close.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('close') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>';
     close.addEventListener('click', function () { dialog.close(); });
     header.appendChild(caption);
     header.appendChild(controls);
@@ -678,13 +679,18 @@ function ensureDurableAttachmentPreviewDialog() {
     return dialog;
 }
 
-function createDurableAttachmentPreviewButton(label, title, onClick) {
+function createDurableAttachmentPreviewButton(label, title, onClick, isIcon) {
     var button = document.createElement('button');
     button.type = 'button';
-    button.className = 'attachment-image-viewer-action';
-    button.textContent = label;
+    button.className = 'attachment-image-viewer-action' + (isIcon ? ' attachment-image-viewer-action--icon' : '');
+    if (isIcon) {
+        button.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon(label) : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + label + '"></span>';
+    } else {
+        button.textContent = label;
+    }
     button.title = title;
     button.setAttribute('aria-label', title);
+    button.setAttribute('data-ui-tip', title);
     button.addEventListener('click', onClick);
     return button;
 }

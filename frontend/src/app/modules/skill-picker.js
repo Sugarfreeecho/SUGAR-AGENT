@@ -95,7 +95,7 @@ function removeStoredSkillPickerDraft(sessionId) {
 }
 
 function skillPickerPlusIcon() {
-    return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+    return (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('add') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="add"></span>';
 }
 
 function syncSkillPickerButton() {
@@ -153,10 +153,8 @@ function renderSkillPickerError(err) {
 }
 
 function skillPickerToggleIcon(action) {
-    if (action === 'enable') {
-        return '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></svg>';
-    }
-    return '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m5.5 5.5 13 13"/></svg>';
+    var name = action === 'enable' ? 'power_settings_new' : 'block';
+    return (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon(name) : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
 }
 
 function skillPickerToggleHtml(enabled) {
@@ -164,11 +162,12 @@ function skillPickerToggleHtml(enabled) {
 }
 
 function skillPickerOpenPageHtml() {
-    return '<span class="skill-picker-toggle-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5h5v5"/><path d="m10 14 9-9"/><path d="M19 13v6H5V5h6"/></svg></span>';
+    var ico = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('open_in_new') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="open_in_new"></span>';
+    return '<span class="skill-picker-toggle-ico" aria-hidden="true">' + ico + '</span>';
 }
 
 function skillPickerGroupChevronHtml() {
-    return '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 5 5 5-5 5"/></svg>';
+    return (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('chevron_right') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="chevron_right"></span>';
 }
 
 function skillPickerGroupHtml(tab, key, title, summary, bodyHtml, summaryClass) {
@@ -443,7 +442,7 @@ function renderSkillPicker(opts) {
         + '<div class="skill-picker-title">' + skillPickerEscape(title)
         + (total ? ' <span class="skill-picker-total">' + skillPickerEscape(total) + '</span>' : '')
         + '</div>'
-        + '<button type="button" class="skill-picker-clear' + (activeTab === 'skills' ? '' : ' is-hidden') + '"' + (activeTab === 'skills' ? '' : ' tabindex="-1" aria-hidden="true"') + '>清空</button>'
+        + '<button type="button" class="skill-picker-clear' + (activeTab === 'skills' ? '' : ' is-hidden') + '"' + (activeTab === 'skills' ? '' : ' tabindex="-1" aria-hidden="true"') + ' aria-label="清空" data-ui-tip="清空">' + ((window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('clear_all') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="clear_all"></span>') + '</button>'
         + '</div>'
         + '<div class="skill-picker-tabs" role="tablist" aria-label="Skill">'
         + '<button type="button" class="skill-picker-tab' + (activeTab === 'skills' ? ' is-active' : '') + '" role="tab" aria-selected="' + (activeTab === 'skills' ? 'true' : 'false') + '" data-skill-picker-tab="skills">Skill</button>'

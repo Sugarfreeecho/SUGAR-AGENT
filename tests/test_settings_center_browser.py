@@ -24,7 +24,7 @@ def test_hovered_picker_trigger_does_not_loop_or_detach_tabs(browser_page):
         if urlsplit(request.request.url).path == '/picker':
             request.fulfill(content_type='text/html', body='''
                 <style>.composer-row{position:absolute;left:40px;top:100px}
-                #skill-picker-btn{width:40px;height:40px}svg{pointer-events:auto}
+                #skill-picker-btn{width:40px;height:40px}.ms-icon{display:inline-block;width:18px;height:18px;pointer-events:auto}
                 #skill-picker-popover{display:none;width:500px}
                 #skill-picker-popover.is-open{display:block}</style>
                 <div class="composer-row"><button id="skill-picker-btn"></button>
@@ -46,7 +46,7 @@ def test_hovered_picker_trigger_does_not_loop_or_detach_tabs(browser_page):
     page.locator('#skill-picker-btn').click()
     page.locator('.skill-picker-option-name').wait_for(state='visible')
     # Keep the pointer over the child that reconciliation previously replaced.
-    page.locator('#skill-picker-btn svg').hover()
+    page.locator('#skill-picker-btn .ms-icon').hover()
     page.wait_for_timeout(150)
     replacements = page.evaluate('triggerReplacements')
     page.wait_for_timeout(400)

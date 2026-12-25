@@ -296,21 +296,23 @@ function pubarActivate(id) {
 
 /* ── 窄态条目区（输入框上方）：左栏收起时承载「会话状态」条目；点击条目不展开左栏，而是打开浮窗 ── */
 var PUBAR_NARROW_ICONS = {
-    pane: '<rect x="4" y="5" width="16" height="14" rx="2.5"/><path d="M4 9.5h16"/>',
-    grid: '<rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/>',
-    check: '<circle cx="12" cy="12" r="8.2"/><path d="M8.3 12.4l2.6 2.6 4.9-5.2"/>',
-    target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.4"/>',
-    diff: '<path d="M5 7h14M5 12h14M5 17h6"/><path d="M17.5 16.5h4M19.5 14.5v4" stroke-width="1.6"/>',
-    pause: '<path d="M9 5v14M15 5v14"/>',
-    play: '<path d="m8 5 11 7-11 7Z"/>',
-    edit: '<path d="m4 20 4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10Z"/><path d="m14 7 3 3"/>',
-    trash: '<path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5"/>',
-    chevron: '<path d="M18 15l-6-6-6 6"/>',
+    pane: 'web_asset',
+    grid: 'grid_view',
+    check: 'check_circle',
+    target: 'target',
+    diff: 'difference',
+    pause: 'pause',
+    play: 'play_arrow',
+    edit: 'edit',
+    trash: 'delete',
+    chevron: 'keyboard_arrow_up',
 };
 
 function pubarNarrowIcon(name) {
-    var body = PUBAR_NARROW_ICONS[String(name || '')] || PUBAR_NARROW_ICONS.pane;
-    return '<svg viewBox="0 0 24 24" aria-hidden="true">' + body + '</svg>';
+    var ligature = PUBAR_NARROW_ICONS[String(name || '')] || PUBAR_NARROW_ICONS.pane;
+    return (globalThis.MyAgentIcons && globalThis.MyAgentIcons.icon)
+        ? globalThis.MyAgentIcons.icon(ligature)
+        : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + ligature + '"></span>';
 }
 
 function pubarNarrowConfigOf(pane) {

@@ -50,7 +50,7 @@ export function renderSessionPanel(context) {
     const clear = document.createElement('button');
     clear.type = 'button';
     clear.className = 'chat-todo-plan-close';
-    clear.textContent = '×';
+    clear.innerHTML = '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>';
     globalThis.setUiHoverTip?.(clear, translated('清除当前计划'));
     clear.setAttribute('aria-label', translated('清除计划'));
 

@@ -114,7 +114,7 @@ def test_task_create_edit_pause_run_history_and_delete(schedules):
     assert task["notification"] == "always"
     assert task["misfire"] == "skip"
     page.locator('[data-act="schedule-toggle"]').click()
-    page.wait_for_function("document.querySelector('[data-act=schedule-toggle]')?.textContent==='启用'")
+    page.wait_for_function("document.querySelector('[data-act=schedule-toggle]')?.getAttribute('aria-label')==='启用'")
     page.locator('[data-act="schedule-run"]').click()
     page.locator('[data-act="schedule-history"]').click()
     page.locator('.st-schedule-run').wait_for()
@@ -260,7 +260,7 @@ def test_error_filter_toggle_keeps_all_and_existing_disables_workspace(schedules
     assert "Broken task" in page.locator('.st-schedule-row:not([hidden])').inner_text()
     page.locator('[data-act="schedule-filter"][data-val="all"]').click()
     page.locator('[data-act="schedule-toggle"][data-id="ok-1"]').click()
-    page.wait_for_function("document.querySelector('[data-act=schedule-toggle][data-id=ok-1]')?.textContent==='启用'")
+    page.wait_for_function("document.querySelector('[data-act=schedule-toggle][data-id=ok-1]')?.getAttribute('aria-label')==='启用'")
     # Toggling while on 'all' must keep the 'all' filter active instead of switching away.
     assert "is-on" in (page.locator('[data-act="schedule-filter"][data-val="all"]').get_attribute("class") or "")
     page.locator('[data-act="schedule-edit"][data-id="ok-1"]').click()

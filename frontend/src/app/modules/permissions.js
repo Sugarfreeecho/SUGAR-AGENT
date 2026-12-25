@@ -6,11 +6,9 @@ var mcpRegistrationPromptBusy = false;
 var mcpRegistrationPrompted = new Set();
 
 var PERMISSION_MODE_ICONS = {
-    ask_for_approval: '<path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/>',
-    approve_for_me: '<path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/><path d="M9.2 11.8l2 2 3.8-4"/>',
-    // 完全访问：盾牌警示（与 盾 / 盾+勾 同家族；对标 ZCode 的 ShieldAlert + text-warning 处理）
-    // 圆点必须 stroke="none"：SVG 会继承父级 stroke-width=1.8，否则圆点被撑到 3.8 单位（过大）
-    full_access: '<path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6z"/><path d="M12 8v4"/><circle cx="12" cy="16" r="0.9" fill="currentColor" stroke="none"/>',
+    ask_for_approval: 'shield',
+    approve_for_me: 'gpp_good',
+    full_access: 'gpp_maybe',
 };
 
 function permissionModeLabel(mode) {
@@ -99,8 +97,7 @@ function showGlobalWarningBanner(message, options) {
         notice.setAttribute('role', 'alert');
         notice.setAttribute('aria-live', 'assertive');
         notice.innerHTML =
-            '<svg class="pgw-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-            + '<path d="M12 3 2.5 20h19z"/><path d="M12 9.5v4.6"/><path d="M12 17.8v.01"/></svg>'
+            ((window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('warning', 'pgw-ico') : '<span class="ms-icon pgw-ico" aria-hidden="true" data-i18n-skip="1" data-icon="warning"></span>')
             + '<span class="pgw-text"></span>'
             + '<button type="button" class="pgw-ok">确认</button>';
         notice._clearDismissTimer = function () {
@@ -202,7 +199,7 @@ function renderPermissionMode(status) {
     }
     if (triggerIco) {
         var mode = status && status.mode;
-        triggerIco.innerHTML = PERMISSION_MODE_ICONS[mode] || PERMISSION_MODE_ICONS.ask_for_approval;
+        triggerIco.setAttribute('data-icon', PERMISSION_MODE_ICONS[mode] || PERMISSION_MODE_ICONS.ask_for_approval);
     }
     if (trigger) trigger.disabled = !controlsEnabled || permissionModeBusy;
     if (!menu) return;

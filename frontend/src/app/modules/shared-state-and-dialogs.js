@@ -405,8 +405,8 @@ function closeUiModal(result) {
     }
 }
 
-var UI_MODAL_SVG_TRASH = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
-var UI_MODAL_SVG_INFO = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>';
+var UI_MODAL_SVG_TRASH = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('delete') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="delete"></span>';
+var UI_MODAL_SVG_INFO = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('info') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="info"></span>';
 
 function openUiModal(options) {
     return new Promise(function (resolve) {

@@ -261,7 +261,7 @@ export function mountNativeSettings({ root, settings: A, markup, mountConsole, k
             '<form id="select" class="wf-session-picker"><input id="session" class="st-input" list="sessions" required maxlength="160" placeholder="选择最近会话，或输入会话 ID" autocomplete="off">' +
             '<button class="st-btn primary">打开会话</button></form><datalist id="sessions"></datalist>', 'block') +
         '<div id="sync-status" class="wf-sync st-caption" role="status">等待绑定会话</div>',
-        '<button id="refresh" class="st-btn sm" type="button" aria-label="刷新状态">刷新</button>');
+        '<button id="refresh" class="st-icon-btn" type="button" aria-label="刷新状态" title="刷新状态"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="refresh"></span></button>');
     session.replaceWith(replacement.firstElementChild);
     root.querySelectorAll('.card').forEach(card => {
         card.classList.replace('card', 'st-card');

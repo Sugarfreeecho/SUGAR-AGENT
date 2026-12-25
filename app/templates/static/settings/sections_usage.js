@@ -476,7 +476,7 @@
 
   function detailShell() {
     return '<div class="st-ud-head">' +
-      '<button type="button" class="st-btn sm" data-act="usage-back">← ' + t('返回汇总', 'Back') + '</button>' +
+      '<button type="button" class="st-btn sm" data-act="usage-back"><span class="ms-icon" style="--ms-size:15px" aria-hidden="true" data-i18n-skip="1" data-icon="arrow_back"></span> ' + t('返回汇总', 'Back') + '</button>' +
       '<div><b>' + esc(view.name || view.id) + '</b>' +
       '<code class="st-mono">' + esc(view.id) + '</code></div></div>' +
       '<div data-ud-slot><div class="st-hint">' + t('加载明细…', 'Loading…') + '</div></div>';
@@ -562,7 +562,7 @@
         '"Speed" is output tokens after the first token divided by generation seconds; requests without generation timing are excluded. ' +
         'Providers report tokens differently, so cross-model sums are a trend indicator only.') +
         ' · ' + t('统计于 ', 'Built ') + esc(String(data.generatedAt || '').replace('T', ' ').replace('Z', '')) +
-        ' <button type="button" class="st-btn sm text" data-act="usage-refresh">' + t('重新统计', 'Rebuild') + '</button>');
+        ' <button type="button" class="st-icon-btn" data-act="usage-refresh" aria-label="' + esc(t('重新统计', 'Rebuild')) + '" title="' + esc(t('重新统计', 'Rebuild')) + '"><span class="ms-icon" style="--ms-size:15px" aria-hidden="true" data-i18n-skip="1" data-icon="refresh"></span></button>');
   }
 
   A.registerSection({

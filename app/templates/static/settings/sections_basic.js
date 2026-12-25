@@ -405,12 +405,14 @@
     return String(Math.round(n));
   }
 
+  const msIcon = (name, extra) => '<span class="ms-icon' + (extra ? ' ' + extra : '') + '" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
   const UI_ICONS = {
-    plus: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>',
-    up: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 10 8 6.5 11.5 10"/></svg>',
-    down: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6 8 9.5 11.5 6"/></svg>',
-    edit: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L6.2 12l-2.9.8.8-2.9 7.2-7.2Z"/></svg>',
-    trash: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 4.4h10.4M6 4.4V3.1a.9.9 0 0 1 .9-.9h2.2a.9.9 0 0 1 .9.9v1.3M4.4 4.4l.6 8.3a1 1 0 0 0 1 .9h4a1 1 0 0 0 1-.9l.6-8.3"/></svg>',
+    plus: msIcon('add'),
+    up: msIcon('arrow_upward'),
+    down: msIcon('arrow_downward'),
+    edit: msIcon('edit'),
+    trash: msIcon('delete'),
+    test: msIcon('network_check'),
   };
 
   function renderProviderSummaryHtml(provider) {
@@ -875,10 +877,7 @@
   }
 
   /* ── 模型档案排序：拖手柄 / ↑↓ 键（支持按服务商分组内的实时排序 + 服务商整体排序） ── */
-  const GRIP_SVG = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">' +
-    '<circle cx="6" cy="4" r="1.25"/><circle cx="10" cy="4" r="1.25"/>' +
-    '<circle cx="6" cy="8" r="1.25"/><circle cx="10" cy="8" r="1.25"/>' +
-    '<circle cx="6" cy="12" r="1.25"/><circle cx="10" cy="12" r="1.25"/></svg>';
+  const GRIP_SVG = msIcon('drag_indicator');
   let profileDrag = null;
   const profileAnimations = new WeakMap();
 
@@ -1106,9 +1105,9 @@
             '</div>' +
             '<div class="st-li-act">' +
               W.sw('profile:' + p.id, !isOff) +
-              '<button type="button" class="st-btn sm text" data-act="model-connect-row" data-id="' + esc(p.id) + '">' + t('测试', 'Test') + '</button>' +
-              '<button type="button" class="st-btn sm text" data-act="model-edit" data-id="' + esc(p.id) + '">' + t('编辑', 'Edit') + '</button>' +
-              '<button type="button" class="st-btn sm text st-danger-subtle" data-act="model-del" data-id="' + esc(p.id) + '" data-name="' + esc(p.name || p.model) + '">' + t('删除', 'Delete') + '</button>' +
+              '<button type="button" class="st-icon-btn" data-act="model-connect-row" data-id="' + esc(p.id) + '" aria-label="' + esc(t('测试连通', 'Test connection')) + '" title="' + esc(t('测试连通', 'Test connection')) + '">' + UI_ICONS.test + '</button>' +
+              '<button type="button" class="st-icon-btn" data-act="model-edit" data-id="' + esc(p.id) + '" aria-label="' + esc(t('编辑模型', 'Edit model')) + '" title="' + esc(t('编辑模型', 'Edit model')) + '">' + UI_ICONS.edit + '</button>' +
+              '<button type="button" class="st-icon-btn st-danger-subtle" data-act="model-del" data-id="' + esc(p.id) + '" data-name="' + esc(p.name || p.model) + '" aria-label="' + esc(t('删除模型', 'Delete model')) + '" title="' + esc(t('删除模型', 'Delete model')) + '">' + UI_ICONS.trash + '</button>' +
             '</div>' +
           '</div>';
         }).join('');
@@ -1243,9 +1242,11 @@
         return;
       }
       if (act === 'model-connect-row') {
-        const label = el.textContent;
+        const prevHtml = el.innerHTML;
+        const prevTitle = el.title;
         el.disabled = true;
-        el.textContent = t('测试中…', 'Testing…');
+        el.innerHTML = msIcon('progress_activity', 'ms-icon--spin');
+        el.title = t('测试中…', 'Testing…');
         api('/api/model_profiles/connectivity', { method: 'POST', body: { id: el.dataset.id } })
           .then((res) => {
             const probe = (res && res.probe) || {};
@@ -1253,7 +1254,7 @@
             toast(describeConnectivity(probe) + (detail ? ' · ' + detail : ''), connectKind(probe.state) !== 'ok');
           })
           .catch(reportError)
-          .finally(() => { el.disabled = false; el.textContent = label; });
+          .finally(() => { el.disabled = false; el.innerHTML = prevHtml; el.title = prevTitle; });
         return;
       }
       if (act === 'model-del') {
@@ -1484,8 +1485,8 @@
       const rows = skills.map((s) => W.lrow(W.tip(esc(s.name), s.description || '', 'st-mono'), '',
         (s.enabled === false ? W.chip(t('已停用', 'Off')) : W.chip(t('已启用', 'On'))) +
         W.sw('skill:' + s.name, s.enabled !== false) +
-        '<button type="button" class="st-btn sm text danger" data-act="skill-del" data-name="' + esc(s.name) + '">' +
-          t('移除', 'Remove') + '</button>',
+        '<button type="button" class="st-icon-btn st-danger-subtle" data-act="skill-del" data-name="' + esc(s.name) + '" aria-label="' + esc(t('移除技能', 'Remove skill')) + '" title="' + esc(t('移除技能', 'Remove skill')) + '">' +
+          UI_ICONS.trash + '</button>',
         s.name + ' ' + (s.description || ''))).join('');
       return W.search(t('搜索技能', 'Search skills'), A.search) +
         W.card(t('已安装技能', 'Installed skills'),

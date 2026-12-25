@@ -246,7 +246,7 @@ function sessionGroupChevronSvg() {
     if (typeof SIDEBAR_ICON_SVG !== 'undefined' && SIDEBAR_ICON_SVG && SIDEBAR_ICON_SVG.chevron) {
         return SIDEBAR_ICON_SVG.chevron;
     }
-    return '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 10 5 5 5-5"></path></svg>';
+    return (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('keyboard_arrow_down') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_down"></span>';
 }
 
 /** 归档加载按钮的文案：merged=true 时按钮在会话目录末尾（工作目录模式）。 */

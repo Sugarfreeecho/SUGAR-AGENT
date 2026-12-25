@@ -11,12 +11,19 @@ export function installChatExtension() {
         node.addEventListener(type, callback, options);
         listeners.push(() => node.removeEventListener(type, callback, options));
     };
+    const msIcon = name => '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
+    const setIconBtn = (el, iconName, label) => {
+        if (!el) return;
+        el.innerHTML = msIcon(iconName);
+        el.setAttribute('aria-label', label);
+        el.title = label;
+        globalThis.setUiHoverTip?.(el, label);
+    };
     const mic = document.createElement('button');
     mic.type = 'button'; mic.id = 'speech-input-btn'; mic.className = 'voice-mic';
-    mic.setAttribute('aria-label', t('语音输入', 'Voice input'));
     mic.setAttribute('aria-haspopup', 'dialog'); mic.setAttribute('aria-expanded', 'false');
     mic.setAttribute('aria-pressed', 'false');
-    mic.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/></svg>';
+    setIconBtn(mic, 'mic', t('语音输入', 'Voice input'));
     send.before(mic);
     // A compact bar that sits on top of the composer instead of a dialog: the mic
     // starts recording on the first click and the bar only reports state.
@@ -29,12 +36,12 @@ export function installChatExtension() {
         + '<button type="button" data-settings></button><button type="button" data-cancel></button>'
         + '<button type="button" data-finish></button><button type="button" data-insert></button>'
         + '<button type="button" data-pause></button><button type="button" data-playstop></button></div>';
-    dock.querySelector('[data-settings]').textContent = t('语音设置', 'Settings');
-    dock.querySelector('[data-cancel]').textContent = t('取消', 'Cancel');
-    dock.querySelector('[data-finish]').textContent = t('完成', 'Done');
-    dock.querySelector('[data-insert]').textContent = t('插入', 'Insert');
-    dock.querySelector('[data-pause]').textContent = t('暂停', 'Pause');
-    dock.querySelector('[data-playstop]').textContent = t('停止朗读', 'Stop');
+    setIconBtn(dock.querySelector('[data-settings]'), 'settings', t('语音设置', 'Settings'));
+    setIconBtn(dock.querySelector('[data-cancel]'), 'close', t('取消', 'Cancel'));
+    setIconBtn(dock.querySelector('[data-finish]'), 'check', t('完成', 'Done'));
+    setIconBtn(dock.querySelector('[data-insert]'), 'keyboard_return', t('插入', 'Insert'));
+    setIconBtn(dock.querySelector('[data-pause]'), 'pause', t('暂停', 'Pause'));
+    setIconBtn(dock.querySelector('[data-playstop]'), 'stop', t('停止朗读', 'Stop'));
     const dockText = dock.querySelector('.voice-dock-text');
     const dockTime = dock.querySelector('.voice-dock-time');
     const waveBars = [...dock.querySelectorAll('.voice-wave i')];
@@ -118,7 +125,7 @@ export function installChatExtension() {
         for (const control of active.controls || []) control.remove();
         if (active.button) {
             active.button.classList.remove('is-playing');
-            active.button.textContent = t('朗读', 'Read aloud');
+            setIconBtn(active.button, 'volume_up', t('朗读', 'Read aloud'));
             active.button.setAttribute('aria-pressed', 'false');
         }
         updatePlaybackDock();
@@ -241,7 +248,9 @@ export function installChatExtension() {
             return;
         }
         const active = { button, wrap, items, abort: new AbortController() }; playback = active;
-        button.classList.add('is-playing'); button.textContent = t('停止朗读', 'Stop reading'); button.setAttribute('aria-pressed', 'true');
+        button.classList.add('is-playing');
+        setIconBtn(button, 'stop_circle', t('停止朗读', 'Stop reading'));
+        button.setAttribute('aria-pressed', 'true');
         mountControls(active);
         updatePlaybackDock();
         try {
@@ -279,7 +288,7 @@ export function installChatExtension() {
         if (active && !onCard) {
             const paused = !!active.paused;
             setState(paused ? 'paused' : 'playing', paused ? t('已暂停', 'Paused') : t('正在朗读', 'Reading aloud'));
-            dock.querySelector('[data-pause]').textContent = paused ? t('继续', 'Resume') : t('暂停', 'Pause');
+            setIconBtn(dock.querySelector('[data-pause]'), paused ? 'play_arrow' : 'pause', paused ? t('继续', 'Resume') : t('暂停', 'Pause'));
             dock.querySelector('[data-pause]').setAttribute('aria-pressed', paused ? 'true' : 'false');
             dockMode = 'playback';
         } else if (dockMode === 'playback') {
@@ -293,18 +302,18 @@ export function installChatExtension() {
         const bar = active.button.parentElement;
         if (!bar) return;
         const pause = document.createElement('button');
-        pause.type = 'button'; pause.className = 'msg-tb voice-pause';
-        pause.textContent = t('暂停', 'Pause');
+        pause.type = 'button'; pause.className = 'msg-tb msg-tb--icon voice-pause';
+        setIconBtn(pause, 'pause', t('暂停', 'Pause'));
         pause.setAttribute('aria-pressed', 'false');
         pause.onclick = event => {
             event.stopPropagation();
             togglePause(active);
-            pause.textContent = active.paused ? t('继续', 'Resume') : t('暂停', 'Pause');
+            setIconBtn(pause, active.paused ? 'play_arrow' : 'pause', active.paused ? t('继续', 'Resume') : t('暂停', 'Pause'));
             pause.setAttribute('aria-pressed', active.paused ? 'true' : 'false');
         };
         const restart = document.createElement('button');
-        restart.type = 'button'; restart.className = 'msg-tb voice-restart';
-        restart.textContent = t('从头', 'Restart');
+        restart.type = 'button'; restart.className = 'msg-tb msg-tb--icon voice-restart';
+        setIconBtn(restart, 'replay', t('从头', 'Restart'));
         restart.onclick = event => {
             event.stopPropagation();
             const wrap = active.wrap;
@@ -475,7 +484,8 @@ export function installChatExtension() {
             if (button && button.parentElement) {
                 active.button = button; active.wrap = wrap;
                 autoDone.add(wrap);
-                button.classList.add('is-playing'); button.textContent = t('停止朗读', 'Stop reading');
+                button.classList.add('is-playing');
+                setIconBtn(button, 'stop_circle', t('停止朗读', 'Stop reading'));
                 button.setAttribute('aria-pressed', 'true');
                 mountControls(active);
                 updatePlaybackDock();
@@ -524,8 +534,9 @@ export function installChatExtension() {
     function scan() {
         document.querySelectorAll('.msg-wrap--answer-frame .msg-toolbar').forEach(toolbar => {
             if (toolbar.querySelector('.voice-read')) return;
-            const button = document.createElement('button'); button.type = 'button'; button.className = 'msg-tb voice-read';
-            button.textContent = t('朗读', 'Read aloud'); button.setAttribute('aria-pressed', 'false');
+            const button = document.createElement('button'); button.type = 'button'; button.className = 'msg-tb msg-tb--icon voice-read';
+            setIconBtn(button, 'volume_up', t('朗读', 'Read aloud'));
+            button.setAttribute('aria-pressed', 'false');
             toolbar.append(button); readButtons.add(button);
             button.onclick = event => { event.stopPropagation(); void read(toolbar.closest('.msg-wrap--answer-frame'), button, true); };
         });

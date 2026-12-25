@@ -33,9 +33,12 @@
 }
 .change-review-count { flex: 0 0 auto; color: var(--text-tertiary); font-size: .58rem; }
 .change-review-view {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.55rem; height: 1.55rem; padding: 0;
     border: 1px solid var(--border-glass); border-radius: 6px; background: var(--surface-glass2);
-    color: var(--text-secondary); font: 600 .61rem/1.2 var(--sans); padding: .27rem .38rem; cursor: pointer;
+    color: var(--text-secondary); cursor: pointer;
 }
+.change-review-view .ms-icon { font-size: .92rem; }
 .change-review-view:hover { color: var(--text-primary); border-color: rgba(var(--accent-rgb),.45); }
 .change-review-reverted-tag {
     flex: 0 0 auto; border: 1px solid var(--border-glass); border-radius: 999px;
@@ -80,7 +83,9 @@
     font-variant-numeric: tabular-nums;
 }
 #chat-todo-plan .pubar-pane .change-review-view,
-.pubar-narrow-popover .pubar-pane .change-review-view { padding: 0.16rem 0.34rem; font: 500 0.56rem/1.2 var(--sans); }
+.pubar-narrow-popover .pubar-pane .change-review-view { width: 1.35rem; height: 1.35rem; padding: 0; }
+#chat-todo-plan .pubar-pane .change-review-view .ms-icon,
+.pubar-narrow-popover .pubar-pane .change-review-view .ms-icon { font-size: .82rem; }
 /* 列表：与计划列表 .workspace-side-panel-list 同列向/同间隙。 */
 #chat-todo-plan .pubar-pane .change-review-list,
 .pubar-narrow-popover .pubar-pane .change-review-list {

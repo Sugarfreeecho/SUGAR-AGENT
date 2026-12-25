@@ -11,14 +11,14 @@
   // The app shell provides a shared icon set. Standalone settings pages use the
   // same path data as a fallback because they load this vendor file directly.
   var ICONS = global.MyAgentIcons;
-  var FOLDER_SVG = ICONS ? ICONS.svg('folder') :
-    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"></path></svg>';
-  var FOLDER_OPEN_SVG = ICONS ? ICONS.svg('folder-open') :
-    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v1"></path><path d="M3 9h18l-1.7 9.2a2 2 0 0 1-2 1.6H6.7a2 2 0 0 1-2-1.6L3 9z"></path></svg>';
-  var FILE_SVG = ICONS ? ICONS.svg('file') :
-    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z"></path><path d="M13 3v7h7"></path></svg>';
-  var PAPERCLIP_SVG = ICONS ? ICONS.svg('paperclip') :
-    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.1-8.9 8.9a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"></path></svg>';
+  function msFallback(name) {
+    return '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
+  }
+  var FOLDER_SVG = ICONS ? ICONS.svg('folder') : msFallback('folder');
+  var FOLDER_OPEN_SVG = ICONS ? ICONS.svg('folder-open') : msFallback('folder_open');
+  var FILE_SVG = ICONS ? ICONS.svg('file') : msFallback('description');
+  var PAPERCLIP_SVG = ICONS ? ICONS.svg('paperclip') : msFallback('attach_file');
+  var CLOSE_SVG = ICONS && ICONS.icon ? ICONS.icon('close') : msFallback('close');
 
   function injectStyles() {
     if (document.getElementById('myagent-path-picker-styles')) return;
@@ -496,7 +496,7 @@
       remove.type = 'button';
       remove.className = 'composer-attachment-remove';
       remove.setAttribute('aria-label', '移除附件 ' + name);
-      remove.textContent = '×';
+      remove.innerHTML = CLOSE_SVG;
       remove.addEventListener('click', function () { removeChatAttachment(textarea, item); });
       card.appendChild(remove);
       tray.appendChild(card);

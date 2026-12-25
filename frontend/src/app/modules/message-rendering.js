@@ -1087,12 +1087,18 @@ function attachMessageToolbar(wrap, role) {
     }
     var copyButtonLabel = role === 'assistant' ? '导出' : '复制';
     var copyButtonTip = role === 'assistant' ? '导出选项' : '复制';
-    var html = '<button type="button" class="msg-tb" data-act="copy" data-ui-tip="' + copyButtonTip + '" aria-haspopup="true" aria-expanded="false">' + copyButtonLabel + '</button>'
-        + '<button type="button" class="msg-tb" data-act="delete" data-ui-tip="删除">删除</button>';
+    var copyIconName = role === 'assistant' ? 'ios_share' : 'content_copy';
+    var mkIcon = function (name) {
+        return window.MyAgentIcons
+            ? window.MyAgentIcons.icon(name)
+            : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
+    };
+    var html = '<button type="button" class="msg-tb msg-tb--icon" data-act="copy" aria-label="' + copyButtonLabel + '" data-ui-tip="' + copyButtonTip + '" aria-haspopup="true" aria-expanded="false">' + mkIcon(copyIconName) + '</button>'
+        + '<button type="button" class="msg-tb msg-tb--icon" data-act="delete" aria-label="删除" data-ui-tip="删除">' + mkIcon('delete') + '</button>';
     if (role === 'assistant') {
-        html += '<button type="button" class="msg-tb" data-act="branch" data-ui-tip="分支">分支</button>';
+        html += '<button type="button" class="msg-tb msg-tb--icon" data-act="branch" aria-label="分支" data-ui-tip="分支">' + mkIcon('call_split') + '</button>';
     }
-    if (role === 'user') html += '<button type="button" class="msg-tb" data-act="rewrite" data-ui-tip="改写">改写</button>';
+    if (role === 'user') html += '<button type="button" class="msg-tb msg-tb--icon" data-act="rewrite" aria-label="改写" data-ui-tip="改写">' + mkIcon('edit') + '</button>';
     bar.insertAdjacentHTML('beforeend', html);
     if (role === 'assistant') {
         var copyPopover = document.createElement('div');
@@ -1114,7 +1120,7 @@ function attachMessageToolbar(wrap, role) {
     }
     bar.querySelectorAll('.msg-tb').forEach(bindUiHoverTip);
     bar.addEventListener('click', function (e) {
-        var t = e.target;
+        var t = e.target && e.target.closest ? e.target.closest('button.msg-tb') : e.target;
         if (!t || t.tagName !== 'BUTTON' || !t.getAttribute) return;
         e.preventDefault();
         e.stopPropagation();
@@ -1524,7 +1530,7 @@ function bindProcessAggregateHeightButton(agg) {
         btn.type = 'button';
         btn.className = 'process-aggregate-resize';
         btn.hidden = true;
-        btn.innerHTML = '<span class="process-aggregate-chevron" aria-hidden="true"></span>';
+        btn.innerHTML = '<span class="ms-icon process-aggregate-chevron" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_up"></span>';
         agg.appendChild(btn);
     }
     if (!btn.dataset.bound) {
@@ -2278,7 +2284,7 @@ function ensureProcessGroup(ctx) {
         + '<div class="process-aggregate-brief"></div></div>'
         + '<div class="process-aggregate-body"></div>'
         + '<button type="button" class="process-aggregate-resize" aria-label="展开执行过程高度" aria-expanded="false" data-ui-tip="展开执行过程高度" hidden>'
-        + '<span class="process-aggregate-chevron" aria-hidden="true"></span></button>';
+        + '<span class="ms-icon process-aggregate-chevron" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_up"></span></button>';
     if (!replayingMessages) {
         if (turnStartedAt || ctx.runStartedAt) applyRunStartedAtToProcessGroup(wrap, ctx.runStartedAt);
         else {
@@ -2795,7 +2801,7 @@ window.addEventListener('blur', function () {
 
 // 「选择」= 已创建的工作目录下拉（session-management.js::renderWelcomeSessionDirectoryMenu），
 // 右侧文件夹图标 = 系统「选择文件夹」对话框（原「选择 >」的行为）。
-const WELCOME_HTML = `<div class="welcome" role="status"><div class="welcome-icon" aria-hidden="true"><img src="/assets/sugar-logo.png" alt="" draggable="false"></div><strong>开始一段新的对话</strong><p>在左侧侧栏新建或选择会话。Enter 发送，Ctrl+Enter / Shift+Enter 换行。</p><div class="welcome-session-directory" role="group" aria-label="本会话工作目录" hidden>${window.MyAgentIcons.svg('folder', 'welcome-session-directory-icon')}<div class="welcome-session-directory-copy"><span class="welcome-session-directory-caption">会话工作目录</span><span class="welcome-session-directory-name" data-welcome-session-directory-name>默认工作目录</span><span class="welcome-session-directory-path" data-welcome-session-directory-path data-i18n-skip="1"></span></div><div class="welcome-session-directory-actions"><div class="sidebar-popup welcome-session-directory-popup" data-welcome-session-directory-menu-wrap><button type="button" class="welcome-session-directory-picker" data-popup-trigger aria-haspopup="menu" aria-expanded="false" aria-label="选择已创建的工作目录" data-ui-tip="选择已创建的工作目录"><span>选择</span><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"></path></svg></button><div class="sidebar-popup-menu welcome-session-directory-menu" role="menu" aria-label="选择已创建的工作目录" data-welcome-session-directory-menu></div></div><button type="button" class="welcome-session-directory-browse" data-welcome-session-directory-browse aria-label="选择文件夹" data-ui-tip="选择文件夹">${window.MyAgentIcons.svg('folder')}</button></div></div></div>`;
+const WELCOME_HTML = `<div class="welcome" role="status"><div class="welcome-icon" aria-hidden="true"><img src="/assets/sugar-logo.png" alt="" draggable="false"></div><strong>开始一段新的对话</strong><p>在左侧侧栏新建或选择会话。Enter 发送，Ctrl+Enter / Shift+Enter 换行。</p><div class="welcome-session-directory" role="group" aria-label="本会话工作目录" hidden>${window.MyAgentIcons.svg('folder', 'welcome-session-directory-icon')}<div class="welcome-session-directory-copy"><span class="welcome-session-directory-caption">会话工作目录</span><span class="welcome-session-directory-name" data-welcome-session-directory-name>默认工作目录</span><span class="welcome-session-directory-path" data-welcome-session-directory-path data-i18n-skip="1"></span></div><div class="welcome-session-directory-actions"><div class="sidebar-popup welcome-session-directory-popup" data-welcome-session-directory-menu-wrap><button type="button" class="welcome-session-directory-picker" data-popup-trigger aria-haspopup="menu" aria-expanded="false" aria-label="选择已创建的工作目录" data-ui-tip="选择已创建的工作目录"><span>选择</span>${(window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('keyboard_arrow_down') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_down"></span>'}</button><div class="sidebar-popup-menu welcome-session-directory-menu" role="menu" aria-label="选择已创建的工作目录" data-welcome-session-directory-menu></div></div><button type="button" class="welcome-session-directory-browse" data-welcome-session-directory-browse aria-label="选择文件夹" data-ui-tip="选择文件夹">${window.MyAgentIcons.svg('folder-open')}</button></div></div></div>`;
 
 function historyLoadScrollsToBottom(sessionId, mode) {
     if (mode === 'bottom') return true;
@@ -3408,7 +3414,9 @@ function formatSessionListDate(sess) {
 }
 
 function sessionDateIcon() {
-    return '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+    return window.MyAgentIcons
+        ? window.MyAgentIcons.icon('schedule', 'session-date-ico')
+        : '<span class="ms-icon session-date-ico" aria-hidden="true" data-i18n-skip="1" data-icon="schedule"></span>';
 }
 
 function buildSessionItemTooltipFromParts(name, dateLine, question) {
@@ -3570,7 +3578,8 @@ function renderSubagentAddressedTitle(br, sub) {
     backChip.setAttribute('data-addressing-back', '1');
     backChip.setAttribute('aria-label', '返回父会话');
     backChip.setAttribute('data-ui-tip', '返回：' + parentName);
-    backChip.textContent = '\u2039 ' + parentName;
+    backChip.innerHTML = ((window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('chevron_left', 'breadcrumb-back-ico') : '<span class="ms-icon breadcrumb-back-ico" aria-hidden="true" data-i18n-skip="1" data-icon="chevron_left"></span>');
+    backChip.appendChild(document.createTextNode(parentName));
     backChip.addEventListener('click', function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -3684,8 +3693,8 @@ function showMermaidRenderError(el, source, err) {
         + '<pre class="mermaid-raw">' + escapeHtml(source) + '</pre>';
 }
 
-var MERMAID_DOWNLOAD_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>';
-var MERMAID_ZOOM_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M21 3l-7 7"/><path d="M9 21H3v-6"/><path d="M3 21l7-7"/></svg>';
+var MERMAID_DOWNLOAD_SVG = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('download') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="download"></span>';
+var MERMAID_ZOOM_SVG = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('open_in_full') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="open_in_full"></span>';
 var mermaidZoomKeyHandler = null;
 
 function closeMermaidZoom() {
@@ -3733,7 +3742,7 @@ function openMermaidZoom(sourceEl) {
     closeBtn.className = 'mermaid-zoom-close';
     closeBtn.setAttribute('aria-label', '关闭放大预览');
     closeBtn.setAttribute('data-ui-tip', '关闭');
-    closeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+    closeBtn.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('close') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>';
 
     var stage = document.createElement('div');
     stage.className = 'mermaid-zoom-stage';
@@ -4145,7 +4154,7 @@ function refreshInputPathChips() {
         rm.className = 'input-path-chip-remove';
         rm.setAttribute('aria-label', '移除 ' + label);
         rm.setAttribute('data-ui-tip', '移除文件路径');
-        rm.textContent = '×';
+        rm.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('close') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>';
         rm.addEventListener('click', function (ev) {
             ev.preventDefault();
             ev.stopPropagation();
@@ -5804,7 +5813,7 @@ function createProcessFeedRow(ctx, type, initialText, streamOpts, runSessionId, 
     var initialCollapseLabel = isReasoningRow ? '收起思考' : '收起工具行';
     var rowCollapseBtn = rowCanCollapse
         ? '<button type="button" class="feed-row-collapse" aria-expanded="true" aria-label="' + initialCollapseLabel + '">'
-            + '<span class="feed-row-collapse-chevron" aria-hidden="true"></span></button>'
+            + '<span class="ms-icon feed-row-collapse-chevron" aria-hidden="true" data-i18n-skip="1" data-icon="keyboard_arrow_up"></span></button>'
         : '';
     row.innerHTML = '<div class="feed-row">'
         + '<span class="feed-label">' + meta.label + '</span>'

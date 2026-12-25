@@ -36,6 +36,7 @@ window.__MYAGENT_SETTINGS__ = __SETTINGS_BOOTSTRAP__;
   } catch (e2) { /* 保持默认档 */ }
 })();
 </script>
+<link rel="stylesheet" href="/assets/material-symbols.css">
 <link rel="stylesheet" href="/static/settings/settings.css?v=__SETTINGS_ASSET_VERSION__">
 </head>
 <body>
@@ -52,9 +53,9 @@ window.__MYAGENT_SETTINGS__ = __SETTINGS_BOOTSTRAP__;
           <h1 id="st-title"></h1>
           <p class="st-sub" id="st-sub"></p>
         </div>
-        <div style="display:flex;gap:8px">
-          <button class="st-btn text sm" id="st-lang" type="button">中/EN</button>
-          <button class="st-btn text sm" id="st-back" type="button">返回聊天</button>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="st-icon-btn" id="st-lang" type="button" aria-label="切换语言" title="切换语言"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="translate"></span></button>
+          <button class="st-icon-btn" id="st-back" type="button" aria-label="返回聊天" title="返回聊天"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span></button>
         </div>
       </header>
       <div class="st-body" id="st-body"></div>

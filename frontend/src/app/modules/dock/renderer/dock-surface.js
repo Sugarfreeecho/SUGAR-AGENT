@@ -209,7 +209,7 @@ class DockSurfaceView {
         addButton.type = 'button';
         addButton.className = 'dock-icon-button dock-add-tab';
         addButton.setAttribute('aria-label', this.labels.addTab || '添加标签');
-        addButton.textContent = '+';
+        addButton.innerHTML = dockMsIcon('add');
         addButton.addEventListener('click', (event) => {
             event.stopPropagation();
             this.intents.addTab(pane.id);
@@ -404,7 +404,7 @@ class DockSurfaceView {
             close.className = 'dock-chip-close';
             close.setAttribute('data-dock-tab-close', tabId);
             close.setAttribute('aria-label', this.labels.closeTab || '关闭标签');
-            close.textContent = '×';
+            close.innerHTML = dockMsIcon('close');
             close.addEventListener('pointerdown', (event) => event.stopPropagation());
             close.addEventListener('click', (event) => {
                 event.stopPropagation();

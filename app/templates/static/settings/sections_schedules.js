@@ -69,6 +69,8 @@
     if (d.kind === 'cron') return 'Cron · ' + row.trigger.expression;
     return name + ' · ' + (d.time || '09:00');
   }
+  const iconBtn = (iconName, label, action, id, extraCls = '') =>
+    '<button type="button" class="st-icon-btn' + (extraCls ? ' ' + extraCls : '') + '" data-act="' + action + '" data-id="' + esc(id) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + iconName + '"></span></button>';
   const button = (label, action, id, variant = 'text sm') => W.btn(label, action, variant, 'data-id="' + esc(id) + '"');
   function taskState(row) {
     if (row.last_error) return 'error';
@@ -106,9 +108,12 @@
         '<div class="st-schedule-row-sub"><span>' + esc(repeatText(row)) + '</span><span>' + esc(zoneText) +
         '</span><span>' + t('下次 ', 'Next ') + esc(date(row.next_run_at, row.trigger.time_zone)) + '</span><span>' + esc(target) + '</span></div>' +
         (row.last_error ? '<p class="st-schedule-error">' + esc(row.last_error.message) + '</p>' : '') + '</div>' +
-        '<div class="st-schedule-row-actions">' + button(t('编辑', 'Edit'), 'schedule-edit', row.id) +
-        button(t('运行', 'Run'), 'schedule-run', row.id) + (!row.completed ? button(row.enabled ? t('暂停', 'Pause') : t('启用', 'Enable'), 'schedule-toggle', row.id) : '') +
-        button(t('记录', 'History'), 'schedule-history', row.id) + button(t('删除', 'Delete'), 'schedule-delete', row.id, 'text sm danger') + '</div></article>';
+        '<div class="st-schedule-row-actions">' +
+        iconBtn('play_arrow', t('运行', 'Run'), 'schedule-run', row.id) +
+        (!row.completed ? iconBtn(row.enabled ? 'pause' : 'play_circle', row.enabled ? t('暂停', 'Pause') : t('启用', 'Enable'), 'schedule-toggle', row.id) : '') +
+        iconBtn('history', t('记录', 'History'), 'schedule-history', row.id) +
+        iconBtn('edit', t('编辑', 'Edit'), 'schedule-edit', row.id) +
+        iconBtn('delete', t('删除', 'Delete'), 'schedule-delete', row.id, 'st-danger-subtle') + '</div></article>';
     }).join('');
     const filters = [
       ['active', t('已启用', 'Active')],
@@ -118,7 +123,8 @@
       ['all', t('全部', 'All')],
     ].map(([value, label]) => W.btn(label, 'schedule-filter', 'sm' + (statusFilter === value ? ' is-on' : ''), 'data-val="' + value + '"')).join('');
     return '<div class="st-schedule-toolbar"><div class="st-schedule-filters">' + filters + '</div><div class="st-acts">' +
-      W.btn(t('刷新', 'Refresh'), 'schedule-refresh', 'sm') + W.btn(t('新建任务', 'New task'), 'schedule-new', 'primary sm') + '</div></div>' +
+      '<button type="button" class="st-icon-btn" data-act="schedule-refresh" aria-label="' + esc(t('刷新', 'Refresh')) + '" title="' + esc(t('刷新', 'Refresh')) + '"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="refresh"></span></button>' +
+      W.btn(t('新建任务', 'New task'), 'schedule-new', 'primary sm') + '</div></div>' +
       (rows || '<div class="st-schedule-empty">' + A.icon('schedules', 30) + '<h3>' + t('把重复的事情交给 Agent', 'Let your agent handle recurring work') +
         '</h3><p>' + t('设置任务内容和时间，后端会在到期后自动执行。', 'Choose instructions and a time. The backend runs the task when due.') +
         '</p>' + W.btn(t('创建第一个任务', 'Create your first task'), 'schedule-new', 'primary') + '</div>') +
@@ -325,8 +331,8 @@
     { region: '大洋洲', label: '密克罗尼西亚时间', zone: 'Pacific/Chuuk' },
     { region: '大洋洲', label: '美属萨摩亚时间', zone: 'Pacific/Pago_Pago' },
   ];
-  const CALENDAR_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="10" rx="2"/><path d="M5 1.5v4M11 1.5v4M2.5 6.5h11"/></svg>';
-  const CLOCK_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>';
+  const CALENDAR_ICON = '<span class="ms-icon" style="--ms-size:15px" aria-hidden="true" data-i18n-skip="1" data-icon="calendar_today"></span>';
+  const CLOCK_ICON = '<span class="ms-icon" style="--ms-size:15px" aria-hidden="true" data-i18n-skip="1" data-icon="schedule"></span>';
   function tzInfo(zone) {
     const key = (A.lang || 'zh') + '|' + zone;
     if (TZ_CACHE.has(key)) return TZ_CACHE.get(key);
@@ -670,7 +676,7 @@
       '<div class="st-acts">' + (op.session_id ? '<a class="st-btn sm text" href="/?session_id=' + encodeURIComponent(op.session_id) + '" target="_top">' + t('打开会话', 'Open chat') + '</a>' : '') +
       (['queued', 'running', 'cancelling'].includes(op.status) ? button(t('取消执行', 'Cancel execution'), 'schedule-cancel', op.operation_id) : '') + '</div></div>').join('');
     openDialog({ title: t('执行记录', 'Execution history'), body: '<div class="st-schedule-history">' +
-      W.btn(t('刷新记录', 'Refresh history'), 'schedule-history', 'sm', 'data-id="' + esc(id) + '"') + (rows || W.empty(t('还没有执行记录', 'No executions yet'))) + '</div>',
+      iconBtn('refresh', t('刷新记录', 'Refresh history'), 'schedule-history', id) + (rows || W.empty(t('还没有执行记录', 'No executions yet'))) + '</div>',
       okText: t('关闭', 'Close') });
   }
   A.registerSection({ id: 'schedules', icon: 'schedules', zh: '定时任务', en: 'Scheduled tasks', mode: 'instant',

@@ -773,8 +773,9 @@ button, input, select, textarea { font-family: var(--sans);
 }
 .session-search-input::placeholder { color: var(--text-placeholder); }
 .session-search-box .session-head-icon { width: 1.25rem; height: 1.25rem; }
-.session-search-box .session-search-advanced { width: auto; padding: 0 .2rem; white-space: nowrap; font-size: .65rem; }
+.session-search-box .session-search-advanced { width: 1.25rem; height: 1.25rem; padding: 0; }
 .session-search-ico svg { width: 0.875rem; height: 0.875rem; }   /* 14px @16 */
+.session-search-ico .ms-icon { font-size: 0.95rem; }
 .session-search-options { padding: .15rem .65rem .45rem; font-size: .7rem; color: var(--text-secondary); }
 .session-search-options[hidden] { display: none; }
 .session-search-options label { display: flex; align-items: center; gap: .35rem; margin-top: .25rem; }
@@ -2179,6 +2180,7 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
     width: 100%; height: 100%; display: block;
     fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
 }
+.pni-ico .ms-icon, .pni-btn .ms-icon, .pni-chev .ms-icon { font-size: 0.96rem; }
 .pni-label { flex: none; font: 400 var(--ui-text-sm)/1.3 var(--sans); color: var(--text-primary); letter-spacing: 0; }
 .pni-chip {
     flex: 0 0 auto; min-width: 0; font-size: var(--ui-text-xs); line-height: 1.4; padding: 0.09rem 0.44rem;
@@ -3633,28 +3635,14 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
     background: linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.08) 30%, rgba(0,0,0,0.18) 100%);
 }
 .process-aggregate-chevron {
-    position: relative; z-index: 1; display: block;
-    width: 12px; height: 8px; flex-shrink: 0;
+    position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 1rem; line-height: 1; flex-shrink: 0;
     transform: rotate(180deg); transform-origin: 50% 50%;
     transition: transform 0.18s var(--ease-out-expo);
 }
 .process-aggregate.is-height-expanded .process-aggregate-chevron { transform: rotate(0deg); }
 .process-aggregate-resize:hover .process-aggregate-chevron { transform: rotate(180deg) scale(1.12); }
 .process-aggregate.is-height-expanded .process-aggregate-resize:hover .process-aggregate-chevron { transform: rotate(0deg) scale(1.12); }
-.process-aggregate-chevron::before,
-.process-aggregate-chevron::after {
-    content: ''; position: absolute; top: 50%; left: 50%;
-    width: 7px; height: 2px; background: currentColor;
-    border-radius: 0; backface-visibility: hidden;
-}
-.process-aggregate-chevron::before {
-    transform-origin: 7px 1px;
-    transform: translate(-6.5px, -1px) rotate(-30deg);
-}
-.process-aggregate-chevron::after {
-    transform-origin: 0 1px;
-    transform: translate(-0.5px, -1px) rotate(30deg);
-}
 
 /* 过程条目 */
 .feed-item {
@@ -3718,12 +3706,11 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
     opacity: 1;
 }
 .feed-row-collapse-chevron {
-    display: inline-block;
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-bottom: 5px solid currentColor;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.95rem;
+    line-height: 1;
     transition: transform 0.18s ease;
 }
 /* Tool rows show their full content while expanded; the row-level fold below
@@ -5035,14 +5022,19 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
     font-weight: 400;
 }
 .skill-picker-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.65rem;
+    height: 1.65rem;
     border: 1px solid transparent;
     border-radius: 8px;
     background: transparent;
     color: var(--text-tertiary);
-    font-size: var(--ui-text-xs);
     cursor: pointer;
-    padding: 0.2rem 0.4rem;
+    padding: 0;
 }
+.skill-picker-clear .ms-icon { font-size: 1rem; }
 .skill-picker-clear:hover {
     color: var(--text-primary);
     background: rgba(255,255,255,0.07);
@@ -5492,11 +5484,7 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
     color: var(--text-tertiary);
 }
 .composer-model-caret {
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid currentColor;
+    font-size: 1rem;
     opacity: 0.72;
     transition: transform 120ms ease;
 }
@@ -5698,14 +5686,17 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 #send-btn {
     background: var(--accent-brand-gradient); border: none;
     color: #fff; font-size: 0.78rem; font-weight: 700;
-    font-family: var(--sans); padding: 0.45rem 0.9rem;
-    border-radius: 12px; cursor: pointer; flex-shrink: 0;
+    font-family: var(--sans);
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 2rem; height: 2rem; padding: 0;
+    border-radius: 999px; cursor: pointer; flex-shrink: 0;
     box-shadow: 0 2px 14px rgba(var(--brand-glow-rgb),0.28);
     transition: transform 0.25s var(--ease-out-expo), box-shadow 0.25s var(--ease-out-expo), background 0.25s var(--ease-out-expo);
     letter-spacing: 0.01em;
     transform: translateY(0);
-    line-height: normal;
+    line-height: 1;
 }
+#send-btn .ms-icon { font-size: 1.15rem; }
 #send-btn:hover:not(:disabled) {
     box-shadow: 0 6px 24px rgba(var(--brand-glow-rgb),0.4);
     transform: translateY(-2px);
@@ -5927,8 +5918,7 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 .composer-permission-trigger:disabled { opacity: 0.5; cursor: default; }
 .composer-permission-ico {
     flex: none;
-    width: 0.95rem;
-    height: 0.95rem;
+    font-size: 1.05rem;
 }
 .composer-permission-label {
     min-width: 0;
@@ -5941,11 +5931,7 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 }
 .composer-permission-caret {
     flex: none;
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid currentColor;
+    font-size: 1rem;
     opacity: 0.72;
 }
 .composer-permission-menu {
@@ -5992,8 +5978,7 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 .permission-mode-option:disabled:hover { background: transparent; border-color: transparent; }
 .permission-mode-ico {
     flex: none;
-    width: 1rem;
-    height: 1rem;
+    font-size: 1.1rem;
     margin-top: 0.05rem;
 }
 .permission-mode-body { display: block; min-width: 0; }
@@ -6587,34 +6572,22 @@ body.session-group-drag-active .session-group-head * { cursor: grabbing !importa
 .human-approval-card .human-card-status { background: rgba(249, 226, 175, 0.1); color: var(--amber-accent); }
 .human-interaction-card.is-terminal .human-card-status { background: rgba(166, 227, 161, 0.09); color: var(--green-accent); }
 .human-terminal-toggle {
-    min-height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.65rem;
+    height: 1.65rem;
     flex: 0 0 auto;
     border: 1px solid var(--border-glass);
     border-radius: 7px;
-    padding: 0.16rem 0.5rem;
+    padding: 0;
     background: transparent;
     color: var(--accent-2);
     cursor: pointer;
-    font: inherit;
-    font-size: var(--ui-text-xs);
 }
+.human-terminal-toggle .ms-icon { font-size: 1.05rem; }
 .human-terminal-toggle:hover { border-color: var(--border-accent); background: rgba(var(--accent-rgb), 0.06); }
 .human-terminal-toggle:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
-/* 箭头用边框折角画，不再用 '⌄' 字形：U+2304 在雅黑/回退字体里会渲染成
-   贴着基线的短横（看起来像文字下划线），且 12px 下与文字基线对不齐。
-   形状与 .process-chev::before / .user-msg-chevron 保持同一套画法。 */
-.human-terminal-toggle::after {
-    content: '';
-    display: inline-block;
-    width: 0.34rem;
-    height: 0.34rem;
-    margin-left: 0.34rem;
-    border-right: 1.4px solid currentColor;
-    border-bottom: 1.4px solid currentColor;
-    vertical-align: 0.14em;
-    transform: rotate(-45deg);
-}
-.human-terminal-toggle[aria-expanded="true"]::after { vertical-align: 0.02em; transform: rotate(45deg); }
 .human-readonly-notice {
     margin: 0.6rem 0.85rem 0;
     padding: 0.4rem 0.55rem;
@@ -7759,3 +7732,92 @@ textarea.plugin-setting-control { resize: vertical; }
     color: var(--text-muted, #888);
 }
 .settings-center-loading[hidden] { display: none; }
+
+/* ── Material Symbols Rounded 统一图标按钮尺寸与对齐 ── */
+.sidebar-settings-btn .ms-icon { font-size: 1.125rem; }
+.sidebar-language-btn .ms-icon { font-size: 1.05rem; }
+.sidebar-brand-notice .ms-icon { font-size: 1rem; }
+.new-session-btn-icon .ms-icon { font-size: 1.05rem; }
+.new-session-menu-btn .ms-icon { font-size: 1.05rem; }
+.session-list-head-chev .ms-icon { font-size: 1rem; }
+.session-head-icon .ms-icon { font-size: 1.05rem; }
+.session-row-icon .ms-icon { font-size: 0.95rem; }
+.session-more-btn .ms-icon { font-size: 1.05rem; }
+.session-favorite-mark .ms-icon,
+.session-pin-mark .ms-icon { font-size: 0.9rem; font-variation-settings: "FILL" 1; }
+.session-date-ico.ms-icon { font-size: 0.78rem; }
+.session-group-folder-icon.ms-icon { font-size: 1rem; }
+.welcome-session-directory-icon.ms-icon { font-size: 1.15rem; }
+.welcome-session-directory-picker .ms-icon { font-size: 1rem; }
+.welcome-session-directory-browse .ms-icon { font-size: 1.05rem; }
+.session-import-browse {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.75rem !important; height: 1.75rem; border-radius: 6px;
+}
+.session-import-browse .ms-icon { font-size: 1.05rem; }
+.session-dialog-close .ms-icon { font-size: 1.1rem; }
+.session-advanced-clear-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 2rem; height: 2rem; padding: 0;
+}
+.session-advanced-clear-btn .ms-icon { font-size: 1.05rem; }
+.human-todo-floater-ico.ms-icon { font-size: 1.05rem; }
+.human-todo-floater-close .ms-icon { font-size: 1rem; }
+.breadcrumb-back-ico.ms-icon { font-size: 1rem; margin-right: 1px; }
+.panel-edge-handle .ms-icon { font-size: 0.85rem; }
+.pnp-close .ms-icon,
+.chat-todo-plan-close .ms-icon,
+.show-user-notice-close .ms-icon { font-size: 1rem; }
+.skill-picker-btn .ms-icon { font-size: 1.15rem; }
+.skill-picker-toggle-ico .ms-icon,
+.composer-model-toggle-ico .ms-icon { font-size: 0.98rem; }
+.skill-picker-group-chevron .ms-icon,
+.composer-model-cell-chevron .ms-icon,
+.composer-model-check .ms-icon,
+.session-view-menu-check .ms-icon,
+.welcome-session-dir-item-check .ms-icon { font-size: 0.98rem; }
+.path-browse-btn .ms-icon { font-size: 1.1rem; }
+.msg-tb--icon {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.55rem; height: 1.5rem; padding: 0;
+}
+.msg-tb--icon .ms-icon { font-size: 0.96rem; }
+.followup-queue-action--icon {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.55rem; padding: 0;
+}
+.followup-queue-action--icon .ms-icon { font-size: 0.95rem; }
+.background-task-action--icon {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.65rem; height: 1.65rem; padding: 0;
+}
+.background-task-action--icon .ms-icon { font-size: 1rem; }
+.attachment-image-viewer-action--icon {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 2rem; height: 2rem; padding: 0;
+}
+.attachment-image-viewer-action--icon .ms-icon,
+.attachment-image-viewer-close .ms-icon { font-size: 1.1rem; }
+.mermaid-download-btn .ms-icon,
+.mermaid-zoom-btn .ms-icon { font-size: 1rem; }
+.mermaid-zoom-close .ms-icon { font-size: 1.15rem; }
+.input-path-chip-remove .ms-icon,
+.composer-attachment-remove .ms-icon { font-size: 0.9rem; }
+.ui-modal-select-chevron.ms-icon { font-size: 1.15rem; }
+.ui-modal__icon .ms-icon { font-size: 1.2rem; }
+.pgw-ico.ms-icon { font-size: 1.1rem; }
+.runtime-lifecycle-dismiss {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.75rem; height: 1.75rem; padding: 0;
+}
+.runtime-lifecycle-dismiss .ms-icon { font-size: 1rem; }
+.ms-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1em;
+    height: 1em;
+    overflow: hidden;
+    flex-shrink: 0;
+    pointer-events: none;
+}

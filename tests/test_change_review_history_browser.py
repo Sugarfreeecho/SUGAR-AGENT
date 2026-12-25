@@ -135,7 +135,7 @@ def test_history_keeps_diff_and_list_scroll_during_live_updates(history_page):
         assert page.evaluate('diff===article.querySelector(".dock-change-diff") && firstLine===diff.firstChild')
         assert page.evaluate('Math.abs(diff.scrollTop-beforeScroll.top)<=1 && Math.abs(diff.scrollLeft-beforeScroll.left)<=1')
         assert page.evaluate('Math.abs(list.scrollTop-beforeScroll.list)<=1')
-    assert page.locator('[data-dock-snapshot-id="reviewed"] .dock-change-action').inner_text() == '恢复'
+    assert page.locator('[data-dock-snapshot-id="reviewed"] .dock-change-action').get_attribute('aria-label') == '恢复'
     assert page.locator('[data-dock-snapshot-id="reviewed"] .dock-change-reverted').inner_text() == '已撤销'
     assert page.locator('[data-dock-snapshot-id="reviewed"] .dock-change-added').inner_text() == '+500'
     # A retained button must act on the updated row, rather than its original closure.
@@ -208,7 +208,7 @@ def test_history_unlocks_actions_when_run_ends_without_ui_event(history_page, fi
     page.wait_for_function('reviewRequests.length===1')
     assert page.evaluate('reviewRequests[0].url.endsWith("/undo")')
     assert page.evaluate('reviewRequests[0].body.snapshot_ids') == ['reviewed']
-    page.wait_for_function("document.querySelector('[data-dock-snapshot-id=reviewed] .dock-change-action').textContent==='恢复'")
+    page.wait_for_function("document.querySelector('[data-dock-snapshot-id=reviewed] .dock-change-action').getAttribute('aria-label')==='恢复'")
     action.click()
     page.wait_for_function('reviewRequests.length===2')
     assert page.evaluate('reviewRequests[1].url.endsWith("/restore")')

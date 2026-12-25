@@ -102,10 +102,8 @@ function h(str) {
 }
 
 function modelToggleIcon(action) {
-    if (action === 'enable') {
-        return '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></svg>';
-    }
-    return '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m5.5 5.5 13 13"/></svg>';
+    var name = action === 'enable' ? 'power_settings_new' : 'block';
+    return (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon(name) : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
 }
 
 function modelToggleHtml(enabled) {
@@ -274,8 +272,8 @@ function closeModelMenu(restoreFocus) {
 }
 
 function modelMenuIcon(kind) {
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' +
-        (kind === 'check' ? 'm5 12 4 4L19 6' : 'm9 5 7 7-7 7') + '"/></svg>';
+    var name = kind === 'check' ? 'check' : 'chevron_right';
+    return (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon(name) : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
 }
 
 function modelMenuItems() {

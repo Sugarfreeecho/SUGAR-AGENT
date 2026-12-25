@@ -116,11 +116,14 @@ function syncEdgeTabArrows() {
     const todo = document.getElementById('chat-todo-plan');
     const tocTab = document.getElementById('toc-edge-tab');
     const todoTab = document.getElementById('todo-edge-tab');
+    const mk = (name) => window.MyAgentIcons
+        ? window.MyAgentIcons.icon(name)
+        : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
     if (tocTab && toc) {
-        tocTab.textContent = toc.classList.contains('is-open') ? '▶' : '◀';
+        tocTab.innerHTML = mk(toc.classList.contains('is-open') ? 'chevron_right' : 'chevron_left');
     }
     if (todoTab && todo) {
-        todoTab.textContent = todo.classList.contains('is-open') ? '◀' : '▶';
+        todoTab.innerHTML = mk(todo.classList.contains('is-open') ? 'chevron_left' : 'chevron_right');
     }
 }
 

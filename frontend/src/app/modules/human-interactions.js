@@ -1672,16 +1672,23 @@ function createHumanTerminalCard(record, sessionId) {
         var copy = head.querySelector('.human-card-head-copy');
         if (copy) copy.appendChild(summary);
         else card.appendChild(summary);
-        var toggle = humanElement('button', 'human-terminal-toggle', '展开');
+        var toggle = humanElement('button', 'human-terminal-toggle');
         toggle.type = 'button';
         toggle.title = '展开或收起完整请求';
+        toggle.setAttribute('aria-label', '展开');
+        toggle.setAttribute('data-ui-tip', '展开');
         toggle.setAttribute('aria-expanded', 'false');
         toggle.setAttribute('aria-controls', detailId);
+        toggle.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('expand_more') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="expand_more"></span>';
         toggle.addEventListener('click', function () {
             var expanded = toggle.getAttribute('aria-expanded') !== 'true';
             toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-            if (typeof setUiRuntimeText === 'function') setUiRuntimeText(toggle, expanded ? '收起' : '展开');
-            else toggle.textContent = expanded ? '收起' : '展开';
+            var label = expanded ? '收起' : '展开';
+            toggle.setAttribute('aria-label', label);
+            if (typeof setUiHoverTip === 'function') setUiHoverTip(toggle, label);
+            else toggle.setAttribute('data-ui-tip', label);
+            var ico = toggle.querySelector('.ms-icon');
+            if (ico) ico.setAttribute('data-icon', expanded ? 'expand_less' : 'expand_more');
             detail.setAttribute('aria-hidden', expanded ? 'false' : 'true');
             detail.inert = !expanded;
             card.classList.toggle('is-expanded', expanded);

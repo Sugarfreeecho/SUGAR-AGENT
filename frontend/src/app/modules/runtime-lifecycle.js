@@ -85,7 +85,14 @@ function buildLifecycleCard(operation) {
         if (window.sugarAgentDesktop && window.sugarAgentDesktop.openLogs) button('查看日志',function() { void window.sugarAgentDesktop.openLogs(); });
     }
     if (['completed','denied','cancelled','failed'].includes(operation.phase)) {
-        button('收起',dismissRuntimeLifecycleOperation);
+        var dismissBtn = lifecycleElement('button','runtime-lifecycle-dismiss');
+        dismissBtn.type = 'button'; dismissBtn.disabled = runtimeLifecycle.submitting;
+        dismissBtn.setAttribute('aria-label','收起');
+        dismissBtn.setAttribute('data-ui-tip','收起');
+        dismissBtn.title = '收起';
+        dismissBtn.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('close') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>';
+        dismissBtn.addEventListener('click',dismissRuntimeLifecycleOperation);
+        actions.appendChild(dismissBtn);
     }
     if (actions.childElementCount) card.appendChild(actions);
     return card;

@@ -48,8 +48,9 @@ function showUserTopNotice(record) {
     banner.setAttribute('aria-atomic', 'true');
     var copy = showUserElement('div', 'show-user-notice-copy');
     copy.append(showUserElement('strong', 'show-user-title', record.title), showUserElement('p', 'show-user-notice-text', record.text));
-    var close = showUserElement('button', 'show-user-notice-close', '×');
+    var close = showUserElement('button', 'show-user-notice-close');
     close.type = 'button'; close.setAttribute('aria-label', showUserText('关闭提示', 'Dismiss notice'));
+    close.innerHTML = (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('close') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>';
     banner.append(copy, close);
     var remaining = Number.isInteger(record.duration_ms) ? record.duration_ms : 8000;
     var timer = null, started = 0;

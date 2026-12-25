@@ -16,6 +16,13 @@
 /** Suffixes rendered by the browser's PDF viewer. */
 const DOCK_PREVIEW_PDF_SUFFIXES = ['pdf'];
 
+function dockOfficeMsIcon(name, className) {
+    if (typeof dockMsIcon === 'function') return dockMsIcon(name, className);
+    if (globalThis.MyAgentIcons && globalThis.MyAgentIcons.icon) return globalThis.MyAgentIcons.icon(name, className);
+    const cls = className ? 'ms-icon ' + className : 'ms-icon';
+    return '<span class="' + cls + '" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
+}
+
 /** Suffixes parsed by the backend office previewer. */
 const DOCK_PREVIEW_OFFICE_SUFFIXES = ['docx', 'pptx', 'xlsx', 'xlsm', 'csv', 'tsv'];
 
@@ -225,14 +232,14 @@ function dockRightRenderDeck(content, payload, state) {
     bar.className = 'dock-deck-bar';
     const prev = document.createElement('button');
     prev.type = 'button';
-    prev.className = 'dock-link-button dock-deck-step';
-    prev.textContent = '‹';
+    prev.className = 'dock-icon-button dock-deck-step';
+    prev.innerHTML = dockOfficeMsIcon('chevron_left');
     prev.setAttribute('aria-label', dockRightText('previousSlide'));
     prev.title = dockRightText('previousSlide');
     const next = document.createElement('button');
     next.type = 'button';
-    next.className = 'dock-link-button dock-deck-step';
-    next.textContent = '›';
+    next.className = 'dock-icon-button dock-deck-step';
+    next.innerHTML = dockOfficeMsIcon('chevron_right');
     next.setAttribute('aria-label', dockRightText('nextSlide'));
     next.title = dockRightText('nextSlide');
     const select = document.createElement('select');
@@ -400,7 +407,7 @@ function dockRightRenderCsv(content, payload, state) {
         String(table.encoding || '')].filter(Boolean).join(' · ');
     const toggle = document.createElement('button');
     toggle.type = 'button';
-    toggle.className = 'dock-link-button dock-csv-toggle';
+    toggle.className = 'dock-icon-button dock-csv-toggle';
     toggle.setAttribute('data-dock-csv-toggle', '1');
     const body = document.createElement('div');
     body.className = 'dock-sheet-body dock-csv-body';
@@ -409,7 +416,9 @@ function dockRightRenderCsv(content, payload, state) {
         mode = 'table';
         if (state) state.csvMode = 'table';
         body.classList.remove('is-source');
-        toggle.textContent = dockRightText('viewSource');
+        toggle.innerHTML = dockOfficeMsIcon('code');
+        toggle.title = dockRightText('viewSource');
+        toggle.setAttribute('aria-label', dockRightText('viewSource'));
         if (String(table.html || '').trim()) body.innerHTML = String(table.html || '');
         else body.replaceChildren(dockRightNote(dockRightText('emptyDocument')));
     };
@@ -417,7 +426,9 @@ function dockRightRenderCsv(content, payload, state) {
         mode = 'source';
         if (state) state.csvMode = 'source';
         body.classList.add('is-source');
-        toggle.textContent = dockRightText('previewTable');
+        toggle.innerHTML = dockOfficeMsIcon('visibility');
+        toggle.title = dockRightText('previewTable');
+        toggle.setAttribute('aria-label', dockRightText('previewTable'));
         void dockRightLoadCsvSource(body, state);
     };
     toggle.addEventListener('click', () => (mode === 'table' ? showSource() : showTable()));

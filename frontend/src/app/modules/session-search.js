@@ -498,9 +498,9 @@ function openAdvancedSessionSearch(query, trigger) {
     var root = document.createElement('div'); root.className = 'session-manager-overlay session-advanced-search-overlay';
     root.innerHTML = '<section class="session-manager-dialog session-advanced-search-dialog" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="session-advanced-search-title">'
         + '<header><div><h2 id="session-advanced-search-title">高级搜索</h2><p class="session-manager-group">搜索会话名称、目录与全部历史对话</p></div>'
-        + '<button type="button" class="session-dialog-close" data-advanced-close aria-label="关闭高级搜索" title="关闭"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button></header>'
+        + '<button type="button" class="session-dialog-close" data-advanced-close aria-label="关闭高级搜索" title="关闭" data-ui-tip="关闭">' + ((window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('close') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>') + '</button></header>'
         + '<div class="session-advanced-input-row"><input id="session-advanced-search-input" class="session-manager-filter" type="search" placeholder="输入关键词搜索全部历史" aria-label="高级搜索关键词" aria-controls="session-advanced-results" autocomplete="off" spellcheck="false" maxlength="120">'
-        + '<button type="button" data-advanced-clear>清空</button></div>'
+        + '<button type="button" class="session-advanced-clear-btn" data-advanced-clear aria-label="清空" title="清空" data-ui-tip="清空">' + ((window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('clear_all') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="clear_all"></span>') + '</button></div>'
         + '<div class="session-search-options"><label>范围 <select id="session-search-scope" aria-label="搜索范围"><option value="all">全部会话</option><option value="active">未归档</option><option value="archived">已归档</option></select></label>'
         + '<label class="session-search-tools"><input id="session-search-tools" type="checkbox">包含工具执行内容</label></div>'
         + '<p id="session-search-status" class="session-manager-status" role="status" aria-live="polite"></p>'

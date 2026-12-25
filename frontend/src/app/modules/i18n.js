@@ -792,7 +792,7 @@ function translateUiNode(root) {
             el.matches(UI_I18N_CONTENT_SELECTOR)
             || (el.closest && el.closest(UI_I18N_CONTENT_SELECTOR))
         )) return;
-        if (el.matches('script,style,code,pre,[contenteditable="true"]')) return;
+        if (el.matches('script,style,code,pre,.ms-icon,[contenteditable="true"]')) return;
         var originals = uiI18nAttrOriginal.get(el) || {};
         UI_I18N_ATTRS.forEach(function (attr) {
             if (!el.hasAttribute(attr)) return;

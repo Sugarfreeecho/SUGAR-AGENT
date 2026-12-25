@@ -429,6 +429,16 @@ svg { flex: none; }
     background: transparent; color: var(--st-text-2); cursor: pointer;
     transition: background .12s ease, color .12s ease;
 }
+.st-icon-btn .ms-icon { font-size: 17px; }
+.st-icon-btn.is-active { color: var(--st-accent); }
+.st-icon-btn.is-active .ms-icon { font-variation-settings: "FILL" 1; }
+.st-cell .ms-icon { font-size: 18px; }
+.st-cell.is-on .ms-icon { color: var(--st-accent); font-variation-settings: "FILL" 1; }
+.st-drag-handle .ms-icon { font-size: 16px; }
+.st-provider-acts .st-btn.sm .ms-icon { font-size: 15px; }
+.st-search .ms-icon { font-size: 16px; color: var(--st-text-3); }
+.st-schedule-row-actions .st-icon-btn { width: 26px; height: 26px; }
+.st-schedule-row-actions .st-icon-btn .ms-icon { font-size: 16px; }
 .st-icon-btn:hover:not(:disabled) { background: var(--st-surface-hover); color: var(--st-text); }
 .st-icon-btn:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 1px; }
 .st-icon-btn:disabled { opacity: .28; cursor: default; }
@@ -1006,4 +1016,14 @@ textarea.st-input.st-schedule-prompt { min-height: 120px; font-family: var(--st-
   .st-schedule-group input[data-field="time"], .st-schedule-group input[data-field="date_value"], .st-schedule-group input[data-field="clock_value"] {
     text-align: left; max-width: 100%;
   }
+}
+.ms-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1em;
+  height: 1em;
+  overflow: hidden;
+  flex-shrink: 0;
+  pointer-events: none;
 }

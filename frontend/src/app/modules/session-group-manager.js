@@ -200,7 +200,7 @@ function openSessionGroupManager(group, trigger) {
     var root = document.createElement('div'); root.className = 'session-manager-overlay';
     root.innerHTML = '<section class="session-manager-dialog" role="dialog" tabindex="-1" aria-modal="true" aria-labelledby="session-manager-title">'
         + '<header><div><h2 id="session-manager-title">会话管理</h2><p class="session-manager-group"></p></div>'
-        + '<button type="button" class="session-dialog-close" data-manager-close aria-label="关闭会话管理" title="关闭"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg></button></header>'
+        + '<button type="button" class="session-dialog-close" data-manager-close aria-label="关闭会话管理" title="关闭" data-ui-tip="关闭">' + ((window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon('close') : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="close"></span>') + '</button></header>'
         + '<input class="session-manager-filter" type="search" placeholder="筛选会话名称、内容摘要或工作目录" aria-label="筛选分组内的会话">'
         + '<div class="session-manager-selection"><label><input type="checkbox" data-manager-all>全选当前结果</label><span data-manager-count></span></div>'
         + '<div class="session-manager-list" role="group" aria-label="分组内全部会话"></div>'

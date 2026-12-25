@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#111827">
   <title>SugarAgent Remote</title>
+  <link rel="stylesheet" href="/assets/material-symbols.css">
   <link rel="icon" type="image/png" href="/assets/sugar-logo.png">
   <link rel="apple-touch-icon" href="/assets/sugar-logo.png">
   <style>
@@ -13,6 +14,9 @@
     body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei','PingFang SC','Hiragino Sans GB','Helvetica Neue',Helvetica,Arial,sans-serif; }
     button,input,textarea,select { font:inherit; }
     button { color:var(--text); background:#1e293b; border:1px solid var(--line); border-radius:10px; padding:10px 13px; }
+    button.rc-icon-btn { display:inline-flex; align-items:center; justify-content:center; width:40px; height:40px; padding:0; flex:0 0 auto; }
+    button.rc-icon-btn .ms-icon { font-size:20px; }
+    footer button.rc-icon-btn { width:44px; height:44px; border-radius:999px; align-self:flex-end; }
     button.primary { background:#0f766e; border-color:#14b8a6; }
     button.danger { color:#fecdd3; border-color:#9f1239; }
     button:disabled { opacity:.45; }
@@ -53,11 +57,11 @@
 <body>
 <div id="app">
   <header>
-    <button id="menu" aria-label="会话列表">☰</button>
+    <button id="menu" class="rc-icon-btn" aria-label="会话列表" title="会话列表"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="menu"></span></button>
     <strong>SugarAgent Remote</strong>
     <span id="status">未连接</span>
-    <button id="newSession" title="新建会话">＋</button>
-    <button id="disconnect" class="danger" title="移除此设备">退出设备</button>
+    <button id="newSession" class="rc-icon-btn" aria-label="新建会话" title="新建会话"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="add"></span></button>
+    <button id="disconnect" class="rc-icon-btn danger" aria-label="退出设备" title="移除此设备"><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="logout"></span></button>
   </header>
   <main>
     <aside id="sidebar"><div id="sessions"></div></aside>
@@ -65,8 +69,8 @@
   </main>
   <footer>
     <textarea id="prompt" placeholder="输入消息…" disabled></textarea>
-    <button id="interrupt" class="danger" disabled>停止</button>
-    <button id="send" class="primary" disabled>发送</button>
+    <button id="interrupt" class="rc-icon-btn danger" aria-label="停止" title="停止" disabled><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="stop"></span></button>
+    <button id="send" class="rc-icon-btn primary" aria-label="发送" title="发送" disabled><span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="arrow_upward"></span></button>
   </footer>
 </div>
 <div id="pairing" class="show">

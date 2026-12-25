@@ -72,7 +72,7 @@
     if (root && root.nodeType === 1) els.push(root);
     if (root && root.querySelectorAll) els = els.concat(Array.from(root.querySelectorAll('*')));
     els.forEach(function (el) {
-      if (el.matches('script,style,code,pre')) return;
+      if (el.matches('script,style,code,pre,.ms-icon')) return;
       if (el.matches(contentSelector) || el.closest(contentSelector)) return;
       var ao = attrOriginal.get(el) || {};
       attrs.forEach(function (attr) {

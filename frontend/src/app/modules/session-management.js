@@ -1,18 +1,29 @@
-﻿function setSendButtonState() {
+﻿function setSendButtonUi(iconName, tip, opts) {
+    var extra = opts && opts.spin ? 'ms-icon--spin' : '';
+    var html = (window.MyAgentIcons && window.MyAgentIcons.icon)
+        ? window.MyAgentIcons.icon(iconName, extra)
+        : '<span class="ms-icon' + (extra ? ' ' + extra : '') + '" aria-hidden="true" data-i18n-skip="1" data-icon="' + iconName + '"></span>';
+    if (sendBtn.innerHTML !== html) sendBtn.innerHTML = html;
+    sendBtn.setAttribute('aria-label', tip);
+    if (typeof setUiHoverTip === 'function') setUiHoverTip(sendBtn, tip);
+    else sendBtn.setAttribute('data-ui-tip', tip);
+}
+
+function setSendButtonState() {
     syncMessageInputPlaceholder();
     sendBtn.disabled = false;
     const uploadBusy = isChatFileUploadBusy();
     const newSessionPreflight = !currentSessionId && optimisticNewSessionRun;
     const newSessionCreating = !currentSessionId && materializeNewSessionQueue;
     if (uploadBusy) {
-        sendBtn.textContent = '上传中';
+        setSendButtonUi('progress_activity', '上传中', { spin: true });
         sendBtn.classList.remove('is-stop');
         sendBtn.classList.remove('is-followup');
         sendBtn.disabled = true;
         return;
     }
     if (newSessionCreating && !newSessionPreflight) {
-        sendBtn.textContent = '创建中';
+        setSendButtonUi('progress_activity', '创建中', { spin: true });
         sendBtn.classList.remove('is-stop');
         sendBtn.classList.remove('is-followup');
         sendBtn.disabled = true;
@@ -25,11 +36,12 @@
             ? inputHasSendableText()
             : !!(messageInput && String(messageInput.value || '').trim());
         const followupEnabled = (typeof isMyAgentFeatureEnabled === 'function') && isMyAgentFeatureEnabled('followupRestart', false);
-        sendBtn.innerHTML = (followupEnabled && hasDraft && !suppressFollowup) ? '追问' : '停止 <span class="loader" aria-hidden="true"></span>';
+        const isFollowup = !!(followupEnabled && hasDraft && !suppressFollowup);
+        setSendButtonUi(isFollowup ? 'reply' : 'stop', isFollowup ? '追问' : '停止');
         sendBtn.classList.add('is-stop');
-        sendBtn.classList.toggle('is-followup', followupEnabled && hasDraft && !suppressFollowup);
+        sendBtn.classList.toggle('is-followup', isFollowup);
     } else {
-        sendBtn.textContent = '发送';
+        setSendButtonUi('arrow_upward', '发送');
         sendBtn.classList.remove('is-stop');
         sendBtn.classList.remove('is-followup');
         sendBtn.disabled = false;
@@ -398,18 +410,24 @@ function bindSidebarPopup(popup) {
     }, true);
 })();
 
+function sidebarMsIcon(name) {
+    return (window.MyAgentIcons && window.MyAgentIcons.icon)
+        ? window.MyAgentIcons.icon(name)
+        : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
+}
+
 var SIDEBAR_ICON_SVG = {
-    search: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>',
-    sliders: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5v14M12 5v14M19 5v14"></path><circle cx="5" cy="14" r="2"></circle><circle cx="12" cy="9" r="2"></circle><circle cx="19" cy="15" r="2"></circle></svg>',
-    folderPlus: window.MyAgentIcons.svg('folder-plus'),
-    plus: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>',
-    dots: '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"></circle><circle cx="12" cy="12" r="1.6"></circle><circle cx="19" cy="12" r="1.6"></circle></svg>',
-    pin: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"></path><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3z"></path></svg>',
-    star: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3.6 2.6 5.3 5.9.9-4.3 4.1 1 5.9-5.2-2.7-5.2 2.7 1-5.9L3.5 9.8l5.9-.9z"></path></svg>',
-    close: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>',
-    chevron: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"></path></svg>',
-    check: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>',
-    newChat: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.2"></circle><path d="M12 8.6v6.8M8.6 12h6.8"></path></svg>',
+    search: sidebarMsIcon('search'),
+    sliders: sidebarMsIcon('tune'),
+    folderPlus: (window.MyAgentIcons && window.MyAgentIcons.svg) ? window.MyAgentIcons.svg('folder-plus') : sidebarMsIcon('drive_folder_upload'),
+    plus: sidebarMsIcon('add'),
+    dots: sidebarMsIcon('more_horiz'),
+    pin: sidebarMsIcon('keep'),
+    star: sidebarMsIcon('star'),
+    close: sidebarMsIcon('close'),
+    chevron: sidebarMsIcon('keyboard_arrow_down'),
+    check: sidebarMsIcon('check'),
+    newChat: sidebarMsIcon('add_circle'),
 };
 
 (function bindSessionListDelegatedSwitcherOnce() {
@@ -465,7 +483,7 @@ var SIDEBAR_ICON_SVG = {
 function buildSessionMoreMenuMarkup() {
     return '<div class="session-more-wrap">'
         + '<button type="button" class="session-more-btn" aria-label="更多操作" aria-expanded="false" aria-haspopup="true" data-ui-tip="更多">'
-        + '<span class="session-more-dots" aria-hidden="true"><span></span><span></span><span></span></span></button>'
+        + SIDEBAR_ICON_SVG.dots + '</button>'
         + '<div class="session-more-menu" role="menu">'
         + '<button type="button" class="session-menu-favorite" role="menuitem"></button>'
         + '<button type="button" class="session-menu-pin" role="menuitem"></button>'
@@ -4133,7 +4151,7 @@ function buildSessionImportMarkup() {
         + '</div>'
         + '<div class="session-import-path-row">'
         +   '<input class="session-import-input" type="text" data-import-path aria-label="会话路径" placeholder="D:\\downloads\\session-xxxx.zip" autocomplete="off" spellcheck="false" maxlength="4096">'
-        +   '<button type="button" class="session-import-browse" data-import-browse>浏览…</button>'
+        +   '<button type="button" class="session-import-browse" data-import-browse aria-label="浏览路径" data-ui-tip="浏览路径">' + sidebarMsIcon('folder_open') + '</button>'
         + '</div>'
         + '<div class="session-import-drop" data-import-drop>把会话 zip 或会话文件夹拖到这里（可多个）</div>'
         + '<p class="session-import-status" data-import-status role="status" aria-live="polite" hidden></p>'

@@ -59,11 +59,15 @@ const DOCK_RIGHT_FILE_PREFIX = 'myagent-resource://file/';
 /** Text reads are capped here; the endpoint truncates and says so. */
 const DOCK_RIGHT_TEXT_MAX_BYTES = 200000;
 
-/** The dsh-style refresh glyph (28px circle, 15px arrow) used by every page head. */
-const DOCK_ICON_REFRESH = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.62-3.76" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none"/><path d="M13.4 2.6v3.1h-3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>';
+function dockRightMsIcon(name, className) {
+    if (typeof dockMsIcon === 'function') return dockMsIcon(name, className);
+    if (globalThis.MyAgentIcons && globalThis.MyAgentIcons.icon) return globalThis.MyAgentIcons.icon(name, className);
+    const cls = className ? 'ms-icon ' + className : 'ms-icon';
+    return '<span class="' + cls + '" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
+}
 
-/** Session-overview glyph, verbatim from dsh `ui-primitives` `IconChecklistOutline14`. */
-const DOCK_ICON_OVERVIEW = '<svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M13.3277 9.69629V10.976H7.28086V9.69629H13.3277Z" fill="currentColor"/><path d="M13.3277 2.97256V4.25225H7.28086V2.97256H13.3277Z" fill="currentColor"/><path d="M4.64512 10.336C4.64505 9.62755 4.07081 9.05322 3.3623 9.05322C2.65386 9.05329 2.07956 9.62759 2.07949 10.336C2.07949 11.0445 2.65382 11.6188 3.3623 11.6188C4.07085 11.6188 4.64512 11.0446 4.64512 10.336ZM5.92559 10.336C5.92559 11.7515 4.77777 12.8993 3.3623 12.8993C1.94689 12.8993 0.799805 11.7515 0.799805 10.336C0.799871 8.92066 1.94693 7.7736 3.3623 7.77354C4.77773 7.77354 5.92552 8.92062 5.92559 10.336Z" fill="currentColor"/><path d="M4.64531 3.6123C4.6453 2.90382 4.07098 2.32949 3.3625 2.32949C2.65403 2.32951 2.0797 2.90383 2.07969 3.6123C2.07969 4.32079 2.65402 4.8951 3.3625 4.89512C4.07099 4.89512 4.64531 4.3208 4.64531 3.6123ZM5.925 3.6123C5.925 5.02772 4.77792 6.1748 3.3625 6.1748C1.9471 6.17479 0.8 5.02771 0.8 3.6123C0.800013 2.19691 1.9471 1.04982 3.3625 1.0498C4.77791 1.0498 5.92499 2.1969 5.925 3.6123Z" fill="currentColor"/></svg>';
+const DOCK_ICON_REFRESH = dockRightMsIcon('refresh');
+const DOCK_ICON_OVERVIEW = dockRightMsIcon('checklist');
 
 /** The shared open-folder action glyph used when revealing a file's parent directory. */
 const DOCK_ICON_REVEAL = window.MyAgentIcons.svg('folder-open');
@@ -595,8 +599,8 @@ function dockRightBuildChrome() {
     collapseButton.className = 'dock-icon-button';
     collapseButton.setAttribute('data-dock-rightbar-collapse', '1');
     collapseButton.setAttribute('aria-label', dockRightText('close'));
-    // The collapse glyph is the panel icon mirrored, exactly like dsh's.
-    collapseButton.innerHTML = DOCK_EXPAND_ICON;
+    collapseButton.title = dockRightText('close');
+    collapseButton.innerHTML = DOCK_ICON_PANEL_CLOSE;
     collapseButton.addEventListener('click', () => dockRightToggle());
     wrap.appendChild(fullscreenButton);
     wrap.appendChild(collapseButton);
@@ -611,7 +615,9 @@ function dockRightBuildChrome() {
  * The glyph is the icon primitive's path, inlined because this page has no
  * icon library.
  */
-const DOCK_EXPAND_ICON = '<svg class="dock-expand-icon" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" fill="currentColor" d="M9.67272 0.522841C10.8339 0.522841 11.76 0.522714 12.4963 0.602493C13.2453 0.683657 13.8789 0.854248 14.4264 1.25197C14.7504 1.48739 15.0355 1.77247 15.2709 2.0965C15.6686 2.64394 15.8392 3.27758 15.9204 4.02655C16.0002 4.7629 16 5.68895 16 6.85014V9.14986C16 10.3111 16.0002 11.2371 15.9204 11.9735C15.8392 12.7224 15.6686 13.3561 15.2709 13.9035C15.0355 14.2275 14.7504 14.5126 14.4264 14.748C13.8789 15.1458 13.2453 15.3163 12.4963 15.3975C11.76 15.4773 10.8339 15.4772 9.67272 15.4772H6.3273C5.16611 15.4772 4.24006 15.4773 3.50371 15.3975C2.75474 15.3163 2.1211 15.1458 1.57366 14.748C1.24963 14.5126 0.964549 14.2275 0.729131 13.9035C0.331407 13.3561 0.160817 12.7224 0.0796529 11.9735C-0.000126137 11.2371 1.25338e-09 10.3111 1.25338e-09 9.14986V6.85014C1.25329e-09 5.68895 -0.000126137 4.7629 0.0796529 4.02655C0.160817 3.27758 0.331407 2.64394 0.729131 2.0965C0.964549 1.77247 1.24963 1.48739 1.57366 1.25197C2.1211 0.854248 2.75474 0.683657 3.50371 0.602493C4.24006 0.522714 5.16611 0.522841 6.3273 0.522841H9.67272ZM5.54303 1.88715V14.1118C5.78636 14.1128 6.04709 14.1169 6.3273 14.1169H9.67272C10.8639 14.1169 11.7032 14.1164 12.3493 14.0465C12.9824 13.9779 13.3497 13.8494 13.6268 13.6482C13.8354 13.4966 14.0195 13.3125 14.1711 13.1039C14.3723 12.8268 14.5007 12.4595 14.5693 11.8264C14.6393 11.1803 14.6398 10.341 14.6398 9.14986V6.85014C14.6398 5.65896 14.6393 4.81967 14.5693 4.1736C14.5007 3.54048 14.3723 3.17318 14.1711 2.89609C14.0195 2.68747 13.8354 2.50337 13.6268 2.35179C13.3497 2.1506 12.9824 2.02212 12.3493 1.95353C11.7032 1.88358 10.8639 1.88307 9.67272 1.88307H6.3273C6.04709 1.88307 5.78636 1.8862 5.54303 1.88715ZM4.1828 1.91166C3.99125 1.9216 3.8148 1.93577 3.65076 1.95353C3.01764 2.02212 2.65034 2.1506 2.37325 2.35179C2.16463 2.50337 1.98052 2.68747 1.82895 2.89609C1.62776 3.17318 1.49928 3.54048 1.43069 4.1736C1.36074 4.81967 1.36023 5.65896 1.36023 6.85014V9.14986C1.36023 10.341 1.36074 11.1803 1.43069 11.8264C1.49928 12.4595 1.62776 12.8268 1.82895 13.1039C1.98052 13.3125 2.16463 13.4966 2.37325 13.6482C2.65034 13.8494 3.01764 13.9779 3.65076 14.0465C3.81478 14.0642 3.99127 14.0774 4.1828 14.0873V1.91166Z"/></svg>';
+const DOCK_EXPAND_ICON = typeof DOCK_ICON_PANEL_OPEN !== 'undefined'
+    ? DOCK_ICON_PANEL_OPEN
+    : dockRightMsIcon('right_panel_open', 'dock-expand-icon');
 
 function dockRightEnsureButton() {
     if (dockRightState.button && dockRightState.button.isConnected) return;
@@ -1217,7 +1223,9 @@ async function dockRightLoadDir(container, dir, depth, options) {
         const retry = document.createElement('button');
         retry.type = 'button';
         retry.className = 'dock-icon-button';
-        retry.textContent = dockRightText('refresh');
+        retry.setAttribute('aria-label', dockRightText('refresh'));
+        retry.title = dockRightText('refresh');
+        retry.innerHTML = DOCK_ICON_REFRESH;
         retry.addEventListener('click', () => {
             loading.remove();
             void dockRightLoadDir(container, dir, depth, options);
@@ -1412,8 +1420,10 @@ function dockRightDocumentBody(tab) {
     });
     const openSystem = document.createElement('button');
     openSystem.type = 'button';
-    openSystem.className = 'dock-link-button';
-    openSystem.textContent = dockRightText('openSystem');
+    openSystem.className = 'dock-icon-button dock-doc-open-system';
+    openSystem.setAttribute('aria-label', dockRightText('openSystem'));
+    openSystem.title = dockRightText('openSystem');
+    openSystem.innerHTML = dockRightMsIcon('open_in_new');
     openSystem.addEventListener('click', () => {
         void dockRightOpenSystemPath(rel, context);
     });
@@ -1481,7 +1491,7 @@ function dockRightDocumentBody(tab) {
         let mode = 'preview';
         const toggle = document.createElement('button');
         toggle.type = 'button';
-        toggle.className = 'dock-link-button dock-doc-source-toggle';
+        toggle.className = 'dock-icon-button dock-doc-source-toggle';
         toggle.setAttribute('data-dock-doc-source-toggle', '1');
         const assetUrl = workspaceAssetUrl(rel, context);
         const renderPreview = () => {
@@ -1499,13 +1509,17 @@ function dockRightDocumentBody(tab) {
             frame.title = name.textContent;
             frame.src = assetUrl + '?_=' + dockRightCacheBust();
             content.replaceChildren(frame);
-            toggle.textContent = dockRightText('viewSource');
+            toggle.innerHTML = dockRightMsIcon('code');
+            toggle.title = dockRightText('viewSource');
+            toggle.setAttribute('aria-label', dockRightText('viewSource'));
         };
         const renderSource = () => {
             mode = 'source';
             content.style.padding = '';
             void dockRightLoadText(content, state);
-            toggle.textContent = dockRightText('viewPreview');
+            toggle.innerHTML = dockRightMsIcon('visibility');
+            toggle.title = dockRightText('viewPreview');
+            toggle.setAttribute('aria-label', dockRightText('viewPreview'));
         };
         toggle.addEventListener('click', () => {
             if (mode === 'preview') renderSource();
@@ -1526,7 +1540,7 @@ function dockRightDocumentBody(tab) {
         let mode = 'rendered';
         const toggle = document.createElement('button');
         toggle.type = 'button';
-        toggle.className = 'dock-link-button dock-doc-source-toggle';
+        toggle.className = 'dock-icon-button dock-doc-source-toggle';
         toggle.setAttribute('data-dock-doc-source-toggle', '1');
         const resolveRelative = (text) => String(text).replace(
             /(!?\[[^\]]*\]\()(?!(?:[a-z][a-z0-9+.-]*:|\/|#))([^)]+)(\))/gi,
@@ -1563,7 +1577,9 @@ function dockRightDocumentBody(tab) {
                 body.innerHTML = html;
                 content.replaceChildren(body);
                 if (data.truncated) content.appendChild(dockRightNote(dockRightText('truncated')));
-                toggle.textContent = dockRightText('viewSource');
+                toggle.innerHTML = dockRightMsIcon('code');
+                toggle.title = dockRightText('viewSource');
+                toggle.setAttribute('aria-label', dockRightText('viewSource'));
             } catch (error) {
                 if (state.released || state.abort !== controller || (error && error.name === 'AbortError')) return;
                 content.replaceChildren(dockRightNote(dockRightText('loadFailed') + ': ' + (error && error.message ? error.message : error)));
@@ -1573,7 +1589,9 @@ function dockRightDocumentBody(tab) {
             mode = 'source';
             content.style.padding = '';
             void dockRightLoadText(content, state);
-            toggle.textContent = dockRightText('previewDoc');
+            toggle.innerHTML = dockRightMsIcon('visibility');
+            toggle.title = dockRightText('previewDoc');
+            toggle.setAttribute('aria-label', dockRightText('previewDoc'));
         };
         toggle.addEventListener('click', () => {
             if (mode === 'rendered') renderSource();
@@ -2106,7 +2124,7 @@ function dockRightChangeRow(row, state, rerender) {
     item.__myagentContextDiff = String(row.diff || '');
     const head = document.createElement('div'); head.className = 'dock-change-head';
     const toggle = document.createElement('button');
-    toggle.type = 'button'; toggle.className = 'dock-change-toggle'; toggle.textContent = '›';
+    toggle.type = 'button'; toggle.className = 'dock-change-toggle'; toggle.innerHTML = dockRightMsIcon('chevron_right');
     toggle.setAttribute('aria-expanded', 'false');
     const name = document.createElement('span');
     name.className = 'dock-change-name'; name.title = row.path;
@@ -2116,8 +2134,14 @@ function dockRightChangeRow(row, state, rerender) {
     const stats = document.createElement('span'); stats.className = 'dock-change-stats';
     let statsSignature = '';
     const action = document.createElement('button');
-    action.type = 'button'; action.className = 'dock-link-button dock-change-action';
-    action.textContent = row._reverted ? dockRightText('restore') : dockRightText('undo');
+    action.type = 'button'; action.className = 'dock-icon-button dock-change-action';
+    const setChangeActionUi = (reverted, disabledReason) => {
+        const label = reverted ? dockRightText('restore') : dockRightText('undo');
+        action.innerHTML = dockRightMsIcon(reverted ? 'redo' : 'undo');
+        action.setAttribute('aria-label', label);
+        action.title = disabledReason || label;
+    };
+    setChangeActionUi(Boolean(row._reverted), '');
     action.addEventListener('click', (event) => {
         event.stopPropagation();
         void dockRightRunChangeAction([row], row._reverted ? 'restore' : 'undo', state, rerender);
@@ -2193,9 +2217,8 @@ function dockRightChangeRow(row, state, rerender) {
         item.setAttribute('data-dock-change-path', String(row.path || ''));
         if (pathText.textContent !== String(row.path || '')) pathText.textContent = String(row.path || '');
         name.title = row.path;
-        action.textContent = row._reverted ? dockRightText('restore') : dockRightText('undo');
         action.disabled = running || row.undoable === false || row.diff_omitted_reason === 'snapshot_missing';
-        action.title = running ? dockRightText('taskRunningReview') : '';
+        setChangeActionUi(Boolean(row._reverted), running ? dockRightText('taskRunningReview') : '');
         const before = row.before || {}; const after = row.after || {};
         const nextStats = JSON.stringify([row.added, row.removed, Boolean(row._reverted), row.diff_omitted_reason,
             before.bytes, before.lines, after.bytes, after.lines]);

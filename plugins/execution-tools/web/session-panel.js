@@ -5,6 +5,23 @@ function element(tag, text, className) {
     return node;
 }
 
+function iconButton(iconName, label, action) {
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = 'execution-icon-btn';
+    node.innerHTML = '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + iconName + '"></span>';
+    node.setAttribute('aria-label', label);
+    node.title = label;
+    globalThis.setUiHoverTip?.(node, label);
+    node.addEventListener('click', async () => {
+        node.disabled = true;
+        try { await action(); }
+        catch (error) { if (node.isConnected && error.name !== 'AbortError') globalThis.alert(String(error.message || error)); }
+        finally { node.disabled = false; }
+    });
+    return node;
+}
+
 function button(label, action) {
     const node = element('button', label);
     node.type = 'button';
@@ -60,7 +77,7 @@ export function renderSessionPanel(context) {
         dialog.setAttribute('role', 'dialog');
         dialog.setAttribute('aria-modal', 'true');
         const heading = element('header');
-        const close = button('关闭视图', () => closeView && closeView());
+        const close = iconButton('close', '关闭视图', () => closeView && closeView());
         heading.append(element('strong', title), close);
         dialog.append(heading);
         modal.append(dialog);
@@ -287,8 +304,8 @@ export function renderSessionPanel(context) {
                 const row = element('div', null, 'execution-row');
                 const title = element('span', `[${jobStatus(job)}] ${job.label || job.id}`);
                 title.title = job.id;
-                row.append(title, button('输出', () => showJob(job)));
-                if (['running', 'stopping'].includes(job.status)) row.append(button('停止', async () => { await request(`${prefix}/jobs/${encodeURIComponent(job.id)}/kill`, {}); await refresh(); }));
+                row.append(title, iconButton('terminal', '输出', () => showJob(job)));
+                if (['running', 'stopping'].includes(job.status)) row.append(iconButton('stop_circle', '停止', async () => { await request(`${prefix}/jobs/${encodeURIComponent(job.id)}/kill`, {}); await refresh(); }));
                 jobs.append(row);
             });
             if (!alive) return;
@@ -296,9 +313,10 @@ export function renderSessionPanel(context) {
             if (!terminalResult.user.length && !terminalResult.model.length) terminals.append(element('p', '暂无持久终端', 'execution-status'));
             [...terminalResult.user, ...terminalResult.model].forEach((session) => {
                 const row = element('div', null, 'execution-row');
+                const viewLabel = session.actor === 'user' && session.status === 'running' ? '连接' : '查看';
                 row.append(element('span', `${session.actor === 'user' ? '用户' : 'Agent'} · ${session.name} [${session.status}]`),
-                    button(session.actor === 'user' && session.status === 'running' ? '连接' : '查看', () => showTerminal(session)));
-                if (session.actor === 'user' && session.status === 'running') row.append(button('结束', async () => { await request(`${prefix}/terminals/${encodeURIComponent(session.id)}/close`, {}); }));
+                    iconButton('terminal', viewLabel, () => showTerminal(session)));
+                if (session.actor === 'user' && session.status === 'running') row.append(iconButton('stop_circle', '结束', async () => { await request(`${prefix}/terminals/${encodeURIComponent(session.id)}/close`, {}); }));
                 terminals.append(row);
             });
             status.textContent = '';
