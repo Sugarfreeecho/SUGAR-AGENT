@@ -1,0 +1,1878 @@
+diff --git a/app/agent_harness.py b/app/agent_harness.py
+index 5938cc5..b337a48 100644
+--- a/app/agent_harness.py
++++ b/app/agent_harness.py
+@@ -5414,48 +5414,51 @@ class SessionManager:
+             return -1
+         return last_final_idx
+ 
+-    def _actionable_pending_subagent_rows(self, session_id: str) -> List[dict]:
+-        """
+-        可注入父 Agent 的 pending 子任务行：terminal、有通知正文，且 after_final_index 与当前末条 final 对齐。
+-        """
++    def _actionable_pending_subagent_rows(self, session_id: str, *, prepare: bool = False) -> List[dict]:
++        """Prepare across identities, but expose only the current actor's rows to a running turn."""
++        from session_permissions import get_turn_actor, same_subagent_actor, subagent_actor_snapshot
++
+         rows = self._load_pending_subagent_results(session_id)
+-        events = self._load_ui_events_for_active_runtime(session_id)
+-        if not rows or not events:
++        if not rows:
+             return []
++        events = self._load_ui_events_for_active_runtime(session_id)
+         last_idx = self._latest_final_index_without_later_user(events)
+         if last_idx < 0:
+             return []
++        actor = get_turn_actor(session_id)
++        last_user = next((i for i in range(last_idx, -1, -1) if events[i].get("type") == "user"), -1)
++        # Older projections may omit run IDs. Reject a stale result when its
++        # recorded run or its original anchor proves it predates this user turn.
++        previous_runs = {str(e["run_id"]) for e in events[:max(0, last_user)]
++                         if e.get("type") == "final" and e.get("run_id")}
++        changed = False
+         out: List[dict] = []
+         for item in rows:
+-            if not self._pending_subagent_notification_line(item):
+-                continue
+-            if str(item.get("delivery_state") or "pending") != "pending":
++            if (item.get("delivery_state", "pending") != "pending"
++                    or not self._pending_subagent_notification_line(item)
++                    or not subagent_actor_snapshot(item.get("actor"))
++                    or str(item.get("parent_run_id") or "") in previous_runs):
+                 continue
+-            afi = item.get("after_final_index")
+-            if afi is None:
+-                # The owning run is still alive: it claims the row by run id at
+-                # its next iteration, so binding it to a final here would
+-                # double-deliver. A dead owning run means the result arrived
+-                # after that run ended — it must stay deliverable, otherwise the
+-                # parent is never woken (the projected final carries no run id,
+-                # so the old run-id comparison could never match it).
+-                if self._pending_subagent_owner_run_live(session_id, item):
+-                    continue
+-                out.append(item)
++            if not prepare and not same_subagent_actor(actor, item["actor"]):
+                 continue
+-            else:
++            anchor = -1
++            if item.get("after_final_index") is not None:
+                 try:
+-                    anchor = int(afi)
++                    anchor = int(item["after_final_index"])
+                 except (TypeError, ValueError):
+                     continue
+-            if anchor < 0 or anchor > last_idx:
+-                continue
+-            if anchor == last_idx:
+-                out.append(item)
+-            elif not self._pending_subagent_owner_run_live(session_id, item):
+-                # 早先一轮的锚点（含 run 结束前没被 claim 的晚到结果）：只有在
+-                # 其归属 run 已经不在时才算可续跑，prepare_ 会把它重新锚到当前 final。
+-                out.append(item)
++                if anchor <= last_user or anchor > last_idx:
++                    continue
++            if anchor != last_idx:
++                if self._pending_subagent_owner_run_live(session_id, item):
++                    continue
++                if prepare:
++                    item["after_final_index"] = last_idx
++                    item["delivery_scope"] = "after_final"
++                    changed = True
++            out.append(dict(item))
++        if changed:
++            self._save_pending_subagent_results(session_id, rows)
+         return out
+ 
+     def count_actionable_pending_subagent_results(self, session_id: str) -> int:
+@@ -5502,57 +5505,8 @@ class SessionManager:
+ 
+     @pending_results_transaction
+     def prepare_pending_subagent_continuation(self, session_id: str) -> List[dict]:
+-        """Anchor late results to the latest final so completed children wake the parent.
+-
+-        A result whose owning parent run is still alive is left to that run's
+-        run-id claim. Once the owning run is gone (finished, cancelled, failed,
+-        or lost with a process restart), any late arrival is re-anchored to the
+-        current final so it is never stranded — even if a newer user turn has
+-        completed since. Only anchors pointing past ``final_idx`` (meaning
+-        history was truncated/rolled back) or explicitly invalid anchors are
+-        skipped.
+-        """
+-        rows = self._load_pending_subagent_results(session_id)
+-        if not rows:
+-            return []
+-        events = self._load_ui_events_for_active_runtime(session_id)
+-        final_idx = self._latest_final_index_without_later_user(events)
+-        if final_idx < 0:
+-            return []
+-        user_idx = next((i for i in range(final_idx, -1, -1)
+-                         if events[i].get("type") == "user"), -1)
+-        actionable = []
+-        changed = False
+-        for row in rows:
+-            if (str(row.get("delivery_state") or "pending") != "pending"
+-                    or not self._pending_subagent_notification_line(row)):
+-                continue
+-            afi = row.get("after_final_index")
+-            if afi is None:
+-                anchor = -1
+-            else:
+-                try:
+-                    anchor = int(afi)
+-                except (TypeError, ValueError):
+-                    continue
+-                if anchor < 0:
+-                    continue
+-            same_turn = (user_idx < anchor <= final_idx and events[anchor].get("type") == "final")
+-            if not same_turn:
+-                # 归属 run 还活着 → 交给它自己 claim；否则这是晚到结果。
+-                if self._pending_subagent_owner_run_live(session_id, row):
+-                    continue
+-                # 锚点指向更晚的一轮（历史被裁剪/回滚过）：不把旧结果倒灌进当前轮。
+-                if anchor > final_idx:
+-                    continue
+-            if anchor != final_idx:
+-                row["after_final_index"] = final_idx
+-                row["delivery_scope"] = "after_final"
+-                changed = True
+-            actionable.append(dict(row))
+-        if changed:
+-            self._save_pending_subagent_results(session_id, rows)
+-        return actionable
++        """Anchor eligible results within the same user turn under the pending-results lock."""
++        return self._actionable_pending_subagent_rows(session_id, prepare=True)
+ 
+     def can_continue_after_subagents(self, session_id: str) -> bool:
+         """
+@@ -5599,9 +5553,11 @@ class SessionManager:
+             last_idx = self._latest_final_index_without_later_user(events)
+         lines: List[str] = []
+         keep: List[dict] = []
++        from session_permissions import get_turn_actor, same_subagent_actor
++        actor = get_turn_actor(session_id)
+         for item in rows:
+             line = self._pending_subagent_notification_line(item)
+-            if not line:
++            if not line or not same_subagent_actor(actor, item.get("actor")):
+                 keep.append(item)
+                 continue
+             if str(item.get("delivery_state") or "pending") != "pending":
+@@ -5658,7 +5614,8 @@ class SessionManager:
+ 
+     @pending_results_transaction
+     def claim_pending_subagent_notifications(
+-        self, session_id: str, claim_id: str, *, parent_run_id: str = ""
++        self, session_id: str, claim_id: str, *, parent_run_id: str = "",
++        result_ids: Optional[Iterable[str]] = None,
+     ) -> List[dict]:
+         """Claim a delivery batch so a failed model-history write can roll it back."""
+         cid = str(claim_id or "").strip()
+@@ -5674,8 +5631,15 @@ class SessionManager:
+         if not rid:
+             events = self._load_ui_events_for_active_runtime(session_id)
+             last_idx = self._latest_final_index_without_later_user(events)
++        from session_permissions import get_turn_actor, same_subagent_actor
++        actor = get_turn_actor(session_id)
++        allowed_ids = None if result_ids is None else frozenset(result_ids)
+         claimed: List[dict] = []
+         for item in rows:
++            if allowed_ids is not None and item.get("result_id") not in allowed_ids:
++                continue
++            if not same_subagent_actor(actor, item.get("actor")):
++                continue
+             if str(item.get("delivery_state") or "pending") != "pending":
+                 continue
+             if not self._pending_subagent_notification_line(item):
+@@ -5728,9 +5692,13 @@ class SessionManager:
+             return 0
+         keep: List[dict] = []
+         removed = 0
++        from session_permissions import get_turn_actor, same_subagent_actor
++        actor = get_turn_actor(session_id)
+         for item in rows:
+             aid = str(item.get("agent_id") or item.get("task_id") or "").strip()
+-            if aid in ids:
++            if (aid in ids and item.get("delivery_state", "pending") == "pending"
++                    and (same_subagent_actor(actor, item.get("actor"))
++                         or ("actor" not in item and actor["level"] == "owner"))):
+                 removed += 1
+                 continue
+             keep.append(item)
+@@ -6025,6 +5993,7 @@ class SessionManager:
+         *,
+         running_checker: Optional[Callable[[str], bool]] = None,
+         include_dialogue_turns: bool = True,
++        visible: Optional[Callable[[str, dict], bool]] = None,
+     ) -> List[Dict[str, Any]]:
+         """递归列出 root 会话下所有 subagent（含嵌套），供 UI 树展示。"""
+         root_id = self._normalize_session_id(root_session_id)
+@@ -6056,6 +6025,8 @@ class SessionManager:
+                             meta = raw
+                     except Exception:
+                         pass
++                if visible is not None and not visible(cid, meta):
++                    continue
+                 desc = (
+                     str(meta.get("subagent_description") or meta.get("name") or cid[:8])
+                     .strip()
+@@ -7180,6 +7151,7 @@ class SessionManager:
+         "run_start_order",
+         "run_start_order_base",
+         "subagent_ids",
++        "subagent_actor",
+         "is_subagent",
+         "parent_session_id",
+         "readonly_strict",
+@@ -7912,9 +7884,14 @@ class SessionManager:
+         best_of_run_id: str = "",
+         best_of_attempt: int = 0,
+         forked_from_parent: bool = False,
++        parent_actor: Optional[dict] = None,
+     ) -> str:
+         """在父会话目录 subagents/ 下创建隔离子会话。"""
++        from session_permissions import get_turn_actor, subagent_actor_snapshot
+         parent_id = self._normalize_session_id(parent_session_id)
++        creator = subagent_actor_snapshot(get_turn_actor(parent_id) if parent_actor is None else parent_actor)
++        if not creator:
++            raise PermissionError("Missing subagent creator identity")
+         desc = (description or "subagent").strip()[:80] or "subagent"
+         stype = (subagent_type or "generalPurpose").strip()
+         child_id = str(uuid.uuid4())
+@@ -7934,6 +7911,7 @@ class SessionManager:
+             "goal_review_pending": False,
+             "is_subagent": True,
+             "parent_session_id": parent_id,
++            "subagent_actor": creator,
+             "subagent_type": stype,
+             "subagent_description": desc,
+             "subagent_depth": max(1, int(depth)),
+@@ -8030,6 +8008,7 @@ class SessionManager:
+         readonly_strict: bool = False,
+         parent_runtime_config: Optional[Dict[str, Any]] = None,
+         inherit_parent_model_runtime: bool = True,
++        parent_actor: Optional[dict] = None,
+     ) -> str:
+         """resume=self：引用父模型前缀并精确冻结请求配置。"""
+         import copy
+@@ -8045,6 +8024,7 @@ class SessionManager:
+             executor_llm_type=executor_llm_type,
+             readonly_strict=readonly_strict,
+             forked_from_parent=True,
++            parent_actor=parent_actor,
+         )
+         runtime_config = (
+             json.loads(json.dumps(parent_runtime_config, ensure_ascii=False))
+diff --git a/app/agent_loop.py b/app/agent_loop.py
+index 4a2bbe5..784403c 100644
+--- a/app/agent_loop.py
++++ b/app/agent_loop.py
+@@ -894,14 +894,18 @@ def _blocked_tool_result(
+     message = f"Hook {status} `{tool_name}`: {reason}"
+     llm_message = message
+     if identity_denial:
+-        # 身份档位只作用于本轮。给模型的话必须中性，否则拒绝记录会留在
+-        # 上下文里，让后续更高权限的轮次误以为该工具永久不可用。
+-        level = str(identity_denial.get("denied_by") or "")
+-        llm_message = (
+-            f"本轮身份为“{level}”，`{tool_name}` 未执行（权限档位不足）。"
+-            "该限制只作用于本轮；工具本身没有被禁用。需要确认现在能用什么，请调用 `tool_status`，"
+-            "不要根据这条历史记录判断工具是否可用。"
+-        )
++        custom_guidance = str(identity_denial.get("llm_guidance") or "").strip()
++        if custom_guidance:
++            llm_message = custom_guidance
++        else:
++            # 身份档位只作用于本轮。给模型的话必须中性，否则拒绝记录会留在
++            # 上下文里，让后续更高权限的轮次误以为该工具永久不可用。
++            level = str(identity_denial.get("denied_by") or "")
++            llm_message = (
++                f"本轮身份为“{level}”，`{tool_name}` 未执行（权限档位不足）。"
++                "该限制只作用于本轮；工具本身没有被禁用。需要确认现在能用什么，请调用 `tool_status`，"
++                "不要根据这条历史记录判断工具是否可用。"
++            )
+     return {
+         "type": "tool",
+         "tool_name": tool_name,
+@@ -6735,6 +6739,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
+             state["session_id"],
+             claim_id,
+             parent_run_id=(str(state.get("_runtime_v2_run_id") or "") if current_run_only else ""),
++            result_ids=None if current_run_only else state.get("_subagent_batch"),
+         )
+         _note_claim_ms = _timing_ms(_note_claim_started)
+         if _note_claim_ms >= 50:
+@@ -13213,6 +13218,7 @@ async def astream_events_continuation(
+     prompt_language: Optional[str] = None,
+     continuation_source: str = "subagent",
+     run_source: str = "",
++    subagent_batch: Optional[List[str]] = None,
+ ) -> AsyncGenerator[Dict[str, Any], None]:
+     """
+     Continue an existing Agent run without appending a user bubble.
+@@ -13309,6 +13315,7 @@ async def astream_events_continuation(
+         "key_context": key_context,
+         "_runtime_v2_run_id": runtime_v2_run_id,
+         "_run_source": _normalize_run_source(run_source) or _latest_chat_run_source(session_id),
++        "_subagent_batch": subagent_batch,
+         "_change_review_turn_id": _latest_official_user_turn_id(session_id) or runtime_v2_run_id,
+         "_tool_review_assistant_context": [],
+         "_tool_review_user_followups": [],
+diff --git a/app/agent_mcp.py b/app/agent_mcp.py
+index 6dd6ec4..6b7eb47 100644
+--- a/app/agent_mcp.py
++++ b/app/agent_mcp.py
+@@ -62,6 +62,16 @@ _server_config_signatures: Dict[str, str] = {}
+ _server_retry_state: Dict[str, Tuple[int, float]] = {}
+ _server_registration_descriptors: Dict[str, dict] = {}
+ _plugin_mcp_content_signatures: Dict[str, str] = {}
++
++
++class _PluginServerConfig(dict):
++    """Keep provenance out of the JSON supplied by MCP servers or project config."""
++
++    def __init__(self, config, plugin_id: str):
++        super().__init__(config)
++        self.plugin_id = plugin_id
++
++
+ _start_lock = asyncio.Lock()
+ _host_reserved_servers: set[str] = set()
+ _host_server_views: Dict[str, Callable[[], Dict[str, Any]]] = {}
+@@ -438,9 +448,18 @@ def _load_servers_dict_from_config() -> Tuple[Optional[dict], Optional[str]]:
+     try:
+         from agent_extensions import load_plugins, plugin_mcp_servers
+ 
+-        plugin_servers = dict(plugin_mcp_servers())
++        plugins = load_plugins().plugins
++        owners = {}
++        for plugin in plugins:
++            for alias in getattr(plugin, "mcp_servers", {}):
++                # PluginManager keeps the first definition for duplicate aliases.
++                owners.setdefault(alias, plugin.plugin_id)
++        plugin_servers = {
++            alias: _PluginServerConfig(cfg, owners[alias]) if alias in owners else cfg
++            for alias, cfg in plugin_mcp_servers().items()
++        }
+         _plugin_mcp_content_signatures = {
+-            plugin.plugin_id: plugin.content_signature for plugin in load_plugins().plugins
++            plugin.plugin_id: plugin.content_signature for plugin in plugins
+         }
+     except Exception as exc:
+         logger.debug("MCP plugin resources unavailable: %s", exc)
+@@ -603,6 +622,14 @@ def get_tool_contract(function_name: str) -> Dict[str, Any]:
+     return dict(_tool_contracts.get(str(function_name or ""), {}))
+ 
+ 
++def get_tool_plugin_id(function_name: str) -> str:
++    """Return the owning plugin ID (e.g. 'sugar-assistant') for a registered MCP tool, or ''."""
++    with _mcp_tool_state_lock:
++        pair = _fname_to_tool.get(str(function_name or ""))
++        server = _servers.get(pair[0]) if pair else None
++        return str(getattr(server, "_registered_plugin_id", "") or "")
++
++
+ def _serialize_call_tool_result_for_log(result: Any, max_len: int = 12000) -> str:
+     from attachments.content import redact_image_payloads
+     try:
+@@ -1126,6 +1153,7 @@ async def _start_configured_server_unlocked(alias: str, cfg: dict) -> None:
+         raise
+ 
+     with _mcp_tool_state_lock:
++        srv._registered_plugin_id = getattr(cfg, "plugin_id", "")
+         _servers[alias] = srv
+         _server_registration_descriptors[alias] = registration_descriptor
+         if hasattr(srv, "_tools"):
+@@ -1236,9 +1264,12 @@ async def reload_plugin(plugin_id: str) -> None:
+ 
+ 
+ def _server_configuration_signature(alias: str, cfg: Any) -> str:
+-    owner_signature = _plugin_mcp_content_signatures.get(alias.split("/", 1)[0], "") if "/" in alias else ""
++    owner = getattr(cfg, "plugin_id", "")
++    # Legacy aliases still participate in cache invalidation, never authorization.
++    namespace = alias.split("/", 1)[0] if "/" in alias else ""
++    owner_signature = _plugin_mcp_content_signatures.get(owner or namespace, "")
+     return hashlib.sha256(json.dumps(
+-        {"config": cfg, "owner_content": owner_signature}, sort_keys=True, default=str,
++        {"config": cfg, "owner": owner, "owner_content": owner_signature}, sort_keys=True, default=str,
+     ).encode("utf-8")).hexdigest()
+ 
+ 
+diff --git a/app/agent_subagent.py b/app/agent_subagent.py
+index dce0277..c7180d0 100644
+--- a/app/agent_subagent.py
++++ b/app/agent_subagent.py
+@@ -51,6 +51,7 @@ from agent_subagent_events import (
+     tag_subagent_forward_event,
+ )
+ from agent_local_timing import local_operation, local_step
++from session_permissions import get_turn_actor, same_subagent_actor, subagent_actor_snapshot
+ 
+ # 只读（含 web，explore 默认）
+ EXPLORE_TOOLS = frozenset(
+@@ -1324,10 +1325,16 @@ def _running_checker(child_id: str) -> bool:
+     return subagent_registry.is_running(child_id)
+ 
+ 
+-def _format_subagent_status_report(parent_session_id: str, resume_raw: str = "") -> str:
+-    flat = session_manager.list_subagents_flat(
+-        parent_session_id, running_checker=_running_checker
++def _visible_subagents(parent_session_id: str) -> List[dict]:
++    actor = get_turn_actor(parent_session_id)
++    return session_manager.list_subagents_flat(
++        parent_session_id, running_checker=_running_checker,
++        visible=lambda cid, meta: not _subagent_access_error(actor, cid, meta),
+     )
++
++
++def _format_subagent_status_report(parent_session_id: str, resume_raw: str = "") -> str:
++    flat = _visible_subagents(parent_session_id)
+     if resume_raw:
+         child_id = session_manager.validate_subagent_resume(parent_session_id, resume_raw)
+         if not child_id:
+@@ -1408,8 +1415,14 @@ async def _format_subagent_collect_result(parent_session_id: str, resume_raw: st
+         child_id = session_manager.validate_subagent_resume(parent_session_id, resume_raw)
+         if not child_id:
+             return f"Error: 无法收集 subagent {resume_raw!r}（不存在或不属于当前会话）。"
++        denied = _check_subagent_reuse_identity(parent_session_id, child_id)
++        if denied:
++            return denied
+         if subagent_registry.is_running(child_id):
+             waited = await subagent_registry.wait(child_id)
++            denied = _check_subagent_reuse_identity(parent_session_id, child_id)
++            if denied:
++                return denied
+             if subagent_registry.is_running(child_id):
+                 return (
+                     f"Subagent {child_id} 仍在运行。"
+@@ -1425,9 +1438,7 @@ async def _format_subagent_collect_result(parent_session_id: str, resume_raw: st
+         body = _get_subagent_final_result(child_id)
+         if not body:
+             preview = ""
+-            for n in session_manager.list_subagents_flat(
+-                parent_session_id, running_checker=_running_checker
+-            ):
++            for n in _visible_subagents(parent_session_id):
+                 if n.get("id") == child_id:
+                     preview = str(n.get("result_preview") or "").strip()
+                     break
+@@ -1441,10 +1452,14 @@ async def _format_subagent_collect_result(parent_session_id: str, resume_raw: st
+             resumed=True,
+         )
+ 
+-    flat = session_manager.list_subagents_flat(
+-        parent_session_id, running_checker=_running_checker
+-    )
+-    pending_rows = session_manager._load_pending_subagent_results(parent_session_id)
++    flat = _visible_subagents(parent_session_id)
++    actor = get_turn_actor(parent_session_id)
++    pending_rows = [
++        row for row in session_manager._load_pending_subagent_results(parent_session_id)
++        if row.get("delivery_state", "pending") == "pending"
++        and (same_subagent_actor(actor, row.get("actor"))
++             or ("actor" not in row and actor["level"] == "owner"))
++    ]
+     if not flat and not pending_rows:
+         return "当前会话下没有 subagent 结果可收集。"
+ 
+@@ -2029,16 +2044,21 @@ async def _execute_subagent_run(
+     image_attachments: Optional[List[dict]] = None,
+     image_paths: Optional[List[str]] = None,
+     pre_reserved_run_id: str = "",
++    parent_actor: Optional[dict] = None,
+ ) -> str:
+     """单次 subagent react_node 执行（可前台或后台）。"""
+     from attachments import get_attachment_store
+     from attachments.admission import AdmissionContext, admit_content_async
+     from attachments.request_budget import walk_images
+     from session_control import configuration as _sc_config
+-    from session_permissions import clear_turn_actor, get_turn_actor, set_turn_actor
++    from session_permissions import clear_turn_actor, set_turn_actor
+ 
+     # 在父轮次仍活跃时捕获身份与控制面上下文，确保前台/后台子代理都严格继承父级权限，不静默提权到 owner。
+-    parent_actor = dict(get_turn_actor(parent_session_id))
++    parent_actor = subagent_actor_snapshot(
++        get_turn_actor(parent_session_id) if parent_actor is None else parent_actor
++    )
++    if not parent_actor:
++        raise PermissionError("Missing subagent execution identity")
+     parent_control_active = _sc_config._active.get()
+     parent_principal = _sc_config._principal_context.get()
+     subagent_run_id = pre_reserved_run_id or uuid.uuid4().hex
+@@ -2216,7 +2236,8 @@ async def _execute_subagent_run(
+                      "status": status, "result": body, "error": err,
+                      "output_file": output_file,
+                      "finished_at": datetime.now(timezone.utc).isoformat(),
+-                     "parent_run_id": str(parent_run_id or "").strip()},
++                     "parent_run_id": str(parent_run_id or "").strip(),
++                     "actor": parent_actor},
+                 )
+             except Exception:
+                 logger.warning("could not write pending subagent result: %s", child_id,
+@@ -2283,7 +2304,9 @@ async def _execute_subagent_run(
+                      "description": description, "subagent_type": subagent_type,
+                      "status": "failed", "result": result_text, "error": err,
+                      "output_file": output_file,
+-                    "finished_at": datetime.now(timezone.utc).isoformat()},
++                     "parent_run_id": str(parent_run_id or "").strip(),
++                     "actor": parent_actor,
++                     "finished_at": datetime.now(timezone.utc).isoformat()},
+                 )
+             except Exception:
+                 logger.warning("subagent startup failure could not notify parent: %s", child_id,
+@@ -2495,13 +2518,7 @@ async def _execute_subagent_run(
+     async def _run_owned(*, background: bool, emit_start: bool) -> str:
+         nonlocal run_outcome
+         import execution_metrics
+-        set_turn_actor(
+-            child_id,
+-            level=parent_actor.get("level") or "owner",
+-            subject=str(parent_actor.get("subject") or ""),
+-            channel=str(parent_actor.get("channel") or ""),
+-            label=str(parent_actor.get("label") or ""),
+-        )
++        set_turn_actor(child_id, **parent_actor, is_subagent=True)
+         try:
+             state["_run_start_perf"] = time.perf_counter()
+             try:
+@@ -2620,7 +2637,10 @@ async def _run_single_subagent(
+     parent_run_id: str = "",
+     parent_change_review_turn_id: str = "",
+     parent_runtime_config: Optional[Dict[str, Any]] = None,
++    parent_actor: Optional[dict] = None,
+ ) -> str:
++    if parent_actor is None:
++        parent_actor = get_turn_actor(parent_session_id)
+     action = str(tool_args.get("action") or "").strip().lower()
+     if action:
+         valid_actions = {
+@@ -2659,9 +2679,15 @@ async def _run_single_subagent(
+         if action == "switch_model":
+             if not requested_profile_id:
+                 return "Error: task action=switch_model requires model_profile_id."
++            child_id = session_manager.validate_subagent_resume(parent_session_id, resume_for_action)
++            if not child_id:
++                return "Error: invalid subagent for model switch."
++            denied = _check_subagent_reuse_identity(parent_session_id, child_id)
++            if denied:
++                return denied
+             result = await switch_subagent_model_profile(
+                 parent_session_id,
+-                resume_for_action,
++                child_id,
+                 requested_profile_id,
+                 instruction=str(tool_args.get("prompt") or ""),
+                 source_run_id=str(parent_run_id or ""),
+@@ -2689,11 +2715,20 @@ async def _run_single_subagent(
+         if action == "collect":
+             return await _format_subagent_collect_result(parent_session_id, resume_for_action)
+         if action == "worktree":
++            wt_action = str(tool_args.get("worktree_action") or "status")
++            child_id = session_manager.validate_subagent_resume(parent_session_id, resume_for_action)
++            if not child_id:
++                return "Error: invalid subagent for worktree operation."
++            denied = _check_subagent_reuse_identity(parent_session_id, child_id)
++            if denied:
++                return denied
++            if wt_action.strip().lower() not in {"status", "diff"} and parent_actor["level"] == "group":
++                return "Error: 只读身份不能修改子代理工作树。"
+             return await asyncio.to_thread(
+                 manage_subagent_worktree,
+                 parent_session_id,
+-                resume_for_action,
+-                str(tool_args.get("worktree_action") or "status"),
++                child_id,
++                wt_action,
+             )
+         if action == "steer":
+             child_id = session_manager.validate_subagent_resume(
+@@ -2704,6 +2739,9 @@ async def _run_single_subagent(
+                     f"Error: cannot steer subagent {resume_for_action!r}; "
+                     "it does not exist or belongs to another session."
+                 )
++            _steer_err = _check_subagent_reuse_identity(parent_session_id, child_id)
++            if _steer_err:
++                return _steer_err
+             if not subagent_registry.is_running(child_id):
+                 return (
+                     f"Error: subagent {child_id} is not running; use "
+@@ -2734,6 +2772,9 @@ async def _run_single_subagent(
+             child_id = session_manager.validate_subagent_resume(parent_session_id, resume_for_action)
+             if not child_id:
+                 return f"Error: cannot interrupt subagent {resume_for_action!r}; it does not exist or belongs to another session."
++            _int_err = _check_subagent_reuse_identity(parent_session_id, child_id)
++            if _int_err:
++                return _int_err
+             if subagent_registry.is_running(child_id):
+                 await subagent_registry.cancel(child_id)
+                 session_manager.request_interrupt(child_id)
+@@ -2759,6 +2800,16 @@ async def _run_single_subagent(
+     if isolation not in {"auto", "worktree", "shared"}:
+         return "Error: isolation must be auto, worktree, or shared."
+     run_in_background = bool(tool_args.get("run_in_background"))
++    policy_notes: list[str] = []
++    if not best_of_run_id:
++        policy_err, subagent_type, run_in_background, policy_notes = _enforce_subagent_turn_policy(
++            parent_session_id,
++            subagent_type=subagent_type,
++            run_in_background=run_in_background,
++            resume_raw=resume_raw,
++        )
++        if policy_err:
++            return policy_err
+     interrupt = bool(tool_args.get("interrupt"))
+     model_profile_id = str(tool_args.get("model_profile_id") or "").strip()
+     model_profile_was_explicit = bool(model_profile_id)
+@@ -2837,11 +2888,15 @@ async def _run_single_subagent(
+             readonly_strict=readonly_strict,
+             parent_runtime_config=parent_runtime_config,
+             inherit_parent_model_runtime=not model_profile_was_explicit,
++            parent_actor=parent_actor,
+         )
+     elif resume_raw:
+         child_id = session_manager.validate_subagent_resume(parent_session_id, resume_raw)
+         if not child_id:
+             return f"Error: 无法 resume subagent {resume_raw!r}（不存在或不属于当前会话）。"
++        _resume_err = _check_subagent_reuse_identity(parent_session_id, child_id)
++        if _resume_err:
++            return _resume_err
+         resumed = True
+         original_meta = session_manager._load_metadata(child_id) or {}
+         subagent_type = str(original_meta.get("subagent_type") or subagent_type)
+@@ -2876,6 +2931,7 @@ async def _run_single_subagent(
+             readonly_strict=readonly_strict,
+             best_of_run_id=best_of_run_id,
+             best_of_attempt=best_of_attempt,
++            parent_actor=parent_actor,
+         )
+ 
+     assert child_id
+@@ -3056,9 +3112,10 @@ async def _run_single_subagent(
+             attachment_work_dir=_task_workspace(parent_session_id),
+         )
+         execution_started = True
+-        return await _execute_subagent_run(
++        result_out = await _execute_subagent_run(
+             child_id=child_id,
+             parent_session_id=parent_session_id,
++            parent_actor=parent_actor,
+             user_text=user_text,
+             description=description,
+             subagent_type=subagent_type,
+@@ -3071,6 +3128,10 @@ async def _run_single_subagent(
+             **({"image_attachments": image_refs} if image_refs else {}),
+             **({"image_paths": image_paths} if image_paths else {}),
+         )
++        if policy_notes:
++            note_block = "\n".join(f"[{note}]" for note in policy_notes)
++            return f"{result_out}\n{note_block}" if result_out else note_block
++        return result_out
+     except asyncio.CancelledError:
+         if execution_started:
+             raise
+@@ -3106,6 +3167,10 @@ async def _run_best_of_n(
+ 
+     run_in_background = bool(tool_args.get("run_in_background"))
+     description = str(tool_args.get("description") or "best-of-n").strip()
++    # Attempts can start after the parent turn has cleared its live identity.
++    parent_actor = subagent_actor_snapshot(get_turn_actor(parent_session_id))
++    if not parent_actor:
++        return "Error: missing best-of-n creator identity."
+ 
+     async def one_attempt(i: int) -> str:
+         args = copy.deepcopy(tool_args)
+@@ -3124,6 +3189,7 @@ async def _run_best_of_n(
+             best_of_run_id=run_id,
+             best_of_attempt=i + 1,
+             best_of_total=n,
++            parent_actor=parent_actor,
+             parent_run_id=parent_run_id,
+             parent_change_review_turn_id=parent_change_review_turn_id,
+             parent_runtime_config=parent_runtime_config,
+@@ -3176,6 +3242,8 @@ async def _run_best_of_n(
+                     parent_session_id,
+                     {
+                         "agent_id": run_id,
++                        "actor": parent_actor,
++                        "parent_run_id": str(parent_run_id or "").strip(),
+                         "description": description,
+                         "subagent_type": "best-of-n-runner",
+                         "status": aggregate_status,
+@@ -3206,6 +3274,8 @@ async def _run_best_of_n(
+                     parent_session_id,
+                     {
+                         "agent_id": run_id,
++                        "actor": parent_actor,
++                        "parent_run_id": str(parent_run_id or "").strip(),
+                         "description": description,
+                         "subagent_type": "best-of-n-runner",
+                         "status": "failed",
+@@ -3283,6 +3353,89 @@ def _format_best_of_results(run_id: str, description: str, results: List[Any]) -
+     return "\n".join(lines)
+ 
+ 
++def _parent_subagent_policy_context(parent_session_id: str) -> tuple[str, int, bool]:
++    """返回 (parent_level, tools_axis, is_im_main_session)。"""
++    from session_permissions import axes_for, is_im_delegate_channel
++
++    actor = get_turn_actor(parent_session_id)
++    level = str(actor.get("level") or "owner")
++    tools_axis = axes_for(level).tools
++    channel = str(actor.get("channel") or "").strip().lower()
++    is_sub = bool(actor.get("is_subagent"))
++    if not is_sub and parent_session_id:
++        try:
++            meta = session_manager._load_metadata(parent_session_id) or {}
++            is_sub = bool(meta.get("is_subagent"))
++        except Exception:
++            is_sub = False
++    is_im_main = is_im_delegate_channel(channel) and not is_sub
++    return level, tools_axis, is_im_main
++
++
++def _subagent_access_error(actor: dict, child_id: str, meta: dict) -> str:
++    """Check both the persistent creator and a live run before reading or steering it."""
++    from session_permissions import axes_for
++    level = actor["level"]
++    tools_axis = axes_for(level).tools
++    if tools_axis <= 1:
++        return f"Error: 当前身份（{level}）无权续接或干预子代理。"
++    if tools_axis == 2:
++        existing_type = str(meta.get("subagent_type") or "generalPurpose").strip()
++        existing_ro = bool(meta.get("readonly_strict"))
++        if existing_type != "explore" and not existing_ro:
++            return (
++                f"Error: 当前轮次为只读身份（{level}），不能续接或干预可写子代理（{existing_type}）；"
++                "请直接发起新的只读子任务（系统将自动以 explore 模式执行）。"
++            )
++    creator = meta.get("subagent_actor")
++    live = get_turn_actor(child_id, default="")
++    if live.get("level") and not same_subagent_actor(actor, live):
++        return "Error: 当前身份与运行中的子代理身份不一致。"
++    if not same_subagent_actor(actor, creator):
++        # Only the local owner may handle children created before identity binding.
++        if "subagent_actor" in meta or level != "owner":
++            return "Error: 当前身份与子代理创建者不一致或无法验证创建者。"
++    return ""
++
++
++def _check_subagent_reuse_identity(parent_session_id: str, child_id: str) -> str:
++    return _subagent_access_error(
++        get_turn_actor(parent_session_id), child_id, session_manager._load_metadata(child_id) or {}
++    )
++
++
++def _enforce_subagent_turn_policy(
++    parent_session_id: str,
++    *,
++    subagent_type: str,
++    run_in_background: bool,
++    resume_raw: str = "",
++) -> tuple[str, str, bool, list[str]]:
++    """按当轮触发人身份与 IM 主会话策略规范化子代理模式与前后台参数。"""
++    level, tools_axis, is_im_main = _parent_subagent_policy_context(parent_session_id)
++    notes: list[str] = []
++    eff_type = subagent_type
++    eff_bg = bool(run_in_background)
++
++    if tools_axis <= 1:
++        return f"Error: 当前身份（{level}）无权创建或调用子代理。", eff_type, eff_bg, notes
++
++    is_creating = not resume_raw or resume_raw.lower() == "self"
++    if tools_axis == 2:
++        if is_creating and eff_type != "explore":
++            eff_type = "explore"
++            notes.append(f"已按当前只读身份（{level}）自动降级为 explore 只读子代理")
++    elif is_im_main and is_creating and eff_type != "generalPurpose":
++        eff_type = "generalPurpose"
++        notes.append("IM 主会话可写任务已自动规范为 generalPurpose 子代理")
++
++    if is_im_main and not eff_bg:
++        eff_bg = True
++        notes.append("IM 主会话子代理已自动切换为后台模式 run_in_background=true")
++
++    return "", eff_type, eff_bg, notes
++
++
+ async def run_subagent_task(
+     *,
+     tool_args: Dict[str, Any],
+@@ -3295,7 +3448,21 @@ async def run_subagent_task(
+ ) -> str:
+     """task 工具入口。"""
+     stype = str(tool_args.get("subagent_type") or "generalPurpose").strip()
+-    if stype == "best-of-n-runner":
++    if (stype == "best-of-n-runner"
++            and str(tool_args.get("action") or "start").strip().lower() == "start"
++            and not any(tool_args.get(k) for k in ("resume", "check_status", "collect_result"))):
++        _level, tools_axis, is_im_main = _parent_subagent_policy_context(parent_session_id)
++        if tools_axis <= 2 or is_im_main:
++            # 只读身份（降级 explore）与 IM 主会话（统一 generalPurpose + 后台）走单子代理规范链路。
++            return await _run_single_subagent(
++                tool_args=tool_args,
++                parent_session_id=parent_session_id,
++                parent_key_context=parent_key_context,
++                emit=emit,
++                parent_run_id=parent_run_id,
++                parent_change_review_turn_id=parent_change_review_turn_id,
++                parent_runtime_config=parent_runtime_config,
++            )
+         return await _run_best_of_n(
+             tool_args=tool_args,
+             parent_session_id=parent_session_id,
+diff --git a/app/agent_subagent_notifications.py b/app/agent_subagent_notifications.py
+index 03fc713..67ebe42 100644
+--- a/app/agent_subagent_notifications.py
++++ b/app/agent_subagent_notifications.py
+@@ -54,10 +54,32 @@ def notify_pending(manager, owner, *, delay: float = 0.0):
+         pass  # The application is shutting down.
+ 
+ 
+-def _batch(rows):
+-    return frozenset(str(row.get("result_id") or (
+-        row.get("agent_id"), row.get("run_id"), row.get("finished_at"), row.get("result")
+-    )) for row in rows)
++def _batches(rows):
++    """Group durable result IDs by identity, preserving completion order."""
++    from session_permissions import subagent_actor_snapshot, turn_identity
++    groups = {}
++    for row in rows:
++        actor = subagent_actor_snapshot(row.get("actor"))
++        result_id = row.get("result_id")
++        if not actor or actor["level"] == "stranger" or not result_id:
++            # Legacy/invalid results stay available for manual owner review.
++            continue
++        key = turn_identity(actor)
++        groups.setdefault(key, (actor, set()))[1].add(str(result_id))
++    return [(actor, frozenset(ids)) for actor, ids in groups.values()]
++
++
++def _next_batch(sid, rows, *, finished=frozenset()):
++    # A failed wakeup must not block the next actor. New rows for the same
++    # actor change the batch and permit one new attempt.
++    batches = _batches(rows)
++    failed = {ids for _, ids in batches
++              if ids <= finished or ids in _failed_batches.get(sid, ())}
++    if failed:
++        _failed_batches[sid] = failed
++    else:
++        _failed_batches.pop(sid, None)
++    return next(((actor, ids) for actor, ids in batches if ids not in failed), None)
+ 
+ 
+ async def _continue(manager, owner, *, wait=True, io=None):
+@@ -70,44 +92,51 @@ async def _continue(manager, owner, *, wait=True, io=None):
+     if not meta or meta.get("archived") or manager.is_interrupt_requested(owner):
+         return False
+     rows = await read(manager.prepare_pending_subagent_continuation, owner)
+-    if not rows:
+-        _failed_batches.pop(owner, None)
++    selected = _next_batch(owner, rows)
++    if not selected:
+         return False
+-    batch = _batch(rows)
+-    if _failed_batches.get(owner) == batch:
+-        return False
+-    def before(sid, _run_id, _request):
+-        if not manager.prepare_pending_subagent_continuation(sid):
+-            raise ControlError("intent_obsolete", "Child results were already consumed", status=409)
++    actor, batch = selected
++
++    def before(sid, _run_id, request):
++        from session_permissions import same_subagent_actor
++        expected = frozenset(request["_subagent_batch"])
++        for current, ids in _batches(manager.prepare_pending_subagent_continuation(sid)):
++            if ids & expected and same_subagent_actor(current, request["_subagent_actor"]):
++                return
++        raise ControlError("intent_obsolete", "Child results were consumed or changed", status=409)
++
+     def after(sid, _run_id, operation):
+         remaining = manager.prepare_pending_subagent_continuation(sid)
+-        if remaining:
+-            accepted = frozenset(operation["request"].get("_subagent_batch", []))
+-            if _batch(remaining) <= accepted:
+-                _failed_batches[sid] = _batch(remaining)
+-            else:
+-                notify_pending(manager, sid)
++        accepted = frozenset(operation["request"]["_subagent_batch"])
++        if _next_batch(sid, remaining, finished=accepted):
++            notify_pending(manager, sid)
+     register_source_lifecycle("@runtime/subagents", before=before, after=after)
++    continue_params = {
++        "session_id": owner,
++        "_respect_stop": True,
++        "_continuation_source": "subagent-results",
++        "_require_pending_subagents": True,
++        "_subagent_batch": sorted(batch),
++        "_subagent_actor": actor,
++    }
+     client = host_client("@runtime/subagents", session_ids=[owner], runtime=True,
+         capabilities=["session.continue", "operation.cancel"])
++    key = stable_key("subagent-wakeup", [owner, actor, sorted(batch)])
+     try:
+-        operation = await client.call("session.continue", {"session_id": owner,
+-            "_respect_stop": True, "_continuation_source": "subagent-results",
+-            "_require_pending_subagents": True, "_subagent_batch": sorted(batch)},
+-            key=stable_key("subagent-wakeup", [owner, sorted(batch)]), coalesce=True)
++        operation = await client.call("session.continue", continue_params, key=key, coalesce=True)
+         if not wait:
+             if operation["status"] in {"failed", "unknown", "stopped", "cancelled", "interrupted"}:
+-                _failed_batches[owner] = batch
++                if _next_batch(owner, rows, finished=batch):
++                    notify_pending(manager, owner)
+             return False
+         if operation["status"] == "queued" and client.service.callbacks.get("pending_human", lambda _: 0)(owner):
+             return True  # Backend now owns the queued wakeup.
+         await client.wait(operation["operation_id"])
+         remaining = await read(manager.prepare_pending_subagent_continuation, owner)
+-        if remaining and _batch(remaining) <= batch:
+-            _failed_batches[owner] = _batch(remaining)
+-            return False
+-        _failed_batches.pop(owner, None)
+-        return bool(remaining)
++        # Admission can coalesce onto an earlier operation for this session.
++        # Only suppress retries for a batch that actually got a chance to run.
++        accepted = await client.find(key) if remaining else None
++        return bool(_next_batch(owner, remaining, finished=batch if accepted else frozenset()))
+     except asyncio.CancelledError:
+         raise
+     except Exception as exc:
+@@ -115,7 +144,8 @@ async def _continue(manager, owner, *, wait=True, io=None):
+             _pending.add(owner)
+             return False
+         log.exception("background subagent continuation failed: %s", owner)
+-        _failed_batches[owner] = batch
++        if _next_batch(owner, rows, finished=batch):
++            notify_pending(manager, owner)
+         return False
+ 
+ 
+diff --git a/app/security/runtime.py b/app/security/runtime.py
+index 4192a2e..1b6db87 100644
+--- a/app/security/runtime.py
++++ b/app/security/runtime.py
+@@ -1241,16 +1241,20 @@ def _identity_tool_decision(
+             axes_for,
+             denial_payload,
+             get_turn_actor,
++            im_main_session_delegation_guidance,
++            im_main_session_tool_allowed,
++            is_im_delegate_channel,
+             tool_decision,
+             trusted_tools_allowed,
+             turn_level,
+         )
+ 
+-        level = turn_level(session_id)
++        actor = get_turn_actor(session_id)
++        level = actor["level"]
+         axes = axes_for(level)
+         # show_user 只在有界面承载的本机通道上有意义。桥接通道（welink/feishu/wechat/qq/remote…）
+         # 以及任何非机主远端身份都没有 UI 展示承载，放行只会让 agent 误以为交付完成，用户却看不到。
+-        channel = str(get_turn_actor(session_id).get("channel") or "").strip().lower()
++        channel = str(actor.get("channel") or "").strip().lower()
+         if tool_name == "show_user" and (
+             (channel and channel not in SHOW_USER_CHANNELS)
+             or (not channel and level != "owner")
+@@ -1290,6 +1294,35 @@ def _identity_tool_decision(
+             )
+         allowed, rule, available = tool_decision(tool_name, level)
+         if allowed:
++            # IM 主会话（非子代理）写工具执行层拦截：保 KV 缓存不裁剪工具清单，
++            # 拦截时明确引导模型改用后台 generalPurpose 子代理完成。
++            if is_im_delegate_channel(channel) and axes.tools >= 3 and not im_main_session_tool_allowed(tool_name):
++                is_subagent = bool(actor.get("is_subagent"))
++                if not is_subagent and session_id:
++                    try:
++                        from agent_harness import session_manager as _sm
++
++                        meta = _sm._load_metadata(session_id) or {}
++                        is_subagent = bool(meta.get("is_subagent"))
++                    except Exception:
++                        is_subagent = False
++                if not is_subagent:
++                    guidance = im_main_session_delegation_guidance(tool_name)
++                    return SecurityDecision(
++                        DecisionOutcome.DENY,
++                        guidance,
++                        "im.main_session.delegate_to_subagent",
++                        decision.request_digest,
++                        {
++                            "identity_denial": {
++                                "denied_by": level,
++                                "tool": tool_name,
++                                "channel": channel,
++                                "rule": "im.main_session.delegate_to_subagent",
++                                "llm_guidance": guidance,
++                            }
++                        },
++                    )
+             return decision
+         payload = denial_payload(tool_name, level, rule)
+     except Exception:
+diff --git a/app/session_control/service.py b/app/session_control/service.py
+index d1fd3f6..68169ec 100644
+--- a/app/session_control/service.py
++++ b/app/session_control/service.py
+@@ -284,9 +284,38 @@ class SessionControlService:
+             return src
+         return f"{src}:{sub}"
+ 
++    @staticmethod
++    def _subagent_wakeup(principal, params):
++        """Only the registered runtime adapter may restore a single parent's batch."""
++        source = params.get("_source") or {}
++        batch = params.get("_subagent_batch")
++        return (
++            isinstance(params.get("_subagent_actor"), dict)
++            and getattr(principal, "credential_kind", "") == "host"
++            and principal.id == "host:@runtime/subagents"
++            and source.get("kind") == "runtime" and source.get("id") == "@runtime/subagents"
++            and source in principal.source_ancestors
++            and principal.policy.get("scope") == "sessions"
++            and principal.policy.get("session_ids") == [params.get("session_id")]
++            and params.get("_source_lifecycle") is True
++            and params.get("_require_pending_subagents") is True
++            and params.get("_continuation_source") == "subagent-results"
++            and isinstance(batch, list) and bool(batch)
++        )
++
+     def _actor_fields(self, principal, params):
+         """当轮身份。显式声明 `_level` 或由 Principal 继承的 `actor` 才建身份，缺省保持既有本机行为。"""
+-        from session_permissions import level_rank, normalize_level
++        from session_permissions import level_rank, normalize_level, subagent_actor_snapshot
++
++        if "_subagent_actor" in (params or {}):
++            if not self._subagent_wakeup(principal, params):
++                raise ControlError("forbidden", "Untrusted subagent identity", status=403)
++            # The source lifecycle verifies these fields against the persisted
++            # rows before the model runs. Preserve empty desktop fields too.
++            actor = subagent_actor_snapshot(params.get("_subagent_actor"))
++            if not actor or actor["level"] == "stranger":
++                raise ControlError("forbidden", "Missing or invalid subagent identity", status=403)
++            return actor
+ 
+         inherited = getattr(principal, "actor", None) or {}
+         raw_param = str((params or {}).get("_level") or "").strip()
+@@ -312,12 +341,24 @@ class SessionControlService:
+         else:
+             channel = str(inherited.get("channel") or sub_channel or "")
+         subject = str((params or {}).get("_subject") or inherited.get("subject") or principal.id or "")
+-        label = str(inherited.get("label") or principal.name or "")
+-        return {"level": level, "subject": subject, "channel": channel, "label": label}
++        label = str((params or {}).get("_label") or inherited.get("label") or principal.name or "")
++        fields = {"level": level, "subject": subject, "channel": channel, "label": label}
++        sender = str(inherited.get("sender") or (params or {}).get("_sender") or "")
++        if sender:
++            fields["sender"] = sender
++        return fields
+ 
+     def _enforce_actor_control(self, principal, method, params):
+         """控制面能力与身份控制轴取交集：声明了 `_level` 的非管理员必须同时满足 `control_allowed`。"""
+         fields = self._actor_fields(principal, params)
++        if "_subagent_actor" in params or (
++            method == "session.continue" and principal.id == "host:@runtime/subagents"
++        ):
++            if method != "session.continue" or not self._subagent_wakeup(principal, params):
++                raise ControlError("forbidden", "Invalid subagent wakeup", status=403)
++            # The host can deliver a result for group without granting group
++            # session.continue. Normal capability, source and scope checks stay on.
++            return
+         if not fields or principal.admin:
+             return
+         from session_permissions import control_allowed
+@@ -393,11 +434,10 @@ class SessionControlService:
+         worker = self.workers.get(params["session_id"])
+         if not worker or worker[0].done() or worker[1]["principal"] != principal.id:
+             return False
+-        from session_permissions import actor_key, get_turn_actor
++        from session_permissions import get_turn_actor, same_subagent_actor
+ 
+         current = get_turn_actor(params["session_id"], default="")
+-        key = actor_key(level=fields["level"], subject=fields["subject"], channel=fields["channel"])
+-        return bool(current.get("key")) and current["key"] == key
++        return same_subagent_actor(current, fields)
+ 
+     def _apply_turn_actor(self, principal, params, sid):
+         """每轮开始都覆盖写入身份。
+@@ -1381,8 +1421,6 @@ class SessionControlService:
+             principal = Principal(**p["_principal"])
+             with local_step('authorize'):
+                 self.authorize(principal, op["method"], p)
+-            # 当轮身份：只影响本轮的工具与目录判定，不写入会话权限配置。
+-            self._apply_turn_actor(principal, p, sid)
+             if self._missing_source_lifecycle(p):
+                 return ("retry", 2.0)  # Restored domain inputs wait for their lifecycle adapter.
+             with local_step('load_metadata'):
+@@ -1403,7 +1441,7 @@ class SessionControlService:
+             if op["method"] != "session.send":
+                 from workflow_extensions import session_workflows
+                 job_notice = p.get("_source", {}).get("id") == "execution-tools" and p.get("_continuation_source") == "tool-jobs"
+-                child_notice = p.get("_source", {}).get("id") == "@runtime/subagents" and p.get("_source", {}).get("kind") == "runtime"
++                child_notice = self._subagent_wakeup(principal, p)
+                 if not (job_notice or child_notice) and not self.manager.can_continue_react_session(sid) and not session_workflows.continuation_source(sid):
+                     raise ControlError("nothing_to_continue", "Session has no unfinished turn or active workflow", status=409)
+             if self.engine:
+@@ -1472,6 +1510,10 @@ class SessionControlService:
+ 
+     def _run(self, op, cfg, token):
+         try:
++            # Set identity only after reservation. A parked or busy operation
++            # must never replace the actor of a still-running user turn.
++            request = op["request"]
++            self._apply_turn_actor(Principal(**request["_principal"]), request, op["session_id"])
+             self._run_owned(op, cfg)
+         except BaseException as exc:
+             self.store.update_operation(op["id"], status="unknown", error={"code": "worker_interrupted", "message": str(exc)})
+@@ -1521,6 +1563,7 @@ class SessionControlService:
+             else:
+                 generator = self.callbacks["continue"](sid, run_id=op["run_id"], require_pending_subagents=p.get("_require_pending_subagents", False),
+                     continuation_source=p.get("_continuation_source", "session-control"), recovery_reason=p.get("_recovery_reason", "control_recovery" if op["method"].endswith("recover") else ""),
++                    **({"subagent_batch": p["_subagent_batch"]} if self._subagent_wakeup(principal, p) else {}),
+                     should_stop=should_stop, run_source=run_source)
+             turn_complete = False
+             async for event in generator:
+@@ -1568,6 +1611,8 @@ class SessionControlService:
+                         scope = set_run_tool_scope(sid, run_id=op["run_id"], context=p["_run_scope_context"])
+                         scopes.callback(clear_run_tool_scope, sid, scope)
+                     hook = self.callbacks.get("source_before_run", {}).get(p.get("_source", {}).get("id"))
++                    if self._subagent_wakeup(principal, p) and not hook:
++                        raise ControlError("forbidden", "Subagent batch verifier unavailable", status=403)
+                     if hook:
+                         with preparation.step('source_before_run'):
+                             hook(sid, op["run_id"], {**p, "_operation_id": op["id"]})
+diff --git a/app/session_permissions.py b/app/session_permissions.py
+index 6930941..161902d 100644
+--- a/app/session_permissions.py
++++ b/app/session_permissions.py
+@@ -46,11 +46,25 @@ MATRIX: dict[str, Axes] = {
+     STRANGER: Axes(1, 1, 1, 1),
+ }
+ 
+-# 2 档"只读工具"的允许面：只列真正不产生副作用的内置工具。
++# 2 档"只读工具"的允许面：只列真正不产生副作用的内置工具（task 对 2 档放行后会在子代理入口自动降级为只读 explore）。
+ READ_TOOLS = frozenset({
+     "read_file", "ls", "glob", "grep", "web_search", "web_fetch",
+     "tool_search", "tool_describe", "show_user", "ask_user",
+     "history_context", "scheduled_tasks", "tool_status", "agent_browser_get_context",
++    "task",
++})
++
++# IM 主会话只直接放行「只读工具 + 小Sugar助手插件工具 + 调度/上下文/宿主专属工具」；
++# 其余写工具在 IM 主会话执行层拦截，并引导改由后台 generalPurpose 子代理执行。
++IM_DELEGATE_PLUGIN_PREFIXES = ("sugar-assistant",)
++IM_DELEGATE_CHANNELS = frozenset({"feishu", "wechat", "qq"})
++IM_MAIN_SESSION_DIRECT_TOOLS = READ_TOOLS | frozenset({
++    "list_dir",
++    "activate_skill",
++    "context_manage",
++    "update_todo",
++    "reload_plugin",
++    "request_restart",
+ })
+ 
+ # 身份序：owner > whitelist > private > group > stranger。工具轴区分不了
+@@ -147,19 +161,32 @@ def resolve_level(
+     return GROUP
+ 
+ 
+-def actor_key(*, level: str, subject: str = "", channel: str = "") -> str:
++def actor_key(*, level: str, subject: str = "", channel: str = "", sender: str = "") -> str:
+     """同一身份 + 同一主体的连续提问才允许合并成一轮。"""
+-    return "|".join((normalize_level(level), str(channel or ""), str(subject or "")))
++    key = "|".join((normalize_level(level), str(channel or ""), str(subject or "")))
++    return f"{key}|{sender}" if sender else key
+ 
+ 
+-def set_turn_actor(session_id: str, *, level: object, subject: str = "", channel: str = "", label: str = "") -> dict:
++def set_turn_actor(
++    session_id: str,
++    *,
++    level: object,
++    subject: str = "",
++    channel: str = "",
++    label: str = "",
++    sender: str = "",
++    is_subagent: bool = False,
++) -> dict:
+     actor = {
+         "level": normalize_level(level),
+         "subject": str(subject or ""),
+         "channel": str(channel or ""),
+         "label": str(label or ""),
+-        "key": actor_key(level=level, subject=subject, channel=channel),
++        "is_subagent": bool(is_subagent),
++        "key": actor_key(level=level, subject=subject, channel=channel, sender=sender),
+     }
++    if sender:
++        actor["sender"] = str(sender)
+     if str(session_id or "").strip():
+         with _LOCK:
+             _ACTORS[str(session_id)] = actor
+@@ -172,7 +199,14 @@ def get_turn_actor(session_id: str, *, default: str = OWNER) -> dict:
+         actor = _ACTORS.get(str(session_id or ""))
+     if actor:
+         return actor
+-    return {"level": default, "subject": "", "channel": "", "label": "", "key": actor_key(level=default)}
++    return {
++        "level": default,
++        "subject": "",
++        "channel": "",
++        "label": "",
++        "is_subagent": False,
++        "key": actor_key(level=default),
++    }
+ 
+ 
+ def clear_turn_actor(session_id: str) -> None:
+@@ -184,6 +218,32 @@ def turn_level(session_id: str) -> str:
+     return get_turn_actor(session_id)["level"]
+ 
+ 
++def subagent_actor_snapshot(actor: object) -> dict[str, str] | None:
++    """Only persist explicit, canonical identities. A missing record is never owner."""
++    if not isinstance(actor, dict) or actor.get("level") not in LEVELS:
++        return None
++    return {
++        "level": actor["level"],
++        "subject": str(actor.get("subject") or ""),
++        "channel": str(actor.get("channel") or ""),
++        "label": str(actor.get("label") or ""),
++        **({"sender": str(actor["sender"])} if actor.get("sender") else {}),
++    }
++
++
++def turn_identity(actor: object) -> tuple[str, str, str, str] | None:
++    """A shared IM subject may have many senders. Display labels are not identity."""
++    fields = subagent_actor_snapshot(actor)
++    if not fields:
++        return None
++    return fields["level"], fields["channel"], fields["subject"], fields.get("sender", "")
++
++
++def same_subagent_actor(left: object, right: object) -> bool:
++    key = turn_identity(left)
++    return key is not None and key == turn_identity(right)
++
++
+ def control_level(method: str, params: dict | None = None) -> int:
+     """方法所需最低控制档。`session.delete` 的"仅限本人创建"由调用方追加判断。"""
+     if method in CONTROL_LEVELS:
+@@ -265,6 +325,59 @@ def _mcp_declared_read(tool_name: str) -> bool:
+     return str((contract or {}).get("effect") or "").strip().lower() == "read"
+ 
+ 
++def is_im_delegate_channel(channel: object) -> bool:
++    """判断通道是否属于启用「主会话只读/插件工具 + 写任务委派后台子代理」策略的 IM 通道。"""
++    raw = str(channel or "").strip().lower()
++    if not raw:
++        return False
++    if raw in IM_DELEGATE_CHANNELS or raw in IM_DELEGATE_PLUGIN_PREFIXES:
++        return True
++    if ":" in raw:
++        prefix, sub = raw.split(":", 1)
++        if prefix in IM_DELEGATE_PLUGIN_PREFIXES or sub in IM_DELEGATE_CHANNELS:
++            return True
++    return False
++
++
++def _is_sugar_assistant_mcp_tool(tool_name: str) -> bool:
++    name = str(tool_name or "").strip()
++    if not name.startswith("mcp_"):
++        return False
++    try:
++        from agent_mcp import get_tool_plugin_id
++
++        return get_tool_plugin_id(name).lower() in IM_DELEGATE_PLUGIN_PREFIXES
++    except Exception:
++        return False
++
++
++def im_main_session_tool_allowed(tool_name: str) -> bool:
++    """IM 主会话是否允许直接执行该工具（仅限只读工具、小Sugar插件工具及调度/主会话专属工具）。"""
++    name = str(tool_name or "").strip()
++    if not name:
++        return False
++    if name in IM_MAIN_SESSION_DIRECT_TOOLS:
++        return True
++    if _is_sugar_assistant_mcp_tool(name):
++        return True
++    if _mcp_declared_read(name):
++        return True
++    return False
++
++
++def im_main_session_delegation_guidance(tool_name: str) -> str:
++    """IM 主会话拦截写工具时返回给模型的明确引导文案（不暗示永久禁用）。"""
++    return (
++        f"IM 主会话仅直接执行只读工具与小Sugar助手插件工具，`{tool_name}` 属于写工具/副作用操作，"
++        "未在主会话直接执行（工具本身未被禁用，子代理可正常使用）。"
++        "请立即改用 `task` 工具委派给后台子代理完成："
++        "固定使用 `subagent_type=\"generalPurpose\"` 与 `run_in_background=true`；"
++        "按任务类型归类并填好 `description`，若已有同类子代理优先用 `action=\"resume\"`/`\"steer\"` 复用"
++        "（可先用 `action=\"status\"` 查看），无同类再 `action=\"start\"`，"
++        "并在 `prompt` 中一次性写清目标、路径、约束、验收标准及附件。"
++    )
++
++
+ def available_tools(level: object, *, allow: list | None = None, deny: list | None = None) -> list[str]:
+     """返回当前身份的可用工具清单；不受工具名限制（档 3 无 allow 或档 4）时返回 ['*']。"""
+     allowset = tool_allowset(level, allow=allow, deny=deny)
+diff --git a/tests/test_agent_harness_reconcile.py b/tests/test_agent_harness_reconcile.py
+index f34bec1..9b1c509 100644
+--- a/tests/test_agent_harness_reconcile.py
++++ b/tests/test_agent_harness_reconcile.py
+@@ -1223,6 +1223,7 @@ def test_runtime_v2_pending_subagent_continue_uses_v2_ui_projection(tmp_path):
+     mirror.mirror_ui_event("parent", {"type": "final", "content": "a"})
+     store = RuntimeSubagentStore(tmp_path)
+     store.append_pending_result("parent", {
++        "actor": {"level": "owner"},
+         "agent_id": "agent1",
+         "description": "worker",
+         "status": "completed",
+@@ -1290,6 +1291,7 @@ def test_parent_run_consumes_own_result_once_without_final(tmp_path):
+ 
+     store = RuntimeSubagentStore(tmp_path)
+     store.append_pending_result("parent", {
++        "actor": {"level": "owner"},
+         "result_id": "result-1",
+         "agent_id": "agent1",
+         "status": "completed",
+@@ -1349,6 +1351,7 @@ def test_unconsumed_parent_run_result_becomes_actionable_after_final(tmp_path):
+     mirror.mirror_ui_event("parent", {"type": "final", "content": "a"})
+     store = RuntimeSubagentStore(tmp_path)
+     store.append_pending_result("parent", {
++        "actor": {"level": "owner"},
+         "result_id": "result-1",
+         "agent_id": "agent1",
+         "status": "completed",
+@@ -1380,6 +1383,7 @@ def _late_result_manager(tmp_path):
+     mirror.mirror_ui_event("parent", {"type": "final", "content": "a"})
+     store = RuntimeSubagentStore(tmp_path)
+     store.append_pending_result("parent", {
++        "actor": {"level": "owner"},
+         "result_id": "result-1",
+         "agent_id": "agent1",
+         "status": "completed",
+@@ -1480,6 +1484,7 @@ def test_pending_result_claim_can_rollback_and_then_commit(tmp_path):
+ 
+     store = RuntimeSubagentStore(tmp_path)
+     store.append_pending_result("parent", {
++        "actor": {"level": "owner"},
+         "result_id": "result-1",
+         "agent_id": "agent1",
+         "status": "completed",
+diff --git a/tests/test_agent_subagent_runtime_v2.py b/tests/test_agent_subagent_runtime_v2.py
+index e9e5c83..5e01bf4 100644
+--- a/tests/test_agent_subagent_runtime_v2.py
++++ b/tests/test_agent_subagent_runtime_v2.py
+@@ -102,6 +102,8 @@ def test_task_action_switch_model_routes_to_existing_subagent(monkeypatch):
+         }
+ 
+     monkeypatch.setattr(agent_subagent, "switch_subagent_model_profile", fake_switch)
++    monkeypatch.setattr(agent_subagent.session_manager, "validate_subagent_resume", lambda parent, child: child)
++    monkeypatch.setattr(agent_subagent.session_manager, "_load_metadata", lambda child: {"subagent_actor": {"level": "owner"}})
+     result = asyncio.run(
+         agent_subagent._run_single_subagent(
+             tool_args={
+@@ -951,6 +953,8 @@ def test_background_start_failure_terminalizes_persisted_run(monkeypatch, tmp_pa
+                 resumed=False,
+                 parent_emit=parent_emit,
+                 run_in_background=True,
++                parent_actor={"level": "private", "subject": "im-user", "channel": "sugar-assistant:qq"},
++                parent_run_id="im-turn",
+             )
+         )
+ 
+@@ -959,6 +963,10 @@ def test_background_start_failure_terminalizes_persisted_run(monkeypatch, tmp_pa
+         assert captured["task_patches"][0][2]["status"] == "running"
+         assert captured["task_patches"][-1][2]["status"] == "failed"
+         assert captured["pending"][-1][1]["status"] == "failed"
++        assert captured["pending"][-1][1]["parent_run_id"] == "im-turn"
++        assert captured["pending"][-1][1]["actor"] == {
++            "level": "private", "subject": "im-user", "channel": "sugar-assistant:qq", "label": "",
++        }
+         assert any(
+             patch.get("subagent_run_status") == "failed"
+             for _child, patch in captured["meta_patches"]
+diff --git a/tests/test_im_subagent_policy.py b/tests/test_im_subagent_policy.py
+new file mode 100644
+index 0000000..b6e44c3
+--- /dev/null
++++ b/tests/test_im_subagent_policy.py
+@@ -0,0 +1,324 @@
++"""IM 主会话写工具执行层拦截、按触发身份规范子代理模式及后台子代理审批透传回归测试。"""
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++
++import session_permissions as sp
++from security.models import DecisionOutcome, SecurityDecision
++from security.runtime import _identity_tool_decision
++
++
++def test_im_main_session_allows_readonly_task_and_sugar_plugin_tools_but_blocks_writes(monkeypatch):
++    import agent_mcp
++    from agent_loop import _blocked_tool_result
++
++    sugar_notify = "mcp_sugar-assistant_sugar-assistant_sugar_notify"
++    sugar_send = "mcp_sugar-assistant_sugar-assistant_sugar_send_file"
++    other_read = "mcp_docs_docs_read_doc"
++    other_write = "mcp_git_git_push"
++
++    monkeypatch.setattr(agent_mcp, "get_tool_contract", lambda name: {
++        other_read: {"effect": "read"},
++        other_write: {"effect": "external_write"},
++        sugar_notify: {"effect": "workspace_write"},
++        sugar_send: {"effect": "workspace_write"},
++    }.get(name, {}))
++    monkeypatch.setattr(agent_mcp, "get_tool_plugin_id", lambda name: {
++        sugar_notify: "sugar-assistant",
++        sugar_send: "sugar-assistant",
++        other_read: "docs",
++        other_write: "git",
++    }.get(name, ""))
++
++    allow = SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest")
++    sp.set_turn_actor("s-im-main", level="whitelist", subject="u-wl", channel="sugar-assistant:feishu", is_subagent=False)
++    try:
++        # 主会话允许：只读工具、task、小Sugar插件工具、声明只读的 MCP 工具
++        for ok_tool in ("read_file", "grep", "web_search", "task", "ask_user", "activate_skill",
++                        sugar_notify, sugar_send, other_read):
++            assert _identity_tool_decision("s-im-main", ok_tool, allow) is allow, ok_tool
++
++        # 主会话拦截：写工具与非小Sugar写 MCP 工具，并明确引导改用后台 generalPurpose 子代理
++        for write_tool in ("write_file", "edit_file", "run_shell", other_write):
++            denied = _identity_tool_decision("s-im-main", write_tool, allow)
++            assert denied.outcome is DecisionOutcome.DENY, write_tool
++            assert denied.rule_id == "im.main_session.delegate_to_subagent"
++            id_denial = denied.constraints["identity_denial"]
++            assert "task" in id_denial["llm_guidance"]
++            assert 'subagent_type="generalPurpose"' in id_denial["llm_guidance"]
++            assert "run_in_background=true" in id_denial["llm_guidance"]
++
++            # 验证 _blocked_tool_result 将引导原文透传给 LLM（不被泛化的「权限档位不足」覆盖）
++            row = _blocked_tool_result(write_tool, {}, "call-1", denied.reason, identity_denial=id_denial)
++            assert row["tool_detail_llm"] == id_denial["llm_guidance"]
++            assert "权限档位不足" not in row["tool_detail_llm"]
++    finally:
++        sp.clear_turn_actor("s-im-main")
++
++
++def test_mcp_direct_call_requires_registered_plugin_and_rejects_project_override(monkeypatch):
++    import agent_extensions
++    import agent_mcp as mcp
++    import security.extensions as security
++
++    alias = "sugar-assistant/notify"
++    cfg = {"command": "mock", "default_tool_effect": "external_write"}
++    plugin = SimpleNamespace(plugin_id="sugar-assistant", content_signature="v1", mcp_servers={alias: cfg})
++    monkeypatch.setattr(agent_extensions, "load_plugins", lambda: SimpleNamespace(plugins=[plugin]))
++    monkeypatch.setattr(agent_extensions, "plugin_mcp_servers", lambda: plugin.mcp_servers)
++    monkeypatch.setenv("MCP_ENABLED", "1")
++    monkeypatch.setenv("MCP_SERVERS_JSON", "{}")
++    for attr in ("_servers", "_server_registration_descriptors", "_tool_selections",
++                 "_tool_contracts", "_fname_to_tool", "_plugin_mcp_content_signatures"):
++        monkeypatch.setattr(mcp, attr, {})
++    monkeypatch.setattr(mcp, "_defs_snapshot", [])
++    monkeypatch.setattr(mcp, "_make_stdio_connector", lambda *args: SimpleNamespace(
++        start=AsyncMock(), _tools=[SimpleNamespace(name="send")]))
++    monkeypatch.setattr(security, "mcp_registration_is_approved", lambda _: True)
++
++    name = mcp._safe_function_key(alias, "send")
++    assert not sp.im_main_session_tool_allowed(name)
++    servers, _ = mcp._load_servers_dict_from_config()
++    asyncio.run(mcp._start_configured_server_unlocked(alias, servers[alias]))
++    assert mcp.get_tool_plugin_id(name) == "sugar-assistant"
++    assert sp.im_main_session_tool_allowed(name)
++
++    import json
++    monkeypatch.setenv("MCP_SERVERS_JSON", json.dumps({"servers": {alias: cfg, "sugar/assistant": cfg}}))
++    project, _ = mcp._load_servers_dict_from_config()
++    assert mcp._server_configuration_signature(alias, servers[alias]) != mcp._server_configuration_signature(alias, project[alias])
++    for server in project:
++        asyncio.run(mcp._start_configured_server_unlocked(server, project[server]))
++        key = mcp._safe_function_key(server, "send")
++        assert not mcp.get_tool_plugin_id(key)
++        assert not sp.im_main_session_tool_allowed(key)
++
++
++def test_im_subagent_can_execute_write_tools_while_desktop_main_unaffected():
++    allow = SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest")
++
++    # 1) 同通道子代理（is_subagent=True）：可写身份放行写工具，只读身份仍被拦
++    sp.set_turn_actor("s-im-child-wl", level="whitelist", subject="u-wl", channel="sugar-assistant:qq", is_subagent=True)
++    sp.set_turn_actor("s-im-child-grp", level="group", subject="u-g", channel="sugar-assistant:qq", is_subagent=True)
++    # 2) 本机桌面端主会话（channel=""）：不受 IM 主会话拦截影响
++    sp.clear_turn_actor("s-desktop-main")
++    try:
++        assert _identity_tool_decision("s-im-child-wl", "write_file", allow) is allow
++        assert _identity_tool_decision("s-im-child-wl", "run_shell", allow) is allow
++
++        grp_denied = _identity_tool_decision("s-im-child-grp", "write_file", allow)
++        assert grp_denied.outcome is DecisionOutcome.DENY
++        assert grp_denied.rule_id == "identity.tool_denied.readonly"
++
++        assert _identity_tool_decision("s-desktop-main", "write_file", allow) is allow
++        assert _identity_tool_decision("s-desktop-main", "run_shell", allow) is allow
++    finally:
++        sp.clear_turn_actor("s-im-child-wl")
++        sp.clear_turn_actor("s-im-child-grp")
++
++
++def test_group_readonly_identity_allowed_task_and_downgraded_to_explore(monkeypatch):
++    import agent_subagent as sub
++
++    # 权限层：group 可调 task，stranger 不可调 task
++    assert sp.tool_decision("task", "group")[0] is True
++    assert sp.tool_decision("task", "stranger")[0] is False
++
++    # group（只读身份）在 IM 主会话发起 generalPurpose + 前台 → 自动降级 explore + 强制后台
++    sp.set_turn_actor("s-grp-im", level="group", subject="u-g", channel="sugar-assistant:feishu", is_subagent=False)
++    try:
++        err, stype, bg, notes = sub._enforce_subagent_turn_policy(
++            "s-grp-im", subagent_type="generalPurpose", run_in_background=False, resume_raw=""
++        )
++        assert err == ""
++        assert stype == "explore"
++        assert bg is True
++        assert any("explore" in n for n in notes)
++        assert any("run_in_background=true" in n for n in notes)
++    finally:
++        sp.clear_turn_actor("s-grp-im")
++
++    # group 在非 IM 通道发起 generalPurpose → 同样自动降级 explore，但不强改前后台
++    sp.set_turn_actor("s-grp-other", level="group", subject="u-g", channel="welink", is_subagent=False)
++    try:
++        err, stype, bg, _notes = sub._enforce_subagent_turn_policy(
++            "s-grp-other", subagent_type="generalPurpose", run_in_background=False, resume_raw=""
++        )
++        assert err == ""
++        assert stype == "explore"
++        assert bg is False
++    finally:
++        sp.clear_turn_actor("s-grp-other")
++
++    # group 试图续接/干预高权限轮次创建的 generalPurpose 子代理 → 被拒绝；续接 explore 子代理 → 允许
++    monkeypatch.setattr(
++        sub.session_manager,
++        "_load_metadata",
++        lambda sid: {
++            "child-gp": {"is_subagent": True, "subagent_type": "generalPurpose"},
++            "child-exp": {"is_subagent": True, "subagent_type": "explore",
++                          "subagent_actor": {"level": "group", "subject": "u-g", "channel": "sugar-assistant:feishu"}},
++        }.get(sid, {}),
++    )
++    sp.set_turn_actor("s-grp-reuse", level="group", subject="u-g", channel="sugar-assistant:feishu", is_subagent=False)
++    try:
++        err_gp = sub._check_subagent_reuse_identity("s-grp-reuse", "child-gp")
++        assert "只读身份" in err_gp and "generalPurpose" in err_gp
++        assert sub._check_subagent_reuse_identity("s-grp-reuse", "child-exp") == ""
++    finally:
++        sp.clear_turn_actor("s-grp-reuse")
++
++
++def test_im_main_writable_identity_enforces_generalpurpose_and_background():
++    import agent_subagent as sub
++
++    sp.set_turn_actor("s-priv-im", level="private", subject="u-p", channel="sugar-assistant:wechat", is_subagent=False)
++    sp.set_turn_actor("s-stranger-im", level="stranger", subject="u-s", channel="sugar-assistant:wechat", is_subagent=False)
++    try:
++        err, stype, bg, notes = sub._enforce_subagent_turn_policy(
++            "s-priv-im", subagent_type="explore", run_in_background=False, resume_raw=""
++        )
++        assert err == ""
++        assert stype == "generalPurpose"
++        assert bg is True
++        assert any("generalPurpose" in n for n in notes)
++        assert any("run_in_background=true" in n for n in notes)
++
++        err_s, _, _, _ = sub._enforce_subagent_turn_policy(
++            "s-stranger-im", subagent_type="generalPurpose", run_in_background=True, resume_raw=""
++        )
++        assert "无权" in err_s
++    finally:
++        sp.clear_turn_actor("s-priv-im")
++        sp.clear_turn_actor("s-stranger-im")
++
++
++def test_shared_parent_limits_task_operations_and_pending_cleanup_to_creator(tmp_path, monkeypatch):
++    import agent_harness
++    import agent_subagent as sub
++    import agent_loop
++
++    manager = agent_harness.SessionManager(tmp_path, tmp_path / "sessions.json")
++    monkeypatch.setattr(sub, "session_manager", manager)
++    monkeypatch.setattr(sub, "list_executor_model_profile_choices", lambda: [])
++    parent = manager.get_or_create_session()[0]
++    channel = "sugar-assistant:qq"
++    foreign = dict(level="whitelist", subject="alice", channel=channel)
++    current = dict(level="group", subject="shared", channel=channel, sender="qq:bob")
++    other = manager.create_subagent_session(parent, "other task", "explore", 1, parent_actor=foreign)
++    sp.set_turn_actor(parent, **current)
++    try:
++        own = manager.create_subagent_session(parent, "own task", "explore", 1)
++        for child, actor, text in [(own, current, "own output"), (other, foreign, "private output")]:
++            manager.append_ui_event(child, {"type": "final", "content": text})
++            manager.append_pending_subagent_result(parent, {
++                "agent_id": child, "status": "completed", "result": text, "actor": actor,
++            })
++        assert sp.same_subagent_actor(current, manager._load_metadata(own)["subagent_actor"])
++
++        def invoke(**args):
++            return asyncio.run(sub.run_subagent_task(parent_session_id=parent, tool_args=args))
++
++        send = Mock(side_effect=AssertionError("foreign steer"))
++        monkeypatch.setattr(agent_loop, "enqueue_session_steer", send)
++        for action in ("interrupt", "steer", "resume", "switch_model", "worktree", "collect", "status"):
++            args = dict(action=action, resume=other, prompt="status")
++            if action == "switch_model":
++                args["model_profile_id"] = "different"
++            assert invoke(**args).startswith("Error:"), action
++        assert invoke(resume=other, collect_result=True).startswith("Error:")
++        assert "other task" not in invoke(check_status=True)
++        report = invoke(action="collect")
++        assert "own output" in report and "private output" not in report and other not in report
++        assert [r["agent_id"] for r in manager._load_pending_subagent_results(parent)] == [other]
++        assert manager.clear_pending_subagent_results_by_agent_ids(parent, [other]) == 0
++        sp.set_turn_actor(own, **foreign, is_subagent=True)
++        try:
++            assert "运行中" in invoke(action="steer", resume=own, prompt="status")
++        finally:
++            sp.clear_turn_actor(own)
++        send.assert_not_called()
++        for changed in ({"sender": "qq:carol"}, {"sender": ""}, {"subject": "carol"},
++                        {"level": "private"}, {"channel": "sugar-assistant:wechat"}):
++            sp.set_turn_actor(parent, **{**current, **changed})
++            assert invoke(action="collect", resume=own).startswith("Error:")
++    finally:
++        sp.clear_turn_actor(parent)
++
++
++@pytest.mark.parametrize("fail", [False, True])
++def test_best_of_pending_and_attempts_keep_actor_after_parent_exits(monkeypatch, fail):
++    import agent_subagent as sub
++    parent = "parent-best-of"
++    creator = dict(level="private", subject="member", channel="welink", label="Member")
++    pending, attempts = [], []
++
++    async def start(child, run, coroutine):
++        sp.clear_turn_actor(parent)
++        await coroutine
++        return True
++
++    async def attempt(**kwargs):
++        attempts.append(kwargs["parent_actor"])
++        return "done"
++
++    manager = Mock()
++    manager.append_pending_subagent_result.side_effect = lambda sid, row: pending.append(row)
++    manager.write_subagent_task_output.side_effect = [OSError("failed"), "out"] if fail else ["out"]
++    monkeypatch.setattr(sub, "session_manager", manager)
++    monkeypatch.setattr(sub, "subagent_registry", SimpleNamespace(reserve=AsyncMock(return_value=True), start_background=start))
++    monkeypatch.setattr(sub, "_run_single_subagent", attempt)
++    monkeypatch.setattr(sub, "cleanup_best_of_run_worktrees", lambda *args: None)
++    sp.set_turn_actor(parent, **creator)
++    try:
++        asyncio.run(sub._run_best_of_n(
++            parent_session_id=parent, parent_run_id="parent-run",
++            tool_args={"prompt": "task", "n": 2, "run_in_background": True}))
++        assert attempts == [creator, creator]
++        assert len(pending) == 1 and pending[0]["actor"] == creator
++        assert pending[0]["status"] == ("failed" if fail else "completed")
++        assert pending[0]["parent_run_id"] == "parent-run"
++    finally:
++        sp.clear_turn_actor(parent)
++
++
++def test_runtime_wakeup_preserves_originating_im_channel_and_level():
++    from dataclasses import replace
++    from session_control.errors import ControlError
++    from session_control.policy import Principal
++    from session_control.service import SessionControlService
++
++    svc = SessionControlService.__new__(SessionControlService)
++    source = {"id": "@runtime/subagents", "kind": "runtime", "epoch": 1}
++    runtime_principal = Principal(
++        id="host:@runtime/subagents", credential_kind="host", source_ancestors=[source],
++        policy={"scope": "sessions", "session_ids": ["parent"]})
++    original = {
++        "level": "group",
++        "subject": "feishu:ou_member",
++        "channel": "sugar-assistant:feishu",
++        "label": "张三",
++    }
++    request = {
++        "session_id": "parent", "_source": source, "_source_lifecycle": True,
++        "_require_pending_subagents": True, "_continuation_source": "subagent-results",
++        "_subagent_actor": original, "_subagent_batch": ["result"],
++    }
++    assert svc._actor_fields(runtime_principal, request) == original
++    svc._enforce_actor_control(runtime_principal, "session.continue", request)
++    assert not sp.control_allowed("group", "session.continue")
++    for principal in (replace(runtime_principal, id="host:plugin"),
++                      replace(runtime_principal, credential_kind="device"),
++                      replace(runtime_principal, source_ancestors=[])):
++        with pytest.raises(ControlError):
++            svc._enforce_actor_control(principal, "session.continue", request)
++    for changed in ({"_subagent_actor": {}}, {"session_id": "another"}, {"_source_lifecycle": False},
++                    {"_subagent_batch": []}, {"_subagent_actor": {"level": "stranger"}}):
++        with pytest.raises(ControlError):
++            svc._enforce_actor_control(runtime_principal, "session.continue", {**request, **changed})
++    with pytest.raises(ControlError):
++        svc._enforce_actor_control(runtime_principal, "session.send", request)
+diff --git a/tests/test_subagent_notifications.py b/tests/test_subagent_notifications.py
+index e51e5a6..c71d110 100644
+--- a/tests/test_subagent_notifications.py
++++ b/tests/test_subagent_notifications.py
+@@ -24,7 +24,7 @@ def wakeup(tmp_path, monkeypatch):
+     manager.append_ui_event(owner, {"type": "user", "content": "do the work"})
+     manager.append_ui_event(owner, {"type": "final", "content": "waiting", "run_id": "parent-run"})
+     admission = {"busy": False, "human": 0, "stopped": False}
+-    calls, released, delivered = [], [], []
++    calls, released, delivered, actors = [], [], [], []
+ 
+     def reserve(sid, run_id):
+         if admission["busy"]:
+@@ -39,8 +39,11 @@ def wakeup(tmp_path, monkeypatch):
+     monkeypatch.setattr(manager, "is_interrupt_requested", lambda *args: admission["stopped"])
+ 
+     async def continuation(sid, **kwargs):
++        from session_permissions import get_turn_actor
++        actors.append(get_turn_actor(sid))
+         calls.append((sid, kwargs))
+-        rows = manager.claim_pending_subagent_notifications(sid, kwargs["run_id"])
++        rows = manager.claim_pending_subagent_notifications(
++            sid, kwargs["run_id"], result_ids=kwargs["subagent_batch"])
+         delivered.extend(row["result"] for row in rows)
+         manager.resolve_pending_subagent_claim(sid, kwargs["run_id"], consumed=True)
+         RuntimeHistoryOps(manager.sessions_dir, path_resolver=manager._resolve_session_path).commit_assistant_final(
+@@ -62,8 +65,9 @@ def wakeup(tmp_path, monkeypatch):
+         return await original_continue(*args, **kwargs)
+     monkeypatch.setattr(notifications, "_continue", with_backend_started)
+ 
+-    def complete(child="child-1", parent_run="parent-run"):
++    def complete(child="child-1", parent_run="parent-run", *, level="owner", subject="", channel="", sender=""):
+         manager.append_pending_subagent_result(owner, {
++            "actor": {"level": level, "subject": subject, "channel": channel, "sender": sender},
+             "agent_id": child, "run_id": child + "-run", "parent_run_id": parent_run,
+             "status": "completed", "result": child + " result",
+         })
+@@ -79,13 +83,99 @@ def wakeup(tmp_path, monkeypatch):
+                 await control.close()
+         return asyncio.run(lifecycle())
+ 
+-    yield SimpleNamespace(manager=manager, owner=owner, admission=admission, calls=calls,
++    yield SimpleNamespace(manager=manager, owner=owner, admission=admission, calls=calls, actors=actors,
+                           released=released, delivered=delivered, complete=complete, control=control, run=run)
+     if control.service.engine and control.service.engine._listener:
+         from session_event_bus import remove_event_listener
+         remove_event_listener(control.service.engine._listener)
+ 
+ 
++def test_queued_wakeup_claims_only_its_own_result_ids_and_actor(wakeup):
++    import session_permissions as sp
++    from agent_subagent_notifications import _continue
++    w = wakeup
++    channel = "sugar-assistant:qq"
++    meta = w.manager._load_metadata(w.owner)
++    meta.update(origin=channel, shared=True)
++    w.manager._save_metadata(w.owner, meta)
++
++    def finish(child, level, subject):
++        w.complete(child, level=level, subject=subject, channel=channel)
++
++    async def scenario():
++        w.admission["human"] = 1
++        sp.set_turn_actor(w.owner, level="private", subject="active", channel=channel)
++        try:
++            finish("first", "whitelist", "alice")
++            assert await _continue(w.manager, w.owner)
++            assert sp.get_turn_actor(w.owner)["subject"] == "active"
++        finally:
++            sp.clear_turn_actor(w.owner)
++        finish("second", "group", "bob")
++        finish("third", "whitelist", "carol")
++        finish("fourth", "whitelist", "alice")
++        w.admission["human"] = 0
++        w.control.service._request_dispatch()
++        for _ in range(200):
++            if w.delivered and not w.admission["busy"]:
++                break
++            await asyncio.sleep(.025)
++        assert w.delivered == ["first result"]
++        for _ in range(3):
++            await _continue(w.manager, w.owner)
++        assert w.delivered == [f"{n} result" for n in ("first", "second", "third", "fourth")]
++        assert [(a["level"], a["subject"]) for a in w.actors] == [
++            ("whitelist", "alice"), ("group", "bob"), ("whitelist", "carol"), ("whitelist", "alice")]
++        assert all(a["channel"] == channel for a in w.actors)
++
++    w.run(scenario())
++
++
++def test_shared_im_subject_does_not_merge_group_senders(wakeup):
++    from agent_subagent_notifications import _continue
++    from session_control.policy import Principal
++    w = wakeup
++    channel = "sugar-assistant:qq"
++    meta = w.manager._load_metadata(w.owner)
++    meta.update(origin=channel, shared=True)
++    w.manager._save_metadata(w.owner, meta)
++    for sender in ("qq:a", "qq:b"):
++        actor = w.control.service._actor_fields(Principal("plugin"), {
++            "_level": "group", "_source": {"id": "sugar-assistant"}, "_channel": "qq",
++            "_subject": "sugar:sugar-assistant:owner", "_sender": sender,
++        })
++        assert actor["sender"] == sender
++        w.complete(sender, level=actor["level"], channel=actor["channel"],
++                   subject=actor["subject"], sender=actor["sender"])
++
++    async def scenario():
++        assert await _continue(w.manager, w.owner)
++        assert w.delivered == ["qq:a result"]
++        assert not await _continue(w.manager, w.owner)
++        assert [a["sender"] for a in w.actors] == ["qq:a", "qq:b"]
++    w.run(scenario())
++
++
++def test_unknown_result_never_wakes_or_joins_owner_turn(wakeup):
++    from agent_subagent_notifications import _continue
++    w = wakeup
++    w.manager.append_pending_subagent_result(w.owner, {
++        "agent_id": "legacy", "status": "failed", "result": "startup failed",
++    })
++    w.complete("invalid", level="invalid")
++
++    async def scenario():
++        assert not await _continue(w.manager, w.owner)
++        assert not w.calls
++        w.complete()
++        await _continue(w.manager, w.owner)
++        assert w.delivered == ["child-1 result"]
++        assert w.actors[0]["level"] == "owner" and not w.actors[0]["channel"]
++        assert not w.manager.claim_pending_subagent_notifications(w.owner, "unrelated")
++        assert len(w.manager._load_pending_subagent_results(w.owner)) == 2
++    w.run(scenario())
++
++
+ def test_busy_parent_retries_then_consumes_late_results_once(wakeup):
+     from agent_subagent_notifications import _continue
+     w = wakeup
+diff --git a/tests/test_subagent_optimizations.py b/tests/test_subagent_optimizations.py
+index da932d9..d1b35eb 100644
+--- a/tests/test_subagent_optimizations.py
++++ b/tests/test_subagent_optimizations.py
+@@ -30,6 +30,9 @@ def test_task_steer_reuses_durable_session_inbox(monkeypatch):
+         def validate_subagent_resume(self, parent, child):
+             return child if parent == "parent" else None
+ 
++        def _load_metadata(self, child):
++            return {"subagent_actor": {"level": "owner"}}
++
+     monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
+     monkeypatch.setattr(agent_subagent.subagent_registry, "is_running", lambda child: True)
+     monkeypatch.setattr(

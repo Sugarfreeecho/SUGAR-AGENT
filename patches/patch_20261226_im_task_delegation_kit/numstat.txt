@@ -1,0 +1,35 @@
+# host source
+64	84	app/agent_harness.py
+15	8	app/agent_loop.py
+35	4	app/agent_mcp.py
+193	26	app/agent_subagent.py
+59	29	app/agent_subagent_notifications.py
+35	2	app/security/runtime.py
+54	9	app/session_control/service.py
+119	6	app/session_permissions.py
+
+# host full (with tests)
+64	84	app/agent_harness.py
+15	8	app/agent_loop.py
+35	4	app/agent_mcp.py
+193	26	app/agent_subagent.py
+59	29	app/agent_subagent_notifications.py
+35	2	app/security/runtime.py
+54	9	app/session_control/service.py
+119	6	app/session_permissions.py
+5	0	tests/test_agent_harness_reconcile.py
+8	0	tests/test_agent_subagent_runtime_v2.py
+324	0	tests/test_im_subagent_policy.py
+94	4	tests/test_subagent_notifications.py
+3	0	tests/test_subagent_optimizations.py
+
+# plugin source
+25	3	skills/sugar-assistant/SKILL.md
+1	1	sugar_assistant/console.py
+5	7	sugar_assistant/runtime.py
+
+# plugin full (with tests)
+25	3	skills/sugar-assistant/SKILL.md
+1	1	sugar_assistant/console.py
+5	7	sugar_assistant/runtime.py
+9	4	tests/test_quick_ack.py

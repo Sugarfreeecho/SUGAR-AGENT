@@ -32,6 +32,8 @@ git apply         <patch 文件>
 | `patch_20261014_from_20261013/` | app_plugins_packaging_since_20261013（全量/源码/numstat/应用说明） | app_plugins_packaging_since_20261013_full_20261014.patch、app_plugins_packaging_since_20261013_source_20261014.patch、numstat_full.txt、numstat_source.txt、应用说明.md |
 | `patch_20261019_from_20261014_v2/` | app_plugins_packaging_since_20261014（10-19 工作区快照刷新版，含压缩口径统一；全量/源码/numstat/应用说明） | app_plugins_packaging_since_20261014_full_20261019_v2.patch、app_plugins_packaging_since_20261014_source_20261019_v2.patch、numstat_full.txt、numstat_source.txt、应用说明.md |
 | `patch_20261020_from_20261019_v2/` | app_plugins_packaging_since_20261019_v2（基线 = 10-19 v2 目标态；含 10-20 命名重构/hooks/桌面壳增量；全量/源码/numstat/应用说明） | app_plugins_packaging_since_20261019_v2_full_20261020.patch、app_plugins_packaging_since_20261019_v2_source_20261020.patch、numstat_full.txt、numstat_source.txt、应用说明.md |
+| `patch_20261226_im_task_delegation_kit/` | IM 助手插件「任务委派与子代理调度」改造学习包（README、宿主/插件全量与源码补丁、模板、SHA256SUMS、numstat） | host_im_task_delegation_full.patch、host_im_task_delegation_source.patch、plugin_sugar_assistant_delegation_full.patch、plugin_sugar_assistant_delegation_source.patch、templates/*.md |
+| `patch_20261226_subagent_approval_forwarding/` | 子代理审批透传补丁（宿主/插件全量与源码补丁、应用说明、SHA256SUMS、numstat） | host_subagent_approval_forwarding_full.patch、host_subagent_approval_forwarding_source.patch、plugin_sugar_assistant_subagent_approval_full.patch、plugin_sugar_assistant_subagent_approval_source.patch、应用说明.md |
 
 ## SHA-256
 

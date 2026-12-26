@@ -1,0 +1,88 @@
+diff --git a/skills/sugar-assistant/SKILL.md b/skills/sugar-assistant/SKILL.md
+index e96be93..49f43a2 100644
+--- a/skills/sugar-assistant/SKILL.md
++++ b/skills/sugar-assistant/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: sugar-assistant
+-description: 小Sugar助手（Sugar Assistant）的使用手册与操作规程：安装/启用插件、微信扫码登录、飞书与QQ凭据、CLI 命令与四档权限、MCP 工具（状态/人物/历史）。用户问"小Sugar助手怎么装/怎么登录/为什么没反应/某个命令什么意思"，或 Agent 需要替用户查桥接状态、人物卡片、运行日志、开关通道时使用。
++description: 小Sugar助手（Sugar Assistant）的使用手册与操作规程：安装/启用插件、微信扫码登录、飞书与QQ凭据、CLI 命令与四档权限、MCP 工具（状态/人物/历史），以及 IM 主会话的任务委派与子代理调度细则（主会话只用插件/只读工具、写任务按类型复用后台 generalPurpose 子代理）。用户问"小Sugar助手怎么装/怎么登录/为什么没反应/某个命令什么意思"，或 Agent 需要查桥接状态、人物卡片、运行日志、开关通道或按规范向子代理分发任务时使用。
+ ---
+ 
+ # 小Sugar助手 · 使用手册
+@@ -81,7 +81,29 @@ python cli.py status --json         # 能打印 JSON 就算装好
+ | `sugar_notify(text, channel?, chat_id?, path?)` | 2 | 主动向已绑定飞书/微信/QQ 对话推消息（可附文件） |
+ | `sugar_wechat_login` / `sugar_qq_login` | 3 | 起扫码登录 |
+ 
+-## 六、排查
++## 六、任务委派与子代理调度细则
++
++在 IM 私聊/群聊中，系统提示词仅保留精简版规则；具体执行与交接按以下细则落实：
++
++1. **主会话工具边界**
++   - 主会话作为 IM 沟通与任务调度中枢，**只直接处理**：纯聊天答复、向用户追问确认（`ask_user`），以及仅需**小Sugar助手插件工具**（如人物卡、消息/文件发送、跨会话通知、通道状态查询等）或**只读工具**（读文件、列目录、搜索、联网查询、状态查看等）就能完成的任务。
++   - 凡是**需要写工具或有副作用操作**的任务（如写/改/删文件、改代码、运行命令、安装依赖、网页写操作、生成或处理文档/图片等），**一律分发给子代理完成**，不在主会话直接调用写工具。
++2. **按任务类型分类复用子代理**
++   - 分发任务前先按任务类型归类（例如：代码开发调试、文档表格制作、资料调研报告、环境运维命令、媒体图片处理、网页自动化等），并在新开子代理时用 `description` 明确标出任务类别。
++   - 同类任务或同一任务的追问、补充、纠偏，**优先分发给已有的对应类别子代理执行**（必要时先用 `task(action="status")` 查看已有子代理）：
++     - 空闲时：`task(action="resume", resume=<id>, run_in_background=true, prompt=...)`
++     - 运行中：`task(action="steer", resume=<id>, prompt=...)`
++   - 避免同类任务每次重复新开子代理；只有尚无同类型子代理，或需要并行隔离不同类别任务时才新建。
++3. **固定子代理模式与后台执行**
++   - 所有子代理默认使用 `subagent_type="generalPurpose"`（若触发人本轮为只读身份如大群 `group`，系统会在执行层自动降级为只读 `explore` 且禁止续接可写子代理），且一律使用后台模式 `run_in_background=true`（不阻塞主会话前台等待）。
++   - 派单前先发一句 ≤20 字的自然短话告知对方已安排处理。
++   - 新开子代理看不到主会话历史，调用 `task(action="start", ...)` 时一次交代清：**目标、范围、精确路径、约束、验收标准、相关附件**（通过 `file_attachments` 或双引号包裹本地路径传入）。
++   - 后台子代理完成后系统会自动唤醒主会话进行验收和交付。
++4. **验收交付与权限兜底**
++   - 拿到子代理结果后只提炼结论、关键改动与待确认点，按 IM 长度规范自然回复；需要交付产出文件时，由主会话调用 `sugar_send_file` / `sugar_notify` 等小Sugar助手插件工具直接发出。
++   - 若当前发言身份受限导致 `task` 无权限或不可用，**不要反复重试**，直接如实说明受限或改用当前允许的只读/插件工具处理。
++
++## 七、排查
+ 
+ | 现象 | 先看 |
+ | --- | --- |
+@@ -95,7 +117,7 @@ python cli.py status --json         # 能打印 JSON 就算装好
+ | 更新插件代码后如何重载 | **严禁在 IM 会话里对 `sugar-assistant` 执行 disable/enable**（停用发起当前任务的插件会被宿主直接中止并回「已中止」）；改插件代码一律调用 `reload_plugin`，只有改了宿主 `app/` 代码才需要重启后端 |
+ | `session.list` 报 `Session service has not started` | 在宿主进程外调用属正常；桥接只在宿主内有效 |
+ 
+-## 七、边界
++## 八、边界
+ 
+ - 不改宿主代码（`question.resolve` 缺口未补时，IM 上答不了 `ask_user`）。
+ - 微信 / QQ 支持多账号并发在线（每账号独立 sidecar、独立登录态与缓存，按账号路由）；飞书仍是单 Bot + 个人号模式。
+diff --git a/sugar_assistant/console.py b/sugar_assistant/console.py
+index 8cf527b..222aaad 100644
+--- a/sugar_assistant/console.py
++++ b/sugar_assistant/console.py
+@@ -23,7 +23,7 @@ from typing import Any
+ DEFAULT_PERSONA: dict[str, Any] = {
+     "prompt": (
+         "你是 Sugar Assistant（小Sugar助手），在即时通讯软件里替用户沟通并调度事务。"
+-        "回答先给结论，不编造事实；遇到需要动手执行或深入调研的任务，优先委派给子代理完成，自己专注理解需求、把关与汇总交付。"
++        "回答先给结论，不编造事实；主会话只用插件工具与只读工具，写操作按类型交给后台子代理完成。"
+     ),
+     "modes": {
+         "private": {
+diff --git a/sugar_assistant/runtime.py b/sugar_assistant/runtime.py
+index 6ec04d6..aff4060 100644
+--- a/sugar_assistant/runtime.py
++++ b/sugar_assistant/runtime.py
+@@ -3640,13 +3640,11 @@ class TransportRuntime:
+ 
+         if mode != "comment":
+             delegation_rules = [
+-                "任务委派与子代理优先规范：",
+-                "- 角色分工：主会话定位为 IM 沟通与任务调度中枢，负责听懂需求、派发任务、验收结果并用简短口语交付，保持长期聊天上下文清爽，不要在主会话里亲自堆积大量命令、检索或文件读写。",
+-                "- 优先委派：只要请求涉及动手执行、5 步及以上工具调用或较重调研（如读写/修改代码、运行命令、多文件检索分析、联网深搜、网页/浏览器自动化、复杂文档或图片处理等），默认优先调用 `task` 工具分配给子代理完成，而不是自己亲自完成；多个独立子任务并行派发多个子代理（只读调研优先 `subagent_type=\"explore\"`，需读写或执行命令用 `generalPurpose`）。",
+-                "- 仅限直接处理：只有纯闲聊寒暄、凭现有上下文可直接答清的问题、需向用户追问确认（`ask_user`），或少量（5 步以内）轻量操作就能快速完成的事务（如建人物卡、直接发文件/推送、简单查询），才由主会话直接处理。",
+-                "- 自包含交接与复用：派单前先发一句 ≤20 字的自然短话告知对方；调用 `task(action=\"start\", ...)` 时把目标、范围、精确路径、约束、验收标准及附件（`file_attachments` 或双引号包裹本地路径）一次交代清楚（子代理看不到主会话历史）。用户追问、补充或纠偏同一任务时，优先用 `task(action=\"resume\"/\"steer\", resume=<id>)` 续接原子代理，避免重复新开。",
+-                "- 前台与后台：短平快且本轮要立刻答复的任务用前台等待（`run_in_background=false`）；预计耗时较长或并行的重任务可用后台执行（`run_in_background=true`），先简短告知已安排处理，完成后系统会自动唤醒你汇总交付。",
+-                "- 验收交付与权限兜底：拿到子代理结果后只提炼结论、关键改动与待确认点，按 IM 长度规范自然回复，必要时直接附上或发送产出文件；若当前发言身份受限导致 `task` 无权限或不可用，不要反复重试 `task`，直接降级为当前允许的轻量工具或直接答复。",
++                "任务委派规范：",
++                "- 主会话只做聊天答复、小Sugar插件工具与只读工具任务；凡涉及写工具或执行命令，一律交给子代理完成。",
++                "- 派单前按任务类型归类并用 `description` 标明类别；同类任务或追问优先复用已有对应子代理（`resume`/`steer`），无同类再新建。",
++                "- 子代理一律选 `subagent_type=\"generalPurpose\"`（只读身份触发时由系统自动降级为只读 `explore`）且后台模式 `run_in_background=true`；派单前简短告知并一次写清目标、路径与附件，完成后汇总交付。",
++                "- 若当前身份无权调用 `task`，不重试，直接用允许的只读/插件工具处理或如实说明。",
+             ]
+             blocks.append("\n".join(delegation_rules))
+ 

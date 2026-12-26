@@ -1,0 +1,60 @@
+diff --git a/sugar_assistant/runtime.py b/sugar_assistant/runtime.py
+index 75ae36c..db98e59 100644
+--- a/sugar_assistant/runtime.py
++++ b/sugar_assistant/runtime.py
+@@ -2359,23 +2359,28 @@ class TransportRuntime:
+             return None
+         allowed_bg_sources = {"schedule", "scheduler", "cron", "automation", "subagent", "continuation", "resume", "im"}
+         if source not in allowed_bg_sources:
+-            inherited_im = False
+-            if run_id and run_id in self._im_run_ids.get(session_id, set()):
+-                inherited_im = True
++            if kind in APPROVAL_REQUEST_TYPES and bool(event.get("_subagent_forward")):
++                # 宿主 publish_to_ancestors 转发的子代理审批事件可能未显式带 source 字段；
++                # 桌面端来源已在上方拦截，此处按 subagent 放行以免后台子代理卡死在审批等待。
++                source = "subagent"
+             else:
+-                active_op = self.ops.by_session(session_id)
+-                if active_op is not None and active_op.status in {"queued", "running"}:
++                inherited_im = False
++                if run_id and run_id in self._im_run_ids.get(session_id, set()):
+                     inherited_im = True
+-                elif self.checkpoints is not None:
+-                    active_cp = self.checkpoints.active_for(session_id)
+-                    if active_cp is not None and str(active_cp.get("source") or "").strip().lower() == "im":
++                else:
++                    active_op = self.ops.by_session(session_id)
++                    if active_op is not None and active_op.status in {"queued", "running"}:
+                         inherited_im = True
+-            if inherited_im:
+-                source = "im"
+-            else:
+-                self._log("push_blocked", session_id=session_id, source=source or "unknown",
+-                          reason="后台补推仅白名单放行明确后台/IM来源，已拦截桌面端或未标注来源")
+-                return None
++                    elif self.checkpoints is not None:
++                        active_cp = self.checkpoints.active_for(session_id)
++                        if active_cp is not None and str(active_cp.get("source") or "").strip().lower() == "im":
++                            inherited_im = True
++                if inherited_im:
++                    source = "im"
++                else:
++                    self._log("push_blocked", session_id=session_id, source=source or "unknown",
++                              reason="后台补推仅白名单放行明确后台/IM来源，已拦截桌面端或未标注来源")
++                    return None
+         # 闸门 ④：仅对已绑定 IM 会话补推，审批还要按绑定检查群聊和发送人。
+         if kind in APPROVAL_REQUEST_TYPES:
+             return self.register_approval(session_id, event, source=source)
+@@ -2408,7 +2413,11 @@ class TransportRuntime:
+         with self._approval_lock:
+             # 后台各事件在不同工作线程执行，终结事件可能比请求先到。
+             prompt = self.prompts.get(approval_id)
+-            if prompt and prompt.session_id == session_id and prompt.kind == "approval":
++            if (
++                prompt
++                and prompt.kind == "approval"
++                and (prompt.session_id == session_id or prompt.host_session_id == session_id)
++            ):
+                 self.prompts.close(approval_id, status=APPROVAL_END_STATUSES[event["type"]])
+             elif prompt is None:
+                 self._recent_approvals.append((session_id, approval_id))

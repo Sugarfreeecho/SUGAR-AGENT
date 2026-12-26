@@ -1,0 +1,67 @@
+diff --git a/app/agent_subagent.py b/app/agent_subagent.py
+index dce0277..a6d379b 100644
+--- a/app/agent_subagent.py
++++ b/app/agent_subagent.py
+@@ -2107,6 +2107,24 @@ async def _execute_subagent_run(
+         ev = dict(ev)
+         ev.setdefault("run_id", subagent_run_id)
+         ev.setdefault("stream_seq", state.get("_active_stream_seq"))
++        ev_type = str(ev.get("type") or "")
++        if (
++            ev_type in {
++                "approval_requested",
++                "tool_approval_required",
++                "approval_resolved",
++                "approval_cancelled",
++                "approval_expired",
++            }
++            and not str(ev.get("source") or "").strip()
++        ):
++            parent_ch = str(parent_actor.get("channel") or "").strip().lower()
++            if parent_ch in {"desktop", "webui", "remote"}:
++                ev["source"] = parent_ch
++            elif not parent_ch and parent_control_active is None:
++                ev["source"] = "desktop"
++            else:
++                ev["source"] = "subagent"
+         return ev
+ 
+     async def publish_child_event(ev: Dict[str, Any]) -> None:
+@@ -2114,15 +2132,18 @@ async def _execute_subagent_run(
+         ev = {key: value for key, value in ev.items() if key != "_runtime_v2_committed"}
+         # Child pages subscribe to their own event bus. Persisting a UI event
+         # alone updates history, but does not wake their live SSE observer.
++        # Note: session_event_bus.publish_session_event automatically forwards
++        # approval_*/tool_approval_required/interaction_* events once up to
++        # ancestor sessions via publish_to_ancestors (preserving `source`).
+         try:
+             from session_event_bus import publish_session_event
+             await publish_session_event(child_id, dict(ev))
+         except Exception:
+             logger.warning("could not publish child live event %s", child_id, exc_info=True)
+-        # A background run outlives the temporary parent ReAct loop. Its
+-        # durable child events and pending result remain available, but live
++        # A background run outlives the temporary parent ReAct loop. Live
+         # forwarding through the parent emit callback is no longer safe after
+-        # that loop closes.
++        # that loop closes, while approval events reach parent_session_id via
++        # session_event_bus -> publish_to_ancestors above without duplication.
+         if parent_emit and not run_in_background and should_forward_subagent_event_to_parent(ev):
+             tagged = tag_subagent_forward_event(ev, agent_id=child_id)
+             await emit_parent(tagged)
+diff --git a/app/session_event_bus.py b/app/session_event_bus.py
+index 495df60..8c29ea8 100644
+--- a/app/session_event_bus.py
++++ b/app/session_event_bus.py
+@@ -205,7 +205,10 @@ async def publish_session_event(session_id: str, event: Dict[str, Any]) -> None:
+             pass
+     for q, loop in subscribers:
+         _deliver_to_subscriber(loop, q, event)
+-    if not event.get("_subagent_forward") and event_type.startswith(("interaction_", "approval_")):
++    if not event.get("_subagent_forward") and (
++        event_type.startswith(("interaction_", "approval_"))
++        or event_type == "tool_approval_required"
++    ):
+         try:
+             from agent_harness import session_manager
+             from agent_subagent_sync import publish_to_ancestors

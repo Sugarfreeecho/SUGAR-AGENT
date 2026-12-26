@@ -1,0 +1,160 @@
+diff --git a/sugar_assistant/runtime.py b/sugar_assistant/runtime.py
+index 75ae36c..db98e59 100644
+--- a/sugar_assistant/runtime.py
++++ b/sugar_assistant/runtime.py
+@@ -2359,23 +2359,28 @@ class TransportRuntime:
+             return None
+         allowed_bg_sources = {"schedule", "scheduler", "cron", "automation", "subagent", "continuation", "resume", "im"}
+         if source not in allowed_bg_sources:
+-            inherited_im = False
+-            if run_id and run_id in self._im_run_ids.get(session_id, set()):
+-                inherited_im = True
++            if kind in APPROVAL_REQUEST_TYPES and bool(event.get("_subagent_forward")):
++                # 宿主 publish_to_ancestors 转发的子代理审批事件可能未显式带 source 字段；
++                # 桌面端来源已在上方拦截，此处按 subagent 放行以免后台子代理卡死在审批等待。
++                source = "subagent"
+             else:
+-                active_op = self.ops.by_session(session_id)
+-                if active_op is not None and active_op.status in {"queued", "running"}:
++                inherited_im = False
++                if run_id and run_id in self._im_run_ids.get(session_id, set()):
+                     inherited_im = True
+-                elif self.checkpoints is not None:
+-                    active_cp = self.checkpoints.active_for(session_id)
+-                    if active_cp is not None and str(active_cp.get("source") or "").strip().lower() == "im":
++                else:
++                    active_op = self.ops.by_session(session_id)
++                    if active_op is not None and active_op.status in {"queued", "running"}:
+                         inherited_im = True
+-            if inherited_im:
+-                source = "im"
+-            else:
+-                self._log("push_blocked", session_id=session_id, source=source or "unknown",
+-                          reason="后台补推仅白名单放行明确后台/IM来源，已拦截桌面端或未标注来源")
+-                return None
++                    elif self.checkpoints is not None:
++                        active_cp = self.checkpoints.active_for(session_id)
++                        if active_cp is not None and str(active_cp.get("source") or "").strip().lower() == "im":
++                            inherited_im = True
++                if inherited_im:
++                    source = "im"
++                else:
++                    self._log("push_blocked", session_id=session_id, source=source or "unknown",
++                              reason="后台补推仅白名单放行明确后台/IM来源，已拦截桌面端或未标注来源")
++                    return None
+         # 闸门 ④：仅对已绑定 IM 会话补推，审批还要按绑定检查群聊和发送人。
+         if kind in APPROVAL_REQUEST_TYPES:
+             return self.register_approval(session_id, event, source=source)
+@@ -2408,7 +2413,11 @@ class TransportRuntime:
+         with self._approval_lock:
+             # 后台各事件在不同工作线程执行，终结事件可能比请求先到。
+             prompt = self.prompts.get(approval_id)
+-            if prompt and prompt.session_id == session_id and prompt.kind == "approval":
++            if (
++                prompt
++                and prompt.kind == "approval"
++                and (prompt.session_id == session_id or prompt.host_session_id == session_id)
++            ):
+                 self.prompts.close(approval_id, status=APPROVAL_END_STATUSES[event["type"]])
+             elif prompt is None:
+                 self._recent_approvals.append((session_id, approval_id))
+diff --git a/tests/test_qq_approval_fixes.py b/tests/test_qq_approval_fixes.py
+index 7b26f05..2d93891 100644
+--- a/tests/test_qq_approval_fixes.py
++++ b/tests/test_qq_approval_fixes.py
+@@ -440,6 +440,95 @@ class QQApprovalFixesTests(unittest.TestCase):
+             self.assertEqual(calls[-1]["params"]["approval_id"], "ap-child-1")
+             self.assertIs(calls[-1]["params"]["approve"], False)
+ 
++    def test_background_subagent_approval_forwarded_to_parent_delivers_resolves_and_closes(self) -> None:
++        """Background subagent approvals forwarded to the parent bus deliver without an active relay and resolve on child."""
++        with tempfile.TemporaryDirectory() as tmp:
++            service = _StrictIdempotentService()
++            host = SugarAgentHost(service)
++            runtime, channel = _make_qq_runtime(tmp, host)
++
++            r0 = runtime.handle_inbound(_qq_inbound("改一下脚本", mid="m-bg-0"))
++            parent_sid = r0.session_id
++            child_sid = "subagent-bg-child-1"
++            # 模拟主会话已快速回复并结束 relay（无活跃 op/checkpoint），仅后台子代理仍在跑
++            runtime._finalize_session_ops(parent_sid, "done", clear_checkpoint=True)
++            runtime._im_run_ids.pop(parent_sid, None)
++
++            # 1) 宿主转发时即使未显式带 source（仅带 _subagent_forward=True），也应正常推给 IM
++            delivered = runtime.handle_background_event(
++                parent_sid,
++                {
++                    "type": "approval_requested",
++                    "session_id": child_sid,
++                    "parent_session_id": parent_sid,
++                    "agent_id": child_sid,
++                    "_subagent_forward": True,
++                    "approval_id": "ap-bg-child-1",
++                    "tool": "run_shell",
++                    "title": "执行命令",
++                    "message": "pytest -q",
++                },
++                realtime_active=False,
++            )
++            self.assertIsNotNone(delivered)
++            self.assertTrue(any("执行命令" in d.text for d in channel.outbox))
++            prompt = runtime.prompts.get("ap-bg-child-1")
++            self.assertIsNotNone(prompt)
++            self.assertEqual(prompt.session_id, parent_sid)
++            self.assertEqual(prompt.host_session_id, child_sid)
++
++            # 用户在 IM 回复 1（同意）→ 回写到 child_sid
++            r_ans = runtime.handle_inbound(_qq_inbound("1", mid="m-bg-ans"))
++            self.assertTrue(r_ans.ok)
++            calls = [c for c in service.calls if c["method"] == "approval.resolve"]
++            self.assertTrue(calls)
++            self.assertEqual(calls[-1]["params"]["session_id"], child_sid)
++            self.assertEqual(calls[-1]["params"]["approval_id"], "ap-bg-child-1")
++            self.assertIs(calls[-1]["params"]["approve"], True)
++
++            # 2) 桌面端发起的后台子代理（source="desktop"）仍应拦截，不得泄露推给 IM
++            blocked_desktop = runtime.handle_background_event(
++                parent_sid,
++                {
++                    "type": "approval_requested",
++                    "session_id": "subagent-desktop-1",
++                    "parent_session_id": parent_sid,
++                    "agent_id": "subagent-desktop-1",
++                    "_subagent_forward": True,
++                    "source": "desktop",
++                    "approval_id": "ap-bg-desktop-1",
++                    "tool": "run_shell",
++                    "title": "桌面端命令",
++                },
++                realtime_active=False,
++            )
++            self.assertIsNone(blocked_desktop)
++            self.assertIsNone(runtime.prompts.get("ap-bg-desktop-1"))
++
++            # 3) 另一条后台子代理审批在 WebUI 被处理 → close_approval 按 child_sid 或 parent_sid 均能关闭
++            runtime.handle_background_event(
++                parent_sid,
++                {
++                    "type": "approval_requested",
++                    "session_id": child_sid,
++                    "parent_session_id": parent_sid,
++                    "agent_id": child_sid,
++                    "_subagent_forward": True,
++                    "source": "subagent",
++                    "approval_id": "ap-bg-child-2",
++                    "tool": "write_file",
++                    "title": "写文件",
++                },
++                realtime_active=False,
++            )
++            self.assertEqual(runtime.prompts.get("ap-bg-child-2").status, "pending")
++            runtime.handle_background_event(
++                child_sid,
++                {"type": "approval_resolved", "approval_id": "ap-bg-child-2", "source": "subagent"},
++                realtime_active=False,
++            )
++            self.assertEqual(runtime.prompts.get("ap-bg-child-2").status, "answered")
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

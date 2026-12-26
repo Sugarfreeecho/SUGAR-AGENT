@@ -1,0 +1,6 @@
+# source
+24	15	sugar_assistant/runtime.py
+
+# full (with tests)
+24	15	sugar_assistant/runtime.py
+89	0	tests/test_qq_approval_fixes.py

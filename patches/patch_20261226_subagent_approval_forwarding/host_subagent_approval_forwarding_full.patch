@@ -1,0 +1,213 @@
+diff --git a/app/agent_subagent.py b/app/agent_subagent.py
+index dce0277..a6d379b 100644
+--- a/app/agent_subagent.py
++++ b/app/agent_subagent.py
+@@ -2107,6 +2107,24 @@ async def _execute_subagent_run(
+         ev = dict(ev)
+         ev.setdefault("run_id", subagent_run_id)
+         ev.setdefault("stream_seq", state.get("_active_stream_seq"))
++        ev_type = str(ev.get("type") or "")
++        if (
++            ev_type in {
++                "approval_requested",
++                "tool_approval_required",
++                "approval_resolved",
++                "approval_cancelled",
++                "approval_expired",
++            }
++            and not str(ev.get("source") or "").strip()
++        ):
++            parent_ch = str(parent_actor.get("channel") or "").strip().lower()
++            if parent_ch in {"desktop", "webui", "remote"}:
++                ev["source"] = parent_ch
++            elif not parent_ch and parent_control_active is None:
++                ev["source"] = "desktop"
++            else:
++                ev["source"] = "subagent"
+         return ev
+ 
+     async def publish_child_event(ev: Dict[str, Any]) -> None:
+@@ -2114,15 +2132,18 @@ async def _execute_subagent_run(
+         ev = {key: value for key, value in ev.items() if key != "_runtime_v2_committed"}
+         # Child pages subscribe to their own event bus. Persisting a UI event
+         # alone updates history, but does not wake their live SSE observer.
++        # Note: session_event_bus.publish_session_event automatically forwards
++        # approval_*/tool_approval_required/interaction_* events once up to
++        # ancestor sessions via publish_to_ancestors (preserving `source`).
+         try:
+             from session_event_bus import publish_session_event
+             await publish_session_event(child_id, dict(ev))
+         except Exception:
+             logger.warning("could not publish child live event %s", child_id, exc_info=True)
+-        # A background run outlives the temporary parent ReAct loop. Its
+-        # durable child events and pending result remain available, but live
++        # A background run outlives the temporary parent ReAct loop. Live
+         # forwarding through the parent emit callback is no longer safe after
+-        # that loop closes.
++        # that loop closes, while approval events reach parent_session_id via
++        # session_event_bus -> publish_to_ancestors above without duplication.
+         if parent_emit and not run_in_background and should_forward_subagent_event_to_parent(ev):
+             tagged = tag_subagent_forward_event(ev, agent_id=child_id)
+             await emit_parent(tagged)
+diff --git a/app/session_event_bus.py b/app/session_event_bus.py
+index 495df60..8c29ea8 100644
+--- a/app/session_event_bus.py
++++ b/app/session_event_bus.py
+@@ -205,7 +205,10 @@ async def publish_session_event(session_id: str, event: Dict[str, Any]) -> None:
+             pass
+     for q, loop in subscribers:
+         _deliver_to_subscriber(loop, q, event)
+-    if not event.get("_subagent_forward") and event_type.startswith(("interaction_", "approval_")):
++    if not event.get("_subagent_forward") and (
++        event_type.startswith(("interaction_", "approval_"))
++        or event_type == "tool_approval_required"
++    ):
+         try:
+             from agent_harness import session_manager
+             from agent_subagent_sync import publish_to_ancestors
+diff --git a/tests/test_subagent_approval_forwarding.py b/tests/test_subagent_approval_forwarding.py
+new file mode 100644
+index 0000000..f9c628a
+--- /dev/null
++++ b/tests/test_subagent_approval_forwarding.py
+@@ -0,0 +1,140 @@
++"""Standalone tests for background subagent approval forwarding and source tagging."""
++from __future__ import annotations
++
++import asyncio
++import sys
++import uuid
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
++
++
++def test_background_subagent_approval_forwards_once_with_origin_source(monkeypatch):
++    import agent_harness
++    import agent_loop
++    import agent_subagent as sub
++    import agent_subagent_notifications as notif
++    import session_event_bus as bus
++    import session_permissions as sp
++
++    parent_id = str(uuid.uuid4())
++    child_im_id = str(uuid.uuid4())
++    child_desktop_id = str(uuid.uuid4())
++    parent_received: list[dict] = []
++
++    def listener(sid: str, ev: dict) -> None:
++        if sid == parent_id:
++            parent_received.append(dict(ev))
++
++    bus.add_event_listener(listener)
++
++    async def run() -> None:
++        async def fake_react(state, emit=None):
++            cid = state["session_id"]
++            await emit({
++                "type": "approval_requested",
++                "approval_id": f"ap-{cid[:6]}",
++                "session_id": cid,
++                "tool": "run_shell",
++                "title": "执行命令",
++            })
++            await emit({
++                "type": "tool_approval_required",
++                "approval_id": f"ap-legacy-{cid[:6]}",
++                "session_id": cid,
++                "tool": "write_file",
++                "title": "写入文件",
++            })
++            await emit({
++                "type": "approval_resolved",
++                "approval_id": f"ap-{cid[:6]}",
++                "session_id": cid,
++            })
++            return {"final_response": "done", "llm_history": []}
++
++        monkeypatch.setattr(sub, "react_node", fake_react, raising=False)
++        monkeypatch.setattr(agent_loop, "react_node", fake_react)
++        monkeypatch.setattr(sub, "_load_subagent_run_histories", lambda cid: ([], [], ""))
++        monkeypatch.setattr(sub, "_persist_subagent_run_state", lambda cid, st: None)
++        monkeypatch.setattr(sub, "persist_execution_event", lambda *a, **kw: asyncio.sleep(0, result=a[2]))
++        monkeypatch.setattr(sub.session_manager, "clear_interrupt", lambda sid: None)
++        meta_map = {
++            parent_id: {"is_subagent": False},
++            child_im_id: {"is_subagent": True, "parent_session_id": parent_id},
++            child_desktop_id: {"is_subagent": True, "parent_session_id": parent_id},
++        }
++        monkeypatch.setattr(sub.session_manager, "_load_metadata", lambda sid: meta_map.get(sid, {}))
++        monkeypatch.setattr(agent_harness.session_manager, "_load_metadata", lambda sid: meta_map.get(sid, {}))
++        monkeypatch.setattr(sub.session_manager, "patch_subagent_metadata", lambda *a, **kw: None)
++        monkeypatch.setattr(sub.session_manager, "upsert_subagent_task", lambda *a, **kw: None)
++        monkeypatch.setattr(sub.session_manager, "write_subagent_output", lambda *a, **kw: "")
++        monkeypatch.setattr(sub.session_manager, "append_pending_subagent_result", lambda *a, **kw: None)
++        monkeypatch.setattr(sub.session_manager, "append_ui_event", lambda *a, **kw: None)
++        monkeypatch.setattr(sub, "_runtime_v2_primary", lambda: False)
++        monkeypatch.setattr(notif, "notify_pending", lambda *a, **kw: None)
++
++        # Case 1: IM 触发的后台子代理 -> source="subagent"，且仅向父总线单次转发
++        sp.set_turn_actor(parent_id, level="whitelist", subject="u-wl", channel="sugar-assistant:qq")
++        try:
++            res = await sub._execute_subagent_run(
++                child_id=child_im_id,
++                parent_session_id=parent_id,
++                user_text="run cmd",
++                description="运维命令",
++                subagent_type="generalPurpose",
++                resumed=False,
++                parent_emit=None,
++                run_in_background=True,
++            )
++            assert "running in background" in res
++            await sub.subagent_registry.wait(child_im_id)
++            await asyncio.sleep(0.05)
++        finally:
++            sp.clear_turn_actor(parent_id)
++
++        # Case 2: 桌面端 WebUI 触发的后台子代理 -> source="desktop"（防止误推 IM）
++        res2 = await sub._execute_subagent_run(
++            child_id=child_desktop_id,
++            parent_session_id=parent_id,
++            user_text="desktop cmd",
++            description="桌面命令",
++            subagent_type="generalPurpose",
++            resumed=False,
++            parent_emit=None,
++            run_in_background=True,
++        )
++        assert "running in background" in res2
++        await sub.subagent_registry.wait(child_desktop_id)
++        await asyncio.sleep(0.05)
++
++    try:
++        asyncio.run(run())
++    finally:
++        bus.remove_event_listener(listener)
++
++    im_reqs = [
++        ev for ev in parent_received
++        if ev.get("type") == "approval_requested" and ev.get("session_id") == child_im_id
++    ]
++    im_legacy = [
++        ev for ev in parent_received
++        if ev.get("type") == "tool_approval_required" and ev.get("session_id") == child_im_id
++    ]
++    im_res = [
++        ev for ev in parent_received
++        if ev.get("type") == "approval_resolved" and ev.get("session_id") == child_im_id
++    ]
++    assert len(im_reqs) == 1, f"expected single approval_requested forward, got {im_reqs}"
++    assert len(im_legacy) == 1, f"expected single tool_approval_required forward, got {im_legacy}"
++    assert len(im_res) == 1, f"expected single approval_resolved forward, got {im_res}"
++    assert im_reqs[0]["parent_session_id"] == parent_id
++    assert im_reqs[0]["_subagent_forward"] is True
++    assert im_reqs[0]["source"] == "subagent"
++    assert im_legacy[0]["source"] == "subagent"
++
++    desktop_reqs = [
++        ev for ev in parent_received
++        if ev.get("type") == "approval_requested" and ev.get("session_id") == child_desktop_id
++    ]
++    assert len(desktop_reqs) == 1
++    assert desktop_reqs[0]["source"] == "desktop"

@@ -1,0 +1,8 @@
+# source
+24	3	app/agent_subagent.py
+4	1	app/session_event_bus.py
+
+# full (with tests)
+24	3	app/agent_subagent.py
+4	1	app/session_event_bus.py
+140	0	tests/test_subagent_approval_forwarding.py
