@@ -5,6 +5,14 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import List
 
+from path_kernel import (
+    dedupe_paths,
+    is_within as _is_within,
+    is_within_any,
+    normalize_dir_str as _normalize_dir,
+    prune_covered_paths,
+)
+
 _tool_directories: ContextVar[tuple[str, list[Path]] | None] = ContextVar("tool_authorized_directories", default=None)
 
 
@@ -35,42 +43,18 @@ def _get_work_dir(session_id: str = "", metadata: dict | None = None) -> Path:
     except Exception:
         return Path.cwd().resolve()
 
-def _normalize_dir(path_str: str) -> str:
-    p = Path(str(path_str or "").strip()).expanduser()
-    try:
-        rp = p.resolve()
-    except Exception:
-        rp = Path(os.path.abspath(str(p)))
-    s = str(rp)
-    if os.name == "nt":
-        s = os.path.normcase(s)
-    s = s.rstrip("/\\")
-    if not s:
-        s = str(rp.anchor) if rp.anchor else "/"
-    return s
-
-def _is_within(path: Path, root: Path) -> bool:
-    try:
-        return path == root or root in path.parents
-    except Exception:
-        try:
-            return str(path).lower().startswith(str(root).lower() + os.sep) if os.name=="nt" else str(path).startswith(str(root)+os.sep)
-        except Exception:
-            return False
-
 def _is_path_authorized(canonical: Path, authorized: List[Path]) -> bool:
     try:
         cp = canonical.resolve()
     except Exception:
         cp = canonical
+    resolved_roots: List[Path] = []
     for auth in authorized:
         try:
-            ap = Path(auth).resolve() if isinstance(auth, (str, Path)) else Path(str(auth)).resolve()
+            resolved_roots.append(Path(auth).resolve())
         except Exception:
             continue
-        if _is_within(cp, ap):
-            return True
-    return False
+    return is_within_any(cp, resolved_roots)
 
 def _get_persisted_authorized_dirs(session_id: str, workspace: Path | None = None) -> List[Path]:
     ws = workspace or _get_work_dir(session_id)
@@ -84,21 +68,7 @@ def _get_persisted_authorized_dirs(session_id: str, workspace: Path | None = Non
         if isinstance(meta, dict):
             raw_list = meta.get("authorized_dirs")
             if isinstance(raw_list, list) and raw_list:
-                out: List[Path] = [ws.resolve()]
-                seen = {os.path.normcase(str(ws.resolve()))}
-                for item in raw_list:
-                    s = str(item or "").strip()
-                    if not s:
-                        continue
-                    try:
-                        p = Path(s).resolve()
-                    except Exception:
-                        p = Path(s)
-                    norm = str(p).lower() if os.name=="nt" else str(p)
-                    if norm in seen:
-                        continue
-                    seen.add(norm)
-                    out.append(p)
+                out = dedupe_paths([ws, *(str(item or "").strip() for item in raw_list if str(item or "").strip())])
                 if out:
                     return out
     except Exception:
@@ -159,16 +129,7 @@ def compute_required_authorization_dirs(paths: List[Path], session_id: str, work
             continue
         seen.add(norm)
         required.append(req)
-    if len(required) > 1:
-        pruned: List[Path] = []
-        for cand in sorted(required, key=lambda pp: len(str(pp))):
-            if any(_is_within(cand, other) and cand != other for other in pruned):
-                continue
-            if any(_is_within(cand, p) for p in pruned):
-                continue
-            pruned.append(cand)
-        required = pruned
-    return required
+    return prune_covered_paths(required)
 
 def add_authorized_dir(session_id: str, dir_path: str | Path) -> List[Path]:
     sid = str(session_id or "").strip()
@@ -189,33 +150,10 @@ def add_authorized_dir(session_id: str, dir_path: str | Path) -> List[Path]:
             if not isinstance(existing, list):
                 ws = _get_work_dir(sid, meta)
                 existing = [str(ws.resolve())]
-            existing_normed: List[str] = []
-            seen = set()
-            for item in existing:
-                s = _normalize_dir(str(item))
-                low = s.lower() if os.name=="nt" else s
-                if low in seen:
-                    continue
-                seen.add(low)
-                existing_normed.append(s)
-            low_new = norm_str.lower() if os.name=="nt" else norm_str
-            if low_new not in seen:
-                existing_normed.append(norm_str)
-                seen.add(low_new)
-            path_objs = [Path(p) for p in existing_normed]
-            sorted_pairs = sorted(zip(existing_normed, path_objs), key=lambda x: len(x[0]))
-            pruned: List[str] = []
-            pruned_paths: List[Path] = []
-            for s, p in sorted_pairs:
-                covered = False
-                for pp in pruned_paths:
-                    if _is_within(p, pp):
-                        covered = True
-                        break
-                if covered:
-                    continue
-                pruned.append(s)
-                pruned_paths.append(p)
+            pruned = [
+                _normalize_dir(p)
+                for p in prune_covered_paths([*(_normalize_dir(item) for item in existing), norm_str])
+            ]
             meta["authorized_dirs"] = pruned
             meta["updated_at"] = __import__("datetime").datetime.now().isoformat()
             session_manager._save_metadata_unlocked(sid, meta)

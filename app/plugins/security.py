@@ -12,6 +12,8 @@ from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
+from path_kernel import is_within as is_path_within
+
 
 class PluginError(ValueError):
     """Base error for plugin discovery, validation, and state operations."""
@@ -141,14 +143,6 @@ def _lexical_parts(raw_path: object) -> tuple[str, ...]:
         raise PluginSecurityError("Plugin component path contains a NUL byte")
     # Treat both slash styles as separators, even when tests run off Windows.
     return PurePosixPath(text.replace("\\", "/")).parts
-
-
-def is_path_within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 def safe_plugin_path(

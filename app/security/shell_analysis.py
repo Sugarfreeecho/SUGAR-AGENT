@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import re
-import shlex
-from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlsplit
 
 from .models import CommandSegment, EgressDestination, EgressIntent, ShellAnalysis
+from .shell_ast import (
+    ParsedShell,
+    ShellCommand,
+    extract_git_subcommand,
+    parse_shell_command,
+    unwrap_command_wrappers,
+)
 
 
 _URL_RE = re.compile(r"(?i)\b(?P<url>(?:https?|ftp|ftps|ssh|sftp)://[^\s\"'<>|;]+)")
@@ -20,6 +25,12 @@ _NETWORK_CODE_RE = re.compile(
     r"(?i)(?:https?://|\b(?:socket|tcpclient|udpclient|requests\.|urllib\.|httpx\.|aiohttp\.|"
     r"axios\.|net\.connect|http\.request|https\.request)\b|fetch\s*\(|\.connect\s*\()"
 )
+_PWSH_NETWORK_CALL_RE = re.compile(
+    r"(?i)\b(?:webclient|httpclient|webrequest)\b.*?\.\s*"
+    r"(?:download(?:file|data|string)|upload(?:file|data|string|values)|get(?:bytearray|stream|string)?|"
+    r"post|put|patch|delete|send|create)(?:task)?(?:async)?\s*\(",
+    re.DOTALL,
+)
 _SENSITIVE_RE = re.compile(
     r"(?i)(?:^|[/\\])(?:\.env(?:\.[\w.-]+)?|id_rsa|id_ed25519|credentials\.json|login data)$|"
     r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)"
@@ -28,88 +39,11 @@ _UPLOAD_FLAGS = {
     "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json",
     "-f", "--form", "--form-string", "-t", "--upload-file",
 }
-_WRAPPERS = {"command", "env", "sudo", "doas", "nohup", "timeout", "time", "nice", "stdbuf"}
 _LOCAL_DATA_COMMANDS = {"echo", "printf", "write-output", "cat", "type", "get-content"}
-
-
-def _split_segments(command: str) -> list[tuple[str, str]]:
-    """Split shell control operators without treating quoted operators as syntax."""
-    rows: list[tuple[str, str]] = []
-    start = 0
-    quote = ""
-    escape = False
-    i = 0
-    previous_op = ""
-    while i < len(command):
-        ch = command[i]
-        if escape:
-            escape = False
-            i += 1
-            continue
-        if ch == "\\" and quote != "'":
-            escape = True
-            i += 1
-            continue
-        if quote:
-            if ch == quote:
-                quote = ""
-            i += 1
-            continue
-        if ch in "'\"":
-            quote = ch
-            i += 1
-            continue
-        op = ""
-        if command.startswith("&&", i) or command.startswith("||", i):
-            op = command[i:i + 2]
-        elif ch in ";|\n\r":
-            op = "|" if ch == "|" else ";"
-        if op:
-            text = command[start:i].strip()
-            if text:
-                rows.append((text, previous_op))
-            previous_op = op
-            i += len(op)
-            start = i
-            continue
-        i += 1
-    tail = command[start:].strip()
-    if tail:
-        rows.append((tail, previous_op))
-    return rows
-
-
-def _tokens(text: str) -> list[str]:
-    try:
-        return shlex.split(text, posix=True)
-    except ValueError:
-        return re.findall(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s]+', text)
 
 
 def _clean_token(token: str) -> str:
     return str(token or "").strip().strip("\"'").rstrip(",)")
-
-
-def _basename(token: str) -> str:
-    return Path(_clean_token(token).replace("\\", "/")).name.lower().removesuffix(".exe")
-
-
-def _command_tokens(tokens: list[str]) -> tuple[str, list[str]]:
-    index = 0
-    while index < len(tokens):
-        value = _clean_token(tokens[index])
-        low = _basename(value)
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", value):
-            index += 1
-            continue
-        if low in _WRAPPERS:
-            index += 1
-            if low in {"timeout", "nice", "stdbuf"}:
-                while index < len(tokens) and _clean_token(tokens[index]).startswith("-"):
-                    index += 1
-            continue
-        return low, tokens[index + 1:]
-    return "", []
 
 
 def _destinations(tokens: Iterable[str]) -> tuple[EgressDestination, ...]:
@@ -164,24 +98,6 @@ def _sources_from_flags(args: list[str], flags: set[str], *, inline_flags: set[s
     return result
 
 
-def _git_subcommand(args: list[str]) -> tuple[str, list[str]]:
-    i = 0
-    takes_value = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env"}
-    while i < len(args):
-        token = _clean_token(args[i])
-        if token in takes_value:
-            i += 2
-            continue
-        if any(token.startswith(name + "=") for name in takes_value if name.startswith("--")):
-            i += 1
-            continue
-        if token.startswith("-"):
-            i += 1
-            continue
-        return token.lower(), args[i + 1:]
-    return "", []
-
-
 def _remoteish(value: str) -> bool:
     value = _clean_token(value)
     return bool(_URL_RE.search(value) or (_REMOTE_RE.match(value) and not re.match(r"^[A-Za-z]:", value)) or re.match(r"^[A-Za-z][\w.-]{1,}:", value))
@@ -195,11 +111,14 @@ def _remote_destination(value: str) -> EgressDestination | None:
     return EgressDestination(match.group("host").lower(), 22, "ssh", match.group("path"))
 
 
-def _segment(text: str, previous_op: str) -> CommandSegment:
-    tokens = _tokens(text)
-    executable, args = _command_tokens(tokens)
+def _segment(cmd: ShellCommand) -> CommandSegment:
+    text = cmd.text
+    previous_op = cmd.previous_op
+    executable, wrapped_args = unwrap_command_wrappers(cmd)
+    args = [a.value for a in wrapped_args]
+    tokens = [cmd.raw_executable, *args] if cmd.raw_executable else [text]
     low_args = [_clean_token(item).lower() for item in args]
-    dynamic = bool(_DYNAMIC_RE.search(text))
+    dynamic = bool(_DYNAMIC_RE.search(text) or cmd.has_subexpression)
     intent = EgressIntent.NONE
     family = executable
     operation = ""
@@ -237,7 +156,7 @@ def _segment(text: str, previous_op: str) -> CommandSegment:
     elif re.search(r"(?i)\b(?:system\.net\.)?webclient\s*\([^)]*\)\s*\.\s*download", text):
         family, operation, intent = "webclient", "download", EgressIntent.READ
     elif executable == "git":
-        subcommand, rest = _git_subcommand(args)
+        subcommand, rest, _ = extract_git_subcommand(args)
         family, operation = "git", subcommand
         if subcommand == "push":
             intent = EgressIntent.UPLOAD
@@ -334,11 +253,15 @@ def _segment(text: str, previous_op: str) -> CommandSegment:
             dynamic = True
         elif _NETWORK_CODE_RE.search(text):
             family, operation, intent = executable, "dynamic-network", EgressIntent.UNKNOWN
+    elif not cmd.raw_executable and cmd.has_subexpression and _PWSH_NETWORK_CALL_RE.search(text):
+        family, operation, intent = "powershell-web", "dynamic-network", EgressIntent.UNKNOWN
     elif _NETWORK_CODE_RE.search(text) and executable not in _LOCAL_DATA_COMMANDS:
         family, operation, intent = executable or "dynamic", "dynamic-network", EgressIntent.UNKNOWN
     elif destinations and executable not in _LOCAL_DATA_COMMANDS:
         family, operation, intent = executable or "unknown", "unknown-network", EgressIntent.UNKNOWN
 
+    if cmd.in_nested_block and intent == EgressIntent.READ:
+        family, operation, intent, dynamic = family or "nested", "unknown-network", EgressIntent.UNKNOWN, True
     if previous_op == "|" and intent == EgressIntent.UPLOAD and "stdin" not in sources:
         sources.append("stdin")
     if intent in {EgressIntent.READ, EgressIntent.UPLOAD} and ("$(" in text or _ENV_RE.search(text)):
@@ -348,10 +271,17 @@ def _segment(text: str, previous_op: str) -> CommandSegment:
 
 
 def analyze_shell_command(command: object, shell_kind: str = "auto") -> ShellAnalysis:
-    text = str(command or "")
+    text = command.raw if isinstance(command, ParsedShell) else str(command or "")
     parse_errors: list[str] = []
     try:
-        segments = tuple(_segment(part, op) for part, op in _split_segments(text))
+        parsed = command if isinstance(command, ParsedShell) else parse_shell_command(text, shell_kind=shell_kind)
+        segments = tuple(_segment(cmd) for cmd in parsed.commands if not cmd.is_assignment_only)
+        if not segments and text.strip():
+            destinations = _destinations([text])
+            if _NETWORK_CODE_RE.search(text):
+                segments = (CommandSegment(text, "", "dynamic", "dynamic-network", EgressIntent.UNKNOWN, destinations, (), True),)
+            elif destinations:
+                segments = (CommandSegment(text, "", "unknown", "unknown-network", EgressIntent.UNKNOWN, destinations, (), True),)
     except Exception as exc:
         segments = (CommandSegment(text=text, family="unknown", operation="parse-error", intent=EgressIntent.UNKNOWN, dynamic=True),)
         parse_errors.append(type(exc).__name__)

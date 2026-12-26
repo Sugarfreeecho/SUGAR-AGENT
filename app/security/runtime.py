@@ -11,6 +11,7 @@ import pathlib
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
+from path_kernel import dedupe_paths as _dedupe_paths, is_within_any
 from trusted_domains import normalize_host
 from runtime_files import authorized_scratch_dirs
 
@@ -24,8 +25,15 @@ from .models import (
     SecurityDecision,
     normalize_permission_mode,
 )
-from .shell_analysis import _split_segments as _shell_segments
 from .shell_analysis import analyze_shell_command, egress_rule_fingerprint
+from .shell_ast import (
+    ParsedShell,
+    extract_cd_targets as _extract_cd_targets,
+    extract_deletion_targets as _extract_deletion_targets,
+    extract_leading_cd_target as _extract_leading_cd_target,
+    is_readonly_shell_command as _is_readonly_shell_command,
+    parse_shell_command,
+)
 from .policy import (
     FORCED_APPROVAL_RULES,
     PolicyEngine,
@@ -61,37 +69,6 @@ _POLICY_TAMPER = re.compile(
     r"disable[^\r\n]*(?:security|approval|firewall|defender)|"
     r"set-mppreference|add-mppreference)"
 )
-# The tamper red line is about *changing* the controls, not about naming them.
-# "git status -- app/security/policy.py" and "grep permission_mode app" were
-# denied as policy tampering even though they only read. A command whose every
-# stage only reads is exempt.
-_READONLY_INSPECTION = re.compile(
-    r"(?is)^\s*(?:git\s+(?:status|diff|log|show|ls-files|grep|rev-parse|blame|cat-file)"
-    r"|rg|ag|grep|findstr|select-string|cat|type|more|less|head|tail|wc"
-    r"|get-content|get-childitem|get-item|test-path|dir|ls|tree)\b"
-)
-_READONLY_ESCAPE = re.compile(
-    r"(?i)(?:>>?|;|&&|\|\||\$\(|`|[{}]|@\(|&|\brm\b|\bdel\b|\berase\b|remove-item|"
-    r"set-content|add-content|out-file|copy-item|move-item|new-item|rename-item|"
-    r"set-itemproperty|invoke-expression|\biex\b|\bpython\b|\bnode\b|"
-    r"\bpowershell\b|\bcmd\b|\bwsl\b|\btee\b|"
-    r"(?:^|\s)--(?:output|ext-diff|textconv|open-files-in-pager|pre|pre-glob)(?:=|\s|$)|"
-    r"\bsort\b[^\r\n]*(?:^|\s)(?:-o|--output)(?:=|\s|$))"
-)
-# A pipe is not a write. `Get-Item app\security\policy.py | Format-Table` only
-# reads, yet the old "no pipe anywhere" test killed the exemption and the call
-# was denied as policy tampering. Each stage is judged on its own verb instead:
-# the first must be an inspection, later ones may only format/print what they
-# receive. A stage that writes or shells out still ends the exemption.
-_READONLY_PIPE_STAGE = re.compile(
-    r"(?is)^\s*(?:format-(?:table|list|wide|custom)|sort-object|group-object|"
-    r"select-object|where-object|measure-object|get-unique|compare-object|"
-    r"convertto-(?:json|csv|html|xml)|out-string|out-host|out-null|"
-    r"more|less|head|tail|grep|findstr|sort|uniq|cut|wc|tr|nl|column|cat)\b"
-)
-# `2>&1` / `2>$null` move a stream, they do not write a file; without this a
-# read-only inspection that quiets stderr would still look like a redirect.
-_STREAM_REDIRECT = re.compile(r"(?i)[0-9*]?>\s*(?:&\s*[0-9]|\$null)\b")
 # Reading credential-bearing files is treated as an ordinary read: allowed
 # inside the workspace, approval-required outside. Only *export* remains an
 # unconditional denial (copy out, upload, network send, credential-store dump).
@@ -181,263 +158,21 @@ def _delete_label(command: str) -> str:
     return "删除操作"
 
 
-# Path-ish tokens inside one statement: double-quoted, single-quoted, or bare.
-_PATH_TOKEN = re.compile(r"""(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'`;|&]+))""")
-_STATEMENT_SPLIT = re.compile(r"(?:\r?\n|;|&&|\|\||\|)")
-_KNOWN_ENV_ROOT_VARS = (
-    "SYSTEMROOT",
-    "WINDIR",
-    "SYSTEMDRIVE",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "PROGRAMDATA",
-    "USERPROFILE",
-    "HOME",
-)
-_DELETE_VERB_TOKENS = frozenset({
-    "rm", "rmdir", "del", "erase", "remove-item", "git",
-    "foreach-object", "foreach", "%", "if", "test-path",
-})
-_DELETE_NON_TARGET_WORDS = frozenset({
-    "silentlycontinue", "ignore", "continue", "stop", "inquire",
-    "true", "false", "and", "or", "not", "in", "then", "fi", "do", "done",
-})
-_PIPE_ENUM_VERBS = re.compile(
-    r"(?i)^\s*(?:get-childitem|gci|dir|ls|get-item|gi|resolve-path|find)\b"
-)
-_POWERSHELL_ENV_REF = re.compile(r"(?i)\$env:([A-Za-z0-9_()]+)")
-_CMD_ENV_REF = re.compile(r"%([A-Za-z0-9_()]+)%")
-_POSIX_HOME_REF = re.compile(r"(?i)(?:\$\{?HOME\}?)(?=$|[\\/])")
+def _readonly_inspection(command: str | ParsedShell) -> bool:
+    """True when every stage of the command only reads and prints."""
+    return _is_readonly_shell_command(command, allow_git_readonly=True)
 
 
-def _lookup_known_root_var(name: str) -> str | None:
-    key = str(name or "").strip().upper()
-    if key not in _KNOWN_ENV_ROOT_VARS:
-        return None
-    if key == "HOME":
-        try:
-            return str(Path.home())
-        except Exception:
-            pass
-    for env_key, env_val in os.environ.items():
-        if env_key.upper() == key and str(env_val or "").strip():
-            return str(env_val).strip()
-    if os.name == "nt":
-        defaults = {
-            "SYSTEMROOT": "C:\\Windows",
-            "WINDIR": "C:\\Windows",
-            "SYSTEMDRIVE": "C:",
-            "PROGRAMFILES": "C:\\Program Files",
-            "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
-            "PROGRAMDATA": "C:\\ProgramData",
-        }
-        return defaults.get(key)
-    return None
-
-
-def _expand_known_path_vars(token: str) -> str:
-    """Expand `~` and known OS/home root variables so protected paths are never hidden."""
-
-    text = str(token or "").strip()
-    if not text:
-        return ""
-    if text == "~" or text.startswith(("~/", "~\\")):
-        try:
-            home = str(Path.home())
-            text = home + text[1:]
-        except Exception:
-            pass
-
-    def _replace_match(match: re.Match[str]) -> str:
-        resolved = _lookup_known_root_var(match.group(1))
-        return resolved if resolved is not None else match.group(0)
-
-    text = _POWERSHELL_ENV_REF.sub(_replace_match, text)
-    text = _CMD_ENV_REF.sub(_replace_match, text)
-    if _POSIX_HOME_REF.search(text):
-        home_val = _lookup_known_root_var("HOME")
-        if home_val:
-            text = _POSIX_HOME_REF.sub(lambda _m: home_val, text)
-    return text
-
-
-def _extract_statement_path_tokens(
-    statement: str,
-    *,
-    require_path_chars: bool = False,
-) -> list[str]:
-    tokens: list[str] = []
-    # For wrapped blocks like `if (Test-Path $p) { Remove-Item -Force foo }`,
-    # start scanning from the delete verb so condition expressions are ignored.
-    match = _DELETE_COMMAND.search(statement)
-    scan_text = statement[match.start():] if match else statement
-    scan_text = scan_text.lstrip(" \t;&|{\r\n")
-    skip_next_option_value = False
-    for index, (double, single, bare) in enumerate(_PATH_TOKEN.findall(scan_text)):
-        raw = (double or single or bare).strip()
-        if not raw:
-            continue
-        is_quoted = bool(double or single)
-        cleaned = raw.strip("(){};,") if not is_quoted else raw
-        if not cleaned:
-            continue
-        low = cleaned.lower()
-        if skip_next_option_value:
-            skip_next_option_value = False
-            continue
-        if not is_quoted and (cleaned.startswith("-") or (os.name == "nt" and re.fullmatch(r"/[a-zA-Z]{1,2}", cleaned))):
-            if low in {"-erroraction", "-ea", "-include", "-exclude", "-filter", "-warningaction", "-depth"}:
-                skip_next_option_value = True
-            continue
-        if not is_quoted and index <= 1 and low in _DELETE_VERB_TOKENS:
-            continue
-        if not is_quoted and low in _DELETE_NON_TARGET_WORDS:
-            continue
-        if not is_quoted and index == 0 and _PIPE_ENUM_VERBS.match(cleaned):
-            continue
-        expanded = _expand_known_path_vars(cleaned)
-        if not expanded:
-            continue
-        # Still-unresolved variables/env indirection cannot prove a path.
-        if expanded[0] in "$%" or "%" in expanded:
-            continue
-        if require_path_chars and not (
-            any(sep in expanded for sep in ("\\", "/", ":", "."))
-            or expanded.startswith("*")
-        ):
-            continue
-        tokens.append(expanded)
-    return tokens
-
-
-def _delete_targets_text(command: str) -> list[str]:
-    """Return the path tokens that a delete statement actually acts on.
-
-    Every outside path in a command is *not* a delete target: a command may
-    ``Remove-Item`` a flag file and then start ``C:\\Windows\\System32\\OpenSSH\\
-    ssh.exe``. Only tokens inside a statement that carries a delete verb (or
-    an upstream pipeline enumerator feeding directly into one) count.
-    """
-
-    segments = _shell_segments(str(command or ""))
-    if not segments:
-        segments = [(part, "") for part in _STATEMENT_SPLIT.split(str(command or "")) if part.strip()]
-    targets: list[str] = []
-    pipe_chain: list[str] = []
-    for segment, previous_op in segments:
-        if previous_op == "|":
-            pipe_chain.append(segment)
-        else:
-            pipe_chain = [segment]
-        if not _DELETE_COMMAND.search(segment):
-            continue
-        local_targets = _extract_statement_path_tokens(segment, require_path_chars=False)
-        targets.extend(local_targets)
-        if previous_op == "|" and len(pipe_chain) >= 2:
-            # Pipe-fed deletion such as `Get-ChildItem C:\Windows | Remove-Item -Recurse -Force`
-            # or `Get-ChildItem C:\Windows | ForEach-Object { Remove-Item $_ }`.
-            for upstream in pipe_chain[:-1]:
-                if _PIPE_ENUM_VERBS.search(upstream):
-                    targets.extend(_extract_statement_path_tokens(upstream, require_path_chars=False))
-    return targets
-
-
-def _extract_deletion_targets(
-    command: str,
-    workspace: Path,
-    workdir_base: Path | None,
-    resolve_token,
-) -> list[str]:
-    """Resolve delete targets while tracking `cd` changes (even outside workspace)."""
-
-    scan_text = command
-    segments = _shell_segments(str(scan_text or ""))
-    if not segments:
-        segments = [(part, "") for part in _STATEMENT_SPLIT.split(str(scan_text or "")) if part.strip()]
-    current_base = workdir_base if workdir_base is not None else workspace.resolve()
-    resolved_targets: list[str] = []
-    pipe_chain: list[str] = []
-
-    def _add_token(token: str) -> None:
-        stripped = str(token or "").strip()
-        if not stripped:
-            return
-        if stripped in {"/", "\\", "/*", "\\*"}:
-            resolved_targets.append("/")
-            return
-        low = stripped.lower().rstrip("/")
-        if low.startswith("/") and any(
-            low == tree or low.startswith(tree + "/")
-            for tree in ("/etc", "/usr", "/bin", "/sbin", "/lib", "/var", "/boot", "/system", "/library", "/applications")
-        ):
-            resolved_targets.append(stripped)
-            return
-        try:
-            resolved_targets.append(str(resolve_token(stripped, workspace, base=current_base)))
-        except Exception:
-            pass
-
-    for segment, previous_op in segments:
-        if previous_op == "|":
-            pipe_chain.append(segment)
-        else:
-            pipe_chain = [segment]
-        cd_raw = _extract_leading_cd_target(segment)
-        if cd_raw:
-            cd_expanded = _expand_known_path_vars(cd_raw)
-            if cd_expanded and not cd_expanded.startswith(("$", "%")):
-                try:
-                    current_base = resolve_token(cd_expanded, workspace, base=current_base)
-                except Exception:
-                    pass
-            continue
-        if not _DELETE_COMMAND.search(segment):
-            continue
-        for token in _extract_statement_path_tokens(segment, require_path_chars=False):
-            _add_token(token)
-        if previous_op == "|" and len(pipe_chain) >= 2:
-            for upstream in pipe_chain[:-1]:
-                if _PIPE_ENUM_VERBS.search(upstream):
-                    for token in _extract_statement_path_tokens(upstream, require_path_chars=False):
-                        _add_token(token)
-    return resolved_targets
-
-
-def _readonly_inspection(command: str) -> bool:
-    """True when every stage of the command only reads and prints.
-
-    Segments are split on quote-aware control operators, so a pipe inside a
-    quoted pattern cannot fake a stage boundary. Each stage stands on its own:
-    an inspection may be chained to another inspection with ``;`` or hand off
-    to a formatter with ``|``, but one writing stage is enough to lose the
-    exemption.
-    """
-
-    segments = _shell_segments(str(command or ""))
-    if not segments:
-        return False
-    for index, (segment, previous_op) in enumerate(segments):
-        stage = _STREAM_REDIRECT.sub(" ", segment)
-        if _READONLY_ESCAPE.search(stage):
-            return False
-        if _READONLY_INSPECTION.search(stage):
-            continue
-        if index and previous_op == "|" and _READONLY_PIPE_STAGE.search(stage):
-            continue
-        return False
-    return True
-
-
-def _policy_tamper_match(command: str) -> str:
+def _policy_tamper_match(command: str | ParsedShell) -> str:
     """Return the matched control path, unless the command only inspects it."""
 
-    text = str(command or "")
+    text = command.raw if isinstance(command, ParsedShell) else str(command or "")
     if not text:
         return ""
     match = _POLICY_TAMPER.search(text)
     if not match:
         return ""
-    if _readonly_inspection(text):
+    if _readonly_inspection(command):
         return ""
     return match.group(0)
 
@@ -521,188 +256,6 @@ def set_session_permission_mode(session_id: str, mode: object) -> PermissionMode
     return normalized
 
 
-_CD_STATEMENT_RE = re.compile(
-    r"(?:^|[;&\r\n]+)\s*(?:cd|chdir|set-location|sl)\s+"
-    r"(?:(?:/d|-literalpath|-path|--)\s+)*"
-    r"(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'|><;&]+))"
-    r"(?=\s*(?:$|&&|\|\||[;|&|\r\n]))",
-    re.IGNORECASE,
-)
-_LEADING_CD_RE = re.compile(
-    r"^\s*(?:cd|chdir|set-location|sl)\s+"
-    r"(?:(?:/d|-literalpath|-path|--)\s+)*"
-    r"(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'|><;&]+))"
-    r"(?=\s*(?:$|&&|\|\||[;|&|\r\n]))",
-    re.IGNORECASE,
-)
-
-_READONLY_SHELL_VERBS = frozenset({
-    # PowerShell read-only inspection cmdlets & aliases
-    "get-childitem", "gci", "dir", "ls",
-    "get-content", "gc", "cat", "type",
-    "get-filehash",
-    "get-item", "gi", "get-itemproperty", "gp",
-    "test-path", "resolve-path", "get-location", "gl", "pwd",
-    "select-string", "sls", "select-object", "select",
-    "where-object", "where",
-    "measure-object", "measure", "sort-object", "sort",
-    "format-table", "ft", "format-list", "fl",
-    "out-string", "write-output", "echo",
-    "cd", "chdir", "set-location", "sl",
-    # POSIX / Windows read-only inspection utilities
-    "head", "tail", "wc", "grep", "egrep", "fgrep", "rg",
-    "stat", "file", "md5sum", "sha256sum", "sha1sum",
-    "diff", "fc", "findstr", "tree", "more", "less",
-    "cut", "uniq", "tr",
-})
-_READONLY_ASSIGN_RE = re.compile(r"^\$?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)$", re.S)
-_BENIGN_STDERR_REDIRECTS = frozenset({"2>$null", "2>/dev/null", "2>&1"})
-
-
-def _extract_cd_targets(command: str) -> list[str]:
-    """Extract directory targets of `cd`/`chdir`/`Set-Location`/`sl` at statement boundaries."""
-    text = str(command or "")
-    if not text.strip():
-        return []
-    targets: list[str] = []
-    for m in _CD_STATEMENT_RE.finditer(text):
-        target = (m.group(1) or m.group(2) or m.group(3) or "").strip()
-        if not target or target.startswith(("-", "$", "%")):
-            continue
-        if any(ch in target for ch in (";", "|", "\n", "\r")):
-            continue
-        targets.append(target)
-    return targets
-
-
-def _extract_leading_cd_target(command: str) -> str | None:
-    """Extract the directory target of a leading ``cd``/``chdir``/``Set-Location``/``sl``."""
-    text = str(command or "")
-    if not text.strip():
-        return None
-    m = _LEADING_CD_RE.match(text)
-    if not m:
-        return None
-    target = (m.group(1) or m.group(2) or m.group(3) or "").strip()
-    if not target or target.startswith(("-", "$", "%")):
-        return None
-    if any(ch in target for ch in (";", "|", "\n", "\r")):
-        return None
-    return target
-
-
-def _is_readonly_shell_command(command: str) -> bool:
-    """Return True iff every statement/pipe segment is a pure read-only inspection command.
-
-    Fail-closed: rejects output redirections (other than ``2>$null``/``2>/dev/null``/``2>&1``),
-    subexpressions/command substitution (``$(`` / backticks), PowerShell scriptblocks
-    (``{...}``), invocation operators (``&``), unbalanced quotes, and any verb outside
-    ``_READONLY_SHELL_VERBS`` (e.g. ``python``, ``Start-Process``, ``iex``, ``Out-File``).
-    """
-    text = str(command or "").strip()
-    if not text:
-        return False
-    if "$(" in text or "`" in text or "{" in text or "}" in text:
-        return False
-    try:
-        from agent_tools import _shell_lex_split_for_workspace_path_scan
-    except Exception:
-        return False
-
-    segments: list[list[str]] = []
-    for line in text.splitlines():
-        line_stripped = line.strip()
-        if not line_stripped:
-            continue
-        try:
-            raw_tokens = _shell_lex_split_for_workspace_path_scan(line_stripped)
-        except Exception:
-            return False
-        cur: list[str] = []
-        for tok in raw_tokens:
-            s = str(tok or "").strip()
-            if not s:
-                continue
-            if s in {"|", "||", "&&", ";"}:
-                if cur:
-                    segments.append(cur)
-                    cur = []
-                continue
-            if s == "&" or s.startswith("&"):
-                return False
-            if s.endswith(";") and len(s) > 1:
-                cur.append(s.rstrip(";").strip())
-                segments.append(cur)
-                cur = []
-                continue
-            cur.append(s)
-        if cur:
-            segments.append(cur)
-
-    if not segments:
-        return False
-
-    has_verb = False
-    for seg in segments:
-        cleaned_seg: list[str] = []
-        for tok in seg:
-            low = tok.lower()
-            if low in _BENIGN_STDERR_REDIRECTS:
-                continue
-            if ">" in tok:
-                return False
-            cleaned_seg.append(tok)
-        if not cleaned_seg:
-            return False
-
-        # Pure variable assignment segment (`$p="..."` or `$p = "..."`)
-        if len(cleaned_seg) == 1 and _READONLY_ASSIGN_RE.match(cleaned_seg[0]):
-            continue
-        if (
-            len(cleaned_seg) == 3
-            and cleaned_seg[1] == "="
-            and re.match(r"^\$?[A-Za-z_][A-Za-z0-9_]*$", cleaned_seg[0])
-        ):
-            continue
-
-        idx = 0
-        while idx < len(cleaned_seg) and _READONLY_ASSIGN_RE.match(cleaned_seg[idx]):
-            idx += 1
-        if idx >= len(cleaned_seg):
-            continue
-
-        verb = cleaned_seg[idx].strip().strip("\"'")
-        # Reject path-qualified binaries (e.g. `.\cat.exe` or `D:\evil\type.bat`).
-        if not verb or "/" in verb or "\\" in verb:
-            return False
-        verb_low = verb.lower()
-        if verb_low not in _READONLY_SHELL_VERBS:
-            return False
-        if verb_low == "sort":
-            for arg in cleaned_seg[idx + 1 :]:
-                al = arg.lower()
-                if al == "-o" or al.startswith("-o") or al == "--output" or al.startswith("--output="):
-                    return False
-        has_verb = True
-
-    return has_verb
-
-
-def _dedupe_paths(paths: list[Path]) -> list[Path]:
-    out: list[Path] = []
-    seen: set[str] = set()
-    for p in paths:
-        try:
-            rp = p.resolve()
-        except Exception:
-            rp = p
-        key = str(rp).lower() if os.name == "nt" else str(rp)
-        if key not in seen:
-            seen.add(key)
-            out.append(rp)
-    return out
-
-
 def _sessions_root() -> Path | None:
     try:
         from agent_harness import SESSIONS_DIR
@@ -772,10 +325,61 @@ def _readable_roots(workspace: Path | None, session_id: str = "") -> list[Path]:
     return _dedupe_paths(roots)
 
 
+def _parent_dir_strings(paths: list[Path]) -> list[str]:
+    dirs: list[Path] = []
+    for pp in paths:
+        try:
+            cand = pp.parent if pp.is_file() else (pp if pp.is_dir() else (pp.parent if pp.suffix else pp))
+        except Exception:
+            cand = pp.parent if pp.suffix else pp
+        dirs.append(cand)
+    return [str(p) for p in _dedupe_paths(dirs)]
+
+
+def _unapproved_shell_tokens(
+    command: str | ParsedShell,
+    workspace: Path,
+    workdir_raw: str,
+    allowed_dirs: list[Path],
+    *,
+    allow_readonly_git: bool = True,
+) -> tuple[list[str], Path | None]:
+    from agent_tools import (
+        _is_posix_special_path_skip_workspace_check,
+        _outside_workspace_tokens,
+        _readonly_git_scope_ok,
+        _resolve_shell_token_for_workspace_restrict,
+    )
+
+    workdir_base = _effective_shell_base(workdir_raw, workspace) if workdir_raw else None
+    exec_base = _effective_shell_base(workdir_raw, workspace, command=command)
+    outside: list[str] = []
+    for raw in _outside_workspace_tokens(command, workspace, base=workdir_base):
+        if _is_posix_special_path_skip_workspace_check(raw):
+            continue
+        try:
+            pp = _resolve_shell_token_for_workspace_restrict(raw, workspace, base=exec_base)
+        except Exception:
+            outside.append(raw)
+            continue
+        target = pp.resolve() if pp.exists() else pp
+        if not is_within_any(target, allowed_dirs):
+            outside.append(raw)
+    if outside and allow_readonly_git and _readonly_git_scope_ok(
+        command, workspace, base=workdir_base, outside_tokens=outside,
+    ):
+        outside.clear()
+    # Git's read-only exception applies only to its own scope arguments.
+    # An explicit process cwd always needs independent authorization.
+    if workdir_raw and (workdir_base is None or not is_within_any(workdir_base, allowed_dirs)):
+        outside.append(str(workdir_base) if workdir_base is not None else workdir_raw)
+    return outside, exec_base
+
+
 def _effective_shell_base(
     workdir_value: object,
     workspace: Path,
-    command: str = "",
+    command: str | ParsedShell = "",
 ) -> Path | None:
     """Resolve the run_shell working directory for path classification.
 
@@ -804,7 +408,7 @@ def _effective_shell_base(
         if workdir_base is None:
             return None
 
-    cd_targets = _extract_cd_targets(command)
+    cd_targets = _extract_cd_targets(command) if command else []
     if cd_targets:
         ws_resolved = workspace.resolve()
         cur = workdir_base if workdir_base is not None else ws_resolved
@@ -1010,9 +614,9 @@ def classify_tool(
     if name == "run_shell":
         command = str(args.get("command") or "")
         workdir_val = str(args.get("workdir") or args.get("working_dir") or "").strip()
-        workdir_base = _effective_shell_base(workdir_val, workspace) if workdir_val else None
-        exec_base = _effective_shell_base(workdir_val, workspace, command=command)
-        shell_analysis = analyze_shell_command(command)
+        parsed = parse_shell_command(command)
+        exec_base = None
+        shell_analysis = analyze_shell_command(parsed)
         egress_fingerprint = egress_rule_fingerprint(shell_analysis) or ""
         session_grant_digest = (
             hashlib.sha256(egress_fingerprint.encode("utf-8")).hexdigest()
@@ -1024,6 +628,7 @@ def classify_tool(
                 _agent_self_protection_reason,
                 _has_non_delete_dangerous_pattern,
                 _is_dangerous,
+                _resolve_shell_token_for_workspace_restrict,
                 _text_mentions_sensitive_tool_resource,
                 _danger_scan_text,
                 dangerous_matches,
@@ -1049,69 +654,28 @@ def classify_tool(
             else:
                 _auth_dirs = [workspace.resolve()]
             _auth_dirs = authorized_scratch_dirs(_auth_dirs, _session_id_for_auth or "")
-            _exec_dirs = list(_auth_dirs)
-            for _extra in _session_tempoutput_dirs(_session_id_for_auth or "", include_tool_results=False):
-                if not any(is_within(_extra, ad) for ad in _exec_dirs):
-                    _exec_dirs.append(_extra)
-            if _is_readonly_shell_command(command):
-                for _extra in _readable_roots(workspace, _session_id_for_auth or ""):
-                    if not any(is_within(_extra, ad) for ad in _exec_dirs):
-                        _exec_dirs.append(_extra)
-            def _is_authorized_path(p: Path) -> bool:
-                target = p.resolve() if p.exists() else p
-                for ad in _exec_dirs:
-                    if is_within(target, ad):
-                        return True
-                return False
-            try:
-                from agent_tools import _outside_workspace_tokens, _readonly_git_scope_ok, _resolve_shell_token_for_workspace_restrict
-                raw_outside = _outside_workspace_tokens(command, workspace, base=workdir_base)
-                outside_tokens = []
-                for raw in raw_outside:
-                    try:
-                        pp = _resolve_shell_token_for_workspace_restrict(raw, workspace, base=exec_base)
-                    except Exception:
-                        outside_tokens.append(raw)
-                        continue
-                    if not _is_authorized_path(pp):
-                        outside_tokens.append(raw)
-                if workdir_val:
-                    try:
-                        wd_path = workdir_base if workdir_base is not None else canonical_path(workdir_val, workspace)
-                        if not _is_authorized_path(wd_path):
-                            outside_tokens.append(workdir_val)
-                    except Exception:
-                        outside_tokens.append(workdir_val)
-                external = bool(outside_tokens)
-                if external and _readonly_git_scope_ok(command, workspace, base=exec_base):
-                    external = False
-            except Exception:
-                from agent_tools import _paths_inside_workspace, _readonly_git_scope_ok
-                external = not _paths_inside_workspace(command, workspace, base=exec_base)
-                if external and _readonly_git_scope_ok(command, workspace, base=exec_base):
-                    external = False
-            if workdir_val and not external:
-                if workdir_base is None:
-                    external = True
-                else:
-                    try:
-                        if not _is_authorized_path(workdir_base):
-                            external = True
-                    except Exception:
-                        external = True
+            _exec_dirs = _dedupe_paths([
+                *_auth_dirs,
+                *_session_tempoutput_dirs(_session_id_for_auth or "", include_tool_results=False),
+                *(_readable_roots(workspace, _session_id_for_auth or "") if _is_readonly_shell_command(parsed) else []),
+            ])
+            outside_tokens, exec_base = _unapproved_shell_tokens(parsed, workspace, workdir_val, _exec_dirs)
+            external = bool(outside_tokens)
             # Match against the same data-stripped view as the red-line
             # patterns: a grep for "RMDir" or a tool description that mentions
             # "rm -rf" is text, not a deletion.
-            deletion = bool(_DELETE_COMMAND.search(_danger_scan_text(command)))
+            scan_text = _danger_scan_text(command)
+            deletion = bool(_DELETE_COMMAND.search(scan_text))
             # Which paths the delete statement itself acts on, resolved. The
             # policy uses them to tell "delete C:\Windows" apart from "delete my
             # temp dir"; unrelated paths elsewhere in the command are ignored.
             deletion_targets: list[str] = []
             if deletion:
+                # Target extraction replays every cd, so start from the original cwd.
                 deletion_targets = _extract_deletion_targets(
-                    _danger_scan_text(command),
+                    parsed if scan_text == command else scan_text,
                     workspace,
-                    workdir_base if workdir_base is not None else exec_base,
+                    _effective_shell_base(workdir_val, workspace) if workdir_val else None,
                     _resolve_shell_token_for_workspace_restrict,
                 )
             # ``dangerous_matches`` also names *which* red-line pattern hit, so
@@ -1144,7 +708,7 @@ def classify_tool(
             credential_read = False
             policy_change = False
             danger_hits = []
-        policy_change = policy_change or bool(_policy_tamper_match(command))
+        policy_change = policy_change or bool(_policy_tamper_match(parsed))
         if deletion and not danger_hits:
             # Plain deletions (Remove-Item -Force, shutil.rmtree, ...) hit no
             # "dangerous pattern", but the approval still has to say what it is.
@@ -1480,33 +1044,15 @@ def authorize_request(
         try:
             paths = list(request.metadata.get("paths") or [request.resource])
             req_fs = []
-            seen_fs = set()
+            unauth_fs: list[Path] = []
             for pp_str in paths:
                 try:
                     pp = pathlib.Path(pp_str).resolve()
                 except Exception:
                     pp = pathlib.Path(str(pp_str))
-                if any(is_within(pp, ad) for ad in authorized_dirs):
-                    continue
-                try:
-                    if pp.is_file():
-                        cand = pp.parent.resolve()
-                    elif pp.is_dir():
-                        cand = pp.resolve()
-                    else:
-                        cand = pp.parent.resolve() if pp.suffix else pp.resolve()
-                except Exception:
-                    cand = pp.parent if pp.suffix else pp
-                try:
-                    cand = cand.resolve()
-                except Exception:
-                    pass
-                s = str(cand)
-                low = s.lower() if __import__("os").name == "nt" else s
-                if low in seen_fs:
-                    continue
-                seen_fs.add(low)
-                req_fs.append(s)
+                if not is_within_any(pp, authorized_dirs):
+                    unauth_fs.append(pp)
+            req_fs = _parent_dir_strings(unauth_fs)
             new_meta_fs = dict(request.metadata)
             if req_fs != request.metadata.get("required_dirs"):
                 new_meta_fs["required_dirs"] = req_fs
@@ -1520,68 +1066,23 @@ def authorize_request(
             try:
                 from agent_tools import (
                     _has_non_delete_dangerous_pattern,
-                    _is_posix_special_path_skip_workspace_check,
-                    _outside_workspace_tokens,
-                    _readonly_git_scope_ok,
                     _resolve_shell_token_for_workspace_restrict,
                 )
                 cmd = str(request.resource or "")
+                parsed = parse_shell_command(cmd)
                 workdir_raw = str(request.metadata.get("workdir") or "").strip()
-                workdir_base = (
-                    _effective_shell_base(workdir_raw, workspace)
-                    if workdir_raw
-                    else None
-                )
-                exec_base = _effective_shell_base(workdir_raw, workspace, command=cmd)
-                exec_allowed_dirs = list(authorized_dirs)
-                if _is_readonly_shell_command(cmd):
-                    for _extra in _readable_roots(workspace, session_id):
-                        if not any(is_within(_extra, ad) for ad in exec_allowed_dirs):
-                            exec_allowed_dirs.append(_extra)
-                outside_tokens = []
-                for raw in _outside_workspace_tokens(cmd, workspace, base=workdir_base):
-                    if _is_posix_special_path_skip_workspace_check(raw):
-                        continue
-                    try:
-                        pp = _resolve_shell_token_for_workspace_restrict(
-                            raw, workspace, base=exec_base
-                        )
-                    except Exception:
-                        outside_tokens.append(raw)
-                        continue
-                    if not any(is_within(pp, ad) for ad in exec_allowed_dirs):
-                        outside_tokens.append(raw)
-                if workdir_raw:
-                    if workdir_base is None:
-                        outside_tokens.append(workdir_raw)
-                    elif not any(is_within(workdir_base, ad) for ad in exec_allowed_dirs):
-                        outside_tokens.append(workdir_raw)
-                if outside_tokens and _readonly_git_scope_ok(
-                    cmd, workspace, base=exec_base
-                ):
-                    outside_tokens = []
-                req = []
-                seen = set()
+                exec_allowed_dirs = _dedupe_paths([
+                    *authorized_dirs,
+                    *(_readable_roots(workspace, session_id) if _is_readonly_shell_command(parsed) else []),
+                ])
+                outside_tokens, exec_base = _unapproved_shell_tokens(parsed, workspace, workdir_raw, exec_allowed_dirs)
+                resolved_out: list[Path] = []
                 for raw in outside_tokens:
-                    if _is_posix_special_path_skip_workspace_check(raw):
-                        continue
                     try:
-                        pp = _resolve_shell_token_for_workspace_restrict(
-                            raw, workspace, base=exec_base
-                        )
+                        resolved_out.append(_resolve_shell_token_for_workspace_restrict(raw, workspace, base=exec_base))
                     except Exception:
                         continue
-                    cand = pp.parent if pp.suffix else pp
-                    try:
-                        cand = cand.resolve()
-                    except Exception:
-                        pass
-                    s = str(cand)
-                    low = s.lower() if __import__("os").name == "nt" else s
-                    if low in seen:
-                        continue
-                    seen.add(low)
-                    req.append(s)
+                req = _parent_dir_strings(resolved_out)
                 new_meta = dict(request.metadata)
                 new_meta["required_dirs"] = req
                 new_meta["external_workspace"] = bool(outside_tokens)
@@ -1841,7 +1342,7 @@ def _process_exec_tier2_denial(
     workspace: Path,
     session_id: str,
 ) -> str:
-    cmd = str(getattr(request, "resource", "") or "")
+    cmd = parse_shell_command(getattr(request, "resource", ""))
     metadata = dict(getattr(request, "metadata", None) or {})
     workdir_raw = str(metadata.get("workdir") or "").strip()
     workdir_base = _effective_shell_base(workdir_raw, workspace) if workdir_raw else None
