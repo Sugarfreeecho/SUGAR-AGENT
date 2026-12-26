@@ -3041,6 +3041,58 @@ def _normalize_run_source(value: Optional[str]) -> str:
     return str(value or "").strip().lower()
 
 
+_IM_ORIGIN_PREFIXES = ("sugar-assistant", "feishu-transport", "im:", "im-")
+_IM_CREATED_BY_PREFIXES = ("sugar:", "feishu-transport")
+_IM_CONTEXT_MARKERS = (
+    "[当前对话身份]",
+    "即时通讯在场与表达规范",
+    "[应用：QQ]",
+    "[应用：微信]",
+    "[应用：飞书]",
+    "sugar_send_file",
+    "sugar_notify",
+)
+_DESKTOP_TURN_IM_GUIDANCE = (
+    "[当前轮次来源：本机桌面端]\n"
+    "本轮消息来自本机桌面端/WebUI（而非飞书/微信/QQ 等外部即时通讯应用），用户就在电脑前直接查看本会话。\n"
+    "- 请直接在本对话回复或展示本地文件/图片结果，不要假定用户在手机端。\n"
+    "- 即使会话人设或历史消息里提到了 QQ/微信/飞书，也仅代表该会话关联过外部应用，不代表本轮来自外部应用。\n"
+    "- 除非用户在本轮明确要求发送到某个外部应用，否则不要调用 `sugar_send_file` / `sugar_notify` 等外部发送工具把结果推送到绑定的 IM。"
+)
+
+
+def _is_im_associated_session(session_meta: Optional[Mapping[str, Any]]) -> bool:
+    """Return True when session metadata indicates an IM-bound or IM-origin session."""
+    if not isinstance(session_meta, Mapping):
+        return False
+    origin = str(session_meta.get("origin") or "").strip().lower()
+    if origin.startswith(_IM_ORIGIN_PREFIXES):
+        return True
+    created_by = str(session_meta.get("created_by") or "").strip().lower()
+    if created_by.startswith(_IM_CREATED_BY_PREFIXES):
+        return True
+    try:
+        from session_system_context import effective_system_context
+
+        sys_ctx = effective_system_context(session_meta)
+    except Exception:
+        sys_ctx = str(session_meta.get("system_context") or "")
+    return bool(sys_ctx and any(marker in sys_ctx for marker in _IM_CONTEXT_MARKERS))
+
+
+def _desktop_turn_im_source_guidance(
+    state: Optional[Mapping[str, Any]],
+    session_meta: Optional[Mapping[str, Any]],
+) -> str:
+    """Per-request notice when a desktop/WebUI turn runs inside an IM-associated session."""
+    run_source = _normalize_run_source((state or {}).get("_run_source"))
+    if run_source not in {"desktop", "webui"}:
+        return ""
+    if not _is_im_associated_session(session_meta):
+        return ""
+    return _DESKTOP_TURN_IM_GUIDANCE
+
+
 def _latest_chat_run_source(session_id: str) -> str:
     """Return the explicit ``source`` of the latest non-steer user turn or chat run."""
     sid = str(session_id or "").strip()
@@ -7007,6 +7059,9 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
             execution_guidance = prompt_guidance()
             if execution_guidance:
                 system_contents.append(execution_guidance)
+            desktop_im_guidance = _desktop_turn_im_source_guidance(state, session_meta)
+            if desktop_im_guidance:
+                system_contents.append(desktop_im_guidance)
             if kc_body:
                 system_contents.append(kc_body)
             llm_messages: List[Any] = _request_system_messages(state, system_contents)

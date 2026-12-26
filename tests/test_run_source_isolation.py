@@ -323,3 +323,136 @@ def test_control_service_resolve_run_source():
         {"method": "session.continue"},
         {"_continuation_source": "subagent-results", "_principal": {"id": "admin"}},
     ) == ""
+
+
+def test_desktop_turn_im_source_guidance_is_scoped_to_im_sessions_and_desktop_sources():
+    import agent_loop
+
+    # 1) IM-origin / sugar-created / legacy IM-prompt sessions receive desktop guidance on desktop & webui turns
+    im_metas = [
+        {"origin": "sugar-assistant:qq"},
+        {"origin": "sugar-assistant"},
+        {"origin": "feishu-transport"},
+        {"created_by": "sugar:sugar-assistant:owner"},
+        {"system_context": "[当前对话身份]\n通道：QQ｜私聊"},
+        {"system_context": "[应用：QQ] 当前对话在 QQ 内进行。"},
+    ]
+    for meta in im_metas:
+        for src in ("desktop", "webui"):
+            guidance = agent_loop._desktop_turn_im_source_guidance({"_run_source": src}, meta)
+            assert "[当前轮次来源：本机桌面端]" in guidance
+            assert "sugar_send_file" in guidance
+            assert "sugar_notify" in guidance
+
+    # 2) IM / automation / empty sources never receive desktop guidance even on IM-bound sessions
+    for src in ("im", "automation", "schedule", ""):
+        assert agent_loop._desktop_turn_im_source_guidance(
+            {"_run_source": src},
+            {"origin": "sugar-assistant:qq", "created_by": "sugar:sugar-assistant:owner"},
+        ) == ""
+
+    # 3) Ordinary desktop sessions (not IM-associated) never receive the IM desktop guidance
+    assert agent_loop._desktop_turn_im_source_guidance(
+        {"_run_source": "desktop"},
+        {"name": "普通桌面会话", "origin": "", "created_by": "local"},
+    ) == ""
+
+
+def test_desktop_turn_im_guidance_injected_into_llm_request_without_polluting_history(monkeypatch, tmp_path):
+    import agent_loop
+    from agent_harness import UserMessage
+
+    class _CapturedRequest(Exception):
+        def __init__(self, messages):
+            self.messages = list(messages)
+
+    active_meta: dict = {}
+
+    class _SessionManager:
+        sessions_dir = tmp_path
+
+        def _load_metadata(self, session_id):
+            return dict(active_meta)
+
+        def is_interrupt_requested(self, *args, **kwargs):
+            return False
+
+        def claim_pending_subagent_notifications(self, *args, **kwargs):
+            return []
+
+        def resolve_pending_subagent_claim(self, *args, **kwargs):
+            pass
+
+    class _EmptyRegistry:
+        disclosure = None
+
+        def definitions(self):
+            return []
+
+        def descriptors(self):
+            return []
+
+    monkeypatch.setattr(agent_loop, "session_manager", _SessionManager())
+    monkeypatch.setattr(agent_loop, "_state_run_has_write_fence", lambda state: True)
+    monkeypatch.setattr(agent_loop, "_await_context_policy_idle_for_session", lambda state, emit: asyncio.sleep(0))
+    monkeypatch.setattr(agent_loop, "_prepare_react_iteration", lambda state, emit, fn: asyncio.sleep(0, result=(None, False)))
+    monkeypatch.setattr(agent_loop, "_inject_plugin_context_step", lambda *args, **kwargs: asyncio.sleep(0))
+    monkeypatch.setattr(agent_loop, "_build_static_segments_for_session", lambda sid, meta, lang: ("Base system",))
+    monkeypatch.setattr(agent_loop, "_combined_tool_registry_revision", lambda *args, **kwargs: asyncio.sleep(0, result="rev-1"))
+    monkeypatch.setattr(agent_loop, "build_combined_tool_registry_for_session", lambda *args, **kwargs: asyncio.sleep(0, result=_EmptyRegistry()))
+    monkeypatch.setattr(agent_loop, "executor_runtime_snapshot_for_session", lambda *args, **kwargs: {"context_window": 128000})
+
+    def _capture_outgoing(session_id, llm_messages, **kwargs):
+        raise _CapturedRequest(llm_messages)
+
+    monkeypatch.setattr(agent_loop, "estimate_full_input_tokens_for_messages", _capture_outgoing)
+
+    def _capture_for(run_source: str, meta: dict):
+        active_meta.clear()
+        active_meta.update(meta)
+        state = {
+            "session_id": f"ee52b82e-test-{run_source}-{meta.get('origin') or 'plain'}",
+            "user_input": "图呢",
+            "work_messages": [UserMessage(content="图呢")],
+            "llm_history": [UserMessage(content="图呢")],
+            "dialogue": [],
+            "final_response": "",
+            "stream_events": [],
+            "llm_calls": [],
+            "key_context": "",
+            "_runtime_v2_run_id": f"run-{run_source}",
+            "_run_source": run_source,
+            "_prompt_language": "zh-CN",
+        }
+        try:
+            asyncio.run(agent_loop.react_node(state, emit=lambda _ev: None))
+        except _CapturedRequest as cap:
+            return cap.messages, state["llm_history"]
+        raise AssertionError("react_node did not reach outgoing LLM request assembly")
+
+    im_meta = {
+        "name": "QQ私聊-小Sugar-Mac→机主",
+        "origin": "sugar-assistant:qq",
+        "created_by": "sugar:sugar-assistant:owner",
+        "work_dir": str(tmp_path),
+    }
+    plain_meta = {
+        "name": "普通桌面会话",
+        "origin": "",
+        "created_by": "local",
+        "work_dir": str(tmp_path),
+    }
+
+    desk_im_msgs, desk_history = _capture_for("desktop", im_meta)
+    im_im_msgs, _ = _capture_for("im", im_meta)
+    desk_plain_msgs, _ = _capture_for("desktop", plain_meta)
+
+    desk_im_sys = "\n".join(str(m.content) for m in desk_im_msgs if type(m).__name__ == "SystemMessage")
+    im_im_sys = "\n".join(str(m.content) for m in im_im_msgs if type(m).__name__ == "SystemMessage")
+    desk_plain_sys = "\n".join(str(m.content) for m in desk_plain_msgs if type(m).__name__ == "SystemMessage")
+
+    assert "[当前轮次来源：本机桌面端]" in desk_im_sys
+    assert "sugar_send_file" in desk_im_sys
+    assert "[当前轮次来源：本机桌面端]" not in im_im_sys
+    assert "[当前轮次来源：本机桌面端]" not in desk_plain_sys
+    assert all("[当前轮次来源：本机桌面端]" not in str(getattr(m, "content", "")) for m in desk_history)
