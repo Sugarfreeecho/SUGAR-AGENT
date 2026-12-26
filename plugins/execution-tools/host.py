@@ -56,16 +56,17 @@ async def _invoke(context, arguments):
         elif name == "job_kill":
             result = await service.call(service.kill, owner, arguments["job_id"], arguments.get("reason", ""))
         else:
+            # A persistent PTY cannot enforce a per-command sandbox ticket,
+            # including when a terminal was opened by a previous turn.
+            if name in {"terminal_open", "terminal_send"}:
+                from security.egress_guard import egress_helper_enabled, sandbox_fail_closed, shell_has_full_access
+                if not shell_has_full_access(mode, owner) and (egress_helper_enabled() or sandbox_fail_closed(session_id=owner)):
+                    raise PermissionError("interactive PTY cannot enforce shell isolation; use run_shell")
             terminals = terminal_manager(service)
             identifier = str(arguments.get("sessionId") or "")
             if name == "terminal_open":
                 if arguments.get("type") != "shell":
                     raise ValueError("only terminal backend type 'shell' is registered")
-                # Interactive PTYs cannot inherit the one-command egress helper
-                # ticket. Fail explicitly rather than silently bypass its boundary.
-                from security import egress_helper_enabled
-                if egress_helper_enabled() and mode != "full_access":
-                    raise PermissionError("interactive PTY is unavailable with the enabled egress helper; use run_shell")
                 cwd = str(_resolve_shell_working_dir(arguments.get("cwd"), workspace))
                 result = await service.call(terminals.open, owner, name=str(arguments.get("name") or ""),
                     cwd=cwd, permission_mode=mode)

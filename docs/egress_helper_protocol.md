@@ -1,8 +1,8 @@
 # Egress helper protocol v1
 
-SugarAgent uses an optional operating-system launcher to enforce the network decision
-made by the application policy. The application never reports strong isolation
-unless the helper passes the health handshake below.
+SugarAgent uses an operating-system launcher to apply filesystem and network
+permissions to restricted commands. A successful health check describes the
+backend. The runtime also checks the capabilities needed for each command.
 
 ## Discovery and health
 
@@ -14,20 +14,36 @@ sugaragent-egress-helper health --json
 ```
 
 Successful implementations exit with zero and print one JSON object. Full
-destination-scoped backends report `strong`; backends that can deny all network
-for local commands but cannot constrain an approved connection report `partial`:
+destination-scoped backends report `strong`. Backends that implement only a
+subset of the policy report `partial`. For example, a network namespace can
+disable networking without constraining an approved connection to one host.
 
 ```json
 {"protocol":1,"enforcement":"strong","backend":"windows-wfp"}
 ```
 
-Bundled backend names are `windows-appcontainer`, `linux-network-namespace` and
-`macos-sandbox-profile`. Future signed system components use `windows-wfp`,
-`linux-cgroup-bpf` and `macos-network-extension`. Missing, unhealthy or
-incompatible helpers cause an explicit `degraded` application-policy fallback.
+Bundled backends include `windows-appcontainer`, `linux-landlock-netns`,
+`linux-landlock`, `linux-network-namespace` and `macos-sandbox-profile`.
+The default policy permits partial enforcement. An unavailable helper falls
+back to application policy with a `degraded` audit entry.
 
 Set `EGRESS_HELPER_ENABLED=0` to disable helper discovery and command wrapping
-entirely. This keeps application-level command analysis and approvals enabled.
+when fallback is allowed. Application-level analysis and approvals stay enabled.
+
+By default `SANDBOX_FAIL_CLOSED_REMOTE=1` requires a sandbox for every
+non-owner shell launch, including whitelist turns and sessions where the
+global permission mode is full access. The turn identity determines this
+policy regardless of transport. Only the owner keeps the full-access shell
+exemption. Non-owner shells use the restricted environment. Persistent
+terminals cannot enforce a per-command ticket, so opening them and sending
+input are blocked when isolation is required. Use `run_shell` instead.
+
+`SANDBOX_FAIL_CLOSED=0` keeps the owner's normal fallback policy. Setting it
+to `1` disallows fallback for all restricted commands and takes precedence over
+the remote switch. Setting both switches to `0` restores optional isolation.
+Both settings reject a missing or disabled helper in their scope. They require `filesystem-grants`
+plus `deny-network` for local commands or `network-in-sandbox` for approved
+network commands. A Windows helper must also support `scoped-filesystem`.
 
 ## Atomic launch
 
@@ -46,27 +62,28 @@ destination constraints, wildcard marker, issue/expiry times and a nonce.
 Nonces are single-use. All descendants inherit the root policy and cannot
 request a broader policy.
 
-Windows helpers advertising `filesystem-grants` also accept an HMAC-signed
-`filesystem` object with `write_dirs`, `read_dirs` and `scratch_dirs`. The runtime
-resolves the effective session workspace, explicitly authorized directories,
-current tool's one-time directory grants and the current run's allocated scratch.
-Only those existing roots receive inheritable `Modify` access; interpreter and
-non-system shell directories receive `ReadAndExecute`. Arbitrary cwd/TEMP values
-do not add authorization. The helper verifies the ticket before applying ACLs
-and fails with the affected path if an ACL cannot be updated. No launch failure
-falls back to an unisolated process. Old Windows helpers must be rebuilt before
-the updated runtime will launch a no-network command.
+The signed `required_capabilities` records what the runtime expects to enforce.
+The POSIX helper checks again before launch to catch changes since a cached probe.
+The signed `filesystem` includes the workspace, approved write and read roots,
+runtime directories, scratch, protected paths and the strict-read flag. Tier 2
+uses the application policy's narrower roots. Tier 3 and owner turns include
+approved external directories. Neither the process cwd nor TEMP grants access.
 
-ACL grants use the existing no-network AppContainer SID and persist on disk.
-They are additive, preserve other ACEs and integrity labels, and are skipped when
-an equivalent inheritable grant exists. They provide filesystem compatibility
-for the network helper, **not session-level OS filesystem isolation**: the shared
-profile retains access to previously provisioned directories. Application policy
-still checks every tool invocation. A one-time application directory approval
-expires after that tool invocation and is never saved to session metadata.
-Scratch ACLs disappear when their owned directories are removed. Revoking a
-durable OS grant requires removing that SID's ACE from the corresponding root;
-changing the application's work directory alone does not revoke it.
+Each Windows session gets a profile in a new namespace. The helper attaches
+directory capabilities to the child token for this launch only. Workspace and
+runtime ACLs can be reused for the same path, rights and exclusions. Ordinary
+external writes and scratch use a unique temporary capability. The helper removes
+its rules on exit, including after a launch failure. A forced termination can
+leave an unused rule on disk. Later tickets never reuse that temporary SID.
+Previously installed ACLs, including any older grants to ALL APPLICATION PACKAGES,
+are preserved. A real shell request fails if its cwd is unavailable.
+
+Windows and Linux split grants around protected descendants such as
+`workspace/sessions`. Existing safe sibling trees keep normal access. On Windows
+a file created directly in the split parent may only be reopened at the next
+launch. On Linux Landlock cannot grant listing or creation in that parent
+without covering its protected subtree. Use a dedicated project subdirectory
+for unrestricted file creation within the approved workspace.
 
 Windows rewrites `TEMP`/`TMP` when creating an AppContainer, as described by
 [Microsoft's AppContainer launch documentation](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer).
@@ -79,27 +96,23 @@ or user directory ancestors. The process cwd remains the real filesystem path.
 
 ## Bundled implementation
 
-- Windows: the build script creates a small native `.exe`. No-network commands
-  run in an AppContainer without network capabilities. Runtime launch tickets
-  provision access to the current authorized roots automatically. The optional
+- Windows runs both command types in an AppContainer. Only approved network
+  launches receive network capabilities. The optional
   `-InstallAcl -WorkDir <directory>` build switch remains available for an
-  administrator to pre-provision directories with managed ACLs. It also grants
-  application read/execute access and ancestor read/execute access. It is not
+  administrator to pre-provision the workspace and bundled Python using the same
+  capability derivation and protected paths as the runtime. It is not
   required for ordinary user-owned workspaces. While enabled, Windows `run_shell` uses the system
   PowerShell backend because arbitrary Git Bash installations are not normally
   AppContainer-readable.
 - `RUN.bat` and Windows desktop payload preparation invoke the build script with
   `-IfNeeded`, which rebuilds missing, older or incompatible helpers and reuses
-  an up-to-date binary. This does not run the optional broad `-InstallAcl` step.
-- Ubuntu: the bundled dependency-free launcher creates a user and network
-  namespace for no-network commands with `unshare`.
-- macOS: where available, the bundled launcher applies a deny-network sandbox
-  profile to no-network commands.
+  an up-to-date binary. This does not run the optional `-InstallAcl` step.
+- Linux uses Landlock for filesystem grants and `unshare` for network denial
+  when available. It inherits captured stdout and stderr as open descriptors.
+- macOS uses a Seatbelt profile for filesystem grants and network denial.
 
-These bundled implementations report `partial`: they block unapproved network
-for the complete process tree, but an approved network command is not limited
-to the parsed host. The application approval policy still applies before it is
-launched.
+These bundled implementations report `partial`. An approved network command
+can connect beyond the parsed host. Application approval still applies.
 
 ## Strong backend requirements
 
@@ -112,4 +125,4 @@ launched.
 
 For known destinations, the helper denies connections outside the ticket's
 host/IP, protocol and port set. Wildcard tickets are valid for one execution
-only. Full-access mode intentionally bypasses the helper.
+only. An owner in full-access mode intentionally bypasses the helper.

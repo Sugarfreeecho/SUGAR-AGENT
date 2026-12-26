@@ -47,6 +47,184 @@ def invoke(launch, workspace):
                           encoding="utf-8", errors="replace", timeout=30)
 
 
+def directory_acl(path):
+    script = "[IO.Directory]::GetAccessControl('" + str(path).replace("'", "''") + "').GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)"
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, encoding="utf-8", timeout=10)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_protected_children_override_inherited_workspace_grant(helper, tmp_path, monkeypatch):
+    from security import egress_guard as guard
+    workspace = tmp_path / "workspace"
+    sessions = workspace / "sessions"
+    sessions.mkdir(parents=True)
+    (workspace / "project").mkdir()
+    (workspace / "existing.txt").write_text("old", encoding="utf-8")
+    env_file = workspace / ".env"
+    stored = sessions / "stored.txt"
+    for path in (env_file, stored):
+        path.write_text("protected", encoding="utf-8")
+    monkeypatch.setattr(guard, "_deny_read_dirs", lambda _: [str(sessions), str(env_file)])
+    program = """
+from pathlib import Path
+for relative in ("existing.txt", "project/allowed.txt"):
+    Path(relative).write_text("ok")
+    assert Path(relative).read_text() == "ok"
+Path("new.txt").write_text("ok")
+for name in (".env", "sessions/stored.txt"):
+    for mode in ("r", "a"):
+        try:
+            with open(name, mode):
+                raise AssertionError((name, mode))
+        except PermissionError:
+            pass
+"""
+    result = invoke(prepare(helper, monkeypatch, workspace, [sys.executable, "-I", "-c", program]), workspace)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (workspace / "new.txt").read_text() == "ok"
+    again = [sys.executable, "-I", "-c", "assert open('new.txt').read() == 'ok'"]
+    result = invoke(prepare(helper, monkeypatch, workspace, again), workspace)
+    assert result.returncode == 0, result.stderr
+
+
+def test_temporary_grant_is_removed_after_tool_exit(helper, tmp_path, monkeypatch):
+    import session_authorized_dirs as dirs
+    workspace = tmp_path / "ws"
+    temporary = tmp_path / "temporary"
+    workspace.mkdir()
+    temporary.mkdir()
+    monkeypatch.setattr(dirs, "_get_persisted_authorized_dirs", lambda *_: [workspace])
+    original = directory_acl(temporary)
+    with dirs.tool_directory_authorization_scope("filesystem-test"):
+        dirs.authorize_dir_for_current_tool("filesystem-test", str(temporary))
+        program = "from pathlib import Path; Path('result').write_text('ok')"
+        result = invoke(prepare(helper, monkeypatch, workspace, [sys.executable, "-I", "-c", program]), temporary)
+        assert result.returncode == 0, result.stderr
+        assert (temporary / "result").read_text() == "ok"
+    assert directory_acl(temporary) == original
+    program = f"""
+from pathlib import Path
+try:
+    Path({str(temporary / 'result')!r}).read_text()
+except PermissionError:
+    pass
+else:
+    raise AssertionError("expired permission")
+"""
+    result = invoke(prepare(helper, monkeypatch, workspace, [sys.executable, "-I", "-c", program]), workspace)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("actor", [
+    {"level": "whitelist"},
+    {"level": "whitelist", "channel": "sugar-assistant:feishu", "is_subagent": True},
+])
+def test_remote_full_access_launch_still_uses_appcontainer(helper, tmp_path, monkeypatch, actor):
+    import session_permissions as sp
+    from security import egress_guard as guard
+    from security.models import PERMISSION_PRESETS, PermissionMode
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setenv("SUGAR_AGENT_EGRESS_HELPER", str(helper))
+    monkeypatch.setenv("EGRESS_HELPER_ENABLED", "1")
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED_REMOTE", "1")
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED", "0")
+    monkeypatch.setattr(guard, "_HEALTH_CACHE", None)
+    context = active(workspace)
+    context["context"] = PERMISSION_PRESETS[PermissionMode.FULL_ACCESS]
+    program = """
+from pathlib import Path
+Path('inside.txt').write_text('ok')
+try:
+    Path('../outside.txt').write_text('unexpected')
+except PermissionError:
+    pass
+else:
+    raise AssertionError("remote shell received unrestricted access")
+"""
+    sp.set_turn_actor(context["session_id"], **actor)
+    try:
+        launch = guard.prepare_egress_launch([sys.executable, "-I", "-c", program], os.environ,
+                                             command="filesystem test", active_context=context)
+        assert launch.ticket_id
+        result = invoke(launch, workspace)
+        assert result.returncode == 0, result.stderr
+        assert (workspace / "inside.txt").read_text() == "ok"
+        assert not (tmp_path / "outside.txt").exists()
+    finally:
+        sp.clear_turn_actor(context["session_id"])
+
+
+def test_unapproved_cwd_is_not_replaced_by_workspace(helper, tmp_path, monkeypatch):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    launch = prepare(helper, monkeypatch, workspace, ["cmd.exe", "/d", "/c", "echo unexpected"])
+    result = invoke(launch, tmp_path)
+    assert result.returncode == 69 and "Working directory" in result.stderr
+    assert "unexpected" not in result.stdout
+
+
+def test_launch_failure_rolls_back_temporary_acl(helper, tmp_path, monkeypatch):
+    import session_authorized_dirs as dirs
+
+    workspace, temporary = tmp_path / "ws", tmp_path / "temporary"
+    workspace.mkdir()
+    temporary.mkdir()
+    monkeypatch.setattr(dirs, "get_authorized_dirs_for_session", lambda *_: [workspace, temporary])
+    original = directory_acl(temporary)
+    result = invoke(prepare(helper, monkeypatch, workspace, [str(workspace / "missing.exe")]), workspace)
+    assert result.returncode == 69 and "CreateProcessW failed" in result.stderr
+    assert directory_acl(temporary) == original
+
+
+def test_same_session_after_workspace_switch_loses_previous_grants(helper, tmp_path, monkeypatch):
+    import session_authorized_dirs as dirs
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setattr(dirs, "get_authorized_dirs_for_session", lambda sid, ws: [ws])
+    write = [sys.executable, "-I", "-c", "from pathlib import Path; Path('file').write_text('ok')"]
+    result = invoke(prepare(helper, monkeypatch, first, write), first)
+    assert result.returncode == 0, result.stderr
+    check = f"""
+from pathlib import Path
+try:
+    Path({str(first / 'file')!r}).read_text()
+except PermissionError:
+    pass
+else:
+    raise AssertionError("previous workspace still readable")
+"""
+    result = invoke(prepare(helper, monkeypatch, second, [sys.executable, "-I", "-c", check]), second)
+    assert result.returncode == 0, result.stderr
+
+
+def test_installer_and_launch_use_same_directory_capabilities(helper, tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    runtime = tmp_path / "runtime"
+    for kind, path in (("--workspace", workspace), ("--runtime", runtime)):
+        path.mkdir()
+        subprocess.run([str(helper), "install-acl", kind, str(path)], check=True, timeout=15)
+    before = [directory_acl(p) for p in (workspace, runtime)]
+    assert all("S-1-15-3-" in acl for acl in before)
+    assert all("S-1-15-2-1)" not in acl and ";;;AC)" not in acl for acl in before)
+    from security import egress_guard as guard
+    original = guard._filesystem_grants
+    def grants(*args, **kwargs):
+        fs = original(*args, **kwargs)
+        fs["runtime_read_dirs"] = [str(runtime)]
+        return fs
+    monkeypatch.setattr(guard, "_filesystem_grants", grants)
+    result = invoke(prepare(helper, monkeypatch, workspace, ["cmd.exe", "/d", "/c", "echo ok > test.txt"]), workspace)
+    assert result.returncode == 0, result.stderr
+    assert (workspace / "test.txt").exists()
+    assert [directory_acl(p) for p in (workspace, runtime)] == before
+
+
 def test_new_workspace_authorized_directory_and_scratch_work_without_install_acl(helper, tmp_path, monkeypatch):
     import runtime_files
     import session_authorized_dirs
@@ -148,14 +326,7 @@ def test_unsigned_filesystem_change_is_rejected_before_acl_changes(helper, tmp_p
 def test_repeated_provisioning_is_idempotent_and_leaves_parent_acl_unchanged(helper, tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    def acl(path):
-        # A separate host process reads the ACL without granting anything.
-        script = "[IO.Directory]::GetAccessControl('" + str(path).replace("'", "''") + "').GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::All)"
-        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                                capture_output=True, encoding="utf-8", timeout=10)
-        assert result.returncode == 0, result.stderr
-        return result.stdout.strip()
-    parent_before = acl(tmp_path)
+    parent_before = directory_acl(tmp_path)
     command = ["cmd.exe", "/d", "/c", "echo idempotent-ok"]
     def provision():
         from dataclasses import replace
@@ -171,11 +342,11 @@ def test_repeated_provisioning_is_idempotent_and_leaves_parent_acl_unchanged(hel
         return invoke(replace(launch, argv=tuple(arguments)), workspace)
     first = provision()
     assert first.returncode == 0, first.stderr
-    granted_acl = acl(workspace)
+    granted_acl = directory_acl(workspace)
     second = provision()
     assert second.returncode == 0, second.stderr
-    assert acl(workspace) == granted_acl
-    assert acl(tmp_path) == parent_before
+    assert directory_acl(workspace) == granted_acl
+    assert directory_acl(tmp_path) == parent_before
 
 
 def test_run_shell_production_pipeline_uses_new_workspace_and_owned_temp(helper, tmp_path, monkeypatch):

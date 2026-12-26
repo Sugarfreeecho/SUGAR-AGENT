@@ -80,7 +80,7 @@ def test_windows_filesystem_ticket_uses_authorized_roots_not_arbitrary_temp(monk
     import security.egress_guard as guard
     monkeypatch.setenv("EGRESS_HELPER_ENABLED", "1")
     monkeypatch.setattr(guard, "sandbox_health", lambda: guard.SandboxHealth(
-        "partial", "windows-appcontainer", True, "", ("deny-network", "filesystem-grants")))
+        "partial", "windows-appcontainer", True, "", ("deny-network", "filesystem-grants", "scoped-filesystem")))
     monkeypatch.setattr(guard, "_helper_path", lambda: "helper")
     workspace, once, arbitrary = (tmp_path / name for name in ("workspace", "once", "arbitrary"))
     for path in (workspace, once, arbitrary):
@@ -99,15 +99,15 @@ def test_windows_filesystem_ticket_uses_authorized_roots_not_arbitrary_temp(monk
     assert str(arbitrary) not in ticket["filesystem"]["write_dirs"]
 
 
-def test_approved_network_launch_does_not_provision_acl(monkeypatch):
+def test_approved_network_launch_rejects_unscoped_windows_helper(monkeypatch):
     import security.egress_guard as guard
     monkeypatch.setenv("EGRESS_HELPER_ENABLED", "1")
     monkeypatch.setattr(guard, "sandbox_health", lambda: guard.SandboxHealth(
-        "partial", "windows-appcontainer", True, "", ("deny-network",)))
+        "partial", "windows-appcontainer", True, "", ("deny-network", "filesystem-grants", "network-in-sandbox")))
     monkeypatch.setattr(guard, "_helper_path", lambda: "helper")
     monkeypatch.setattr(guard, "_filesystem_grants", lambda *_: pytest.fail("network-approved launch requested ACL changes"))
-    launch = guard.prepare_egress_launch(["shell"], {}, command="echo ok", active_context=_active(intent="read"))
-    assert launch.argv[0] == "helper"
+    with pytest.raises(PermissionError, match="outdated.*rebuild"):
+        guard.prepare_egress_launch(["shell"], {}, command="echo ok", active_context=_active(intent="read"))
 
 
 def test_helper_switch_disables_discovery_and_wrapping(monkeypatch):
@@ -215,9 +215,10 @@ def test_bundled_helper_rejects_ticket_reuse_when_enforcement_available(tmp_path
     command = ["cmd.exe", "/d", "/c", "echo", "nonce-ok"] if os.name == "nt" else ["sh", "-c", "printf nonce-ok"]
     active = _active(intent="read")
     active["session_id"] = "nonce-" + tmp_path.name
+    active["workspace"] = tmp_path
     prepared = prepare_egress_launch(command, os.environ, command="echo nonce-ok", active_context=active)
-    first = subprocess.run(prepared.argv, env=prepared.env, capture_output=True, timeout=15)
-    second = subprocess.run(prepared.argv, env=prepared.env, capture_output=True, timeout=15)
+    first = subprocess.run(prepared.argv, env=prepared.env, cwd=tmp_path, capture_output=True, timeout=15)
+    second = subprocess.run(prepared.argv, env=prepared.env, cwd=tmp_path, capture_output=True, timeout=15)
     assert first.returncode == 0, first.stderr.decode("utf-8", "replace")
     assert second.returncode != 0
     assert "already used" in second.stderr.decode("utf-8", "replace")
@@ -240,7 +241,7 @@ def test_windows_bundled_helper_launches_powershell_backend(tmp_path):
         command="printf actual-shell-ok",
         active_context=active,
     )
-    proc = subprocess.run(prepared.argv, env=prepared.env, capture_output=True, timeout=15)
+    proc = subprocess.run(prepared.argv, env=prepared.env, cwd=tmp_path, capture_output=True, timeout=15)
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     assert b"actual-shell-ok" in proc.stdout
 

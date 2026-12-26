@@ -36,6 +36,32 @@ def execution_plugin(monkeypatch):
     return plugin, module, service, {"session_manager": None}
 
 
+@pytest.mark.parametrize("name,arguments", [
+    ("terminal_open", {"type": "shell"}),
+    ("terminal_send", {"sessionId": "existing", "text": "echo ok"}),
+])
+def test_remote_full_access_cannot_use_unisolated_terminal(execution_plugin, monkeypatch, tmp_path, name, arguments):
+    import session_permissions as sp
+    from security import runtime
+    from security.models import PERMISSION_PRESETS, PermissionMode
+
+    _, module, _, services = execution_plugin
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED_REMOTE", "1")
+    monkeypatch.setenv("EGRESS_HELPER_ENABLED", "0")
+    monkeypatch.setitem(module._SCHEMAS, name, {"type": "object"})
+    monkeypatch.setattr(runtime, "session_permission_mode", lambda _: PermissionMode.FULL_ACCESS)
+    services.update(tool_name=name, security_workspace=tmp_path, security_request=None,
+                    security_decision=None, run_interrupt_check=lambda: False,
+                    security_context=PERMISSION_PRESETS[PermissionMode.FULL_ACCESS])
+    context = SimpleNamespace(session_id="remote-pty", service=services.__getitem__)
+    sp.set_turn_actor(context.session_id, level="whitelist")
+    try:
+        with pytest.raises(PermissionError, match="run_shell"):
+            asyncio.run(module._invoke(context, arguments))
+    finally:
+        sp.clear_turn_actor(context.session_id)
+
+
 @pytest.mark.parametrize("status", ["completed", "killed", "running"])
 def test_unrelated_plugin_refresh_preserves_execution(execution_plugin, tmp_path, status):
     plugin, module, service, context = execution_plugin

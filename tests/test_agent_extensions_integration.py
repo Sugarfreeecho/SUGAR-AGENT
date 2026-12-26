@@ -416,6 +416,8 @@ def test_advanced_env_api_synthesizes_core_switches_when_missing(tmp_path, monke
     assert "GOAL_ENABLED" not in variables
     assert variables["SECURITY_ENABLED"]["value"] == "1"
     assert variables["EGRESS_HELPER_ENABLED"]["value"] == "1"
+    assert variables["SANDBOX_FAIL_CLOSED"]["value"] == "0"
+    assert variables["SANDBOX_FAIL_CLOSED_REMOTE"]["value"] == "1"
     assert variables["HOOKS_ENABLED"]["value"] == "1"
     assert variables["PLUGINS_ENABLED"]["value"] == "1"
     assert "EXECUTOR_LLM" not in variables

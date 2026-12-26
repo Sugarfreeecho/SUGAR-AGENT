@@ -57,6 +57,11 @@ if __name__ == "__main__":
     parser.add_argument("--project-root")
     parser.add_argument("--work-dir", help="Fallback when WORK_DIR is not configured")
     parser.add_argument("--log-dir", help="Fallback when LOG_DIR is not configured")
+    parser.add_argument("--sandbox", action="store_true", help="Include protected paths for ACL provisioning")
     args = parser.parse_args()
-    print(json.dumps(configured_paths(args.project_root, default_work_dir=args.work_dir,
-                                     default_log_dir=args.log_dir), ensure_ascii=True))
+    paths = configured_paths(args.project_root, default_work_dir=args.work_dir, default_log_dir=args.log_dir)
+    result: dict[str, object] = dict(paths)
+    if args.sandbox:
+        from security.egress_guard import sandbox_protected_paths
+        result["deny_read_dirs"] = sandbox_protected_paths(Path(paths["sessions_dir"]))
+    print(json.dumps(result, ensure_ascii=True))

@@ -88,6 +88,7 @@ from security import (
     enforce_leaf,
     prepare_egress_launch,
 )
+from security.egress_guard import shell_has_full_access
 from proc_flags import NEW_PROCESS_GROUP, hidden_flags
 
 
@@ -873,9 +874,7 @@ def _subprocess_env_for_shell() -> Dict[str, str]:
     - 禁用 RUN_SHELL_PYTHON_UNBUFFERED 时不改该项，沿用 ``os.environ`` 拷贝。
     """
     active = active_security_context()
-    full_access = bool(
-        active and active["context"].mode == PermissionMode.FULL_ACCESS
-    )
+    full_access = bool(active and shell_has_full_access(active["context"].mode, active.get("session_id", "")))
     if full_access:
         env = os.environ.copy()
     else:

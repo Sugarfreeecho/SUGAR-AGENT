@@ -8614,6 +8614,13 @@ class SessionManager:
                     shutil.rmtree(session_path)
             except Exception as exc:
                 logger.warning("delete session path failed: %s %s", delete_id, exc)
+            if os.name == "nt":
+                try:
+                    from security.egress_guard import cleanup_session_sandbox_profile
+
+                    cleanup_session_sandbox_profile(delete_id)
+                except Exception:
+                    logger.debug("sandbox profile cleanup failed for %s", delete_id, exc_info=True)
         idx = {cid: pid for cid, pid in idx.items() if cid not in delete_ids and pid not in delete_ids}
         self._save_subagent_index(idx)
         for delete_id in delete_ids:
