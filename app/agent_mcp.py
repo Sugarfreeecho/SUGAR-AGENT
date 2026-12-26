@@ -62,6 +62,16 @@ _server_config_signatures: Dict[str, str] = {}
 _server_retry_state: Dict[str, Tuple[int, float]] = {}
 _server_registration_descriptors: Dict[str, dict] = {}
 _plugin_mcp_content_signatures: Dict[str, str] = {}
+
+
+class _PluginServerConfig(dict):
+    """Keep provenance out of the JSON supplied by MCP servers or project config."""
+
+    def __init__(self, config, plugin_id: str):
+        super().__init__(config)
+        self.plugin_id = plugin_id
+
+
 _start_lock = asyncio.Lock()
 _host_reserved_servers: set[str] = set()
 _host_server_views: Dict[str, Callable[[], Dict[str, Any]]] = {}
@@ -438,9 +448,18 @@ def _load_servers_dict_from_config() -> Tuple[Optional[dict], Optional[str]]:
     try:
         from agent_extensions import load_plugins, plugin_mcp_servers
 
-        plugin_servers = dict(plugin_mcp_servers())
+        plugins = load_plugins().plugins
+        owners = {}
+        for plugin in plugins:
+            for alias in getattr(plugin, "mcp_servers", {}):
+                # PluginManager keeps the first definition for duplicate aliases.
+                owners.setdefault(alias, plugin.plugin_id)
+        plugin_servers = {
+            alias: _PluginServerConfig(cfg, owners[alias]) if alias in owners else cfg
+            for alias, cfg in plugin_mcp_servers().items()
+        }
         _plugin_mcp_content_signatures = {
-            plugin.plugin_id: plugin.content_signature for plugin in load_plugins().plugins
+            plugin.plugin_id: plugin.content_signature for plugin in plugins
         }
     except Exception as exc:
         logger.debug("MCP plugin resources unavailable: %s", exc)
@@ -601,6 +620,14 @@ def _tool_contract_from_config(cfg: dict, tool_name: str) -> Dict[str, Any]:
 
 def get_tool_contract(function_name: str) -> Dict[str, Any]:
     return dict(_tool_contracts.get(str(function_name or ""), {}))
+
+
+def get_tool_plugin_id(function_name: str) -> str:
+    """Return the owning plugin ID (e.g. 'sugar-assistant') for a registered MCP tool, or ''."""
+    with _mcp_tool_state_lock:
+        pair = _fname_to_tool.get(str(function_name or ""))
+        server = _servers.get(pair[0]) if pair else None
+        return str(getattr(server, "_registered_plugin_id", "") or "")
 
 
 def _serialize_call_tool_result_for_log(result: Any, max_len: int = 12000) -> str:
@@ -1126,6 +1153,7 @@ async def _start_configured_server_unlocked(alias: str, cfg: dict) -> None:
         raise
 
     with _mcp_tool_state_lock:
+        srv._registered_plugin_id = getattr(cfg, "plugin_id", "")
         _servers[alias] = srv
         _server_registration_descriptors[alias] = registration_descriptor
         if hasattr(srv, "_tools"):
@@ -1236,9 +1264,12 @@ async def reload_plugin(plugin_id: str) -> None:
 
 
 def _server_configuration_signature(alias: str, cfg: Any) -> str:
-    owner_signature = _plugin_mcp_content_signatures.get(alias.split("/", 1)[0], "") if "/" in alias else ""
+    owner = getattr(cfg, "plugin_id", "")
+    # Legacy aliases still participate in cache invalidation, never authorization.
+    namespace = alias.split("/", 1)[0] if "/" in alias else ""
+    owner_signature = _plugin_mcp_content_signatures.get(owner or namespace, "")
     return hashlib.sha256(json.dumps(
-        {"config": cfg, "owner_content": owner_signature}, sort_keys=True, default=str,
+        {"config": cfg, "owner": owner, "owner_content": owner_signature}, sort_keys=True, default=str,
     ).encode("utf-8")).hexdigest()
 
 

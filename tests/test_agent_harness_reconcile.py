@@ -1080,7 +1080,8 @@ def test_runtime_v2_append_ui_event_writes_projection_not_legacy(monkeypatch):
 
     mirrored = []
     saved_meta = []
-    cleared = []
+    unread = {"unread_result": True, "unread_result_status": "completed", "unread_result_run_id": "r1"}
+    changes = []
 
     def fail_legacy(*args, **kwargs):
         raise AssertionError("Runtime V2 append_ui_event must not read/write legacy ui_events")
@@ -1089,13 +1090,13 @@ def test_runtime_v2_append_ui_event_writes_projection_not_legacy(monkeypatch):
     monkeypatch.setattr(runtime_v2, "runtime_v2_strict", lambda: True)
 
     mgr = _manager_with(
-        index=[{"id": "s1"}],
+        index=[{"id": "s1", **unread}],
         _lock=threading.RLock(),
         _session_metadata_lock=lambda sid: nullcontext(),
-        _load_metadata_unlocked=lambda sid: {},
+        _load_metadata_unlocked=lambda sid: dict(unread),
         _save_metadata_unlocked=lambda sid, meta: saved_meta.append((sid, dict(meta))),
         _save_index=lambda: None,
-        clear_session_unread_result=lambda sid: cleared.append(sid),
+        _notify_session_state_changed=lambda sid, fields: changes.append((sid, fields)),
         _load_ui_events=fail_legacy,
         _save_ui_events=fail_legacy,
         _mirror_ui_event_to_runtime_v2=lambda sid, ev: mirrored.append((sid, dict(ev))) or object(),
@@ -1111,7 +1112,10 @@ def test_runtime_v2_append_ui_event_writes_projection_not_legacy(monkeypatch):
     assert saved_meta[0][1]["updated_at"]
     assert mgr.index[0]["last_user_preview"] == "hello"
     assert mgr.index[0]["updated_at"] == saved_meta[0][1]["updated_at"]
-    assert cleared == ["s1"]
+    for row in (saved_meta[0][1], mgr.index[0]):
+        assert row["unread_result"] is False
+        assert "unread_result_run_id" not in row and "unread_result_status" not in row
+    assert changes == [("s1", {"unread_result"})]
 
 
 def test_runtime_v2_subagent_dialogue_turns_use_model_projection_not_legacy(tmp_path):
@@ -1223,6 +1227,7 @@ def test_runtime_v2_pending_subagent_continue_uses_v2_ui_projection(tmp_path):
     mirror.mirror_ui_event("parent", {"type": "final", "content": "a"})
     store = RuntimeSubagentStore(tmp_path)
     store.append_pending_result("parent", {
+        "actor": {"level": "owner"},
         "agent_id": "agent1",
         "description": "worker",
         "status": "completed",
@@ -1290,6 +1295,7 @@ def test_parent_run_consumes_own_result_once_without_final(tmp_path):
 
     store = RuntimeSubagentStore(tmp_path)
     store.append_pending_result("parent", {
+        "actor": {"level": "owner"},
         "result_id": "result-1",
         "agent_id": "agent1",
         "status": "completed",
@@ -1349,6 +1355,7 @@ def test_unconsumed_parent_run_result_becomes_actionable_after_final(tmp_path):
     mirror.mirror_ui_event("parent", {"type": "final", "content": "a"})
     store = RuntimeSubagentStore(tmp_path)
     store.append_pending_result("parent", {
+        "actor": {"level": "owner"},
         "result_id": "result-1",
         "agent_id": "agent1",
         "status": "completed",
@@ -1380,6 +1387,7 @@ def _late_result_manager(tmp_path):
     mirror.mirror_ui_event("parent", {"type": "final", "content": "a"})
     store = RuntimeSubagentStore(tmp_path)
     store.append_pending_result("parent", {
+        "actor": {"level": "owner"},
         "result_id": "result-1",
         "agent_id": "agent1",
         "status": "completed",
@@ -1480,6 +1488,7 @@ def test_pending_result_claim_can_rollback_and_then_commit(tmp_path):
 
     store = RuntimeSubagentStore(tmp_path)
     store.append_pending_result("parent", {
+        "actor": {"level": "owner"},
         "result_id": "result-1",
         "agent_id": "agent1",
         "status": "completed",

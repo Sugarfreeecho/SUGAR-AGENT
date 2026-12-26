@@ -46,11 +46,25 @@ MATRIX: dict[str, Axes] = {
     STRANGER: Axes(1, 1, 1, 1),
 }
 
-# 2 档"只读工具"的允许面：只列真正不产生副作用的内置工具。
+# 2 档"只读工具"的允许面：只列真正不产生副作用的内置工具（task 对 2 档放行后会在子代理入口自动降级为只读 explore）。
 READ_TOOLS = frozenset({
     "read_file", "ls", "glob", "grep", "web_search", "web_fetch",
     "tool_search", "tool_describe", "show_user", "ask_user",
     "history_context", "scheduled_tasks", "tool_status", "agent_browser_get_context",
+    "task",
+})
+
+# IM 主会话只直接放行「只读工具 + 小Sugar助手插件工具 + 调度/上下文/宿主专属工具」；
+# 其余写工具在 IM 主会话执行层拦截，并引导改由后台 generalPurpose 子代理执行。
+IM_DELEGATE_PLUGIN_PREFIXES = ("sugar-assistant",)
+IM_DELEGATE_CHANNELS = frozenset({"feishu", "wechat", "qq"})
+IM_MAIN_SESSION_DIRECT_TOOLS = READ_TOOLS | frozenset({
+    "list_dir",
+    "activate_skill",
+    "context_manage",
+    "update_todo",
+    "reload_plugin",
+    "request_restart",
 })
 
 # 身份序：owner > whitelist > private > group > stranger。工具轴区分不了
@@ -147,19 +161,32 @@ def resolve_level(
     return GROUP
 
 
-def actor_key(*, level: str, subject: str = "", channel: str = "") -> str:
+def actor_key(*, level: str, subject: str = "", channel: str = "", sender: str = "") -> str:
     """同一身份 + 同一主体的连续提问才允许合并成一轮。"""
-    return "|".join((normalize_level(level), str(channel or ""), str(subject or "")))
+    key = "|".join((normalize_level(level), str(channel or ""), str(subject or "")))
+    return f"{key}|{sender}" if sender else key
 
 
-def set_turn_actor(session_id: str, *, level: object, subject: str = "", channel: str = "", label: str = "") -> dict:
+def set_turn_actor(
+    session_id: str,
+    *,
+    level: object,
+    subject: str = "",
+    channel: str = "",
+    label: str = "",
+    sender: str = "",
+    is_subagent: bool = False,
+) -> dict:
     actor = {
         "level": normalize_level(level),
         "subject": str(subject or ""),
         "channel": str(channel or ""),
         "label": str(label or ""),
-        "key": actor_key(level=level, subject=subject, channel=channel),
+        "is_subagent": bool(is_subagent),
+        "key": actor_key(level=level, subject=subject, channel=channel, sender=sender),
     }
+    if sender:
+        actor["sender"] = str(sender)
     if str(session_id or "").strip():
         with _LOCK:
             _ACTORS[str(session_id)] = actor
@@ -172,7 +199,14 @@ def get_turn_actor(session_id: str, *, default: str = OWNER) -> dict:
         actor = _ACTORS.get(str(session_id or ""))
     if actor:
         return actor
-    return {"level": default, "subject": "", "channel": "", "label": "", "key": actor_key(level=default)}
+    return {
+        "level": default,
+        "subject": "",
+        "channel": "",
+        "label": "",
+        "is_subagent": False,
+        "key": actor_key(level=default),
+    }
 
 
 def clear_turn_actor(session_id: str) -> None:
@@ -182,6 +216,32 @@ def clear_turn_actor(session_id: str) -> None:
 
 def turn_level(session_id: str) -> str:
     return get_turn_actor(session_id)["level"]
+
+
+def subagent_actor_snapshot(actor: object) -> dict[str, str] | None:
+    """Only persist explicit, canonical identities. A missing record is never owner."""
+    if not isinstance(actor, dict) or actor.get("level") not in LEVELS:
+        return None
+    return {
+        "level": actor["level"],
+        "subject": str(actor.get("subject") or ""),
+        "channel": str(actor.get("channel") or ""),
+        "label": str(actor.get("label") or ""),
+        **({"sender": str(actor["sender"])} if actor.get("sender") else {}),
+    }
+
+
+def turn_identity(actor: object) -> tuple[str, str, str, str] | None:
+    """A shared IM subject may have many senders. Display labels are not identity."""
+    fields = subagent_actor_snapshot(actor)
+    if not fields:
+        return None
+    return fields["level"], fields["channel"], fields["subject"], fields.get("sender", "")
+
+
+def same_subagent_actor(left: object, right: object) -> bool:
+    key = turn_identity(left)
+    return key is not None and key == turn_identity(right)
 
 
 def control_level(method: str, params: dict | None = None) -> int:
@@ -263,6 +323,59 @@ def _mcp_declared_read(tool_name: str) -> bool:
     except Exception:
         return False
     return str((contract or {}).get("effect") or "").strip().lower() == "read"
+
+
+def is_im_delegate_channel(channel: object) -> bool:
+    """判断通道是否属于启用「主会话只读/插件工具 + 写任务委派后台子代理」策略的 IM 通道。"""
+    raw = str(channel or "").strip().lower()
+    if not raw:
+        return False
+    if raw in IM_DELEGATE_CHANNELS or raw in IM_DELEGATE_PLUGIN_PREFIXES:
+        return True
+    if ":" in raw:
+        prefix, sub = raw.split(":", 1)
+        if prefix in IM_DELEGATE_PLUGIN_PREFIXES or sub in IM_DELEGATE_CHANNELS:
+            return True
+    return False
+
+
+def _is_sugar_assistant_mcp_tool(tool_name: str) -> bool:
+    name = str(tool_name or "").strip()
+    if not name.startswith("mcp_"):
+        return False
+    try:
+        from agent_mcp import get_tool_plugin_id
+
+        return get_tool_plugin_id(name).lower() in IM_DELEGATE_PLUGIN_PREFIXES
+    except Exception:
+        return False
+
+
+def im_main_session_tool_allowed(tool_name: str) -> bool:
+    """IM 主会话是否允许直接执行该工具（仅限只读工具、小Sugar插件工具及调度/主会话专属工具）。"""
+    name = str(tool_name or "").strip()
+    if not name:
+        return False
+    if name in IM_MAIN_SESSION_DIRECT_TOOLS:
+        return True
+    if _is_sugar_assistant_mcp_tool(name):
+        return True
+    if _mcp_declared_read(name):
+        return True
+    return False
+
+
+def im_main_session_delegation_guidance(tool_name: str) -> str:
+    """IM 主会话拦截写工具时返回给模型的明确引导文案（不暗示永久禁用）。"""
+    return (
+        f"IM 主会话仅直接执行只读工具与小Sugar助手插件工具，`{tool_name}` 属于写工具/副作用操作，"
+        "未在主会话直接执行（工具本身未被禁用，子代理可正常使用）。"
+        "请立即改用 `task` 工具委派给后台子代理完成："
+        "固定使用 `subagent_type=\"generalPurpose\"` 与 `run_in_background=true`；"
+        "按任务类型归类并填好 `description`，若已有同类子代理优先用 `action=\"resume\"`/`\"steer\"` 复用"
+        "（可先用 `action=\"status\"` 查看），无同类再 `action=\"start\"`，"
+        "并在 `prompt` 中一次性写清目标、路径、约束、验收标准及附件。"
+    )
 
 
 def available_tools(level: object, *, allow: list | None = None, deny: list | None = None) -> list[str]:

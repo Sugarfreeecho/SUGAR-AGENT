@@ -30,6 +30,9 @@ def test_task_steer_reuses_durable_session_inbox(monkeypatch):
         def validate_subagent_resume(self, parent, child):
             return child if parent == "parent" else None
 
+        def _load_metadata(self, child):
+            return {"subagent_actor": {"level": "owner"}}
+
     monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
     monkeypatch.setattr(agent_subagent.subagent_registry, "is_running", lambda child: True)
     monkeypatch.setattr(

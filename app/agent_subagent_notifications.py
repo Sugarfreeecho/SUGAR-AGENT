@@ -54,10 +54,32 @@ def notify_pending(manager, owner, *, delay: float = 0.0):
         pass  # The application is shutting down.
 
 
-def _batch(rows):
-    return frozenset(str(row.get("result_id") or (
-        row.get("agent_id"), row.get("run_id"), row.get("finished_at"), row.get("result")
-    )) for row in rows)
+def _batches(rows):
+    """Group durable result IDs by identity, preserving completion order."""
+    from session_permissions import subagent_actor_snapshot, turn_identity
+    groups = {}
+    for row in rows:
+        actor = subagent_actor_snapshot(row.get("actor"))
+        result_id = row.get("result_id")
+        if not actor or actor["level"] == "stranger" or not result_id:
+            # Legacy/invalid results stay available for manual owner review.
+            continue
+        key = turn_identity(actor)
+        groups.setdefault(key, (actor, set()))[1].add(str(result_id))
+    return [(actor, frozenset(ids)) for actor, ids in groups.values()]
+
+
+def _next_batch(sid, rows, *, finished=frozenset()):
+    # A failed wakeup must not block the next actor. New rows for the same
+    # actor change the batch and permit one new attempt.
+    batches = _batches(rows)
+    failed = {ids for _, ids in batches
+              if ids <= finished or ids in _failed_batches.get(sid, ())}
+    if failed:
+        _failed_batches[sid] = failed
+    else:
+        _failed_batches.pop(sid, None)
+    return next(((actor, ids) for actor, ids in batches if ids not in failed), None)
 
 
 async def _continue(manager, owner, *, wait=True, io=None):
@@ -70,44 +92,51 @@ async def _continue(manager, owner, *, wait=True, io=None):
     if not meta or meta.get("archived") or manager.is_interrupt_requested(owner):
         return False
     rows = await read(manager.prepare_pending_subagent_continuation, owner)
-    if not rows:
-        _failed_batches.pop(owner, None)
+    selected = _next_batch(owner, rows)
+    if not selected:
         return False
-    batch = _batch(rows)
-    if _failed_batches.get(owner) == batch:
-        return False
-    def before(sid, _run_id, _request):
-        if not manager.prepare_pending_subagent_continuation(sid):
-            raise ControlError("intent_obsolete", "Child results were already consumed", status=409)
+    actor, batch = selected
+
+    def before(sid, _run_id, request):
+        from session_permissions import same_subagent_actor
+        expected = frozenset(request["_subagent_batch"])
+        for current, ids in _batches(manager.prepare_pending_subagent_continuation(sid)):
+            if ids & expected and same_subagent_actor(current, request["_subagent_actor"]):
+                return
+        raise ControlError("intent_obsolete", "Child results were consumed or changed", status=409)
+
     def after(sid, _run_id, operation):
         remaining = manager.prepare_pending_subagent_continuation(sid)
-        if remaining:
-            accepted = frozenset(operation["request"].get("_subagent_batch", []))
-            if _batch(remaining) <= accepted:
-                _failed_batches[sid] = _batch(remaining)
-            else:
-                notify_pending(manager, sid)
+        accepted = frozenset(operation["request"]["_subagent_batch"])
+        if _next_batch(sid, remaining, finished=accepted):
+            notify_pending(manager, sid)
     register_source_lifecycle("@runtime/subagents", before=before, after=after)
+    continue_params = {
+        "session_id": owner,
+        "_respect_stop": True,
+        "_continuation_source": "subagent-results",
+        "_require_pending_subagents": True,
+        "_subagent_batch": sorted(batch),
+        "_subagent_actor": actor,
+    }
     client = host_client("@runtime/subagents", session_ids=[owner], runtime=True,
         capabilities=["session.continue", "operation.cancel"])
+    key = stable_key("subagent-wakeup", [owner, actor, sorted(batch)])
     try:
-        operation = await client.call("session.continue", {"session_id": owner,
-            "_respect_stop": True, "_continuation_source": "subagent-results",
-            "_require_pending_subagents": True, "_subagent_batch": sorted(batch)},
-            key=stable_key("subagent-wakeup", [owner, sorted(batch)]), coalesce=True)
+        operation = await client.call("session.continue", continue_params, key=key, coalesce=True)
         if not wait:
             if operation["status"] in {"failed", "unknown", "stopped", "cancelled", "interrupted"}:
-                _failed_batches[owner] = batch
+                if _next_batch(owner, rows, finished=batch):
+                    notify_pending(manager, owner)
             return False
         if operation["status"] == "queued" and client.service.callbacks.get("pending_human", lambda _: 0)(owner):
             return True  # Backend now owns the queued wakeup.
         await client.wait(operation["operation_id"])
         remaining = await read(manager.prepare_pending_subagent_continuation, owner)
-        if remaining and _batch(remaining) <= batch:
-            _failed_batches[owner] = _batch(remaining)
-            return False
-        _failed_batches.pop(owner, None)
-        return bool(remaining)
+        # Admission can coalesce onto an earlier operation for this session.
+        # Only suppress retries for a batch that actually got a chance to run.
+        accepted = await client.find(key) if remaining else None
+        return bool(_next_batch(owner, remaining, finished=batch if accepted else frozenset()))
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -115,7 +144,8 @@ async def _continue(manager, owner, *, wait=True, io=None):
             _pending.add(owner)
             return False
         log.exception("background subagent continuation failed: %s", owner)
-        _failed_batches[owner] = batch
+        if _next_batch(owner, rows, finished=batch):
+            notify_pending(manager, owner)
         return False
 
 

@@ -700,7 +700,7 @@ def test_permission_mode_decoupled_from_identity_and_audits_identity_denials(tmp
     monkeypatch.setenv("SECURITY_ENABLED", "1")
 
     try:
-        # 1. 三档模式与身份轴彻底正交：全局 full_access 下，owner（4 档）与 whitelist（3 档）均遵循全局模式
+        # 1. 全局模式保持不变，IM 主会话需要将写操作交给继承同一身份的子代理。
         sp.set_turn_actor("s-owner", level="owner")
         _, dec_owner, _ = sec_runtime.authorize_tool(
             session_id="s-owner",
@@ -711,8 +711,20 @@ def test_permission_mode_decoupled_from_identity_and_audits_identity_denials(tmp
         assert dec_owner.outcome is DecisionOutcome.ALLOW
 
         sp.set_turn_actor("s-wl", level="whitelist", subject="u-wl", channel="sugar-assistant:feishu")
-        _, dec_wl, ctx_wl = sec_runtime.authorize_tool(
+        _, dec_main, ctx_main = sec_runtime.authorize_tool(
             session_id="s-wl",
+            tool_name="write_file",
+            arguments={"path": str(target_outside), "content": "hi"},
+            workspace=ws,
+        )
+        assert ctx_main.mode is PermissionMode.FULL_ACCESS
+        assert dec_main.outcome is DecisionOutcome.DENY
+        assert dec_main.rule_id == "im.main_session.delegate_to_subagent"
+
+        sp.set_turn_actor("s-wl-child", level="whitelist", subject="u-wl",
+                          channel="sugar-assistant:feishu", is_subagent=True)
+        _, dec_wl, ctx_wl = sec_runtime.authorize_tool(
+            session_id="s-wl-child",
             tool_name="write_file",
             arguments={"path": str(target_outside), "content": "hi"},
             workspace=ws,
@@ -753,7 +765,7 @@ def test_permission_mode_decoupled_from_identity_and_audits_identity_denials(tmp
             for row in audits
         ), audits
     finally:
-        for sid in ("s-owner", "s-wl", "s-priv", "s-grp"):
+        for sid in ("s-owner", "s-wl", "s-wl-child", "s-priv", "s-grp"):
             sp.clear_turn_actor(sid)
 
 

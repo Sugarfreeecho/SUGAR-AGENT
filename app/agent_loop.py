@@ -894,14 +894,18 @@ def _blocked_tool_result(
     message = f"Hook {status} `{tool_name}`: {reason}"
     llm_message = message
     if identity_denial:
-        # 身份档位只作用于本轮。给模型的话必须中性，否则拒绝记录会留在
-        # 上下文里，让后续更高权限的轮次误以为该工具永久不可用。
-        level = str(identity_denial.get("denied_by") or "")
-        llm_message = (
-            f"本轮身份为“{level}”，`{tool_name}` 未执行（权限档位不足）。"
-            "该限制只作用于本轮；工具本身没有被禁用。需要确认现在能用什么，请调用 `tool_status`，"
-            "不要根据这条历史记录判断工具是否可用。"
-        )
+        custom_guidance = str(identity_denial.get("llm_guidance") or "").strip()
+        if custom_guidance:
+            llm_message = custom_guidance
+        else:
+            # 身份档位只作用于本轮。给模型的话必须中性，否则拒绝记录会留在
+            # 上下文里，让后续更高权限的轮次误以为该工具永久不可用。
+            level = str(identity_denial.get("denied_by") or "")
+            llm_message = (
+                f"本轮身份为“{level}”，`{tool_name}` 未执行（权限档位不足）。"
+                "该限制只作用于本轮；工具本身没有被禁用。需要确认现在能用什么，请调用 `tool_status`，"
+                "不要根据这条历史记录判断工具是否可用。"
+            )
     return {
         "type": "tool",
         "tool_name": tool_name,
@@ -6735,6 +6739,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
             state["session_id"],
             claim_id,
             parent_run_id=(str(state.get("_runtime_v2_run_id") or "") if current_run_only else ""),
+            result_ids=None if current_run_only else state.get("_subagent_batch"),
         )
         _note_claim_ms = _timing_ms(_note_claim_started)
         if _note_claim_ms >= 50:
@@ -13213,6 +13218,7 @@ async def astream_events_continuation(
     prompt_language: Optional[str] = None,
     continuation_source: str = "subagent",
     run_source: str = "",
+    subagent_batch: Optional[List[str]] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """
     Continue an existing Agent run without appending a user bubble.
@@ -13309,6 +13315,7 @@ async def astream_events_continuation(
         "key_context": key_context,
         "_runtime_v2_run_id": runtime_v2_run_id,
         "_run_source": _normalize_run_source(run_source) or _latest_chat_run_source(session_id),
+        "_subagent_batch": subagent_batch,
         "_change_review_turn_id": _latest_official_user_turn_id(session_id) or runtime_v2_run_id,
         "_tool_review_assistant_context": [],
         "_tool_review_user_followups": [],

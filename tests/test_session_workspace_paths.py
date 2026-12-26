@@ -225,7 +225,7 @@ def test_streamed_file_calls_wait_behind_workspace_switch():
              "tool_registry": SimpleNamespace(resolve=lambda name: None),
              "_can_execute_closed_stream_tool": agent_loop._can_execute_closed_stream_tool,
              "asyncio": SimpleNamespace(create_task=launched.append),
-             "_run_early_tool_call": lambda *args: "launched",
+             "_run_early_tool_call": lambda idx, tc, cancel_event=None: "launched",
              "merge_streamed_tool_name": lambda before, after: before + after,
              "session_work_root": lambda meta: Path.cwd(), "session_meta": {}, "state": {"session_id": "test"},
              "authorize_tool": lambda **kwargs: (None, SimpleNamespace(outcome="allow"), None),

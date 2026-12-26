@@ -102,6 +102,8 @@ def test_task_action_switch_model_routes_to_existing_subagent(monkeypatch):
         }
 
     monkeypatch.setattr(agent_subagent, "switch_subagent_model_profile", fake_switch)
+    monkeypatch.setattr(agent_subagent.session_manager, "validate_subagent_resume", lambda parent, child: child)
+    monkeypatch.setattr(agent_subagent.session_manager, "_load_metadata", lambda child: {"subagent_actor": {"level": "owner"}})
     result = asyncio.run(
         agent_subagent._run_single_subagent(
             tool_args={
@@ -951,6 +953,8 @@ def test_background_start_failure_terminalizes_persisted_run(monkeypatch, tmp_pa
                 resumed=False,
                 parent_emit=parent_emit,
                 run_in_background=True,
+                parent_actor={"level": "private", "subject": "im-user", "channel": "sugar-assistant:qq"},
+                parent_run_id="im-turn",
             )
         )
 
@@ -959,6 +963,10 @@ def test_background_start_failure_terminalizes_persisted_run(monkeypatch, tmp_pa
         assert captured["task_patches"][0][2]["status"] == "running"
         assert captured["task_patches"][-1][2]["status"] == "failed"
         assert captured["pending"][-1][1]["status"] == "failed"
+        assert captured["pending"][-1][1]["parent_run_id"] == "im-turn"
+        assert captured["pending"][-1][1]["actor"] == {
+            "level": "private", "subject": "im-user", "channel": "sugar-assistant:qq", "label": "",
+        }
         assert any(
             patch.get("subagent_run_status") == "failed"
             for _child, patch in captured["meta_patches"]

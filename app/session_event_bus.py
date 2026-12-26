@@ -205,7 +205,10 @@ async def publish_session_event(session_id: str, event: Dict[str, Any]) -> None:
             pass
     for q, loop in subscribers:
         _deliver_to_subscriber(loop, q, event)
-    if not event.get("_subagent_forward") and event_type.startswith(("interaction_", "approval_")):
+    if not event.get("_subagent_forward") and (
+        event_type.startswith(("interaction_", "approval_"))
+        or event_type == "tool_approval_required"
+    ):
         try:
             from agent_harness import session_manager
             from agent_subagent_sync import publish_to_ancestors

@@ -24,7 +24,7 @@ def wakeup(tmp_path, monkeypatch):
     manager.append_ui_event(owner, {"type": "user", "content": "do the work"})
     manager.append_ui_event(owner, {"type": "final", "content": "waiting", "run_id": "parent-run"})
     admission = {"busy": False, "human": 0, "stopped": False}
-    calls, released, delivered = [], [], []
+    calls, released, delivered, actors = [], [], [], []
 
     def reserve(sid, run_id):
         if admission["busy"]:
@@ -39,8 +39,11 @@ def wakeup(tmp_path, monkeypatch):
     monkeypatch.setattr(manager, "is_interrupt_requested", lambda *args: admission["stopped"])
 
     async def continuation(sid, **kwargs):
+        from session_permissions import get_turn_actor
+        actors.append(get_turn_actor(sid))
         calls.append((sid, kwargs))
-        rows = manager.claim_pending_subagent_notifications(sid, kwargs["run_id"])
+        rows = manager.claim_pending_subagent_notifications(
+            sid, kwargs["run_id"], result_ids=kwargs["subagent_batch"])
         delivered.extend(row["result"] for row in rows)
         manager.resolve_pending_subagent_claim(sid, kwargs["run_id"], consumed=True)
         RuntimeHistoryOps(manager.sessions_dir, path_resolver=manager._resolve_session_path).commit_assistant_final(
@@ -62,8 +65,9 @@ def wakeup(tmp_path, monkeypatch):
         return await original_continue(*args, **kwargs)
     monkeypatch.setattr(notifications, "_continue", with_backend_started)
 
-    def complete(child="child-1", parent_run="parent-run"):
+    def complete(child="child-1", parent_run="parent-run", *, level="owner", subject="", channel="", sender=""):
         manager.append_pending_subagent_result(owner, {
+            "actor": {"level": level, "subject": subject, "channel": channel, "sender": sender},
             "agent_id": child, "run_id": child + "-run", "parent_run_id": parent_run,
             "status": "completed", "result": child + " result",
         })
@@ -79,11 +83,97 @@ def wakeup(tmp_path, monkeypatch):
                 await control.close()
         return asyncio.run(lifecycle())
 
-    yield SimpleNamespace(manager=manager, owner=owner, admission=admission, calls=calls,
+    yield SimpleNamespace(manager=manager, owner=owner, admission=admission, calls=calls, actors=actors,
                           released=released, delivered=delivered, complete=complete, control=control, run=run)
     if control.service.engine and control.service.engine._listener:
         from session_event_bus import remove_event_listener
         remove_event_listener(control.service.engine._listener)
+
+
+def test_queued_wakeup_claims_only_its_own_result_ids_and_actor(wakeup):
+    import session_permissions as sp
+    from agent_subagent_notifications import _continue
+    w = wakeup
+    channel = "sugar-assistant:qq"
+    meta = w.manager._load_metadata(w.owner)
+    meta.update(origin=channel, shared=True)
+    w.manager._save_metadata(w.owner, meta)
+
+    def finish(child, level, subject):
+        w.complete(child, level=level, subject=subject, channel=channel)
+
+    async def scenario():
+        w.admission["human"] = 1
+        sp.set_turn_actor(w.owner, level="private", subject="active", channel=channel)
+        try:
+            finish("first", "whitelist", "alice")
+            assert await _continue(w.manager, w.owner)
+            assert sp.get_turn_actor(w.owner)["subject"] == "active"
+        finally:
+            sp.clear_turn_actor(w.owner)
+        finish("second", "group", "bob")
+        finish("third", "whitelist", "carol")
+        finish("fourth", "whitelist", "alice")
+        w.admission["human"] = 0
+        w.control.service._request_dispatch()
+        for _ in range(200):
+            if w.delivered and not w.admission["busy"]:
+                break
+            await asyncio.sleep(.025)
+        assert w.delivered == ["first result"]
+        for _ in range(3):
+            await _continue(w.manager, w.owner)
+        assert w.delivered == [f"{n} result" for n in ("first", "second", "third", "fourth")]
+        assert [(a["level"], a["subject"]) for a in w.actors] == [
+            ("whitelist", "alice"), ("group", "bob"), ("whitelist", "carol"), ("whitelist", "alice")]
+        assert all(a["channel"] == channel for a in w.actors)
+
+    w.run(scenario())
+
+
+def test_shared_im_subject_does_not_merge_group_senders(wakeup):
+    from agent_subagent_notifications import _continue
+    from session_control.policy import Principal
+    w = wakeup
+    channel = "sugar-assistant:qq"
+    meta = w.manager._load_metadata(w.owner)
+    meta.update(origin=channel, shared=True)
+    w.manager._save_metadata(w.owner, meta)
+    for sender in ("qq:a", "qq:b"):
+        actor = w.control.service._actor_fields(Principal("plugin"), {
+            "_level": "group", "_source": {"id": "sugar-assistant"}, "_channel": "qq",
+            "_subject": "sugar:sugar-assistant:owner", "_sender": sender,
+        })
+        assert actor["sender"] == sender
+        w.complete(sender, level=actor["level"], channel=actor["channel"],
+                   subject=actor["subject"], sender=actor["sender"])
+
+    async def scenario():
+        assert await _continue(w.manager, w.owner)
+        assert w.delivered == ["qq:a result"]
+        assert not await _continue(w.manager, w.owner)
+        assert [a["sender"] for a in w.actors] == ["qq:a", "qq:b"]
+    w.run(scenario())
+
+
+def test_unknown_result_never_wakes_or_joins_owner_turn(wakeup):
+    from agent_subagent_notifications import _continue
+    w = wakeup
+    w.manager.append_pending_subagent_result(w.owner, {
+        "agent_id": "legacy", "status": "failed", "result": "startup failed",
+    })
+    w.complete("invalid", level="invalid")
+
+    async def scenario():
+        assert not await _continue(w.manager, w.owner)
+        assert not w.calls
+        w.complete()
+        await _continue(w.manager, w.owner)
+        assert w.delivered == ["child-1 result"]
+        assert w.actors[0]["level"] == "owner" and not w.actors[0]["channel"]
+        assert not w.manager.claim_pending_subagent_notifications(w.owner, "unrelated")
+        assert len(w.manager._load_pending_subagent_results(w.owner)) == 2
+    w.run(scenario())
 
 
 def test_busy_parent_retries_then_consumes_late_results_once(wakeup):

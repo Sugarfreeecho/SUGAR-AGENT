@@ -284,9 +284,38 @@ class SessionControlService:
             return src
         return f"{src}:{sub}"
 
+    @staticmethod
+    def _subagent_wakeup(principal, params):
+        """Only the registered runtime adapter may restore a single parent's batch."""
+        source = params.get("_source") or {}
+        batch = params.get("_subagent_batch")
+        return (
+            isinstance(params.get("_subagent_actor"), dict)
+            and getattr(principal, "credential_kind", "") == "host"
+            and principal.id == "host:@runtime/subagents"
+            and source.get("kind") == "runtime" and source.get("id") == "@runtime/subagents"
+            and source in principal.source_ancestors
+            and principal.policy.get("scope") == "sessions"
+            and principal.policy.get("session_ids") == [params.get("session_id")]
+            and params.get("_source_lifecycle") is True
+            and params.get("_require_pending_subagents") is True
+            and params.get("_continuation_source") == "subagent-results"
+            and isinstance(batch, list) and bool(batch)
+        )
+
     def _actor_fields(self, principal, params):
         """当轮身份。显式声明 `_level` 或由 Principal 继承的 `actor` 才建身份，缺省保持既有本机行为。"""
-        from session_permissions import level_rank, normalize_level
+        from session_permissions import level_rank, normalize_level, subagent_actor_snapshot
+
+        if "_subagent_actor" in (params or {}):
+            if not self._subagent_wakeup(principal, params):
+                raise ControlError("forbidden", "Untrusted subagent identity", status=403)
+            # The source lifecycle verifies these fields against the persisted
+            # rows before the model runs. Preserve empty desktop fields too.
+            actor = subagent_actor_snapshot(params.get("_subagent_actor"))
+            if not actor or actor["level"] == "stranger":
+                raise ControlError("forbidden", "Missing or invalid subagent identity", status=403)
+            return actor
 
         inherited = getattr(principal, "actor", None) or {}
         raw_param = str((params or {}).get("_level") or "").strip()
@@ -312,12 +341,24 @@ class SessionControlService:
         else:
             channel = str(inherited.get("channel") or sub_channel or "")
         subject = str((params or {}).get("_subject") or inherited.get("subject") or principal.id or "")
-        label = str(inherited.get("label") or principal.name or "")
-        return {"level": level, "subject": subject, "channel": channel, "label": label}
+        label = str((params or {}).get("_label") or inherited.get("label") or principal.name or "")
+        fields = {"level": level, "subject": subject, "channel": channel, "label": label}
+        sender = str(inherited.get("sender") or (params or {}).get("_sender") or "")
+        if sender:
+            fields["sender"] = sender
+        return fields
 
     def _enforce_actor_control(self, principal, method, params):
         """控制面能力与身份控制轴取交集：声明了 `_level` 的非管理员必须同时满足 `control_allowed`。"""
         fields = self._actor_fields(principal, params)
+        if "_subagent_actor" in params or (
+            method == "session.continue" and principal.id == "host:@runtime/subagents"
+        ):
+            if method != "session.continue" or not self._subagent_wakeup(principal, params):
+                raise ControlError("forbidden", "Invalid subagent wakeup", status=403)
+            # The host can deliver a result for group without granting group
+            # session.continue. Normal capability, source and scope checks stay on.
+            return
         if not fields or principal.admin:
             return
         from session_permissions import control_allowed
@@ -393,11 +434,10 @@ class SessionControlService:
         worker = self.workers.get(params["session_id"])
         if not worker or worker[0].done() or worker[1]["principal"] != principal.id:
             return False
-        from session_permissions import actor_key, get_turn_actor
+        from session_permissions import get_turn_actor, same_subagent_actor
 
         current = get_turn_actor(params["session_id"], default="")
-        key = actor_key(level=fields["level"], subject=fields["subject"], channel=fields["channel"])
-        return bool(current.get("key")) and current["key"] == key
+        return same_subagent_actor(current, fields)
 
     def _apply_turn_actor(self, principal, params, sid):
         """每轮开始都覆盖写入身份。
@@ -1381,8 +1421,6 @@ class SessionControlService:
             principal = Principal(**p["_principal"])
             with local_step('authorize'):
                 self.authorize(principal, op["method"], p)
-            # 当轮身份：只影响本轮的工具与目录判定，不写入会话权限配置。
-            self._apply_turn_actor(principal, p, sid)
             if self._missing_source_lifecycle(p):
                 return ("retry", 2.0)  # Restored domain inputs wait for their lifecycle adapter.
             with local_step('load_metadata'):
@@ -1403,7 +1441,7 @@ class SessionControlService:
             if op["method"] != "session.send":
                 from workflow_extensions import session_workflows
                 job_notice = p.get("_source", {}).get("id") == "execution-tools" and p.get("_continuation_source") == "tool-jobs"
-                child_notice = p.get("_source", {}).get("id") == "@runtime/subagents" and p.get("_source", {}).get("kind") == "runtime"
+                child_notice = self._subagent_wakeup(principal, p)
                 if not (job_notice or child_notice) and not self.manager.can_continue_react_session(sid) and not session_workflows.continuation_source(sid):
                     raise ControlError("nothing_to_continue", "Session has no unfinished turn or active workflow", status=409)
             if self.engine:
@@ -1472,6 +1510,10 @@ class SessionControlService:
 
     def _run(self, op, cfg, token):
         try:
+            # Set identity only after reservation. A parked or busy operation
+            # must never replace the actor of a still-running user turn.
+            request = op["request"]
+            self._apply_turn_actor(Principal(**request["_principal"]), request, op["session_id"])
             self._run_owned(op, cfg)
         except BaseException as exc:
             self.store.update_operation(op["id"], status="unknown", error={"code": "worker_interrupted", "message": str(exc)})
@@ -1521,6 +1563,7 @@ class SessionControlService:
             else:
                 generator = self.callbacks["continue"](sid, run_id=op["run_id"], require_pending_subagents=p.get("_require_pending_subagents", False),
                     continuation_source=p.get("_continuation_source", "session-control"), recovery_reason=p.get("_recovery_reason", "control_recovery" if op["method"].endswith("recover") else ""),
+                    **({"subagent_batch": p["_subagent_batch"]} if self._subagent_wakeup(principal, p) else {}),
                     should_stop=should_stop, run_source=run_source)
             turn_complete = False
             async for event in generator:
@@ -1568,6 +1611,8 @@ class SessionControlService:
                         scope = set_run_tool_scope(sid, run_id=op["run_id"], context=p["_run_scope_context"])
                         scopes.callback(clear_run_tool_scope, sid, scope)
                     hook = self.callbacks.get("source_before_run", {}).get(p.get("_source", {}).get("id"))
+                    if self._subagent_wakeup(principal, p) and not hook:
+                        raise ControlError("forbidden", "Subagent batch verifier unavailable", status=403)
                     if hook:
                         with preparation.step('source_before_run'):
                             hook(sid, op["run_id"], {**p, "_operation_id": op["id"]})

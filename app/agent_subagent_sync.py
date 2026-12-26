@@ -34,6 +34,8 @@ async def start_manual_subagent_run(manager, state: dict) -> None:
     parent = str(meta.get("parent_session_id") or "") if meta.get("is_subagent") else ""
     if not parent:
         return
+    from session_permissions import get_turn_actor, subagent_actor_snapshot
+    state["_manual_subagent_actor"] = subagent_actor_snapshot(get_turn_actor(sid))
     run_id = str(state.get("_runtime_v2_run_id") or "")
     state["_manual_subagent"] = {
         "parent_session_id": parent,
@@ -42,6 +44,7 @@ async def start_manual_subagent_run(manager, state: dict) -> None:
     }
     now = datetime.now(timezone.utc).isoformat()
     manager.patch_subagent_metadata(sid, {
+        "subagent_actor": state["_manual_subagent_actor"],
         "subagent_run_id": run_id, "subagent_run_status": "running",
         "subagent_run_started_at": now, "subagent_run_finished_at": "",
         "subagent_run_heartbeat_at": now, "subagent_run_error": "",
@@ -93,6 +96,7 @@ async def finish_manual_subagent_run(manager, state: dict, terminal_event: dict)
         "error": error, "result_preview": body[:1200], "output_file": output_file,
     })
     manager.append_pending_subagent_result(parent, {
+        "actor": state.get("_manual_subagent_actor"),
         "agent_id": sid, "run_id": run_id, **child, "status": status,
         "result": body, "error": error, "output_file": output_file,
         "finished_at": now, "parent_run_id": "",

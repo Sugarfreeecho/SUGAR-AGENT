@@ -1241,16 +1241,20 @@ def _identity_tool_decision(
             axes_for,
             denial_payload,
             get_turn_actor,
+            im_main_session_delegation_guidance,
+            im_main_session_tool_allowed,
+            is_im_delegate_channel,
             tool_decision,
             trusted_tools_allowed,
             turn_level,
         )
 
-        level = turn_level(session_id)
+        actor = get_turn_actor(session_id)
+        level = actor["level"]
         axes = axes_for(level)
         # show_user 只在有界面承载的本机通道上有意义。桥接通道（welink/feishu/wechat/qq/remote…）
         # 以及任何非机主远端身份都没有 UI 展示承载，放行只会让 agent 误以为交付完成，用户却看不到。
-        channel = str(get_turn_actor(session_id).get("channel") or "").strip().lower()
+        channel = str(actor.get("channel") or "").strip().lower()
         if tool_name == "show_user" and (
             (channel and channel not in SHOW_USER_CHANNELS)
             or (not channel and level != "owner")
@@ -1290,6 +1294,35 @@ def _identity_tool_decision(
             )
         allowed, rule, available = tool_decision(tool_name, level)
         if allowed:
+            # IM 主会话（非子代理）写工具执行层拦截：保 KV 缓存不裁剪工具清单，
+            # 拦截时明确引导模型改用后台 generalPurpose 子代理完成。
+            if is_im_delegate_channel(channel) and axes.tools >= 3 and not im_main_session_tool_allowed(tool_name):
+                is_subagent = bool(actor.get("is_subagent"))
+                if not is_subagent and session_id:
+                    try:
+                        from agent_harness import session_manager as _sm
+
+                        meta = _sm._load_metadata(session_id) or {}
+                        is_subagent = bool(meta.get("is_subagent"))
+                    except Exception:
+                        is_subagent = False
+                if not is_subagent:
+                    guidance = im_main_session_delegation_guidance(tool_name)
+                    return SecurityDecision(
+                        DecisionOutcome.DENY,
+                        guidance,
+                        "im.main_session.delegate_to_subagent",
+                        decision.request_digest,
+                        {
+                            "identity_denial": {
+                                "denied_by": level,
+                                "tool": tool_name,
+                                "channel": channel,
+                                "rule": "im.main_session.delegate_to_subagent",
+                                "llm_guidance": guidance,
+                            }
+                        },
+                    )
             return decision
         payload = denial_payload(tool_name, level, rule)
     except Exception:

@@ -51,6 +51,7 @@ from agent_subagent_events import (
     tag_subagent_forward_event,
 )
 from agent_local_timing import local_operation, local_step
+from session_permissions import get_turn_actor, same_subagent_actor, subagent_actor_snapshot
 
 # 只读（含 web，explore 默认）
 EXPLORE_TOOLS = frozenset(
@@ -1324,10 +1325,16 @@ def _running_checker(child_id: str) -> bool:
     return subagent_registry.is_running(child_id)
 
 
-def _format_subagent_status_report(parent_session_id: str, resume_raw: str = "") -> str:
-    flat = session_manager.list_subagents_flat(
-        parent_session_id, running_checker=_running_checker
+def _visible_subagents(parent_session_id: str) -> List[dict]:
+    actor = get_turn_actor(parent_session_id)
+    return session_manager.list_subagents_flat(
+        parent_session_id, running_checker=_running_checker,
+        visible=lambda cid, meta: not _subagent_access_error(actor, cid, meta),
     )
+
+
+def _format_subagent_status_report(parent_session_id: str, resume_raw: str = "") -> str:
+    flat = _visible_subagents(parent_session_id)
     if resume_raw:
         child_id = session_manager.validate_subagent_resume(parent_session_id, resume_raw)
         if not child_id:
@@ -1408,8 +1415,14 @@ async def _format_subagent_collect_result(parent_session_id: str, resume_raw: st
         child_id = session_manager.validate_subagent_resume(parent_session_id, resume_raw)
         if not child_id:
             return f"Error: 无法收集 subagent {resume_raw!r}（不存在或不属于当前会话）。"
+        denied = _check_subagent_reuse_identity(parent_session_id, child_id)
+        if denied:
+            return denied
         if subagent_registry.is_running(child_id):
             waited = await subagent_registry.wait(child_id)
+            denied = _check_subagent_reuse_identity(parent_session_id, child_id)
+            if denied:
+                return denied
             if subagent_registry.is_running(child_id):
                 return (
                     f"Subagent {child_id} 仍在运行。"
@@ -1425,9 +1438,7 @@ async def _format_subagent_collect_result(parent_session_id: str, resume_raw: st
         body = _get_subagent_final_result(child_id)
         if not body:
             preview = ""
-            for n in session_manager.list_subagents_flat(
-                parent_session_id, running_checker=_running_checker
-            ):
+            for n in _visible_subagents(parent_session_id):
                 if n.get("id") == child_id:
                     preview = str(n.get("result_preview") or "").strip()
                     break
@@ -1441,10 +1452,14 @@ async def _format_subagent_collect_result(parent_session_id: str, resume_raw: st
             resumed=True,
         )
 
-    flat = session_manager.list_subagents_flat(
-        parent_session_id, running_checker=_running_checker
-    )
-    pending_rows = session_manager._load_pending_subagent_results(parent_session_id)
+    flat = _visible_subagents(parent_session_id)
+    actor = get_turn_actor(parent_session_id)
+    pending_rows = [
+        row for row in session_manager._load_pending_subagent_results(parent_session_id)
+        if row.get("delivery_state", "pending") == "pending"
+        and (same_subagent_actor(actor, row.get("actor"))
+             or ("actor" not in row and actor["level"] == "owner"))
+    ]
     if not flat and not pending_rows:
         return "当前会话下没有 subagent 结果可收集。"
 
@@ -2029,16 +2044,21 @@ async def _execute_subagent_run(
     image_attachments: Optional[List[dict]] = None,
     image_paths: Optional[List[str]] = None,
     pre_reserved_run_id: str = "",
+    parent_actor: Optional[dict] = None,
 ) -> str:
     """单次 subagent react_node 执行（可前台或后台）。"""
     from attachments import get_attachment_store
     from attachments.admission import AdmissionContext, admit_content_async
     from attachments.request_budget import walk_images
     from session_control import configuration as _sc_config
-    from session_permissions import clear_turn_actor, get_turn_actor, set_turn_actor
+    from session_permissions import clear_turn_actor, set_turn_actor
 
     # 在父轮次仍活跃时捕获身份与控制面上下文，确保前台/后台子代理都严格继承父级权限，不静默提权到 owner。
-    parent_actor = dict(get_turn_actor(parent_session_id))
+    parent_actor = subagent_actor_snapshot(
+        get_turn_actor(parent_session_id) if parent_actor is None else parent_actor
+    )
+    if not parent_actor:
+        raise PermissionError("Missing subagent execution identity")
     parent_control_active = _sc_config._active.get()
     parent_principal = _sc_config._principal_context.get()
     subagent_run_id = pre_reserved_run_id or uuid.uuid4().hex
@@ -2107,6 +2127,24 @@ async def _execute_subagent_run(
         ev = dict(ev)
         ev.setdefault("run_id", subagent_run_id)
         ev.setdefault("stream_seq", state.get("_active_stream_seq"))
+        ev_type = str(ev.get("type") or "")
+        if (
+            ev_type in {
+                "approval_requested",
+                "tool_approval_required",
+                "approval_resolved",
+                "approval_cancelled",
+                "approval_expired",
+            }
+            and not str(ev.get("source") or "").strip()
+        ):
+            parent_ch = str(parent_actor.get("channel") or "").strip().lower()
+            if parent_ch in {"desktop", "webui", "remote"}:
+                ev["source"] = parent_ch
+            elif not parent_ch and parent_control_active is None:
+                ev["source"] = "desktop"
+            else:
+                ev["source"] = "subagent"
         return ev
 
     async def publish_child_event(ev: Dict[str, Any]) -> None:
@@ -2114,15 +2152,18 @@ async def _execute_subagent_run(
         ev = {key: value for key, value in ev.items() if key != "_runtime_v2_committed"}
         # Child pages subscribe to their own event bus. Persisting a UI event
         # alone updates history, but does not wake their live SSE observer.
+        # Note: session_event_bus.publish_session_event automatically forwards
+        # approval_*/tool_approval_required/interaction_* events once up to
+        # ancestor sessions via publish_to_ancestors (preserving `source`).
         try:
             from session_event_bus import publish_session_event
             await publish_session_event(child_id, dict(ev))
         except Exception:
             logger.warning("could not publish child live event %s", child_id, exc_info=True)
-        # A background run outlives the temporary parent ReAct loop. Its
-        # durable child events and pending result remain available, but live
+        # A background run outlives the temporary parent ReAct loop. Live
         # forwarding through the parent emit callback is no longer safe after
-        # that loop closes.
+        # that loop closes, while approval events reach parent_session_id via
+        # session_event_bus -> publish_to_ancestors above without duplication.
         if parent_emit and not run_in_background and should_forward_subagent_event_to_parent(ev):
             tagged = tag_subagent_forward_event(ev, agent_id=child_id)
             await emit_parent(tagged)
@@ -2216,7 +2257,8 @@ async def _execute_subagent_run(
                      "status": status, "result": body, "error": err,
                      "output_file": output_file,
                      "finished_at": datetime.now(timezone.utc).isoformat(),
-                     "parent_run_id": str(parent_run_id or "").strip()},
+                     "parent_run_id": str(parent_run_id or "").strip(),
+                     "actor": parent_actor},
                 )
             except Exception:
                 logger.warning("could not write pending subagent result: %s", child_id,
@@ -2283,7 +2325,9 @@ async def _execute_subagent_run(
                      "description": description, "subagent_type": subagent_type,
                      "status": "failed", "result": result_text, "error": err,
                      "output_file": output_file,
-                    "finished_at": datetime.now(timezone.utc).isoformat()},
+                     "parent_run_id": str(parent_run_id or "").strip(),
+                     "actor": parent_actor,
+                     "finished_at": datetime.now(timezone.utc).isoformat()},
                 )
             except Exception:
                 logger.warning("subagent startup failure could not notify parent: %s", child_id,
@@ -2495,13 +2539,7 @@ async def _execute_subagent_run(
     async def _run_owned(*, background: bool, emit_start: bool) -> str:
         nonlocal run_outcome
         import execution_metrics
-        set_turn_actor(
-            child_id,
-            level=parent_actor.get("level") or "owner",
-            subject=str(parent_actor.get("subject") or ""),
-            channel=str(parent_actor.get("channel") or ""),
-            label=str(parent_actor.get("label") or ""),
-        )
+        set_turn_actor(child_id, **parent_actor, is_subagent=True)
         try:
             state["_run_start_perf"] = time.perf_counter()
             try:
@@ -2620,7 +2658,10 @@ async def _run_single_subagent(
     parent_run_id: str = "",
     parent_change_review_turn_id: str = "",
     parent_runtime_config: Optional[Dict[str, Any]] = None,
+    parent_actor: Optional[dict] = None,
 ) -> str:
+    if parent_actor is None:
+        parent_actor = get_turn_actor(parent_session_id)
     action = str(tool_args.get("action") or "").strip().lower()
     if action:
         valid_actions = {
@@ -2659,9 +2700,15 @@ async def _run_single_subagent(
         if action == "switch_model":
             if not requested_profile_id:
                 return "Error: task action=switch_model requires model_profile_id."
+            child_id = session_manager.validate_subagent_resume(parent_session_id, resume_for_action)
+            if not child_id:
+                return "Error: invalid subagent for model switch."
+            denied = _check_subagent_reuse_identity(parent_session_id, child_id)
+            if denied:
+                return denied
             result = await switch_subagent_model_profile(
                 parent_session_id,
-                resume_for_action,
+                child_id,
                 requested_profile_id,
                 instruction=str(tool_args.get("prompt") or ""),
                 source_run_id=str(parent_run_id or ""),
@@ -2689,11 +2736,20 @@ async def _run_single_subagent(
         if action == "collect":
             return await _format_subagent_collect_result(parent_session_id, resume_for_action)
         if action == "worktree":
+            wt_action = str(tool_args.get("worktree_action") or "status")
+            child_id = session_manager.validate_subagent_resume(parent_session_id, resume_for_action)
+            if not child_id:
+                return "Error: invalid subagent for worktree operation."
+            denied = _check_subagent_reuse_identity(parent_session_id, child_id)
+            if denied:
+                return denied
+            if wt_action.strip().lower() not in {"status", "diff"} and parent_actor["level"] == "group":
+                return "Error: 只读身份不能修改子代理工作树。"
             return await asyncio.to_thread(
                 manage_subagent_worktree,
                 parent_session_id,
-                resume_for_action,
-                str(tool_args.get("worktree_action") or "status"),
+                child_id,
+                wt_action,
             )
         if action == "steer":
             child_id = session_manager.validate_subagent_resume(
@@ -2704,6 +2760,9 @@ async def _run_single_subagent(
                     f"Error: cannot steer subagent {resume_for_action!r}; "
                     "it does not exist or belongs to another session."
                 )
+            _steer_err = _check_subagent_reuse_identity(parent_session_id, child_id)
+            if _steer_err:
+                return _steer_err
             if not subagent_registry.is_running(child_id):
                 return (
                     f"Error: subagent {child_id} is not running; use "
@@ -2734,6 +2793,9 @@ async def _run_single_subagent(
             child_id = session_manager.validate_subagent_resume(parent_session_id, resume_for_action)
             if not child_id:
                 return f"Error: cannot interrupt subagent {resume_for_action!r}; it does not exist or belongs to another session."
+            _int_err = _check_subagent_reuse_identity(parent_session_id, child_id)
+            if _int_err:
+                return _int_err
             if subagent_registry.is_running(child_id):
                 await subagent_registry.cancel(child_id)
                 session_manager.request_interrupt(child_id)
@@ -2759,6 +2821,16 @@ async def _run_single_subagent(
     if isolation not in {"auto", "worktree", "shared"}:
         return "Error: isolation must be auto, worktree, or shared."
     run_in_background = bool(tool_args.get("run_in_background"))
+    policy_notes: list[str] = []
+    if not best_of_run_id:
+        policy_err, subagent_type, run_in_background, policy_notes = _enforce_subagent_turn_policy(
+            parent_session_id,
+            subagent_type=subagent_type,
+            run_in_background=run_in_background,
+            resume_raw=resume_raw,
+        )
+        if policy_err:
+            return policy_err
     interrupt = bool(tool_args.get("interrupt"))
     model_profile_id = str(tool_args.get("model_profile_id") or "").strip()
     model_profile_was_explicit = bool(model_profile_id)
@@ -2837,11 +2909,15 @@ async def _run_single_subagent(
             readonly_strict=readonly_strict,
             parent_runtime_config=parent_runtime_config,
             inherit_parent_model_runtime=not model_profile_was_explicit,
+            parent_actor=parent_actor,
         )
     elif resume_raw:
         child_id = session_manager.validate_subagent_resume(parent_session_id, resume_raw)
         if not child_id:
             return f"Error: 无法 resume subagent {resume_raw!r}（不存在或不属于当前会话）。"
+        _resume_err = _check_subagent_reuse_identity(parent_session_id, child_id)
+        if _resume_err:
+            return _resume_err
         resumed = True
         original_meta = session_manager._load_metadata(child_id) or {}
         subagent_type = str(original_meta.get("subagent_type") or subagent_type)
@@ -2876,6 +2952,7 @@ async def _run_single_subagent(
             readonly_strict=readonly_strict,
             best_of_run_id=best_of_run_id,
             best_of_attempt=best_of_attempt,
+            parent_actor=parent_actor,
         )
 
     assert child_id
@@ -3056,9 +3133,10 @@ async def _run_single_subagent(
             attachment_work_dir=_task_workspace(parent_session_id),
         )
         execution_started = True
-        return await _execute_subagent_run(
+        result_out = await _execute_subagent_run(
             child_id=child_id,
             parent_session_id=parent_session_id,
+            parent_actor=parent_actor,
             user_text=user_text,
             description=description,
             subagent_type=subagent_type,
@@ -3071,6 +3149,10 @@ async def _run_single_subagent(
             **({"image_attachments": image_refs} if image_refs else {}),
             **({"image_paths": image_paths} if image_paths else {}),
         )
+        if policy_notes:
+            note_block = "\n".join(f"[{note}]" for note in policy_notes)
+            return f"{result_out}\n{note_block}" if result_out else note_block
+        return result_out
     except asyncio.CancelledError:
         if execution_started:
             raise
@@ -3106,6 +3188,10 @@ async def _run_best_of_n(
 
     run_in_background = bool(tool_args.get("run_in_background"))
     description = str(tool_args.get("description") or "best-of-n").strip()
+    # Attempts can start after the parent turn has cleared its live identity.
+    parent_actor = subagent_actor_snapshot(get_turn_actor(parent_session_id))
+    if not parent_actor:
+        return "Error: missing best-of-n creator identity."
 
     async def one_attempt(i: int) -> str:
         args = copy.deepcopy(tool_args)
@@ -3124,6 +3210,7 @@ async def _run_best_of_n(
             best_of_run_id=run_id,
             best_of_attempt=i + 1,
             best_of_total=n,
+            parent_actor=parent_actor,
             parent_run_id=parent_run_id,
             parent_change_review_turn_id=parent_change_review_turn_id,
             parent_runtime_config=parent_runtime_config,
@@ -3176,6 +3263,8 @@ async def _run_best_of_n(
                     parent_session_id,
                     {
                         "agent_id": run_id,
+                        "actor": parent_actor,
+                        "parent_run_id": str(parent_run_id or "").strip(),
                         "description": description,
                         "subagent_type": "best-of-n-runner",
                         "status": aggregate_status,
@@ -3206,6 +3295,8 @@ async def _run_best_of_n(
                     parent_session_id,
                     {
                         "agent_id": run_id,
+                        "actor": parent_actor,
+                        "parent_run_id": str(parent_run_id or "").strip(),
                         "description": description,
                         "subagent_type": "best-of-n-runner",
                         "status": "failed",
@@ -3283,6 +3374,89 @@ def _format_best_of_results(run_id: str, description: str, results: List[Any]) -
     return "\n".join(lines)
 
 
+def _parent_subagent_policy_context(parent_session_id: str) -> tuple[str, int, bool]:
+    """返回 (parent_level, tools_axis, is_im_main_session)。"""
+    from session_permissions import axes_for, is_im_delegate_channel
+
+    actor = get_turn_actor(parent_session_id)
+    level = str(actor.get("level") or "owner")
+    tools_axis = axes_for(level).tools
+    channel = str(actor.get("channel") or "").strip().lower()
+    is_sub = bool(actor.get("is_subagent"))
+    if not is_sub and parent_session_id:
+        try:
+            meta = session_manager._load_metadata(parent_session_id) or {}
+            is_sub = bool(meta.get("is_subagent"))
+        except Exception:
+            is_sub = False
+    is_im_main = is_im_delegate_channel(channel) and not is_sub
+    return level, tools_axis, is_im_main
+
+
+def _subagent_access_error(actor: dict, child_id: str, meta: dict) -> str:
+    """Check both the persistent creator and a live run before reading or steering it."""
+    from session_permissions import axes_for
+    level = actor["level"]
+    tools_axis = axes_for(level).tools
+    if tools_axis <= 1:
+        return f"Error: 当前身份（{level}）无权续接或干预子代理。"
+    if tools_axis == 2:
+        existing_type = str(meta.get("subagent_type") or "generalPurpose").strip()
+        existing_ro = bool(meta.get("readonly_strict"))
+        if existing_type != "explore" and not existing_ro:
+            return (
+                f"Error: 当前轮次为只读身份（{level}），不能续接或干预可写子代理（{existing_type}）；"
+                "请直接发起新的只读子任务（系统将自动以 explore 模式执行）。"
+            )
+    creator = meta.get("subagent_actor")
+    live = get_turn_actor(child_id, default="")
+    if live.get("level") and not same_subagent_actor(actor, live):
+        return "Error: 当前身份与运行中的子代理身份不一致。"
+    if not same_subagent_actor(actor, creator):
+        # Only the local owner may handle children created before identity binding.
+        if "subagent_actor" in meta or level != "owner":
+            return "Error: 当前身份与子代理创建者不一致或无法验证创建者。"
+    return ""
+
+
+def _check_subagent_reuse_identity(parent_session_id: str, child_id: str) -> str:
+    return _subagent_access_error(
+        get_turn_actor(parent_session_id), child_id, session_manager._load_metadata(child_id) or {}
+    )
+
+
+def _enforce_subagent_turn_policy(
+    parent_session_id: str,
+    *,
+    subagent_type: str,
+    run_in_background: bool,
+    resume_raw: str = "",
+) -> tuple[str, str, bool, list[str]]:
+    """按当轮触发人身份与 IM 主会话策略规范化子代理模式与前后台参数。"""
+    level, tools_axis, is_im_main = _parent_subagent_policy_context(parent_session_id)
+    notes: list[str] = []
+    eff_type = subagent_type
+    eff_bg = bool(run_in_background)
+
+    if tools_axis <= 1:
+        return f"Error: 当前身份（{level}）无权创建或调用子代理。", eff_type, eff_bg, notes
+
+    is_creating = not resume_raw or resume_raw.lower() == "self"
+    if tools_axis == 2:
+        if is_creating and eff_type != "explore":
+            eff_type = "explore"
+            notes.append(f"已按当前只读身份（{level}）自动降级为 explore 只读子代理")
+    elif is_im_main and is_creating and eff_type != "generalPurpose":
+        eff_type = "generalPurpose"
+        notes.append("IM 主会话可写任务已自动规范为 generalPurpose 子代理")
+
+    if is_im_main and not eff_bg:
+        eff_bg = True
+        notes.append("IM 主会话子代理已自动切换为后台模式 run_in_background=true")
+
+    return "", eff_type, eff_bg, notes
+
+
 async def run_subagent_task(
     *,
     tool_args: Dict[str, Any],
@@ -3295,7 +3469,21 @@ async def run_subagent_task(
 ) -> str:
     """task 工具入口。"""
     stype = str(tool_args.get("subagent_type") or "generalPurpose").strip()
-    if stype == "best-of-n-runner":
+    if (stype == "best-of-n-runner"
+            and str(tool_args.get("action") or "start").strip().lower() == "start"
+            and not any(tool_args.get(k) for k in ("resume", "check_status", "collect_result"))):
+        _level, tools_axis, is_im_main = _parent_subagent_policy_context(parent_session_id)
+        if tools_axis <= 2 or is_im_main:
+            # 只读身份（降级 explore）与 IM 主会话（统一 generalPurpose + 后台）走单子代理规范链路。
+            return await _run_single_subagent(
+                tool_args=tool_args,
+                parent_session_id=parent_session_id,
+                parent_key_context=parent_key_context,
+                emit=emit,
+                parent_run_id=parent_run_id,
+                parent_change_review_turn_id=parent_change_review_turn_id,
+                parent_runtime_config=parent_runtime_config,
+            )
         return await _run_best_of_n(
             tool_args=tool_args,
             parent_session_id=parent_session_id,

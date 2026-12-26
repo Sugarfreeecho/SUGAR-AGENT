@@ -5414,48 +5414,51 @@ class SessionManager:
             return -1
         return last_final_idx
 
-    def _actionable_pending_subagent_rows(self, session_id: str) -> List[dict]:
-        """
-        可注入父 Agent 的 pending 子任务行：terminal、有通知正文，且 after_final_index 与当前末条 final 对齐。
-        """
+    def _actionable_pending_subagent_rows(self, session_id: str, *, prepare: bool = False) -> List[dict]:
+        """Prepare across identities, but expose only the current actor's rows to a running turn."""
+        from session_permissions import get_turn_actor, same_subagent_actor, subagent_actor_snapshot
+
         rows = self._load_pending_subagent_results(session_id)
-        events = self._load_ui_events_for_active_runtime(session_id)
-        if not rows or not events:
+        if not rows:
             return []
+        events = self._load_ui_events_for_active_runtime(session_id)
         last_idx = self._latest_final_index_without_later_user(events)
         if last_idx < 0:
             return []
+        actor = get_turn_actor(session_id)
+        last_user = next((i for i in range(last_idx, -1, -1) if events[i].get("type") == "user"), -1)
+        # Older projections may omit run IDs. Reject a stale result when its
+        # recorded run or its original anchor proves it predates this user turn.
+        previous_runs = {str(e["run_id"]) for e in events[:max(0, last_user)]
+                         if e.get("type") == "final" and e.get("run_id")}
+        changed = False
         out: List[dict] = []
         for item in rows:
-            if not self._pending_subagent_notification_line(item):
+            if (item.get("delivery_state", "pending") != "pending"
+                    or not self._pending_subagent_notification_line(item)
+                    or not subagent_actor_snapshot(item.get("actor"))
+                    or str(item.get("parent_run_id") or "") in previous_runs):
                 continue
-            if str(item.get("delivery_state") or "pending") != "pending":
+            if not prepare and not same_subagent_actor(actor, item["actor"]):
                 continue
-            afi = item.get("after_final_index")
-            if afi is None:
-                # The owning run is still alive: it claims the row by run id at
-                # its next iteration, so binding it to a final here would
-                # double-deliver. A dead owning run means the result arrived
-                # after that run ended — it must stay deliverable, otherwise the
-                # parent is never woken (the projected final carries no run id,
-                # so the old run-id comparison could never match it).
-                if self._pending_subagent_owner_run_live(session_id, item):
-                    continue
-                out.append(item)
-                continue
-            else:
+            anchor = -1
+            if item.get("after_final_index") is not None:
                 try:
-                    anchor = int(afi)
+                    anchor = int(item["after_final_index"])
                 except (TypeError, ValueError):
                     continue
-            if anchor < 0 or anchor > last_idx:
-                continue
-            if anchor == last_idx:
-                out.append(item)
-            elif not self._pending_subagent_owner_run_live(session_id, item):
-                # 早先一轮的锚点（含 run 结束前没被 claim 的晚到结果）：只有在
-                # 其归属 run 已经不在时才算可续跑，prepare_ 会把它重新锚到当前 final。
-                out.append(item)
+                if anchor <= last_user or anchor > last_idx:
+                    continue
+            if anchor != last_idx:
+                if self._pending_subagent_owner_run_live(session_id, item):
+                    continue
+                if prepare:
+                    item["after_final_index"] = last_idx
+                    item["delivery_scope"] = "after_final"
+                    changed = True
+            out.append(dict(item))
+        if changed:
+            self._save_pending_subagent_results(session_id, rows)
         return out
 
     def count_actionable_pending_subagent_results(self, session_id: str) -> int:
@@ -5502,57 +5505,8 @@ class SessionManager:
 
     @pending_results_transaction
     def prepare_pending_subagent_continuation(self, session_id: str) -> List[dict]:
-        """Anchor late results to the latest final so completed children wake the parent.
-
-        A result whose owning parent run is still alive is left to that run's
-        run-id claim. Once the owning run is gone (finished, cancelled, failed,
-        or lost with a process restart), any late arrival is re-anchored to the
-        current final so it is never stranded — even if a newer user turn has
-        completed since. Only anchors pointing past ``final_idx`` (meaning
-        history was truncated/rolled back) or explicitly invalid anchors are
-        skipped.
-        """
-        rows = self._load_pending_subagent_results(session_id)
-        if not rows:
-            return []
-        events = self._load_ui_events_for_active_runtime(session_id)
-        final_idx = self._latest_final_index_without_later_user(events)
-        if final_idx < 0:
-            return []
-        user_idx = next((i for i in range(final_idx, -1, -1)
-                         if events[i].get("type") == "user"), -1)
-        actionable = []
-        changed = False
-        for row in rows:
-            if (str(row.get("delivery_state") or "pending") != "pending"
-                    or not self._pending_subagent_notification_line(row)):
-                continue
-            afi = row.get("after_final_index")
-            if afi is None:
-                anchor = -1
-            else:
-                try:
-                    anchor = int(afi)
-                except (TypeError, ValueError):
-                    continue
-                if anchor < 0:
-                    continue
-            same_turn = (user_idx < anchor <= final_idx and events[anchor].get("type") == "final")
-            if not same_turn:
-                # 归属 run 还活着 → 交给它自己 claim；否则这是晚到结果。
-                if self._pending_subagent_owner_run_live(session_id, row):
-                    continue
-                # 锚点指向更晚的一轮（历史被裁剪/回滚过）：不把旧结果倒灌进当前轮。
-                if anchor > final_idx:
-                    continue
-            if anchor != final_idx:
-                row["after_final_index"] = final_idx
-                row["delivery_scope"] = "after_final"
-                changed = True
-            actionable.append(dict(row))
-        if changed:
-            self._save_pending_subagent_results(session_id, rows)
-        return actionable
+        """Anchor eligible results within the same user turn under the pending-results lock."""
+        return self._actionable_pending_subagent_rows(session_id, prepare=True)
 
     def can_continue_after_subagents(self, session_id: str) -> bool:
         """
@@ -5599,9 +5553,11 @@ class SessionManager:
             last_idx = self._latest_final_index_without_later_user(events)
         lines: List[str] = []
         keep: List[dict] = []
+        from session_permissions import get_turn_actor, same_subagent_actor
+        actor = get_turn_actor(session_id)
         for item in rows:
             line = self._pending_subagent_notification_line(item)
-            if not line:
+            if not line or not same_subagent_actor(actor, item.get("actor")):
                 keep.append(item)
                 continue
             if str(item.get("delivery_state") or "pending") != "pending":
@@ -5658,7 +5614,8 @@ class SessionManager:
 
     @pending_results_transaction
     def claim_pending_subagent_notifications(
-        self, session_id: str, claim_id: str, *, parent_run_id: str = ""
+        self, session_id: str, claim_id: str, *, parent_run_id: str = "",
+        result_ids: Optional[Iterable[str]] = None,
     ) -> List[dict]:
         """Claim a delivery batch so a failed model-history write can roll it back."""
         cid = str(claim_id or "").strip()
@@ -5674,8 +5631,15 @@ class SessionManager:
         if not rid:
             events = self._load_ui_events_for_active_runtime(session_id)
             last_idx = self._latest_final_index_without_later_user(events)
+        from session_permissions import get_turn_actor, same_subagent_actor
+        actor = get_turn_actor(session_id)
+        allowed_ids = None if result_ids is None else frozenset(result_ids)
         claimed: List[dict] = []
         for item in rows:
+            if allowed_ids is not None and item.get("result_id") not in allowed_ids:
+                continue
+            if not same_subagent_actor(actor, item.get("actor")):
+                continue
             if str(item.get("delivery_state") or "pending") != "pending":
                 continue
             if not self._pending_subagent_notification_line(item):
@@ -5728,9 +5692,13 @@ class SessionManager:
             return 0
         keep: List[dict] = []
         removed = 0
+        from session_permissions import get_turn_actor, same_subagent_actor
+        actor = get_turn_actor(session_id)
         for item in rows:
             aid = str(item.get("agent_id") or item.get("task_id") or "").strip()
-            if aid in ids:
+            if (aid in ids and item.get("delivery_state", "pending") == "pending"
+                    and (same_subagent_actor(actor, item.get("actor"))
+                         or ("actor" not in item and actor["level"] == "owner"))):
                 removed += 1
                 continue
             keep.append(item)
@@ -6025,6 +5993,7 @@ class SessionManager:
         *,
         running_checker: Optional[Callable[[str], bool]] = None,
         include_dialogue_turns: bool = True,
+        visible: Optional[Callable[[str, dict], bool]] = None,
     ) -> List[Dict[str, Any]]:
         """递归列出 root 会话下所有 subagent（含嵌套），供 UI 树展示。"""
         root_id = self._normalize_session_id(root_session_id)
@@ -6056,6 +6025,8 @@ class SessionManager:
                             meta = raw
                     except Exception:
                         pass
+                if visible is not None and not visible(cid, meta):
+                    continue
                 desc = (
                     str(meta.get("subagent_description") or meta.get("name") or cid[:8])
                     .strip()
@@ -7180,6 +7151,7 @@ class SessionManager:
         "run_start_order",
         "run_start_order_base",
         "subagent_ids",
+        "subagent_actor",
         "is_subagent",
         "parent_session_id",
         "readonly_strict",
@@ -7912,9 +7884,14 @@ class SessionManager:
         best_of_run_id: str = "",
         best_of_attempt: int = 0,
         forked_from_parent: bool = False,
+        parent_actor: Optional[dict] = None,
     ) -> str:
         """在父会话目录 subagents/ 下创建隔离子会话。"""
+        from session_permissions import get_turn_actor, subagent_actor_snapshot
         parent_id = self._normalize_session_id(parent_session_id)
+        creator = subagent_actor_snapshot(get_turn_actor(parent_id) if parent_actor is None else parent_actor)
+        if not creator:
+            raise PermissionError("Missing subagent creator identity")
         desc = (description or "subagent").strip()[:80] or "subagent"
         stype = (subagent_type or "generalPurpose").strip()
         child_id = str(uuid.uuid4())
@@ -7934,6 +7911,7 @@ class SessionManager:
             "goal_review_pending": False,
             "is_subagent": True,
             "parent_session_id": parent_id,
+            "subagent_actor": creator,
             "subagent_type": stype,
             "subagent_description": desc,
             "subagent_depth": max(1, int(depth)),
@@ -8030,6 +8008,7 @@ class SessionManager:
         readonly_strict: bool = False,
         parent_runtime_config: Optional[Dict[str, Any]] = None,
         inherit_parent_model_runtime: bool = True,
+        parent_actor: Optional[dict] = None,
     ) -> str:
         """resume=self：引用父模型前缀并精确冻结请求配置。"""
         import copy
@@ -8045,6 +8024,7 @@ class SessionManager:
             executor_llm_type=executor_llm_type,
             readonly_strict=readonly_strict,
             forked_from_parent=True,
+            parent_actor=parent_actor,
         )
         runtime_config = (
             json.loads(json.dumps(parent_runtime_config, ensure_ascii=False))

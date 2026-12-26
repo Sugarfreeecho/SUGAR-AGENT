@@ -627,13 +627,14 @@ SSE 是后端向前端展示 Agent 过程的主通道。事件至少应覆盖以
 - 工具审批通过 `/sessions/{session_id}/tool-approval` 完成。
 - 审批状态必须绑定具体 session 和 tool call，避免跨会话串扰。
 - 用户拒绝时，Agent 应收到结构化的拒绝结果，而不是静默失败。
+- 子代理产生的 `approval_*` / `tool_approval_required` 事件必须携带来源标记（`subagent` / `desktop` / `webui` / `remote`），经 `session_event_bus.publish_to_ancestors` 单次转发到父会话；IM 桥接侧在无活跃 relay 时仍可凭 `source="subagent"` 推送并关闭父会话审批卡片。
 
-### 12.6 网络出口控制（egress）
+### 12.6 系统沙箱（文件系统 + 网络出口）
 
-- `EGRESS_HELPER_ENABLED=1` 时，命令执行前通过 helper 健康握手（`health --json`）获取强制级别；`strong` 可按目标约束网络，`partial` 仅可整体拒绝，缺失/未启用为 `degraded`。
-- helper 通过 `SUGAR_AGENT_EGRESS_HELPER` → `app/native/` → `PATH` 顺序发现；Windows 助手由 C# 源码可复现构建，`.exe` 不入库。
-- 降级时前端必须提示“当前没有系统级网络隔离”，命令仍按应用层审批执行。
-- 协议细节与后端命名见 `docs/egress_helper_protocol.md`。
+- `EGRESS_HELPER_ENABLED=1` 时，受限 Shell 启动前通过 helper 健康握手（`health --json`）获取后端与能力集合（`filesystem-grants`、`deny-network` / `network-in-sandbox`、Windows 的 `scoped-filesystem`、`per-session-sid` 等），并按本次命令的实际能力需求逐项校验；health 会缓存，POSIX helper 启动前还要复核。
+- helper 通过 `SUGAR_AGENT_EGRESS_HELPER` → `app/native/` → `PATH` 顺序发现；Windows 助手由 C# 源码可复现构建，`.exe` 不入库。默认按应用策略在降级时告警并继续；`SANDBOX_FAIL_CLOSED=1` 对所有受限命令禁止降级，`SANDBOX_FAIL_CLOSED_REMOTE=1`（默认）仅对非机主身份（含白名单、全局完全访问模式）强制要求系统隔离，机主完全访问仍豁免。
+- 文件系统授权只来自应用层批准的目录（当轮身份目录轴、目录授权、一次性目录、scratch），不接受 cwd / TEMP 自行扩大；受保护路径（`app/security`、`.env`、安全状态、会话目录、`~/.ssh` 等）始终排除在可读/可写之外。Windows 每会话使用独立 AppContainer 配置并按启动附着 / 回收目录能力，删除会话时清理该 profile；Linux 使用 Landlock，macOS 使用 Seatbelt；持久化 PTY 无法按单条命令施加沙箱票据，在需要隔离时直接拒绝并提示改用 `run_shell`。
+- 降级/被拒绝的启动必须写审计并在前端提示；协议细节与后端命名见 `docs/egress_helper_protocol.md`。
 
 ### 12.7 注册审批与恢复门禁
 
@@ -674,6 +675,9 @@ SSE 是后端向前端展示 Agent 过程的主通道。事件至少应覆盖以
 - `best-of-n` 运行必须能汇总多个候选结果。
 - 子 Agent 默认不得污染父 Agent 的核心历史，除非结果被显式汇总。
 - 中断父会话树时应能取消相关子 Agent 任务。
+- 每个子代理在创建时记录创建者身份快照 `subagent_actor`（`level` / `channel` / `subject` / `label` / `sender`），状态查询、续接、收集、清理与后台唤醒只在同一身份范围内可见和生效；共享会话按 `(level, channel, subject, sender)` 隔离。
+- IM 主会话（`feishu` / `wechat` / `qq` / `sugar-assistant:*`）只直接执行只读工具、小Sugar助手插件工具与主会话调度工具；其他写工具在执行层被拒绝并附带引导文案，要求用 `task` 委派后台 `generalPurpose` 子代理。只读身份（`tools <= 2`）调用 `task` 时新建自动降级为 `explore`，且不能续接可写子代理。
+- 子代理结果的后台唤醒按创建者身份分批，只能由 `@runtime/subagents` 源生命周期携带校验过的 `_subagent_actor` 与 `_subagent_batch` 参数发起；唤醒完成或失败只影响对应 actor 的批次。
 
 ## 15. 技能系统规格
 
