@@ -1,0 +1,75 @@
+/* Shared offline Material Symbols Rounded subset for SugarAgent Browser Extension.
+ * Synced from frontend/scripts/build-material-symbols-subset.mjs (`npm run icons:subset`).
+ * Style: Rounded · wght 300 · GRAD 0 · opsz 20 · FILL 0 (outline) -> 1 (filled on hover/active).
+ */
+@font-face {
+  font-family: "Material Symbols Rounded";
+  font-style: normal;
+  font-weight: 300;
+  font-display: block;
+  src: url("./fonts/material-symbols-rounded.woff2") format("woff2");
+}
+
+.ms-icon {
+  font-family: "Material Symbols Rounded";
+  font-weight: 300;
+  font-style: normal;
+  font-size: var(--ms-size, 18px);
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1em;
+  height: 1em;
+  overflow: hidden;
+  flex-shrink: 0;
+  vertical-align: middle;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  user-select: none;
+  pointer-events: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "liga";
+  font-variation-settings: "FILL" 0;
+  transition: font-variation-settings 0.16s ease, transform 0.16s ease, color 0.16s ease;
+}
+
+.ms-icon[data-icon]::before {
+  content: attr(data-icon);
+}
+
+/* 悬停 / 激活态自动实心（Rounded 300 · 悬停实心） */
+button:hover:not(:disabled) .ms-icon,
+a:hover .ms-icon,
+[role="button"]:hover .ms-icon,
+button[aria-pressed="true"] .ms-icon,
+button[aria-expanded="true"] .ms-icon,
+button.selected .ms-icon,
+button.is-active .ms-icon,
+.ms-icon--filled {
+  font-variation-settings: "FILL" 1;
+}
+
+.ms-icon--spin {
+  animation: ms-icon-spin 1s linear infinite;
+}
+
+@keyframes ms-icon-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ms-icon {
+    transition: none;
+  }
+  .ms-icon--spin {
+    animation: none;
+  }
+}

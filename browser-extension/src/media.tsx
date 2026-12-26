@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { classifyImageSource, loopbackUrl, readJsonSafe, safeDecodeName } from './shared.mjs';
 import {normalizeResourceReference} from './resource-links.mjs';
 import { Dialog } from './Dialog';
+import { Icon } from './Icon';
 
 export const MediaSession = createContext('');
 export const MediaBaseUrl = createContext('http://127.0.0.1:8192');
@@ -118,7 +119,7 @@ export function AttachmentImage({ identity, source, alt = '会话图片' }: { id
     <button type="button" className="attachment-image-trigger" aria-label={'放大查看 ' + alt} title="点击放大查看" onClick={() => setOpen(true)}>
       <img className="attachment-image" src={src} alt={alt} />
     </button>
-    {open && <Dialog label="图片预览" onClose={() => setOpen(false)}><div className="file-preview"><header><h2>{alt}</h2><button type="button" onClick={() => setOpen(false)}>关闭</button></header><img className="file-preview-image" src={src} alt={alt} /></div></Dialog>}
+    {open && <Dialog label="图片预览" onClose={() => setOpen(false)}><div className="file-preview"><header><h2>{alt}</h2><button type="button" className="dialog-close-btn" aria-label="关闭" title="关闭" onClick={() => setOpen(false)}><Icon name="close" size={16} /></button></header><img className="file-preview-image" src={src} alt={alt} /></div></Dialog>}
   </>;
 }
 
@@ -146,6 +147,6 @@ export function MessageImage({ identity, meta }: { identity: string; meta?: Reco
       </button>
       <figcaption className="msg-attachment-copy"><span className="msg-attachment-name">{name}</span>{details && <small className="msg-attachment-meta">{details}</small>}</figcaption>
     </figure>
-    {open && image.url && <Dialog label="图片预览" onClose={() => setOpen(false)}><div className="file-preview"><header><h2>{name}</h2><button type="button" onClick={() => setOpen(false)}>关闭</button></header><img className="file-preview-image" src={image.url} alt={name} /></div></Dialog>}
+    {open && image.url && <Dialog label="图片预览" onClose={() => setOpen(false)}><div className="file-preview"><header><h2>{name}</h2><button type="button" className="dialog-close-btn" aria-label="关闭" title="关闭" onClick={() => setOpen(false)}><Icon name="close" size={16} /></button></header><img className="file-preview-image" src={image.url} alt={name} /></div></Dialog>}
   </>;
 }

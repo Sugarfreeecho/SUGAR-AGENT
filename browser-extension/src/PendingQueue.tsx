@@ -21,7 +21,7 @@ export function PendingQueue({items,modes,disabled,onMode,onCancel,onEdit,onSend
       <div className="pending-queue-actions"><button title="编辑待发消息" aria-label="编辑待发消息" disabled={disabled || !!busy || !item.operationId || !!item.recovery} onClick={()=>{setError('');setEditError('');setEditing({item,text:item.draft.text,key:'pending-edit-'+crypto.randomUUID()});}}><Icon name="edit" size={13}/></button>
         <SendModePicker value={item.recoveryMode || modes[item.operationId!] || 'append'} disabled={disabled || !!busy || !item.operationId || !!item.recovery} onChange={mode=>onMode(item.operationId!,mode)}/>
         <button title="立即插话" aria-label="立即插话" disabled={disabled || !!busy || !item.operationId} onClick={()=>void act(item,()=>onSend(item))}><Icon name="arrow" size={13}/></button>
-        <button title="撤回待发消息" aria-label="撤回待发消息" disabled={disabled || !!busy || !item.operationId || !!item.recovery} onClick={()=>void act(item,()=>onCancel(item))}>×</button></div>
+        <button title="撤回待发消息" aria-label="撤回待发消息" disabled={disabled || !!busy || !item.operationId || !!item.recovery} onClick={()=>void act(item,()=>onCancel(item))}><Icon name="close" size={13}/></button></div>
     </div>)}</div>
     {editing && <Dialog label="编辑待发消息" onClose={()=>{if(!busy){setEditing(null);setEditError('');}}}><form onSubmit={event=>{event.preventDefault();void act(editing.item,async()=>{await onEdit(editing.item,{...editing.item.draft,text:editing.text},editing.key);setEditing(null);setEditError('');},true);}}>
       <h2>编辑待发消息</h2><textarea aria-label="待发消息内容" autoFocus value={editing.text} onChange={event=>setEditing({...editing,text:event.target.value})}/>

@@ -12,6 +12,7 @@ corresponding files under `licenses/` for their complete license texts.
 - KaTeX — Khan Academy and contributors, MIT.
 - Mermaid — Mermaid contributors, MIT.
 - highlight.js — highlight.js contributors, BSD-3-Clause.
+- Material Symbols — Google LLC, Apache-2.0.
 
 The extension relay's diagnostic logging is disabled, application heartbeat
 responses are excluded from Chrome command dispatch, and user-canceled debugger

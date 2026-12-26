@@ -47,9 +47,8 @@ try{
   await panel.screenshot({path:resolve(artifacts,'three-turns-and-title-400.png')});
   async function assertIcon(mode,color){
     await panel.locator('.permission-picker.permission-'+mode).waitFor();
-    const actual=await trigger.locator(':scope>svg').first().evaluate(svg=>[...svg.children].map(node=>({tag:node.tagName,d:node.getAttribute('d'),r:node.getAttribute('r'),stroke:node.getAttribute('stroke')})));
-    const expected=await panel.evaluate(raw=>{const div=document.createElement('div');div.innerHTML='<svg>'+raw+'</svg>';return[...div.firstChild.children].map(node=>({tag:node.tagName,d:node.getAttribute('d'),r:node.getAttribute('r'),stroke:node.getAttribute('stroke')}));},mainIcons[mode]);
-    assert.deepEqual(actual,expected,'Permission icon differs from main UI: '+mode);
+    const actual=await trigger.locator(':scope>.ms-icon').first().getAttribute('data-icon');
+    assert.equal(actual,mainIcons[mode],'Permission icon differs from main UI: '+mode);
     if(color)assert.equal(await trigger.evaluate(node=>getComputedStyle(node).color),color);
   }
   for(const theme of ['dark','light','purple']){

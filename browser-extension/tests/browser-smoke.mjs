@@ -165,7 +165,7 @@ try {
   await panel.keyboard.press('End'); await panel.keyboard.press('Enter');
   const chooseTab = panel.getByRole('dialog', { name: '选择网页', exact: true });
   await chooseTab.getByText('First fixture', { exact: true }).click();
-  await panel.locator('.context-chip').getByText('↗ First fixture', { exact: true }).waitFor();
+  await panel.locator('.context-chip').getByText('First fixture', { exact: true }).waitFor();
   await panel.getByLabel('移除网页', { exact: true }).click();
   checks.push('compact-single-row-header-and-chatgpt-style-composer');
   await panel.getByText('已读取页面。', { exact: false }).first().waitFor();
@@ -254,7 +254,7 @@ try {
   await panel.waitForTimeout(400);
   await panel.reload();
   await panel.getByText('保留的网页', { exact: false }).waitFor();
-  await panel.getByText('▤ pending.txt', { exact: true }).waitFor();
+  await panel.getByText('pending.txt', { exact: true }).waitFor();
   assert.equal(await panel.locator('textarea[aria-label="消息"]').inputValue(), '尚未发送的草稿');
   checks.push('composer-survives-sidebar-reopen');
   await panel.getByLabel('移除网页', { exact: true }).click();

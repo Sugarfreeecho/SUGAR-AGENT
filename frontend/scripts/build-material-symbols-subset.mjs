@@ -23,6 +23,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = resolve(__dirname, '..');
 const SOURCE_WOFF2 = resolve(FRONTEND_DIR, 'node_modules/material-symbols/material-symbols-rounded.woff2');
 const OUTPUT_WOFF2 = resolve(FRONTEND_DIR, 'public/assets/fonts/material-symbols-rounded.woff2');
+const EXTENSION_WOFF2 = resolve(FRONTEND_DIR, '../browser-extension/public/assets/fonts/material-symbols-rounded.woff2');
 
 export const ICON_NAMES = [
   // Navigation, panels & windows
@@ -55,9 +56,9 @@ export const ICON_NAMES = [
 
   // Security, settings, plugins & status
   'shield', 'verified_user', 'gpp_good', 'gpp_maybe',
-  'warning', 'info', 'error',
+  'warning', 'info', 'error', 'help', 'bolt',
   'drag_indicator', 'calendar_today', 'schedule', 'event_repeat',
-  'bar_chart', 'target', 'grid_view', 'web_asset',
+  'bar_chart', 'target', 'grid_view', 'web_asset', 'tab', 'account_tree', 'menu_book',
   'language', 'extension', 'neurology', 'auto_awesome', 'webhook', 'dns', 'tag',
   'network_check', 'fact_check', 'restart_alt', 'archive', 'link',
 ];
@@ -200,13 +201,16 @@ async function main() {
 
   await mkdir(dirname(OUTPUT_WOFF2), { recursive: true });
   await writeFile(OUTPUT_WOFF2, subsetWoff2);
+  await mkdir(dirname(EXTENSION_WOFF2), { recursive: true });
+  await writeFile(EXTENSION_WOFF2, subsetWoff2);
 
   const kb = (subsetWoff2.byteLength / 1024).toFixed(1);
   console.log(
     `[material-symbols] Generated ${OUTPUT_WOFF2}\n` +
-    `  icons: ${uniqueNames.length} (100% ligature-verified)\n` +
-    `  axes:  Rounded · wght=300 · GRAD=0 · opsz=20 · FILL=0..1\n` +
-    `  size:  ${subsetWoff2.byteLength} bytes (${kb} KB, reduced from ${(sourceWoff2.byteLength / 1024 / 1024).toFixed(2)} MB)`
+    `  synced: ${EXTENSION_WOFF2}\n` +
+    `  icons:  ${uniqueNames.length} (100% ligature-verified)\n` +
+    `  axes:   Rounded · wght=300 · GRAD=0 · opsz=20 · FILL=0..1\n` +
+    `  size:   ${subsetWoff2.byteLength} bytes (${kb} KB, reduced from ${(sourceWoff2.byteLength / 1024 / 1024).toFixed(2)} MB)`
   );
 }
 

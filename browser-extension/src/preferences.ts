@@ -43,7 +43,7 @@ const english: Record<string, string> = {
   '连接本机 Agent，在这里继续会话，并使用已登录的网页完成任务。': 'Continue your conversations and work with signed-in websites through your local Agent.',
   '服务地址': 'Server address', '一次性配对码': 'One-time pairing code', '配对并连接': 'Pair and connect',
   '在主程序的浏览器连接设置中生成': 'Generate a code in the main app’s browser settings',
-  '打开主程序设置 ↗': 'Open app settings ↗', '浏览器控制': 'Browser control', '恢复控制': 'Resume control',
+  '打开主程序设置 ↗': 'Open app settings ↗', '打开主程序设置': 'Open app settings', '浏览器控制': 'Browser control', '恢复控制': 'Resume control',
   '暂停控制': 'Pause control', '连接状态': 'Connection', '重新连接': 'Reconnect', '清除本机配对': 'Clear pairing',
   '语言': 'Language', '主题': 'Theme', '跟随浏览器': 'Browser language', '跟随系统': 'System', '浅色': 'Light', '深色': 'Dark',
   '会话': 'Conversations', '会话历史': 'Conversation history', '新会话': 'New conversation', '会话操作': 'Conversation actions',
@@ -57,7 +57,7 @@ const english: Record<string, string> = {
   '补充消息，将排队执行…': 'Add a message to the queue…', '默认模型': 'Default model', '模型': 'Model',
   '发送': 'Send', '排队发送': 'Queue message', '停止任务': 'Stop task', 'Agent 正在执行': 'Agent is working',
   '浏览器控制已暂停': 'Browser control paused', '打开主程序 ↗': 'Open main app ↗',
-  'Enter 发送 · Shift + Enter 换行': 'Enter to send · Shift + Enter for a new line', '↓ 新内容': '↓ New content',
+  'Enter 发送 · Shift + Enter 换行': 'Enter to send · Shift + Enter for a new line', '↓ 新内容': '↓ New content', '新内容': 'New content',
   '查看执行过程': 'View process', '正在处理': 'Working', '执行失败': 'Execution failed', '执行已中断': 'Execution interrupted', '执行状态未确认': 'Status unconfirmed', '已停止': 'Stopped',
   '正在思考': 'Thinking', '思考': 'Reasoning', '复制': 'Copy', '已复制':'Copied', '正在复制…':'Copying…', '复制失败，请重试':'Copy failed, retry', '需要确认': 'Approval required', '操作详情': 'Operation details',
   'AI 分析': 'AI analysis', '允许': 'Allow', '拒绝': 'Deny', '确认拒绝': 'Confirm denial', '拒绝原因': 'Reason for denial',
@@ -96,7 +96,7 @@ const excluded = [
   '.subagent-root strong', '.skill-option strong', '.skill-option small', '.directory-list button span',
   '.directory-path', '.file-preview h2', '.tab-list strong', '.tab-list small', '.workspace-options strong',
   '.workspace-options small', '.model-options button span', '.model-name', '.msg-attachment-name',
-  '.human-tool code', '.human-resource code', '.human-scope code', '[data-no-i18n]',
+  '.human-tool code', '.human-resource code', '.human-scope code', '.ms-icon', '[data-no-i18n]',
 ].join(',');
 
 function translatable(source: string) {

@@ -46,7 +46,7 @@ try{
     {name:'reference.txt',mimeType:'text/plain',buffer:Buffer.from('reference file')},
     {name:'reference.png',mimeType:'image/png',buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aU1cAAAAASUVORK5CYII=','base64')},
   ]);
-  await panel.locator('.file-chip').getByText('▤ reference.png',{exact:true}).waitFor();
+  await panel.locator('.file-chip').getByText('reference.png',{exact:true}).waitFor();
   await queue('第一条保留附件');await queue('第二条改为打断');await queue('第三条撤回');
   assert.equal(await rows().count(),3);assert.equal((await fixture()).calls.length,1);
   const compact=await rows().evaluateAll(nodes=>nodes.every(node=>node.getBoundingClientRect().height<=32&&getComputedStyle(node.querySelector('.pending-queue-copy>span')).whiteSpace==='nowrap'));
