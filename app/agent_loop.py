@@ -7814,7 +7814,9 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         tool_call["args"] = tool_args
                     except ValueError as exc:
                         return _blocked_tool_result(tool_name, tool_args, tool_id, str(exc))
-                if _runtime_v2_is_primary() and tool_descriptor is not None and tool_descriptor.effect != "read":
+                from tool_execution_policy import is_read_only_tool_invocation
+                if (_runtime_v2_is_primary() and tool_descriptor is not None
+                        and not is_read_only_tool_invocation(tool_name, tool_args, tool_descriptor.effect)):
                     from runtime_v2.execution_journal import ExecutionJournal
                     uncertain = ExecutionJournal(session_manager.sessions_dir,
                         getattr(session_manager, "_resolve_session_path", None)).uncertain_execution(
@@ -12147,6 +12149,12 @@ async def _react_node_replanning(state: State, emit: Optional[Callable[[Dict[str
                 await _push_stream_event(state, event, emit=emit)
             consumed = await _consume_steer_messages(state, emit=emit, modes={"interrupt"})
             _reset_steer_control(state)
+            # Keep react_iter monotonically increasing across interrupt-steer replanning
+            # within the same run so process rows never collide with earlier iterations.
+            state["_queued_react_iter_offset"] = max(
+                int(state.get("_queued_react_iter_offset") or 0),
+                int(state.get("_current_react_iter") or 0),
+            )
             if not consumed:
                 continue
             state["final_result_retries"] = 0

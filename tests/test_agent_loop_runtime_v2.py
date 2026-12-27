@@ -393,6 +393,49 @@ def test_twenty_consecutive_steers_replan_without_recursive_react(monkeypatch):
     assert calls == 21
 
 
+def test_interrupt_steer_replanning_advances_react_iter_offset(monkeypatch):
+    import agent_loop
+
+    observed_offsets = []
+
+    async def run_once(state, emit=None):
+        observed_offsets.append(int(state.get("_queued_react_iter_offset") or 0))
+        if len(observed_offsets) == 1:
+            state["_current_react_iter"] = 140
+            raise agent_loop._SteerRestartRequested()
+        state["_current_react_iter"] = int(state.get("_queued_react_iter_offset") or 0) + 1
+        state["done"] = True
+        return state
+
+    async def consume(state, emit=None, **_kwargs):
+        return True
+
+    monkeypatch.setattr(agent_loop, "_react_node_once", run_once)
+    monkeypatch.setattr(agent_loop, "_consume_steer_messages", consume)
+    monkeypatch.setattr(agent_loop, "_rollback_steer_partial_turn", lambda state: None)
+    monkeypatch.setattr(agent_loop, "_reset_steer_control", lambda state: None)
+    state = {"session_id": "s-steer-offset", "stream_events": []}
+
+    result = asyncio.run(agent_loop.react_node(state))
+    assert result["done"] is True
+    assert observed_offsets == [0, 140]
+    assert result["_current_react_iter"] == 141
+
+
+def test_read_only_task_actions_are_exempt_from_uncertain_write_block():
+    from tool_execution_policy import is_read_only_tool_invocation
+
+    assert is_read_only_tool_invocation("task", {"action": "collect", "resume": "child-1"}, "write") is True
+    assert is_read_only_tool_invocation("task", {"action": "status", "resume": "child-1"}, "write") is True
+    assert is_read_only_tool_invocation("task", {"action": "worktree", "worktree_action": "diff"}, "write") is True
+    assert is_read_only_tool_invocation("task", {"collect_result": True, "resume": "child-1"}, "write") is True
+    assert is_read_only_tool_invocation("job_output", {"job_id": "j1"}, "write") is True
+    assert is_read_only_tool_invocation("task", {"action": "start", "prompt": "do"}, "write") is False
+    assert is_read_only_tool_invocation("task", {"action": "steer", "resume": "child-1", "prompt": "stop"}, "write") is False
+    assert is_read_only_tool_invocation("task", {"action": "worktree", "worktree_action": "merge"}, "write") is False
+    assert is_read_only_tool_invocation("run_shell", {"command": "echo hi"}, "write") is False
+
+
 def test_crash_after_user_turn_commit_replay_is_idempotent(monkeypatch, tmp_path):
     import agent_loop
     from runtime_v2 import RuntimeModelProjection, RuntimeUiProjection
