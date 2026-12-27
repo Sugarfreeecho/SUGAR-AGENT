@@ -20,15 +20,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 DIST = "app/templates/dist/"
-SHARED_PICKER = "app/templates/static/myagent_path_picker.js"
+SOURCE_DIR = "frontend/src/"
+# Both the chat bundle and the standalone settings pages use these scripts.
+SHARED_SOURCES = (
+    "app/templates/static/myagent_path_picker.js",
+    "app/templates/static/settings/resource_cache.js",
+)
+SOURCE_FILES = ("frontend/index.html", *SHARED_SOURCES)
 
 
 def _is_source(path: str) -> bool:
-    return path.startswith("frontend/src/") or path in ("frontend/index.html", SHARED_PICKER)
+    return path.startswith(SOURCE_DIR) or path in SOURCE_FILES
 
 
 def _git_paths(*args: str) -> list[str]:
@@ -58,7 +63,7 @@ def _warn_staged_shape(paths: list[str]) -> int:
         return 1
     if dist_changed and not src_changed:
         print("Frontend dist changed without matching frontend source changes.", file=sys.stderr)
-        print(f"Stage the matching frontend source or {SHARED_PICKER} and rebuild.", file=sys.stderr)
+        print("Stage the matching frontend or shared source and rebuild.", file=sys.stderr)
         return 1
     return 0
 
@@ -95,19 +100,22 @@ def main() -> int:
     if not args.pushed and _warn_staged_shape(paths):
         return 1
 
-    # Vite checks files on disk. A locally present, untracked hash-named
-    # bundle can otherwise hide a broken checkout after git add -u.
-    missing = _git_paths("ls-files", "--others", "--exclude-standard", "-z", "--", DIST)
+    # Vite reads the working tree. Partial staging can pair a new bundle
+    # with an old source file, or leave a referenced bundle out of Git.
+    build_paths = (DIST, SOURCE_DIR, *SOURCE_FILES)
     revision = ["HEAD"] if args.pushed else []
-    missing += _git_paths("diff", "--name-only", "-z", *revision, "--", DIST)
-    if missing:
-        print("Frontend dist has changes outside the commit:", *missing, sep="\n  ", file=sys.stderr)
-        print("Stage the complete build with git add -A -- app/templates/dist.", file=sys.stderr)
+    outside = _git_paths("diff", "--name-only", "-z", *revision, "--", *build_paths)
+    outside += _git_paths("ls-files", "--others", "--exclude-standard", "-z", "--", *build_paths)
+    if outside:
+        print("Frontend sources or dist differ from the commit:", *outside, sep="\n  ", file=sys.stderr)
+        print("Check the source changes and stage the complete build with git add -A -- app/templates/dist.",
+              file=sys.stderr)
         return 1
 
     return subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "check_frontend_dist_sync.py")],
         cwd=ROOT,
+        check=False,
     ).returncode
 
 

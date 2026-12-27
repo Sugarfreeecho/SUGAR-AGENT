@@ -27,6 +27,7 @@ TOKEN_RE = re.compile(r"v\d+\.\d{8}")
 def main(*, stage: bool = False) -> int:
     stamp = f"v5.{date.today():%Y%m%d}"
     changes = {}
+    to_stage = []
     for path in TARGETS:
         if not path.exists():
             if stage:
@@ -40,23 +41,30 @@ def main(*, stage: bool = False) -> int:
         with path.open("r", encoding="utf-8", newline="") as handle:
             text = handle.read()
         new_text, n = TOKEN_RE.subn(stamp, text)
+        if stage and n:
+            # A previous hook may have updated both files and then failed to
+            # stage them. Recover just that edit, leaving other work untouched.
+            name = path.relative_to(ROOT).as_posix()
+            indexed = subprocess.check_output(["git", "show", f":{name}"], cwd=ROOT, text=True, encoding="utf-8")
+            expected = TOKEN_RE.sub(stamp, indexed)
+            if expected != indexed or new_text != text:
+                if new_text.replace("\r\n", "\n") != expected:
+                    print("Stage or set aside unstaged HTML edits before updating the version:", name, file=sys.stderr)
+                    return 1
+                to_stage.append(name)
         if n and new_text != text:
             changes[path] = new_text
         elif n:
             print(f"[version] {path.relative_to(ROOT)} already {stamp}")
-    if not changes:
+    if not changes and not to_stage:
         print(f"[version] no change (stamp {stamp})")
         return 0
-    paths = [path.relative_to(ROOT).as_posix() for path in changes]
-    if stage and subprocess.run(["git", "diff", "--quiet", "--", *paths], cwd=ROOT).returncode:
-        print("Stage or set aside unstaged HTML edits before updating the version:", *paths, file=sys.stderr)
-        return 1
     for path, new_text in changes.items():
         with path.open("w", encoding="utf-8", newline="") as handle:
             handle.write(new_text)
         print(f"[version] {path.relative_to(ROOT)} -> {stamp}")
-    if stage:
-        return subprocess.run(["git", "add", "--", *paths], cwd=ROOT).returncode
+    if to_stage:
+        return subprocess.run(["git", "add", "--", *to_stage], cwd=ROOT, check=False).returncode
     return 0
 
 

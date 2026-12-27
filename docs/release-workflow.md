@@ -14,7 +14,8 @@ git config core.quotepath          # 建议 false：中文路径不被转义
 git status --porcelain             # 开工前确认没有别人的半成品混进来
 ```
 
-- 钩子已就位：`.git/hooks/pre-commit`、`.git/hooks/pre-push`（见下文）。
+- 首次启用或升级旧钩子时运行 `python\python.exe scripts\install_git_hooks.py`，macOS 可用 `python3 scripts/install_git_hooks.py`。旧版钩子仍会尝试暂存已移除的 `shell-body.html`，拉取代码后需重新安装一次。安装器会保留自定义钩子并提示手动合并。
+- 新钩子将提交和推送检查交给仓库中的 `scripts/check_frontend_commit_policy.py`，后续调整文件列表可随仓库一起更新。
 - `python\`、`workspace\skills`、`tools\`、`*.zip`、`workspace\` 均不入库；打包/迁移要用它们时从本机取。
 
 ---
@@ -37,7 +38,10 @@ git status --porcelain             # 开工前确认没有别人的半成品混�
 
 ### 1.3 前端硬规则（钩子强制）
 
-只要动到 `frontend/` 或 `app/templates/dist/`：
+改动 `frontend/`、`app/templates/dist/` 或下列共享脚本后，需要重建聊天页。
+
+- `app/templates/static/myagent_path_picker.js`
+- `app/templates/static/settings/resource_cache.js`
 
 ```powershell
 cd frontend
@@ -45,12 +49,10 @@ npm run build            # 产物写回 app/templates/dist（可用 GENERAL_AGEN
 cd ..
 ```
 
-- **源码与 dist 必须同一个提交**；只交源码或只交 dist 都会被拒。
-- `pre-commit` 会先跑 `scripts/update_frontend_version.py`：把 `v5.YYYYMMDD` 戳刷成当天，并自动 `git add` 两个文件
-  （`frontend/index.html`、`app/templates/dist/index.html`）。
-- 再跑 `scripts/check_frontend_commit_policy.py` → `scripts/check_frontend_dist_sync.py`：**在临时目录做一次全新 Vite 构建**，与 `app/templates/dist` 逐字节比对（`filecmp`）。不一致即拒绝提交。
-- 常见被拒原因：手改了 dist；改了源码没重新 build；`dist/index.html` 与构建产物差空行；CRLF 混乱。
-  处理：`cd frontend && npm run build`，然后 `git add -A -- frontend app/templates/dist` 再提交。
+- **源码与 dist 必须同一个提交**。设置页直接读取共享脚本，聊天页加载 Vite 生成的主包。只改共享脚本也要重建并同时暂存两者。
+- 先暂存本次涉及的源码，再从仓库根目录执行 `git add -A -- app/templates/dist`。仅执行 `git add -u` 会漏掉带新哈希的文件。
+- `pre-commit` 会更新 `frontend/index.html` 和 `app/templates/dist/index.html` 中的版本日期，并暂存日期发生变化的文件。如果这些文件还有未暂存的编辑，请先处理这些编辑。
+- 提交检查会核对源码与 dist 是否完整暂存，然后通过 `scripts/check_frontend_dist_sync.py` 在临时目录重建并比对产物。可在提交前运行 `python\python.exe scripts\check_frontend_commit_policy.py` 做同样的检查，手动运行不会更新版本日期。
 - 应急绕过：`$env:SKIP_FRONTEND_CHECK='1'`（仅限 CI/救火，正常流程不要用）。
 
 ### 1.4 版本号（只在发版时改）
