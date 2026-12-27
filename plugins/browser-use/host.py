@@ -942,7 +942,6 @@ async def start(context, plugin):
     global _manager
     from . import bridge
 
-    bridge.set_loop(asyncio.get_running_loop())
     try:
         import plugin_bus
 

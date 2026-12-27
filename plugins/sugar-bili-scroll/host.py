@@ -19,10 +19,9 @@ import importlib.util
 import json
 import re
 import sys
-import threading
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -1377,57 +1376,11 @@ def _dm_map() -> dict:
         return {}
 
 
-def _dm_system_context(uid: str) -> str:
-    return _flow().dm_context(uid)
-
-
-
-def _dm_session_for(uid: str) -> str:
-    if not str(uid).isdigit():
-        raise ValueError("UID 无效")
-    return _flow().session_for("dm", str(uid), _flow().dm_context(str(uid)))
-
-
-
 def run_dm(uid: str, text: str) -> dict:
     event = {"channel": "dm", "uid": str(uid), "nickname": "", "text": str(text),
              "target": {"kind": "dm", "uid": str(uid)}, "key": "dm:manual:"+uuid.uuid4().hex}
     _flow().store.poll_commit(inbound.load_state(_home()), [event])
     return {"ok": True, "queued": True, "key": event["key"]}
-
-
-
-# ── 评论 / @：任务回复（排队 + 用工具发出去） ──────────────────────────
-#
-# 公开回复在同一视频、同一根楼层复用会话，与值班任务独立。
-# 白名单用 bili_reply；陌生人无模型工具，由宿主投递普通回复到原楼层。
-
-_reply_lock = threading.Lock()
-
-
-def _task_for_event(event: Mapping[str, Any]) -> dict:
-    target = event.get("target") or {}
-    return {"id": str(target.get("bvid") or "")+":"+str(target.get("root") or target.get("rpid") or ""),
-            "name": "评论回复"}
-
-
-
-def _reply_prompt(event: Mapping[str, Any], row: Mapping[str, Any]) -> str:
-    target = dict(event.get("target") or {})
-    return (f"目标 bvid={target.get('bvid')}，rpid={target.get('rpid')}，root={target.get('root')}。\n"
-            "对方原话：" + str(event.get("text") or ""))
-
-
-
-def task_reply_blocking(event: Mapping[str, Any]) -> dict:
-    event = dict(event)
-    event.setdefault("key", "comment:manual:" + uuid.uuid4().hex)
-    _flow().store.poll_commit(inbound.load_state(_home()), [event])
-    with _reply_lock:
-        if _flow().store.claim(event["key"]):
-            _flow().process(_flow().store.job(event["key"]))
-    return _flow().store.job(event["key"])
-
 
 
 def scan_tasks(now=None, runner=None, *, busy_reserved: bool = False) -> dict:
@@ -1470,30 +1423,6 @@ def _snapshot_task_report(row: Mapping[str, Any]) -> None:
 
 def run_once(*, manual: bool = False, task_id: str = "") -> dict:
     return _flow().run_task(manual=manual, task_id=task_id)
-
-
-
-def _should_run(settings: Mapping[str, Any]) -> tuple[bool, str]:
-    now = datetime.now()
-    if _runtime.get("busy") or _runtime.get("account_changing"):
-        return False, "上一轮还在跑"
-    # ⭐ 没登录就别跑。实测过：未登录时调度器照样起一轮，模型挨个试
-    #    subtitle / info / comments 全部撞「未登录」，白烧两三分钟推理。
-    #    只读的 bili_search 还能用，但没有字幕就没法按章程判读，跑也是空手。
-    if bili_client.load_credential(_home()) is None:
-        return False, "B站 未登录"
-    windows = duty.parse_windows(settings.get("valley_windows"))
-    if not duty.in_window(now, windows):
-        return False, "不在谷时窗口"
-    quota = max(0, int(settings.get("daily_quota") or 0))
-    picked = duty.picks_today(_home())
-    if picked >= quota:
-        return False, f"今日额度已满（{picked}/{quota}）"
-    gap = max(1, int(settings.get("min_interval_minutes") or 45))
-    last = duty.last_round_at(_home())
-    if last is not None and now - last < timedelta(minutes=gap):
-        return False, f"距上一轮不足 {gap} 分钟"
-    return True, ""
 
 
 _skip_note: dict[str, Any] = {"reason": "", "at": 0.0}

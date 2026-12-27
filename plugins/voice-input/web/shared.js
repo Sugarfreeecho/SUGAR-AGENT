@@ -248,7 +248,6 @@ const isItemLine = line => /^\s{0,3}(?:[-*+]|\d+[.)])\s+/.test(line);
 const isQuoteLine = line => /^\s{0,3}>\s?/.test(line);
 const isTableRow = line => line.includes('|');
 const isTableSep = line => /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
-const itemLabel = line => /^\s{0,3}([-*+]|\d+[.)])\s+/.exec(line);
 
 /**
  * Parse streamed markdown into speaking units, keeping only what is settled.

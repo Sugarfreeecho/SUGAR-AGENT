@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 import importlib.util
@@ -45,42 +44,6 @@ def store(data_dir):
 
 def state_path(data_dir: Path) -> Path:
     return Path(data_dir) / "inbound" / "state.json"
-
-
-def thread_path(data_dir: Path, uid: str) -> Path:
-    return Path(data_dir) / "inbound" / "threads" / f"{uid}.json"
-
-
-def load_thread(data_dir: Path, uid: str, limit: int = 6) -> list[dict]:
-    """最近几条来回，给"白名单那位"当上下文。
-
-    为什么不用会话：会话会把**所有**人搅在一起，而且白名单会话拿的是全量宿主工具。
-       按 uid 存一小段对话，既能接着聊，又不会串人、也不会把别人说过的话带进来。
-    """
-    path = thread_path(data_dir, uid)
-    if not path.is_file():
-        return []
-    try:
-        rows = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(rows, list):
-        return []
-    return [r for r in rows if isinstance(r, dict) and r.get("role") in {"user", "assistant"}][-limit:]
-
-
-def append_turn(data_dir: Path, uid: str, role: str, text: str) -> None:
-    path = thread_path(data_dir, uid)
-    rows = load_thread(data_dir, uid, limit=12)
-    rows.append({"role": role, "content": str(text or "")[:300]})
-    rows = rows[-6:]
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        pass
 
 
 def load_state(data_dir: Path) -> dict:
@@ -165,12 +128,6 @@ def throttled(state: dict, uid: str, cooldown_minutes: int, max_per_hour: int, n
     if max_per_hour > 0 and len(recent) >= max_per_hour:
         return f"这一小时已经回了 {len(recent)} 条，到上限了"
     return ""
-
-
-def note_replied(state: dict, uid: str, now: float) -> None:
-    state.setdefault("recent", []).append(now)
-    state["recent"] = [float(t) for t in state["recent"] if float(t) > now - 3 * 3600][-60:]
-    state.setdefault("last_uid", {})[str(uid)] = now
 
 
 # ── 拉取 ────────────────────────────────────────────────────────────────

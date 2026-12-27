@@ -24,10 +24,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 TASK_FILE = "tasks.json"
-SEEN_FILE = "seen.md"
 DEFAULT_WINDOWS = "12:00-14:00,18:00-09:00"
 
-_BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
 LOCK = threading.RLock()
 EDITABLE = {"name", "enabled", "keywords", "daily_quota", "valley_windows", "min_interval_minutes",
             "round_budget_minutes", "report_level", "auto_comment", "mention_name", "comment_per_round",
@@ -65,11 +63,6 @@ def edit_values(body: Mapping[str, Any]) -> dict:
 
 def tasks_file(home: Path) -> Path:
     return Path(home) / TASK_FILE
-
-
-def seen_file(home: Path) -> Path:
-    """全局判重表（所有任务共用一张）。"""
-    return Path(home) / SEEN_FILE
 
 
 def task_home(home: Path, row: Mapping[str, Any]) -> Path:
@@ -275,17 +268,6 @@ def migrate_from_settings(home: Path, settings: Mapping[str, Any]) -> list[dict]
     )
     save(home, [row])
     return [row]
-
-
-def seen_bvids(home: Path) -> set[str]:
-    try:
-        return set(_BV_RE.findall(seen_file(home).read_text(encoding="utf-8")))
-    except OSError:
-        return set()
-
-
-def seen_contains(home: Path, bvid: str) -> bool:
-    return str(bvid or "") in seen_bvids(home)
 
 
 def should_run(

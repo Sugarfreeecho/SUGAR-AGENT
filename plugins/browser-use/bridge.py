@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import os
 from typing import Any
 
@@ -43,13 +42,7 @@ _METHOD_TO_TOOL: dict[str, str] = {
     "wait_for": "browser_wait_for",
 }
 
-_LOOP: asyncio.AbstractEventLoop | None = None
 _MANAGER: Any = None
-
-
-def set_loop(loop: asyncio.AbstractEventLoop) -> None:
-    global _LOOP
-    _LOOP = loop
 
 
 def set_manager(manager: Any) -> None:
@@ -120,14 +113,6 @@ async def _call_tool(caller: str, tool: str, arguments: dict[str, Any], *,
                  if isinstance(item, dict) and item.get("type") == "text"]
         content = "\n".join(parts)
     return str(content or "")
-
-
-def call_sync(caller: str, method: str, params: dict, timeout: int = 120) -> Any:
-    """给非事件循环线程用的同步入口。"""
-    if _LOOP is None:
-        raise RuntimeError("浏览器桥尚未就绪（宿主循环未绑定）")
-    future = asyncio.run_coroutine_threadsafe(execute(caller, method, params), _LOOP)
-    return future.result(timeout)
 
 
 async def execute(caller: str, method: str, params: dict | None = None) -> dict[str, Any]:

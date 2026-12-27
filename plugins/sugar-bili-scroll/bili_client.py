@@ -129,12 +129,6 @@ def get_cred(data_dir: Path) -> Credential:
     return cred
 
 
-def cookie_header(cred: Credential) -> str:
-    return (
-        f"SESSDATA={cred.sessdata}; bili_jct={cred.bili_jct}; buvid3={cred.buvid3}"
-    )
-
-
 # ── 扫码登录（给设置页用，不给模型） ────────────────────────────────────
 
 _login_session: Optional[QrCodeLogin] = None
