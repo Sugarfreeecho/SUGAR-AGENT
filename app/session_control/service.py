@@ -39,6 +39,7 @@ class SessionControlService:
         self.loop = None
         self.task = None
         self.workers = {}
+        self._pending_steers = {}
         self.cancellations = {}
         self.locks = {}
         self.closing = False
@@ -205,16 +206,14 @@ class SessionControlService:
             await self.start()
             self._request_dispatch()
             return {"accepted": True, "operations": [self.receipt(op) for op in operations]}, False
-        auto_steer_mode = ""
+        auto_steer_mode = steer_run_id = ""
         if method == "session.send":
             if not isinstance(params.get("message"), str) or not params["message"].strip():
                 raise ControlError("invalid_params", "message must be non-empty text")
-            if "attachments" in params:
-                from .attachments import prepare_message_attachments
-                params = await asyncio.to_thread(prepare_message_attachments, principal, params, self.store)
             if params.get("mode", "queue") not in {"queue", "append", "interrupt"}:
                 raise ControlError("invalid_params", "Invalid message mode")
-            # 同一身份在同一轮内继续发言：IM 渠道默认打断当前轮，其他来源仍合并进当前轮。
+            # Capture the owner before attachment processing, admission or the
+            # principal lock can yield to a different turn by the same actor.
             if (
                 params.get("mode", "queue") == "queue"
                 and not params.get("_automation_id")
@@ -224,7 +223,13 @@ class SessionControlService:
                 auto_steer_mode = "interrupt" if self._is_im_channel_call(principal, params) else "append"
                 if auto_steer_mode == "interrupt":
                     self.authorize(principal, "session.interrupt", params)
+                    worker = self.workers.get(params["session_id"])
+                    if worker:
+                        steer_run_id = worker[1]["run_id"]
                 method = "session.steer"
+            if "attachments" in params:
+                from .attachments import prepare_message_attachments
+                params = await asyncio.to_thread(prepare_message_attachments, principal, params, self.store)
             if params.get("mode", "queue") != "queue":
                 self.authorize(principal, "session.steer", params)
                 if params.get("mode") == "interrupt":
@@ -243,7 +248,8 @@ class SessionControlService:
         if method in READ:
             return await self._read(principal, method, params), False
         operation, replayed = await asyncio.to_thread(self.store.admit, principal.id, idempotency_key, method,
-                                                      {**params, "_principal": dataclasses.asdict(principal)})
+                                                      {**params, "_principal": dataclasses.asdict(principal)},
+                                                      steer_run_id=steer_run_id)
         if replayed:
             if operation["method"] not in {"session.send", "session.continue", "session.recover"} and operation["status"] in {"failed", "rejected"} and operation["error"]:
                 raise ControlError(**operation["error"])
@@ -434,7 +440,7 @@ class SessionControlService:
         # A group chat shares one subject. Its members still have distinct
         # authenticated principals and must not steer one another's turns.
         worker = self.workers.get(params["session_id"])
-        if not worker or worker[0].done() or worker[1]["principal"] != principal.id:
+        if not worker or worker[0].done() or worker[1].get("_steer_closed") or worker[1]["principal"] != principal.id:
             return False
         from session_permissions import get_turn_actor, same_subagent_actor
 
@@ -797,20 +803,35 @@ class SessionControlService:
         p = {k: v for k, v in operation["request"].items() if not k.startswith("_")}
         principal = Principal(**operation["request"]["_principal"])
         method, sid = operation["method"], operation["session_id"]
+        target = (operation.get("result") or {}).get("target_run_id")
         try:
             self.authorize(principal, method, operation["request"])
             if auto_steer_mode:
                 # Admission and the principal lock both yield to other runs.
-                if not self._same_turn_actor(principal, operation["request"]):
+                worker = self.workers.get(sid)
+                changed_turn = target and (not worker or worker[1]["run_id"] != target)
+                if changed_turn or not self._same_turn_actor(principal, operation["request"]):
                     raise ControlError("session_not_running", "The sender's turn has ended", status=409)
                 if auto_steer_mode == "interrupt":
                     self.authorize(principal, "session.interrupt", operation["request"])
                 # Preserve the queue request for replay, convert only at execution.
                 p["mode"] = auto_steer_mode
             result = await self._mutate(principal, method, p, operation)
+            if target:
+                # An inbox entry is not a delivery receipt. The owner may
+                # already be past its last checkpoint for consuming steers.
+                self.store.update_operation(operation["id"], expected="applying",
+                                            result={**result, "target_run_id": target})
+                self._pending_steers[operation["id"]] = (sid, target)
+                self._request_dispatch()
+                return
             self.store.update_operation(operation["id"], status="succeeded", delivery="committed", result=result,
                                         session_id=result.get("session_id", sid))
         except Exception as exc:
+            if target and isinstance(exc, ControlError) and exc.code == "session_not_running":
+                self.store.requeue_auto_steer(operation["id"], target)
+                self._request_dispatch()
+                return
             error = exc if isinstance(exc, ControlError) else ControlError("invalid_params" if isinstance(exc, (ValueError, TypeError)) else "internal_error", str(exc))
             self.store.update_operation(operation["id"], status="failed", delivery="rejected",
                                         error={"code": error.code, "message": error.message, "status": error.status, "details": error.details})
@@ -990,6 +1011,7 @@ class SessionControlService:
                 {**p, "client_id": operation["id"]},
                 user_content=operation["request"].get("_legacy_user_content"),
                 source=self._resolve_run_source(operation, operation["request"]),
+                target_run_id=(operation.get("result") or {}).get("target_run_id", ""),
             )
         if method == "session.steer.cancel":
             original = self.store.get_operation(p.get("client_id"))
@@ -1082,6 +1104,8 @@ class SessionControlService:
             if target["status"] == "queued":
                 if self.store.update_operation(target["id"], expected="queued", status="cancelled", delivery="cancelled") and target["request"].get("_automation_id"):
                     self.monitors.wake(self.monitor_key)
+            elif target["status"] == "applying" and target["id"] in self._pending_steers:
+                self._cancel_auto_steer(target["session_id"], target["id"])
             elif target["status"] not in TERMINAL:
                 self.mark_cancelled(target)
                 self.manager.request_interrupt(target["session_id"], target["run_id"], reason="control_cancel")
@@ -1171,7 +1195,7 @@ class SessionControlService:
         # source inside astream_events_continuation unless explicitly overridden.
         return ""
 
-    async def _apply_steer(self, sid, params, *, user_content=None, source: str = ""):
+    async def _apply_steer(self, sid, params, *, user_content=None, source: str = "", target_run_id=""):
         message = str(params.get("message") or "").strip()
         if not message:
             raise ControlError("invalid_params", "message is required")
@@ -1193,6 +1217,7 @@ class SessionControlService:
             client_id=client_id,
             ui_content=str(params.get("ui_message") or message),
             source_run_id=str(params.get("source_run_id") or ""),
+            target_run_id=target_run_id,
             mode=mode,
             source=source,
             promote_after_turn=True,
@@ -1206,22 +1231,31 @@ class SessionControlService:
             return {**result, "restart": False, "aborted": False}
         if str(item.get("mode") or mode) == "append":
             return {**result, "aborted": False, "restart": False}
+        aborted = abort_session_steer_run(sid, reason="steer", expected_run_id=target_run_id)
         try:
             from agent_subagent import subagent_registry
 
             if subagent_registry.is_running(sid):
-                return {**result, "aborted": bool(abort_session_steer_run(sid, reason="steer")), "restart": False}
+                return {**result, "aborted": bool(aborted), "restart": False}
         except Exception:
             pass
-        aborted = abort_session_steer_run(sid, reason="steer")
         if aborted:
             transitioned = transition_session_steer(sid, str(item.get("id") or ""), {"queued"}, "interrupting")
             if transitioned.get("ok"):
                 result["item"] = transitioned.get("item")
         return {**result, "aborted": bool(aborted), "restart": False}
 
+    def _cancel_auto_steer(self, sid, oid):
+        from agent_loop import remove_session_steer
+        if remove_session_steer(sid, client_id=oid).get("ok"):
+            self.store.update_operation(oid, expected="applying", status="cancelled", delivery="cancelled")
+            self._pending_steers.pop(oid, None)
+
     async def stop_session(self, sid):
         self.manager.request_interrupt(sid, reason="control_stop")
+        for oid, (session_id, _) in list(self._pending_steers.items()):
+            if session_id == sid:
+                self._cancel_auto_steer(sid, oid)
         for op in self.store.operations(session_id=sid, status="queued", limit=1000):
             if op["method"] in {"session.send", "session.continue", "session.recover"}:
                 self.store.update_operation(op["id"], expected="queued", status="cancelled", delivery="cancelled")
@@ -1284,6 +1318,12 @@ class SessionControlService:
         for status in ("queued", "applying"):
             for op in self.store.operations(status=status, limit=1000):
                 if op["created"] < self.created_at and op["method"] not in {"session.send", "session.continue", "session.recover"}:
+                    target = (op.get("result") or {}).get("target_run_id")
+                    if op["method"] == "session.steer" and target:
+                        if status == "queued":
+                            self.store.update_operation(op["id"], expected=status, status="applying")
+                        self._pending_steers[op["id"]] = (op["session_id"], target)
+                        continue
                     self.store.update_operation(op["id"], expected=status, status="unknown",
                         error={"code": "process_interrupted", "message": "Mutation outcome is unknown; inspect its target before retrying"})
         # A process restart must reconcile started work rather than replay it.
@@ -1388,11 +1428,71 @@ class SessionControlService:
                 self.workers.pop(sid, None)
                 self.cancellations.pop(operation["id"], None)
 
+    def _settle_auto_steer(self, oid, sid, target):
+        """Only settle after the owner exits. No other run can claim this item."""
+        from agent_loop import get_session_steer, transition_session_steer
+
+        op = self.store.get_operation(oid)
+        if not op or op["status"] != "applying":
+            return
+        result = op["result"]
+        item = get_session_steer(sid, client_id=oid).get("item") or {}
+        state = item.get("state")
+        consumed = state == "consumed"
+        if state in (None, "claimed"):
+            # A crash can land between the durable user turn and the inbox
+            # acknowledgement. Terminal rows can also age out of the inbox.
+            from runtime_v2.event_log import SessionEventLog
+            history = SessionEventLog(self.manager.sessions_dir, self.manager._resolve_session_path)
+            steer_id = item.get("id") or (result.get("item") or {}).get("id")
+            consumed = any(
+                event.type == "user_turn_committed" and event.run_id == target
+                and (event.payload.get("client_id") == oid
+                     or (steer_id and event.payload.get("operation_id") == steer_id))
+                for event in history.iter_events(sid)
+            )
+        if consumed:
+            if state == "claimed":
+                transition_session_steer(sid, item["id"], {"claimed"}, "consumed",
+                                         expected_claimant=target, consumed_by=target)
+            receipt = {**(result.get("item") or {}), **item, "state": "consumed"}
+            self.store.update_operation(oid, expected="applying", status="succeeded", delivery="committed",
+                                        result={**result, "item": receipt})
+            return
+        owner = self.store.operation_for_run(sid, target) or {}
+        stopped = owner.get("status") in {"stopped", "cancelled", "cancelling"}
+        if state in {"queued", "interrupting", "deferred", "claimed"}:
+            # Persist the reason so a restart between cancellation and the
+            # SQLite update can complete the handoff without a second input.
+            changed = transition_session_steer(sid, item["id"], {state}, "cancelled",
+                                               requeued=not stopped)
+            if not changed["ok"]:
+                raise RuntimeError("Steer changed while settling its owner")
+        elif state == "cancelled" and not item.get("requeued"):
+            stopped = True
+        if stopped or state == "failed":
+            self.store.update_operation(oid, expected="applying", status="cancelled" if stopped else "failed",
+                                        delivery="cancelled" if stopped else "rejected",
+                                        error={"code": "steer_not_delivered",
+                                               "message": item.get("error") or "Follow-up was cancelled"})
+            return
+        self.store.requeue_auto_steer(oid, target)
+
     async def _dispatch_pending(self):
         async with self._dispatch_lock:
             if self.closing:
                 return
             self._reap_workers()
+            for oid, (sid, target) in list(self._pending_steers.items()):
+                if sid in self.workers or self.deps.is_stream_active(sid):
+                    continue
+                try:
+                    await asyncio.to_thread(self._settle_auto_steer, oid, sid, target)
+                except Exception:
+                    log.exception("Could not reconcile session follow-up %s", oid)
+                    self._schedule_dispatch_retry(1.)
+                else:
+                    self._pending_steers.pop(oid, None)
             retry_delay = None
             busy_retry = False
             started_any = False
@@ -1609,6 +1709,8 @@ class SessionControlService:
             turn_complete = False
             async for event in generator:
                 kind = event.get("type")
+                if kind in {"final", "assistant_final_committed", "error", "run_failed", "run_interrupted"}:
+                    op["_steer_closed"] = True
                 if not turn_complete and kind in {"run_started", "user_steer", "llm_response", "tool_pending", "tool_call", "approval_requested", "tool_approval_required", "question_requested", "final", "error", "run_failed"}:
                     value = copy.deepcopy(event)
                     if kind == "final":

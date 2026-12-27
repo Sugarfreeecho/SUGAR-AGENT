@@ -90,9 +90,9 @@ class ControlStore:
             value[key] = json.loads(value[key]) if value[key] is not None else None
         return value
 
-    def admit(self, principal, idem, method, params):
+    def admit(self, principal, idem, method, params, *, steer_run_id=""):
         with self.transaction() as db:
-            return self._admit(db, principal, idem, method, params)
+            return self._admit(db, principal, idem, method, params, steer_run_id=steer_run_id)
 
     def admit_many(self, principal, idem, requests):
         if not isinstance(idem, str) or not idem or len(idem) > 190:
@@ -108,7 +108,7 @@ class ControlStore:
                 (encoded({"operation_ids": [op["id"] for op in operations]}), parent["id"]))
             return operations
 
-    def _admit(self, db, principal, idem, method, params):
+    def _admit(self, db, principal, idem, method, params, *, steer_run_id=""):
         if not isinstance(idem, str) or not idem or len(idem) > 200:
             raise ControlError("idempotency_key_required", "A key of 1-200 characters is required")
         def business(request):
@@ -119,7 +119,9 @@ class ControlStore:
         semantic = business(params)
         if method == "session.send_batch":
             semantic["requests"] = [business(row) for row in semantic["requests"]]
-        fingerprint = digest({"method": method, "params": semantic})
+        # Auto-steer is a route for a queue request. Keep its identity stable
+        # across replays, including a fallback to an ordinary queued turn.
+        fingerprint = digest({"method": "session.send" if steer_run_id else method, "params": semantic})
         now = time.time()
         row = db.execute("SELECT * FROM operations WHERE principal=? AND idem=?", (principal, idem)).fetchone()
         if row:
@@ -146,10 +148,19 @@ class ControlStore:
                     raise ControlError("queue_full", "Pending input budget is full; retry with the same idempotency key", status=429,
                                        details={"scope": scope, "limit": maximum, "retry_after": 1})
         oid = str(uuid.uuid4())
-        db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?)",
+        target = encoded({"target_run_id": steer_run_id}) if steer_run_id else None
+        db.execute("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?)",
                    (oid, principal, idem, method, fingerprint, encoded(params), "queued", "pending",
-                    str(params.get("session_id") or ""), "control-" + oid, now, now))
+                    str(params.get("session_id") or ""), "control-" + oid, target, now, now))
         return self.operation(db.execute("SELECT * FROM operations WHERE id=?", (oid,)).fetchone()), False
+
+    def requeue_auto_steer(self, oid, target):
+        """Reuse the original input, principal, queue order and delivery ID."""
+        with self.transaction() as db:
+            return db.execute("""
+                UPDATE operations SET method='session.send', status='queued', result=NULL, updated=?
+                WHERE id=? AND method='session.steer' AND status='applying'
+                AND json_extract(result,'$.target_run_id')=?""", (time.time(), oid, target)).rowcount == 1
 
     def source_operations(self, source_id):
         with self.transaction() as db:

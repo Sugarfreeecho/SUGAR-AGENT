@@ -173,8 +173,9 @@ async def test_feishu_recovery_keeps_actor_and_request_identity(composed, monkey
         await c.control.close()
 
 
+@pytest.mark.parametrize("phase", ["consumed", "missed_checkpoint", "after_final"])
 @run_async
-async def test_feishu_group_interrupts_only_the_active_senders_followup(composed, monkeypatch):
+async def test_feishu_group_interrupts_only_the_active_senders_followup(composed, monkeypatch, phase):
     import threading
     import agent_loop
     import session_control.integration as integration
@@ -186,22 +187,29 @@ async def test_feishu_group_interrupts_only_the_active_senders_followup(composed
     monkeypatch.setattr(integration, "_application", c.control)
     started, release = threading.Event(), threading.Event()
     original = c.service.deps.astream_events
-    steered = []
+    monkeypatch.setattr(agent_loop, "session_manager", c.manager)
+    monkeypatch.setattr(agent_loop, "WORK_DIR", c.root)
 
     async def stream(message, **kwargs):
-        if message == "first":
-            started.set()
-            while not release.is_set():
-                await asyncio.sleep(.01)
-        async for event in original(message, **kwargs):
-            yield event
-
-    def steer(sid, text, **kwargs):
-        steered.append((sid, text, kwargs["mode"]))
-        return {"ok": True, "item": {"id": "followup", "mode": kwargs["mode"], "state": "queued"}}
+        sid, run_id = kwargs["session_id"], kwargs["run_id"]
+        control = agent_loop._register_steer_run_control(sid, run_id)
+        try:
+            async for event in original(message, **kwargs):
+                yield event
+                boundary = "final" if phase == "after_final" else "user"
+                if message == "first" and event["type"] == boundary:
+                    started.set()
+                    while not release.is_set():
+                        await asyncio.sleep(.01)
+                    if phase == "consumed":
+                        state = {"session_id": sid, "_runtime_v2_run_id": run_id,
+                                 "_steer_control": control, "work_messages": [], "llm_history": [],
+                                 "dialogue": [], "stream_events": []}
+                        assert await agent_loop._consume_steer_messages(state, modes={"interrupt"})
+        finally:
+            agent_loop._clear_steer_run_control(sid, control)
 
     monkeypatch.setattr(c.service.deps, "astream_events", stream)
-    monkeypatch.setattr(agent_loop, "enqueue_session_steer", steer)
     await c.control.start()
     try:
         service = transport_service("feishu-transport")
@@ -227,22 +235,45 @@ async def test_feishu_group_interrupts_only_the_active_senders_followup(composed
         sid = store.get_binding("chat:oc_1")
         assert sid == created["session_id"]
         await adapter.handle_event(_event("m2", "follow-up", chat_type="group"))
-        assert steered == [(sid, "follow-up", "interrupt")]
-        assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已打断当前回复，正在按新消息继续处理。"]
+        followup = c.store.find_operation("feishu:on_1", "m2")
+        items = agent_loop.list_session_steers(sid)["items"]
+        if phase == "after_final":
+            assert followup["method"] == "session.send" and not items
+            ack = "已收到，正在处理。"
+        else:
+            assert followup["status"] == "applying" and followup["delivery"] == "pending"
+            assert [(i["content"], i["mode"], i["state"], i["target_run_id"]) for i in items] == [
+                ("follow-up", "interrupt", "interrupting", c.active[sid])]
+            ack = "已收到追问，正在处理。"
+        assert [r[1] for r in sdk.replies if r[0] == "m2"] == [ack]
         assert all("（空响应）" not in r[1] for r in sdk.replies)
-        assert all(row["message_id"] != "m2" for row in store.pending_deliveries())
+        assert any(row["message_id"] == "m2" for row in store.pending_deliveries())
         other = _event("m3", "another sender", chat_type="group", open_id="ou_2")
         other["event"]["sender"]["sender_id"]["union_id"] = "on_2"
         await adapter.handle_event(other)
         queued = c.store.find_operation("feishu:on_2", "m3")
         assert queued["method"] == "session.send" and queued["status"] == "queued"
-        assert len(steered) == 1
+        assert agent_loop.list_session_steers(sid)["items"] == items
         release.set()
         await c.service.execute(c.admin, "operation.wait", {"id": queued["id"], "timeout": 8})
+        # Restart the transport so the pending outbox and stable operation ID
+        # have to be enough to deliver the result exactly once.
+        adapter = FeishuTransportAdapter(config, service, store, sdk_transport=sdk)
         await adapter.pump_deliveries()
-        assert [(mid, text) for mid, text, _ in sdk.replies if text.startswith("answer:")] == [
-            ("m1", "answer:first"), ("m3", "answer:another sender")]
-        assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已打断当前回复，正在按新消息继续处理。"]
+        await adapter.pump_deliveries()
+        finished = c.store.find_operation("feishu:on_1", "m2")
+        assert finished["id"] == followup["id"] and finished["status"] == "succeeded"
+        assert not store.pending_deliveries() and not agent_loop.list_session_steers(sid)["items"]
+        expected = [("m1", "answer:first")]
+        if phase == "consumed":
+            assert finished["result"]["item"]["state"] == "consumed"
+        else:
+            assert finished["method"] == "session.send"
+            expected.append(("m2", "answer:follow-up"))
+        expected.append(("m3", "answer:another sender"))
+        assert [(mid, text) for mid, text, _ in sdk.replies if text.startswith("answer:")] == expected
+        assert [r[1] for r in sdk.replies if r[0] == "m2"] == [ack] + (
+            [] if phase == "consumed" else ["answer:follow-up"])
     finally:
         release.set()
         await c.control.close()

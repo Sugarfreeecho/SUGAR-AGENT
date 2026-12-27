@@ -1390,13 +1390,13 @@ def _clear_steer_run_control(session_id: str, control: _SteerRunControl) -> None
         logger.debug("failed to clear active run fence for %s", sid, exc_info=True)
 
 
-def abort_session_steer_run(session_id: str, reason: str = "steer") -> bool:
+def abort_session_steer_run(session_id: str, reason: str = "steer", *, expected_run_id: str = "") -> bool:
     sid = str(session_id or "").strip()
     if not sid:
         return False
     with _STEER_RUN_LOCK:
         control = _ACTIVE_STEER_RUNS.get(sid)
-    if not control:
+    if not control or (expected_run_id and control.run_id != expected_run_id):
         return False
     try:
         control.abort(reason)
@@ -1499,6 +1499,7 @@ def enqueue_session_steer(
     ui_content: str = "",
     *,
     source_run_id: str = "",
+    target_run_id: str = "",
     mode: str = "",
     source: str = "",
     promote_after_turn: bool = False,
@@ -1528,6 +1529,10 @@ def enqueue_session_steer(
         "replacement_run_id": "",
         "mode": steer_mode,
     }
+    if target_run_id:
+        # An automatically merged message must never be claimed by another
+        # turn. The control service requeues it if its original turn ends.
+        item["target_run_id"] = target_run_id
     if user_content is not None:
         item["user_content"] = user_content
     if attachments is not None:
@@ -1652,10 +1657,14 @@ def _has_session_steers(session_id: str, *, modes: Optional[set[str]] = None) ->
     if not sid:
         return False
     allowed_modes = _normalize_steer_modes(modes)
+    with _STEER_RUN_LOCK:
+        active = _ACTIVE_STEER_RUNS.get(sid)
+        run_id = active.run_id if active else ""
     with _STEER_LOCK:
         return any(
             str((x or {}).get("state") or "queued") in _STEER_CLAIMABLE_STATES
             and not (x or {}).get("after_turn")
+            and (not x.get("target_run_id") or x["target_run_id"] == run_id)
             and str((x or {}).get("mode") or "interrupt").strip().lower() in allowed_modes
             for x in _load_steer_queue_locked(sid)
         )
@@ -1769,6 +1778,8 @@ def _claim_session_steers(
             for index, item in enumerate(rows):
                 if bool(item.get("after_turn")) != after_turn:
                     continue
+                if item.get("target_run_id") and item["target_run_id"] != owner:
+                    continue
                 if str(item.get("mode") or "interrupt") not in allowed_modes:
                     continue
                 state_name = str(item.get("state") or "queued")
@@ -1807,6 +1818,8 @@ def _set_session_steers_deferred(
             changed = False
             for item in rows:
                 if item.get("after_turn") or item["mode"] != "interrupt":
+                    continue
+                if item.get("target_run_id") and item["target_run_id"] != (run_state or {}).get("_runtime_v2_run_id"):
                     continue
                 if item.get("state") not in source_states:
                     continue

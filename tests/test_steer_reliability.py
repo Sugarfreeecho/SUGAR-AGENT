@@ -70,6 +70,19 @@ def test_steer_only_current_owner_can_claim_and_commit(runtime, monkeypatch, mod
     assert [ev.run_id for ev in log.read_all(sid) if ev.type == "user_turn_committed"] == ["new"]
 
 
+def test_bound_followup_cannot_interrupt_or_be_consumed_by_successor(runtime):
+    agent, _, _ = runtime
+    sid = str(uuid.uuid4())
+    first = run_state(agent, sid, "first")
+    agent.enqueue_session_steer(sid, "for first", mode="interrupt", target_run_id="first")
+    assert agent._steer_requested(first)
+    successor = run_state(agent, sid, "second")
+    assert not agent.abort_session_steer_run(sid, expected_run_id="first")
+    assert not agent._steer_requested(successor)
+    assert not asyncio.run(agent._consume_steer_messages(successor))
+    assert agent.list_session_steers(sid)["items"][0]["state"] == "queued"
+
+
 @pytest.mark.parametrize("route", ["webui", "session_control"])
 def test_interrupt_retry_never_aborts_again_even_after_handoff(runtime, route):
     from session_control.service import SessionControlService

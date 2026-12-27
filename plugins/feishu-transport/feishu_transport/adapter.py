@@ -695,15 +695,19 @@ class FeishuTransportAdapter:
                     receipt, _ = await self.service.execute(principal, "operation.get", {"id": row["operation_id"]})
                     if receipt.get("session_id") != row["session_id"]:
                         raise ControlError("idempotency_conflict", "Delivery belongs to another session", status=409)
-                    steer_mode = self._steer_mode(receipt) if receipt["status"] == "succeeded" else ""
+                    steer_mode = self._steer_mode(receipt) if receipt["status"] in {"applying", "succeeded"} else ""
                     if steer_mode:
-                        # The original run delivers the combined/interrupted
-                        # answer. This operation only confirms the follow-up
-                        # was merged into the active turn.
+                        # Keep polling the same operation until consumption is
+                        # confirmed. A missed checkpoint turns it back into a
+                        # normal queued send, with its own final answer.
+                        delivered = receipt["status"] == "succeeded"
                         if not row.get("acknowledged"):
-                            await self._reply(mid, self._steer_ack(steer_mode), purpose="accepted")
+                            ack = self._steer_ack(steer_mode) if delivered else "已收到追问，正在处理。"
+                            await self._reply(mid, ack, purpose="accepted")
                             row["acknowledged"] = True
-                        await asyncio.to_thread(self.state_store.save_delivery, mid, row, completed=True)
+                            await asyncio.to_thread(self.state_store.save_delivery, mid, row, completed=delivered)
+                        elif delivered:
+                            await asyncio.to_thread(self.state_store.save_delivery, mid, row, completed=True)
                         continue
                     if not row.get("acknowledged"):
                         await self._reply(mid, "已收到，正在处理。", purpose="accepted")

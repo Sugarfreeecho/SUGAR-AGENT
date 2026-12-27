@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -306,6 +307,52 @@ async def test_restart_preserves_unstarted_input_and_never_replays_committed_inp
     assert reconciled.json()["data"]["status"] == "unknown"
     assert len(c.calls) == 1
     await c.control.close()
+
+
+@run_async
+@pytest.mark.parametrize("checkpoint", ["pending", "committed", "stopped", "cancelled"])
+async def test_restart_settles_bound_im_followups_once(composed, monkeypatch, checkpoint):
+    import agent_loop
+    from runtime_v2 import RuntimeHistoryOps
+    from session_control.service import SessionControlService
+
+    c = composed
+    sid = await new_session(c)
+    monkeypatch.setattr(agent_loop, "session_manager", c.manager)
+    params = {"session_id": sid, "mode": "queue", "message": "first",
+              "_run_source": "im", "_principal": dataclasses.asdict(c.admin)}
+    owner, _ = c.store.admit(c.admin.id, "first", "session.send", params)
+    c.store.update_operation(owner["id"], status="stopped" if checkpoint == "stopped" else "succeeded")
+    run_id = owner["run_id"]
+    params["message"] = "follow-up"
+    op, _ = c.store.admit(c.admin.id, "follow", "session.steer", params, steer_run_id=run_id)
+    result = agent_loop.enqueue_session_steer(
+        sid, params["message"], client_id=op["id"], target_run_id=run_id, mode="interrupt")
+    c.store.update_operation(op["id"], status="applying", result={**result, "target_run_id": run_id})
+    if checkpoint == "committed":
+        # Crash after committing the input, before marking the inbox row consumed.
+        item, = agent_loop._claim_session_steers(sid, run_id)
+        RuntimeHistoryOps(c.manager.sessions_dir, path_resolver=c.manager._resolve_session_path).commit_user_turn(
+            sid, params["message"], ui_type="user_steer", operation_id=item["id"], run_id=run_id)
+    elif checkpoint == "cancelled":
+        assert agent_loop.remove_session_steer(sid, client_id=op["id"])["ok"]
+    await c.control.close()
+    restarted = SessionControlService(c.service.deps, c.store, c.control.identities, callbacks=c.service.callbacks)
+    try:
+        await restarted.start()
+        final, _ = await restarted.execute(c.admin, "operation.wait", {"id": op["id"], "timeout": 5})
+        assert not agent_loop.list_session_steers(sid)["items"]
+        if checkpoint == "pending":
+            assert final["content"] == "answer:follow-up"
+            assert [msg for _, msg, _ in c.calls] == ["follow-up"]
+        elif checkpoint == "committed":
+            assert not c.calls and final["item"]["state"] == "consumed"
+        else:
+            assert not c.calls and final["status"] == "cancelled"
+        replay, duplicate = await restarted.execute(c.admin, "session.send", params, idempotency_key="follow")
+        assert duplicate and replay["operation_id"] == op["id"]
+    finally:
+        await restarted.close()
 
 
 @run_async
@@ -726,23 +773,19 @@ async def test_automation_send_stays_queued_instead_of_steering_active_turn(comp
 async def test_im_channel_same_turn_followup_steers_with_interrupt(composed, monkeypatch):
     import agent_loop
     from remote_control.store import DevicePrincipal
+    from session_permissions import clear_turn_actor
     c = composed
     sid = await new_session(c)
     c.active[sid] = "sugar-run"
-    steered = []
-
-    def steer(sid_, text, **kwargs):
-        steered.append((sid_, text, kwargs["mode"]))
-        return {"ok": True, "item": {"id": "im-followup", "mode": kwargs["mode"], "state": "queued"}}
-
-    monkeypatch.setattr(c.service, "_same_turn_actor", lambda *_: True)
-    monkeypatch.setattr(agent_loop, "enqueue_session_steer", steer)
+    monkeypatch.setattr(agent_loop, "session_manager", c.manager)
     principal = DevicePrincipal(
         device_id="sugar:sugar-assistant:owner",
         name="Owner",
         scopes=frozenset({"read", "write"}),
         credential_kind="plugin",
     )
+    c.service.workers[sid] = (asyncio.Future(), {"run_id": "sugar-run", "principal": principal.device_id})
+    c.service._apply_turn_actor(c.service.principal(principal), {"_level": "whitelist"}, sid)
     try:
         receipt, _ = await c.service.execute(
             principal,
@@ -752,20 +795,89 @@ async def test_im_channel_same_turn_followup_steers_with_interrupt(composed, mon
                 "message": "follow-up",
                 "mode": "queue",
                 "_run_source": "im",
+                "_level": "whitelist",
                 # 自动转 steer 保持既有 queue 兼容：不误触发 runtime_override 拒绝。
                 "runtime_override": {"system_prompt": {"mode": "append", "text": "persona"}},
             },
             idempotency_key="im-followup",
         )
-        assert steered == [(sid, "follow-up", "interrupt")]
+        item, = agent_loop.list_session_steers(sid)["items"]
+        assert (item["content"], item["mode"], item["target_run_id"]) == ("follow-up", "interrupt", "sugar-run")
         operation = c.store.get_operation(receipt["operation_id"])
         assert operation["method"] == "session.steer"
         # 排队请求保持原样，只在执行时转换为 interrupt。
         assert operation["request"]["mode"] == "queue"
-        assert operation["status"] == "succeeded"
+        assert operation["status"] == "applying"
         assert (operation["result"] or {}).get("item", {}).get("mode") == "interrupt"
+        await c.service.execute(c.admin, "operation.cancel", {"id": operation["id"]}, idempotency_key="cancel")
+        assert c.store.get_operation(operation["id"])["status"] == "cancelled"
+        assert not agent_loop.list_session_steers(sid)["items"]
     finally:
+        clear_turn_actor(sid)
+        c.service.workers.pop(sid)[0].cancel()
         c.active.clear()
+        await c.control.close()
+
+
+@run_async
+async def test_im_followup_waiting_on_lock_cannot_interrupt_next_run(composed, monkeypatch):
+    import agent_loop
+    from remote_control.store import DevicePrincipal
+
+    c = composed
+    sid = await new_session(c)
+    principal = DevicePrincipal("feishu:on_1", "Feishu", frozenset({"read", "write"}), "feishu")
+    started = {name: threading.Event() for name in ("first", "second")}
+    release = {name: threading.Event() for name in started}
+    original = c.service.deps.astream_events
+    monkeypatch.setattr(agent_loop, "session_manager", c.manager)
+
+    async def stream(message, **kwargs):
+        if message in started:
+            started[message].set()
+            while not release[message].is_set():
+                await asyncio.sleep(.01)
+        async for event in original(message, **kwargs):
+            yield event
+
+    def send(message):
+        return c.service.execute(principal, "session.send", {
+            "session_id": sid, "message": message, "mode": "queue",
+            "_level": "whitelist", "_subject": "feishu-chat:oc_1",
+        }, idempotency_key=message)
+
+    monkeypatch.setattr(c.service.deps, "astream_events", stream)
+    await c.control.start()
+    try:
+        c.active[sid] = "busy"
+        first, _ = await send("first")
+        second, _ = await send("second")
+        c.active.pop(sid)
+        c.service._request_dispatch()
+        assert await asyncio.to_thread(started["first"].wait, 5)
+        async with c.service.locks.setdefault(principal.device_id, asyncio.Lock()):
+            followup = asyncio.create_task(send("follow-up"))
+            for _ in range(200):
+                op = c.store.find_operation(principal.device_id, "follow-up")
+                if op:
+                    break
+                await asyncio.sleep(.01)
+            assert op and op["result"]["target_run_id"] == first["run_id"]
+            release["first"].set()
+            assert await asyncio.to_thread(started["second"].wait, 5)
+        receipt, _ = await followup
+        assert receipt["operation_id"] == op["id"] and receipt["status"] == "queued"
+        assert c.active[sid] == second["run_id"]
+        assert agent_loop.list_session_steers(sid)["items"] == []
+        release["second"].set()
+        final, _ = await c.service.execute(c.admin, "operation.wait", {"id": op["id"], "timeout": 5})
+        assert final["content"] == "answer:follow-up"
+        replay, duplicate = await send("follow-up")
+        assert duplicate and replay["operation_id"] == op["id"]
+        assert [message for _, message, _ in c.calls] == ["first", "second", "follow-up"]
+    finally:
+        for event in release.values():
+            event.set()
         await c.control.close()
 
 
