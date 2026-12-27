@@ -723,6 +723,146 @@ async def test_automation_send_stays_queued_instead_of_steering_active_turn(comp
 
 
 @run_async
+async def test_im_channel_same_turn_followup_steers_with_interrupt(composed, monkeypatch):
+    import agent_loop
+    from remote_control.store import DevicePrincipal
+    c = composed
+    sid = await new_session(c)
+    c.active[sid] = "sugar-run"
+    steered = []
+
+    def steer(sid_, text, **kwargs):
+        steered.append((sid_, text, kwargs["mode"]))
+        return {"ok": True, "item": {"id": "im-followup", "mode": kwargs["mode"], "state": "queued"}}
+
+    monkeypatch.setattr(c.service, "_same_turn_actor", lambda *_: True)
+    monkeypatch.setattr(agent_loop, "enqueue_session_steer", steer)
+    principal = DevicePrincipal(
+        device_id="sugar:sugar-assistant:owner",
+        name="Owner",
+        scopes=frozenset({"read", "write"}),
+        credential_kind="plugin",
+    )
+    try:
+        receipt, _ = await c.service.execute(
+            principal,
+            "session.send",
+            {
+                "session_id": sid,
+                "message": "follow-up",
+                "mode": "queue",
+                "_run_source": "im",
+                # 自动转 steer 保持既有 queue 兼容：不误触发 runtime_override 拒绝。
+                "runtime_override": {"system_prompt": {"mode": "append", "text": "persona"}},
+            },
+            idempotency_key="im-followup",
+        )
+        assert steered == [(sid, "follow-up", "interrupt")]
+        operation = c.store.get_operation(receipt["operation_id"])
+        assert operation["method"] == "session.steer"
+        # 排队请求保持原样，只在执行时转换为 interrupt。
+        assert operation["request"]["mode"] == "queue"
+        assert operation["status"] == "succeeded"
+        assert (operation["result"] or {}).get("item", {}).get("mode") == "interrupt"
+    finally:
+        c.active.clear()
+        await c.control.close()
+
+
+@run_async
+async def test_non_im_same_turn_followup_still_steers_with_append(composed, monkeypatch):
+    import agent_loop
+    c = composed
+    sid = await new_session(c)
+    c.active[sid] = "local-run"
+    steered = []
+
+    def steer(sid_, text, **kwargs):
+        steered.append((sid_, text, kwargs["mode"]))
+        return {"ok": True, "item": {"id": "local-followup", "mode": kwargs["mode"], "state": "queued"}}
+
+    monkeypatch.setattr(c.service, "_same_turn_actor", lambda *_: True)
+    monkeypatch.setattr(agent_loop, "enqueue_session_steer", steer)
+    principal = Principal("local-client", policy=validate_policy({
+        "capabilities": ["read", "session.send", "session.steer", "session.interrupt"],
+        "workspace": str(c.root),
+    }))
+    try:
+        receipt, _ = await c.service.execute(
+            principal,
+            "session.send",
+            {"session_id": sid, "message": "follow-up", "mode": "queue"},
+            idempotency_key="local-followup",
+        )
+        assert steered == [(sid, "follow-up", "append")]
+        assert c.store.get_operation(receipt["operation_id"])["method"] == "session.steer"
+    finally:
+        c.active.clear()
+        await c.control.close()
+
+
+@run_async
+async def test_explicit_append_mode_stays_append_for_im_channel(composed, monkeypatch):
+    import agent_loop
+    from remote_control.store import DevicePrincipal
+    c = composed
+    sid = await new_session(c)
+    c.active[sid] = "sugar-run"
+    steered = []
+
+    def steer(sid_, text, **kwargs):
+        steered.append((sid_, text, kwargs["mode"]))
+        return {"ok": True, "item": {"id": "explicit-append", "mode": kwargs["mode"], "state": "queued"}}
+
+    monkeypatch.setattr(c.service, "_same_turn_actor", lambda *_: True)
+    monkeypatch.setattr(agent_loop, "enqueue_session_steer", steer)
+    principal = DevicePrincipal(
+        device_id="sugar:sugar-assistant:owner",
+        name="Owner",
+        scopes=frozenset({"read", "write"}),
+        credential_kind="plugin",
+    )
+    try:
+        receipt, _ = await c.service.execute(
+            principal,
+            "session.send",
+            {"session_id": sid, "message": "append me", "mode": "append", "_run_source": "im"},
+            idempotency_key="explicit-append",
+        )
+        assert steered == [(sid, "append me", "append")]
+        operation = c.store.get_operation(receipt["operation_id"])
+        assert operation["method"] == "session.steer"
+        assert (operation["result"] or {}).get("item", {}).get("mode") == "append"
+    finally:
+        c.active.clear()
+        await c.control.close()
+
+
+def test_is_im_channel_call_detects_only_channel_sources():
+    from session_control.service import SessionControlService
+    from remote_control.store import DevicePrincipal
+
+    is_im = SessionControlService._is_im_channel_call
+    sugar = DevicePrincipal("sugar:sugar-assistant:owner", "Owner", frozenset({"read", "write"}), "plugin")
+    feishu = DevicePrincipal("feishu:on_1", "Feishu", frozenset({"read", "write"}), "feishu")
+    device = DevicePrincipal("device-1", "Device", frozenset({"read", "write"}), "device")
+
+    assert is_im(sugar, {"_run_source": "im"})
+    assert is_im(sugar, {})
+    assert is_im(feishu, {})
+    assert is_im(device, {"_source": {"id": "sugar-assistant"}})
+    assert is_im(device, {"_source": {"id": "feishu-transport"}})
+    assert is_im(Principal("other"), {"_principal": {"id": "sugar:owner"}})
+    # 显式非 IM 来源或非渠道插件不得误判为渠道消息。
+    assert not is_im(sugar, {"_run_source": "desktop"})
+    assert not is_im(sugar, {"_run_source": "webui"})
+    assert not is_im(device, {"_source": {"id": "sugar-assistant"}, "_run_source": "desktop"})
+    assert not is_im(device, {"_source": {"id": "browser-use"}})
+    assert not is_im(Principal("cli-user"), {})
+    assert not is_im(Principal("admin"), {"_automation_id": "auto-1"})
+
+
+@run_async
 async def test_temporary_model_override_reaches_actual_client_builder(composed, monkeypatch):
     import agent_harness as harness
     c = composed

@@ -205,7 +205,7 @@ class SessionControlService:
             await self.start()
             self._request_dispatch()
             return {"accepted": True, "operations": [self.receipt(op) for op in operations]}, False
-        auto_append = False
+        auto_steer_mode = ""
         if method == "session.send":
             if not isinstance(params.get("message"), str) or not params["message"].strip():
                 raise ControlError("invalid_params", "message must be non-empty text")
@@ -214,15 +214,17 @@ class SessionControlService:
                 params = await asyncio.to_thread(prepare_message_attachments, principal, params, self.store)
             if params.get("mode", "queue") not in {"queue", "append", "interrupt"}:
                 raise ControlError("invalid_params", "Invalid message mode")
-            # 同一身份在同一轮内继续发言：合并进当前轮，不另起一轮。
+            # 同一身份在同一轮内继续发言：IM 渠道默认打断当前轮，其他来源仍合并进当前轮。
             if (
                 params.get("mode", "queue") == "queue"
                 and not params.get("_automation_id")
                 and self._same_turn_actor(principal, params)
             ):
                 self.authorize(principal, "session.steer", params)
+                auto_steer_mode = "interrupt" if self._is_im_channel_call(principal, params) else "append"
+                if auto_steer_mode == "interrupt":
+                    self.authorize(principal, "session.interrupt", params)
                 method = "session.steer"
-                auto_append = True
             if params.get("mode", "queue") != "queue":
                 self.authorize(principal, "session.steer", params)
                 if params.get("mode") == "interrupt":
@@ -257,7 +259,7 @@ class SessionControlService:
             await self._apply(operation)
         else:
             async with self.locks.setdefault(principal.id, asyncio.Lock()):
-                await self._apply(operation, auto_append=auto_append)
+                await self._apply(operation, auto_steer_mode=auto_steer_mode)
         return self.receipt(self.store.get_operation(operation["id"])), False
 
     @staticmethod
@@ -438,6 +440,43 @@ class SessionControlService:
 
         current = get_turn_actor(params["session_id"], default="")
         return same_subagent_actor(current, fields)
+
+    @staticmethod
+    def _is_im_channel_call(principal, params):
+        """Whether this call was initiated by an IM channel account.
+
+        Mirrors `_resolve_run_source` precedence: an explicit `_run_source`
+        wins, so desktop/webui/automation calls are never mistaken for IM
+        merely because they travel through a plugin source.
+        """
+        p = params if isinstance(params, dict) else {}
+        explicit = str(p.get("_run_source") or "").strip().lower()
+        if explicit:
+            return explicit == "im"
+        if p.get("_automation_id"):
+            return False
+        im_sources = {"sugar-assistant", "feishu-transport"}
+        source = p.get("_source")
+        source_id = str(source.get("id") if isinstance(source, dict) else "").strip().lower()
+        if source_id in im_sources:
+            return True
+        principal_id = (
+            str(principal.get("id") or principal.get("device_id") or "")
+            if isinstance(principal, dict)
+            else str(getattr(principal, "id", "") or getattr(principal, "device_id", "") or "")
+        )
+        recorded = p.get("_principal")
+        recorded_id = (
+            str(recorded.get("id") or recorded.get("device_id") or "")
+            if isinstance(recorded, dict) else ""
+        )
+        if any(value.strip().lower().startswith(("sugar:", "feishu:")) for value in (principal_id, recorded_id)):
+            return True
+        ancestors = principal.get("source_ancestors") if isinstance(principal, dict) else getattr(principal, "source_ancestors", None)
+        for ancestor in reversed(ancestors or ()):
+            if isinstance(ancestor, dict) and str(ancestor.get("id") or "").strip().lower() in im_sources:
+                return True
+        return False
 
     def _apply_turn_actor(self, principal, params, sid):
         """每轮开始都覆盖写入身份。
@@ -752,7 +791,7 @@ class SessionControlService:
             binding["schema_digest"] = fingerprint
         return config
 
-    async def _apply(self, operation, *, auto_append=False):
+    async def _apply(self, operation, *, auto_steer_mode=""):
         if not self.store.update_operation(operation["id"], expected="queued", status="applying"):
             return
         p = {k: v for k, v in operation["request"].items() if not k.startswith("_")}
@@ -760,12 +799,14 @@ class SessionControlService:
         method, sid = operation["method"], operation["session_id"]
         try:
             self.authorize(principal, method, operation["request"])
-            if auto_append:
+            if auto_steer_mode:
                 # Admission and the principal lock both yield to other runs.
                 if not self._same_turn_actor(principal, operation["request"]):
                     raise ControlError("session_not_running", "The sender's turn has ended", status=409)
+                if auto_steer_mode == "interrupt":
+                    self.authorize(principal, "session.interrupt", operation["request"])
                 # Preserve the queue request for replay, convert only at execution.
-                p["mode"] = "append"
+                p["mode"] = auto_steer_mode
             result = await self._mutate(principal, method, p, operation)
             self.store.update_operation(operation["id"], status="succeeded", delivery="committed", result=result,
                                         session_id=result.get("session_id", sid))

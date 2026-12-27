@@ -174,7 +174,7 @@ async def test_feishu_recovery_keeps_actor_and_request_identity(composed, monkey
 
 
 @run_async
-async def test_feishu_group_appends_only_the_active_senders_followup(composed, monkeypatch):
+async def test_feishu_group_interrupts_only_the_active_senders_followup(composed, monkeypatch):
     import threading
     import agent_loop
     import session_control.integration as integration
@@ -186,7 +186,7 @@ async def test_feishu_group_appends_only_the_active_senders_followup(composed, m
     monkeypatch.setattr(integration, "_application", c.control)
     started, release = threading.Event(), threading.Event()
     original = c.service.deps.astream_events
-    appended = []
+    steered = []
 
     async def stream(message, **kwargs):
         if message == "first":
@@ -196,12 +196,12 @@ async def test_feishu_group_appends_only_the_active_senders_followup(composed, m
         async for event in original(message, **kwargs):
             yield event
 
-    def append(sid, text, **kwargs):
-        appended.append((sid, text, kwargs["mode"]))
+    def steer(sid, text, **kwargs):
+        steered.append((sid, text, kwargs["mode"]))
         return {"ok": True, "item": {"id": "followup", "mode": kwargs["mode"], "state": "queued"}}
 
     monkeypatch.setattr(c.service.deps, "astream_events", stream)
-    monkeypatch.setattr(agent_loop, "enqueue_session_steer", append)
+    monkeypatch.setattr(agent_loop, "enqueue_session_steer", steer)
     await c.control.start()
     try:
         service = transport_service("feishu-transport")
@@ -227,14 +227,14 @@ async def test_feishu_group_appends_only_the_active_senders_followup(composed, m
         sid = store.get_binding("chat:oc_1")
         assert sid == created["session_id"]
         await adapter.handle_event(_event("m2", "follow-up", chat_type="group"))
-        assert appended == [(sid, "follow-up", "append")]
-        assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已追加到当前对话。"]
+        assert steered == [(sid, "follow-up", "interrupt")]
+        assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已收到，正在处理。", "（空响应）"]
         other = _event("m3", "another sender", chat_type="group", open_id="ou_2")
         other["event"]["sender"]["sender_id"]["union_id"] = "on_2"
         await adapter.handle_event(other)
         queued = c.store.find_operation("feishu:on_2", "m3")
         assert queued["method"] == "session.send" and queued["status"] == "queued"
-        assert len(appended) == 1
+        assert len(steered) == 1
         release.set()
         await c.service.execute(c.admin, "operation.wait", {"id": queued["id"], "timeout": 8})
         await adapter.pump_deliveries()
