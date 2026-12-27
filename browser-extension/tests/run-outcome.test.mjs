@@ -84,3 +84,16 @@ test('repeated consumed-steer snapshots do not look like fresh progress or postp
   const next=recoverStoppedRun(refreshed,[{type:'run_interrupted',run_id:'r',reason:'control_stop'}],owner,'s');
   assert.equal(next.running,false);assert.equal(notices(next)[0].title,'已停止');
 });
+test('inactivity recovery settles legacy subagent history whose final omitted run_id and run_finished',()=>{
+  const state=applyTimeline(start(),{type:'llm_response',run_id:'r',react_iter:1,content:'过程'}),owner=activeRunTurn(state);
+  const history=[
+    {type:'user',run_id:'r',content:'子任务',runtime_seq:1},
+    {type:'llm_response',run_id:'r',react_iter:1,content:'过程',runtime_seq:2},
+    {type:'final',content:'子代理最终总结',runtime_seq:3},
+  ];
+  const next=recoverStoppedRun(state,history,owner,'s');
+  assert.equal(next.running,false);
+  assert.equal(next.turns[0].status,'succeeded');
+  assert.equal(next.turns[0].final,'子代理最终总结');
+  assert.equal(notices(next).length,0);
+});

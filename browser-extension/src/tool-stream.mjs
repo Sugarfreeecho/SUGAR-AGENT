@@ -5,21 +5,22 @@ const terminal=new Set(['completed','failed','timed_out','interrupted','cancelle
 const phaseOf=event=>event.react_iter ?? event.step ?? event.iteration;
 const indexOf=event=>event.tool_call_index ?? event.index;
 const callOf=event=>String(event.tool_call_id || event.id || '');
-const scoped=(block,event)=> (phaseOf(event)==null || block.phase==null || block.phase===String(phaseOf(event)))
+const scoped=(block,event,generation)=> (generation==null || (block.generation || 0)===generation)
+  && (phaseOf(event)==null || block.phase==null || block.phase===String(phaseOf(event)))
   && (event.stream_seq==null || block.streamSeq==null || String(block.streamSeq)===String(event.stream_seq));
 
-export function findToolBlock(blocks,event) {
+export function findToolBlock(blocks,event,generation=null) {
   const tools=blocks.filter(block=>block.kind==='tool');
   if(event.execution_id){const match=tools.find(block=>block.executionId===event.execution_id);if(match)return match;}
   const call=callOf(event);
   if(call){const match=tools.find(block=>block.toolCallId===call || block.id===call);if(match)return match;}
   const index=indexOf(event);
   if(index!=null){
-    const match=tools.find(block=>scoped(block,event) && String(block.toolIndex)===String(index) && (!call || !block.toolCallId || block.toolCallId===call));
+    const match=tools.find(block=>scoped(block,event,generation) && String(block.toolIndex)===String(index) && (!call || !block.toolCallId || block.toolCallId===call));
     if(match)return match;
   }
   if(call){
-    const drafts=tools.filter(block=>!block.toolCallId && scoped(block,event) && !block.terminal && (index==null || block.toolIndex==null || String(block.toolIndex)===String(index)));
+    const drafts=tools.filter(block=>!block.toolCallId && scoped(block,event,generation) && !block.terminal && (index==null || block.toolIndex==null || String(block.toolIndex)===String(index)));
     if(drafts.length===1)return drafts[0];
   }
 }

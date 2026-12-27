@@ -231,51 +231,133 @@ const phaseOf = event => {
   const value = event.react_iter ?? event.step ?? event.iteration;
   return value === undefined || value === null ? null : String(value);
 };
+const streamSeqOf = event => {
+  const value = event?.stream_seq;
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+};
 const phaseAfter = (left, right) => left !== null && right !== null && Number(left) > Number(right);
+const stepAfter = (leftPhase, leftSeq, rightPhase, rightSeq) => (
+  leftSeq != null && rightSeq != null && leftSeq !== rightSeq
+    ? leftSeq > rightSeq
+    : phaseAfter(leftPhase, rightPhase)
+);
+const stepEqual = (leftPhase, leftSeq, rightPhase, rightSeq) => (
+  leftSeq != null && rightSeq != null
+    ? leftSeq === rightSeq
+    : leftPhase !== null && rightPhase !== null && leftPhase === rightPhase
+);
+function maxStreamSeq(turn) {
+  let max = turn.bodyStreamSeq != null ? turn.bodyStreamSeq : null;
+  for (const block of turn.process) {
+    if (block.streamSeq != null && (max === null || block.streamSeq > max)) max = block.streamSeq;
+  }
+  return max;
+}
+function eventGeneration(turn, event) {
+  const current = turn.steerGeneration || 0;
+  if (!current) return 0;
+  if (event?.execution_id) {
+    const owned = turn.process.find(block => block.executionId === event.execution_id);
+    if (owned) return owned.generation || 0;
+  }
+  const seq = streamSeqOf(event);
+  if (seq !== null && turn.steerBoundaries?.length) {
+    for (const boundary of turn.steerBoundaries) {
+      if (boundary.maxStreamSeq !== null && seq <= boundary.maxStreamSeq) {
+        return Math.max(0, boundary.generation - 1);
+      }
+    }
+  }
+  return current;
+}
+function reasonKey(turn, event, generation) {
+  const slot = event.step ?? event.iteration ?? event.react_iter
+    ?? turn.process.filter(block => block.kind === 'tool' && (block.generation || 0) === generation).length;
+  return generation > 0 ? `reason-g${generation}-${slot}` : `reason-${slot}`;
+}
+const answerBlockId = (generation, phase, fallbackLen) => (
+  phase === null ? `text-${fallbackLen}` : (generation > 0 ? `response-g${generation}-${phase}` : `response-${phase}`)
+);
 function insertProcessBlock(turn, block) {
+  const gen = block.generation || 0;
   const rank = {reason:0,answer:1,tool:2};
-  const at = block.phase == null ? -1 : turn.process.findIndex(previous => previous.phase != null && (
-    phaseAfter(previous.phase,block.phase) || previous.phase === block.phase && (
-      rank[previous.kind] > rank[block.kind] || previous.kind === 'tool' && block.kind === 'tool'
-      && previous.toolOrder != null && block.toolOrder != null && previous.toolOrder > block.toolOrder
-    )
-  ));
-  if (at < 0) turn.process.push(block); else turn.process.splice(at,0,block);
+  let start = 0;
+  if (gen > 0) {
+    const boundary = turn.process.findIndex(previous => previous.kind === 'steer' && previous.steerGeneration === gen);
+    if (boundary >= 0) start = boundary + 1;
+  }
+  let end = turn.process.length;
+  for (let i = start; i < turn.process.length; i++) {
+    if (turn.process[i].kind === 'steer' && (turn.process[i].steerGeneration || 0) > gen) { end = i; break; }
+  }
+  let at = -1;
+  if (block.phase != null || block.streamSeq != null) {
+    for (let i = start; i < end; i++) {
+      const previous = turn.process[i];
+      if ((previous.generation || 0) !== gen) continue;
+      if (previous.phase == null && previous.streamSeq == null) continue;
+      const later = stepAfter(previous.phase ?? null, previous.streamSeq ?? null, block.phase ?? null, block.streamSeq ?? null);
+      const same = !later && stepEqual(previous.phase ?? null, previous.streamSeq ?? null, block.phase ?? null, block.streamSeq ?? null);
+      if (later || same && (
+        rank[previous.kind] > rank[block.kind] || previous.kind === 'tool' && block.kind === 'tool'
+        && previous.toolOrder != null && block.toolOrder != null && previous.toolOrder > block.toolOrder
+      )) { at = i; break; }
+    }
+  }
+  turn.process.splice(at < 0 ? end : at, 0, block);
 }
 function flushBody(turn) {
   if (!turn.body) return;
   const phase = turn.bodyPhase ?? null;
-  const previous = phase === null ? null : turn.process.find(block => block.kind === 'answer' && block.phase === phase);
+  const gen = turn.bodyGeneration || 0;
+  const seq = turn.bodyStreamSeq ?? null;
+  const execId = turn.bodyExecutionId || '';
+  const previous = (execId && turn.process.find(block => block.kind === 'answer' && block.executionId === execId))
+    || (phase === null ? null : turn.process.find(block => block.kind === 'answer' && (block.generation || 0) === gen && block.phase === phase));
   if (previous) { previous.content=turn.body;previous.committed=turn.bodyCommitted;previous.reveal=false; }
-  else insertProcessBlock(turn,{id:phase === null ? `text-${turn.process.length}` : `response-${phase}`,kind:'answer',title:'',content:turn.body,phase,committed:turn.bodyCommitted});
-  turn.body='';turn.bodyPhase=null;turn.bodyCommitted=false;
+  else insertProcessBlock(turn,{id:answerBlockId(gen,phase,turn.process.length),kind:'answer',title:'',content:turn.body,phase,generation:gen,...(seq!=null?{streamSeq:seq}:{}),...(execId?{executionId:execId}:{}),committed:turn.bodyCommitted});
+  turn.body='';turn.bodyPhase=null;turn.bodyGeneration=0;turn.bodyStreamSeq=null;turn.bodyExecutionId='';turn.bodyCommitted=false;
 }
 function updateResponse(turn,event,content,committed,reveal=false) {
-  const phase = phaseOf(event);
-  const previous = phase === null ? null : turn.process.find(block => block.kind === 'answer' && block.phase === phase);
+  const phase = phaseOf(event), seq = streamSeqOf(event), gen = eventGeneration(turn, event), execId = event.execution_id || '';
+  const previous = (execId && turn.process.find(block => block.kind === 'answer' && block.executionId === execId))
+    || (phase === null ? null : turn.process.find(block => block.kind === 'answer' && (block.generation || 0) === gen && block.phase === phase));
   if (previous) {
     previous.reveal=reveal;
     if (committed) { previous.content=content;previous.committed=true; }
     else if (!previous.committed) previous.content=event.replayed_snapshot?content:previous.content+content;
     return;
   }
-  const matchesBody = (turn.bodyPhase ?? null) === phase;
+  const matchesBody = (turn.bodyGeneration || 0) === gen && (turn.bodyPhase ?? null) === phase
+    && (seq === null || turn.bodyStreamSeq == null || turn.bodyStreamSeq === seq);
   if (turn.body && matchesBody) {
     turn.bodyReveal=reveal;
+    if (seq !== null) turn.bodyStreamSeq = seq;
+    if (execId) turn.bodyExecutionId = execId;
     if (committed) { turn.body=content;turn.bodyCommitted=true; }
     else if (!turn.bodyCommitted) turn.body=event.replayed_snapshot?content:turn.body+content;
     return;
   }
   // Early tools can precede the authoritative LLM snapshot. Keep that snapshot
   // in its original iteration instead of creating another answer after tools.
-  const beforeExisting = phase !== null && (phaseAfter(turn.bodyPhase ?? null,phase) || turn.process.some(block =>
-    block.phase != null && (phaseAfter(block.phase,phase) || block.phase === phase && block.kind === 'tool')));
+  const bodyGen = turn.bodyGeneration || 0;
+  const beforeBody = turn.body && (bodyGen > gen || (bodyGen === gen && stepAfter(turn.bodyPhase ?? null, turn.bodyStreamSeq ?? null, phase, seq)));
+  const beforeExisting = (phase !== null || seq !== null) && (beforeBody || turn.process.some(block => {
+    if (block.kind === 'steer') return (block.steerGeneration || 0) > gen;
+    const blockGen = block.generation || 0;
+    if (blockGen > gen) return true;
+    if (blockGen !== gen || (block.phase == null && block.streamSeq == null)) return false;
+    return stepAfter(block.phase ?? null, block.streamSeq ?? null, phase, seq)
+      || stepEqual(block.phase ?? null, block.streamSeq ?? null, phase, seq) && block.kind === 'tool';
+  }));
   if (beforeExisting) {
-    insertProcessBlock(turn,{id:`response-${phase}`,kind:'answer',title:'',content,phase,committed,reveal});
+    insertProcessBlock(turn,{id:answerBlockId(gen,phase,turn.process.length),kind:'answer',title:'',content,phase,generation:gen,...(seq!=null?{streamSeq:seq}:{}),...(execId?{executionId:execId}:{}),committed,reveal});
     return;
   }
   flushBody(turn);
-  turn.body=content;turn.bodyPhase=phase;turn.bodyCommitted=committed;
+  turn.body=content;turn.bodyPhase=phase;turn.bodyGeneration=gen;turn.bodyStreamSeq=seq;turn.bodyExecutionId=execId;turn.bodyCommitted=committed;
   turn.bodyReveal=reveal;
 }
 
@@ -324,8 +406,14 @@ export function applyTimeline(state, event, identity, timing = {}) {
     if (hasSteer({...state,turns},fact)) return {...state,seen,pendingSteers};
     if (!turn) {turn={id:`turn-${turns.length}`,runId:run,user:'',process:[],body:'',final:'',status:'history'};turns.push(turn);}
     if(event.process_group_id)turn.processGroupId=String(event.process_group_id);
+    for (const block of turn.process) if (block.kind === 'reason' && block.active) {
+      block.active = false;updateProcessTiming(block,{},false,timing);
+    }
     flushBody(turn);
-    turn.process.push({id:'steer-'+(fact.steerId || fact.operationId || turn.process.length),kind:'steer',...fact});
+    const nextGen=(turn.steerGeneration || 0)+1;
+    turn.steerGeneration=nextGen;
+    turn.steerBoundaries=[...(turn.steerBoundaries || []),{generation:nextGen,maxStreamSeq:maxStreamSeq(turn)}];
+    turn.process.push({id:'steer-'+(fact.steerId || fact.operationId || turn.process.length),kind:'steer',steerGeneration:nextGen,...fact});
     return {...state,turns,seen,pendingSteers};
   }
   if (staged || (turn?.pending && run && run === turn.runId &&
@@ -373,9 +461,15 @@ export function applyTimeline(state, event, identity, timing = {}) {
   }
   if (!turn) return { ...state, seen };
   if(turn.final && event.replayed_snapshot && ['llm_response_delta','llm_response'].includes(type)){
-    const phase=phaseOf(event);
-    const hasEarlierSlot=phase!==null && turn.process.some(block=>block.phase!==null && (
-      phaseAfter(block.phase,phase) || block.phase===phase && ['tool','answer'].includes(block.kind)));
+    const phase=phaseOf(event),seq=streamSeqOf(event),gen=eventGeneration(turn,event);
+    const hasEarlierSlot=(phase!==null || seq!==null) && turn.process.some(block=>{
+      if(block.kind==='steer')return (block.steerGeneration || 0)>gen;
+      const blockGen=block.generation || 0;
+      if(blockGen>gen)return true;
+      if(blockGen!==gen || (block.phase===null && block.streamSeq==null))return false;
+      return stepAfter(block.phase ?? null,block.streamSeq ?? null,phase,seq)
+        || stepEqual(block.phase ?? null,block.streamSeq ?? null,phase,seq) && ['tool','answer'].includes(block.kind);
+    });
     // The canonical final already owns the last response. A delayed recovery
     // read may restore earlier commentary, but cannot resurrect its live tail.
     if(!hasEarlierSlot)return {...state,seen};
@@ -388,10 +482,14 @@ export function applyTimeline(state, event, identity, timing = {}) {
   if (!transient.includes(type)) turn.transient = '';
   const delta = event.delta || event.content_delta || '';
   if (['llm_response_delta', 'llm_response', 'llm_reasoning_end', 'tool_call_delta', 'tool_command_delta', 'tool_pending', 'tool_call', 'final', 'run_finished', 'run_failed', 'run_interrupted'].includes(type)) {
-    const phase=phaseOf(event);
-    for (const block of turn.process) if (block.kind === 'reason'
-      && (phase === null || block.phase == null || !phaseAfter(block.phase,phase))) {
-      block.active = false;updateProcessTiming(block,{},false,timing);
+    const phase=phaseOf(event),seq=streamSeqOf(event),gen=eventGeneration(turn,event);
+    for (const block of turn.process) if (block.kind === 'reason') {
+      const blockGen=block.generation || 0;
+      const blockIsLater=blockGen>gen || (blockGen===gen && (phase!==null || seq!==null) && (block.phase!=null || block.streamSeq!=null)
+        && stepAfter(block.phase ?? null,block.streamSeq ?? null,phase,seq));
+      if (!blockIsLater) {
+        block.active = false;updateProcessTiming(block,{},false,timing);
+      }
     }
   }
   if (type === 'run_started' || type === 'run_attached') {
@@ -401,11 +499,15 @@ export function applyTimeline(state, event, identity, timing = {}) {
   }
   if (type === 'llm_response_delta') { updateResponse(turn,event,delta,false,reveal);turn.status = 'running'; if(turn===turns.at(-1))running = true; }
   if (type === 'llm_reasoning_delta' || type === 'llm_reasoning') {
-    const phase=phaseOf(event);
-    if (phaseAfter(phase,turn.bodyPhase ?? null)) flushBody(turn);
-    const key = `reason-${event.step ?? event.iteration ?? event.react_iter ?? turn.process.filter(block => block.kind === 'tool').length}`;
-    let block = turn.process.find(item => item.id === key);
-    if (!block) { block = { id: key, kind: 'reason', title: '思考', content: '',phase };insertProcessBlock(turn,block); }
+    const phase=phaseOf(event),seq=streamSeqOf(event),gen=eventGeneration(turn,event),execId=event.execution_id || '';
+    const bodyGen=turn.bodyGeneration || 0;
+    if (turn.body && (gen>bodyGen || (gen===bodyGen && stepAfter(phase,seq,turn.bodyPhase ?? null,turn.bodyStreamSeq ?? null)))) flushBody(turn);
+    const key = reasonKey(turn,event,gen);
+    let block = (execId && turn.process.find(item => item.kind === 'reason' && item.executionId === execId))
+      || turn.process.find(item => item.id === key);
+    if (!block) { block = { id: key, kind: 'reason', title: '思考', content: '',phase,generation:gen,...(seq!=null?{streamSeq:seq}:{}),...(execId?{executionId:execId}:{}) };insertProcessBlock(turn,block); }
+    if (seq !== null && block.streamSeq == null) block.streamSeq = seq;
+    if (execId && !block.executionId) block.executionId = execId;
     block.content = type.endsWith('_delta') && !event.replayed_snapshot ? block.content + delta : plain(event.content || event.reasoning || delta);
     block.active = type.endsWith('_delta') && event.duration_ms == null && !event.finished_at;
     block.reveal=type.endsWith('_delta') && reveal;
@@ -414,19 +516,22 @@ export function applyTimeline(state, event, identity, timing = {}) {
   }
   if (type === 'llm_response') {
     if (event.reasoning) {
-      const key = `reason-${event.step ?? event.iteration ?? event.react_iter ?? turn.process.filter(block => block.kind === 'tool').length}`;
+      const phase=phaseOf(event),seq=streamSeqOf(event),gen=eventGeneration(turn,event);
+      const key = reasonKey(turn,event,gen);
       const previous = turn.process.find(block => block.id === key);
       if (previous) { previous.content = plain(event.reasoning); previous.active = false;previous.reveal=false;updateProcessTiming(previous,{},false,timing); }
-      else insertProcessBlock(turn,{ id: key, kind: 'reason', title: '思考', content: plain(event.reasoning), active: false,phase:phaseOf(event) });
+      else insertProcessBlock(turn,{ id: key, kind: 'reason', title: '思考', content: plain(event.reasoning), active: false,phase,generation:gen,...(seq!=null?{streamSeq:seq}:{}) });
     }
     updateResponse(turn,event,plain(event.content),true);
   }
   if (toolEventTypes.has(type)) {
-    let block = findToolBlock(turn.process,event);
+    const gen=eventGeneration(turn,event);
+    let block = findToolBlock(turn.process,event,gen);
     if (!block) {
-      const phase=phaseOf(event);
-      if (phase === null || turn.bodyPhase == null || !phaseAfter(turn.bodyPhase,phase)) flushBody(turn);
-      block = { id: toolBlockId(event,turn.process.length), kind: 'tool', title: toolName(event), content: '',phase,toolOrder:event.tool_call_index ?? event.index };
+      const phase=phaseOf(event),seq=streamSeqOf(event),bodyGen=turn.bodyGeneration || 0;
+      const bodyIsLater = bodyGen > gen || (bodyGen === gen && turn.bodyPhase != null && stepAfter(turn.bodyPhase, turn.bodyStreamSeq ?? null, phase, seq));
+      if (!bodyIsLater) flushBody(turn);
+      block = { id: toolBlockId(event,turn.process.length), kind: 'tool', title: toolName(event), content: '',phase,generation:gen,...(seq!=null?{streamSeq:seq}:{}),toolOrder:event.tool_call_index ?? event.index };
       insertProcessBlock(turn,block);
     }
     applyToolEvent(block,event,plain,{...timing,reveal});
@@ -444,7 +549,7 @@ export function applyTimeline(state, event, identity, timing = {}) {
     }
     if(block.active && !timing.history && type!=='tool_snapshot') {turn.status='running';if(turn===turns.at(-1))running=true;}
   }
-  if (type === 'final') { turn.final = plain(event.content); turn.finalImages = [...new Set([...images(event.content), ...attachmentImages(event.attachments)])]; turn.body = '';turn.bodyPhase=null;turn.bodyCommitted=false; if (!event.ephemeral && turn.status === 'history') turn.status = 'succeeded'; }
+  if (type === 'final') { turn.final = plain(event.content); turn.finalImages = [...new Set([...images(event.content), ...attachmentImages(event.attachments)])]; turn.body = '';turn.bodyPhase=null;turn.bodyGeneration=0;turn.bodyStreamSeq=null;turn.bodyExecutionId='';turn.bodyCommitted=false; if (!event.ephemeral && turn.status === 'history') turn.status = 'succeeded'; }
   const activeRun=state.turns.findLast(item=>item.status==='running')?.runId || (state.running?state.turns.at(-1)?.runId:'');
   const endsActiveRun=!run || !activeRun || activeRun===run;
   const outcome=runOutcome(event);

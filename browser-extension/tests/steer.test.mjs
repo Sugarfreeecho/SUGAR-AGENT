@@ -93,3 +93,33 @@ test('only a known current failure gets inline delivery feedback and consumed hi
   state=mergeSteerSnapshot(applied,[{id:'steer',client_id:'op',ui_content:'补充',state:'cancelled',version:1}]);
   assert.equal(state.pendingSteers.length,0);assert.deepEqual(state.turns,applied.turns);
 });
+test('interrupt steer keeps post-steer blocks below the steer bubble even when react_iter restarts at 1',()=>{
+  let state=running();
+  for(const event of [
+    {type:'llm_reasoning_delta',run_id:'run',react_iter:1,stream_seq:1,execution_id:'run:reasoning:1:0',delta:'旧思考1'},
+    {type:'llm_reasoning',run_id:'run',react_iter:1,stream_seq:1,execution_id:'run:reasoning:1:0',content:'旧思考1'},
+    {type:'llm_response',run_id:'run',react_iter:1,stream_seq:1,execution_id:'run:response:1:0',content:'旧回复1'},
+    {type:'tool_call',run_id:'run',react_iter:1,stream_seq:1,execution_id:'run:tool:1:0',tool_call_id:'t1',tool:'run_shell',result:'旧输出1'},
+    {type:'llm_reasoning_delta',run_id:'run',react_iter:2,stream_seq:2,execution_id:'run:reasoning:2:0',delta:'旧思考2'},
+    {type:'user_steer',run_id:'run',steer_id:'steer-int',steer_mode:'interrupt',content:'停止旧操作，直接执行第二步'},
+    {type:'llm_reasoning_delta',run_id:'run',react_iter:1,stream_seq:3,execution_id:'run:reasoning:3:0',delta:'新思考1'},
+    {type:'llm_reasoning',run_id:'run',react_iter:1,stream_seq:3,execution_id:'run:reasoning:3:0',content:'新思考1'},
+    {type:'llm_response_delta',run_id:'run',react_iter:1,stream_seq:3,execution_id:'run:response:3:0',delta:'新回复1'},
+    {type:'llm_response',run_id:'run',react_iter:1,stream_seq:3,execution_id:'run:response:3:0',content:'新回复1'},
+    {type:'tool_call',run_id:'run',react_iter:1,stream_seq:3,execution_id:'run:tool:3:0',tool_call_id:'t2',tool:'job_output',result:'新输出1'},
+    {type:'llm_response',run_id:'run',react_iter:2,stream_seq:4,execution_id:'run:response:4:0',content:'最终总结'},
+  ]) state=applyTimeline(state,event);
+  const turn=state.turns[0],steerIndex=turn.process.findIndex(b=>b.kind==='steer');
+  assert.equal(turn.process[0].content,'旧思考1');
+  assert.equal(turn.process[1].content,'旧回复1');
+  assert.equal(turn.process[2].content,'旧输出1');
+  assert.equal(turn.process[3].active,false,'pre-steer active reasoning must collapse at steer');
+  assert.equal(steerIndex,4);
+  const after=turn.process.slice(steerIndex+1);
+  assert.deepEqual(after.map(b=>[b.kind,b.content]),[
+    ['reason','新思考1'],
+    ['answer','新回复1'],
+    ['tool','新输出1'],
+  ]);
+  assert.equal(turn.body,'最终总结');
+});
