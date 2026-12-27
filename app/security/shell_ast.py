@@ -697,11 +697,6 @@ def extract_cd_targets(command: str | ParsedShell) -> list[str]:
     return [t for c in parsed.commands if not c.in_nested_block and (t := cd_target_for_command(c))]
 
 
-def extract_leading_cd_target(command: str | ParsedShell) -> Optional[str]:
-    parsed = _as_parsed(command)
-    return cd_target_for_command(parsed.commands[0]) if parsed.commands else None
-
-
 def is_readonly_shell_command(command: str | ParsedShell, *, allow_git_readonly: bool = False) -> bool:
     """AST-based fail-closed check: True iff every command stage only reads/formats."""
     parsed = _as_parsed(command)

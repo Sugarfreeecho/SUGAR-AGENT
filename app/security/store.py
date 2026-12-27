@@ -417,16 +417,6 @@ class SecurityStore:
                 ),
             )
 
-    def expire_stale(self) -> int:
-        now = time.time()
-        with self._lock, self._connect() as db:
-            return int(
-                db.execute(
-                    "DELETE FROM grants WHERE expires_at IS NOT NULL AND expires_at<=?",
-                    (now,),
-                ).rowcount
-            )
-
     def get_setting(self, key: str, default: bool = False) -> bool:
         with self._connect() as db:
             row = db.execute(
@@ -609,23 +599,6 @@ class SecurityStore:
         except (TypeError, ValueError):
             item["capabilities"] = {}
         return item
-
-    def list_extension_trust(self) -> list[dict[str, Any]]:
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT * FROM extension_trust ORDER BY kind, extension_id"
-            ).fetchall()
-        result: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            try:
-                item["capabilities"] = json.loads(
-                    item.pop("capabilities_json") or "{}"
-                )
-            except (TypeError, ValueError):
-                item["capabilities"] = {}
-            result.append(item)
-        return result
 
     def revoke_extension_trust(self, kind: str, extension_id: str) -> bool:
         with self._lock, self._connect() as db:

@@ -109,10 +109,6 @@ def _tool_result_status(
     return status
 
 
-def _tool_result_indicates_failure(tool_name: str, result: Any) -> bool:
-    return not _tool_result_status(tool_name, result)["ok"]
-
-
 def legacy_tool_outcome(tool_name: str, result: Any, *, execution_state=None) -> ToolOutcome:
     """Adapt a host API at its boundary, before generic rendering/truncation."""
     state = execution_state or {}

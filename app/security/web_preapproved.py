@@ -177,11 +177,6 @@ def _host_matches_list(host: str, hosts: frozenset[str]) -> bool:
     return False
 
 
-def is_preapproved_host(host: str) -> bool:
-    """True when the host (or a matching parent domain) is pre-approved."""
-    return _host_matches_list(host, PREAPPROVED_HOSTS | _env_extra_hosts())
-
-
 def is_preapproved_host_with_user_list(host: str, user_hosts: frozenset[str]) -> bool:
     """Built-in list plus user-persisted domains (from the settings UI)."""
     return _host_matches_list(

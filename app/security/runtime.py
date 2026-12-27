@@ -30,7 +30,6 @@ from .shell_ast import (
     ParsedShell,
     extract_cd_targets as _extract_cd_targets,
     extract_deletion_targets as _extract_deletion_targets,
-    extract_leading_cd_target as _extract_leading_cd_target,
     is_readonly_shell_command as _is_readonly_shell_command,
     parse_shell_command,
 )
@@ -41,7 +40,6 @@ from .policy import (
     is_within,
     patch_paths,
     protected_path,
-    suggest_rule_pattern,
     validate_rule_pattern,
     unsafe_windows_path,
 )

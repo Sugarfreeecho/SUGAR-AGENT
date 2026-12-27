@@ -35,7 +35,6 @@ from contextvars import ContextVar
 from pathlib import Path
 from config_paths import config_path
 from path_kernel import (
-    file_url_to_local_path as _file_url_to_local_path,
     is_posix_special_device_path as _is_posix_special_path_skip_workspace_check,
     is_within as _kernel_is_within,
     prepare_path_literal as prepare_agent_workspace_path_literal,
@@ -50,8 +49,6 @@ from security.shell_ast import (
 )
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import unquote, urlparse
-
-import httpx
 
 from agent_harness import (
     AGENT_DEFAULT_WRITE_FILENAME,
@@ -1055,11 +1052,6 @@ def _resolve_shell_token_for_workspace_restrict(
         git_bash_drive=True,
         platform_name=sys_name,
     )
-
-
-def _paths_inside_workspace(cmd: str, workspace: Path, base: Optional[Path] = None) -> bool:
-    """检查命令中的路径 token 是否落在 workspace 根下。"""
-    return not _outside_workspace_tokens(cmd, workspace, base=base)
 
 
 def _outside_workspace_tokens(cmd: str | ParsedShell, workspace: Path, base: Optional[Path] = None) -> list[str]:

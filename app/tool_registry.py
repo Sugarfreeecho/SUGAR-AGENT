@@ -249,10 +249,6 @@ class ToolRegistry:
             return ToolDefinitions(definitions, self.disclosure.stats)
         return definitions
 
-    def all_definitions(self) -> list[Dict[str, Any]]:
-        """Authorized execution catalog, independent of model presentation."""
-        return [item.openai_definition() for item in self._descriptors.values()]
-
     def names(self, *, executable_only: bool = False) -> frozenset[str]:
         return frozenset(
             name
