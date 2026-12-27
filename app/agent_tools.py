@@ -88,7 +88,7 @@ from security import (
     enforce_leaf,
     prepare_egress_launch,
 )
-from security.egress_guard import shell_has_full_access
+from security.egress_guard import shell_has_full_access, shell_uses_strict_read
 from proc_flags import NEW_PROCESS_GROUP, hidden_flags
 
 
@@ -2355,14 +2355,16 @@ async def run_shell(
                     else full_cmd
                 )
                 bash_wrapped = _posix_shell_eval_wrapper(user_cmd)
+                active_ctx = active_security_context()
+                effective_login = use_login and not shell_uses_strict_read(active_ctx)
                 bash_argv = (
-                    [bash_exe, "-lc", bash_wrapped] if use_login else [bash_exe, "-c", bash_wrapped]
+                    [bash_exe, "-lc", bash_wrapped] if effective_login else [bash_exe, "-c", bash_wrapped]
                 )
                 prepared = prepare_egress_launch(
                     bash_argv,
                     shell_env,
                     command=full_cmd,
-                    active_context=active_security_context(),
+                    active_context=active_ctx,
                 )
                 if managed_execution:
                     managed_result = await execute_prepared(prepared, cwd, spawn_kw, full_cmd,

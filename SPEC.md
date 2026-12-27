@@ -632,7 +632,7 @@ SSE 是后端向前端展示 Agent 过程的主通道。事件至少应覆盖以
 ### 12.6 系统沙箱（文件系统 + 网络出口）
 
 - `EGRESS_HELPER_ENABLED=1` 时，受限 Shell 启动前通过 helper 健康握手（`health --json`）获取后端与能力集合（`filesystem-grants`、`deny-network` / `network-in-sandbox`、Windows 的 `scoped-filesystem`、`per-session-sid` 等），并按本次命令的实际能力需求逐项校验；health 会缓存，POSIX helper 启动前还要复核。
-- helper 通过 `SUGAR_AGENT_EGRESS_HELPER` → `app/native/` → `PATH` 顺序发现；Windows 助手由 C# 源码可复现构建，`.exe` 不入库。默认按应用策略在降级时告警并继续；`SANDBOX_FAIL_CLOSED=1` 对所有受限命令禁止降级，`SANDBOX_FAIL_CLOSED_REMOTE=1`（默认）仅对非机主身份（含白名单、全局完全访问模式）强制要求系统隔离，机主完全访问仍豁免。
+- helper 通过 `SUGAR_AGENT_EGRESS_HELPER` → `app/native/` → `PATH` 顺序发现；Windows 助手由 C# 源码可复现构建，`.exe` 不入库。默认按应用策略在降级时告警并继续；`SANDBOX_FAIL_CLOSED=1` 对所有受限命令（含白名单在全局完全访问模式下）禁止降级并强制隔离，`SANDBOX_FAIL_CLOSED_REMOTE=1`（默认）对 `private` 及以下远端身份（含全局完全访问模式）强制要求系统隔离，机主与白名单在全局完全访问下默认豁免。
 - 文件系统授权只来自应用层批准的目录（当轮身份目录轴、目录授权、一次性目录、scratch），不接受 cwd / TEMP 自行扩大；受保护路径（`app/security`、`.env`、安全状态、会话目录、`~/.ssh` 等）始终排除在可读/可写之外。Windows 每会话使用独立 AppContainer 配置并按启动附着 / 回收目录能力，删除会话时清理该 profile；Linux 使用 Landlock，macOS 使用 Seatbelt；持久化 PTY 无法按单条命令施加沙箱票据，在需要隔离时直接拒绝并提示改用 `run_shell`。
 - 降级/被拒绝的启动必须写审计并在前端提示；协议细节与后端命名见 `docs/egress_helper_protocol.md`。
 

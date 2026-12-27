@@ -117,11 +117,12 @@ else:
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("actor", [
-    {"level": "whitelist"},
-    {"level": "whitelist", "channel": "sugar-assistant:feishu", "is_subagent": True},
+@pytest.mark.parametrize("actor,fail_closed", [
+    ({"level": "private"}, "0"),
+    ({"level": "private", "channel": "sugar-assistant:feishu", "is_subagent": True}, "0"),
+    ({"level": "whitelist", "channel": "sugar-assistant:feishu", "is_subagent": True}, "1"),
 ])
-def test_remote_full_access_launch_still_uses_appcontainer(helper, tmp_path, monkeypatch, actor):
+def test_remote_full_access_launch_still_uses_appcontainer(helper, tmp_path, monkeypatch, actor, fail_closed):
     import session_permissions as sp
     from security import egress_guard as guard
     from security.models import PERMISSION_PRESETS, PermissionMode
@@ -131,7 +132,7 @@ def test_remote_full_access_launch_still_uses_appcontainer(helper, tmp_path, mon
     monkeypatch.setenv("SUGAR_AGENT_EGRESS_HELPER", str(helper))
     monkeypatch.setenv("EGRESS_HELPER_ENABLED", "1")
     monkeypatch.setenv("SANDBOX_FAIL_CLOSED_REMOTE", "1")
-    monkeypatch.setenv("SANDBOX_FAIL_CLOSED", "0")
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED", fail_closed)
     monkeypatch.setattr(guard, "_HEALTH_CACHE", None)
     context = active(workspace)
     context["context"] = PERMISSION_PRESETS[PermissionMode.FULL_ACCESS]

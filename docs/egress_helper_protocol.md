@@ -31,12 +31,15 @@ Set `EGRESS_HELPER_ENABLED=0` to disable helper discovery and command wrapping
 when fallback is allowed. Application-level analysis and approvals stay enabled.
 
 By default `SANDBOX_FAIL_CLOSED_REMOTE=1` requires a sandbox for every
-non-owner shell launch, including whitelist turns and sessions where the
-global permission mode is full access. The turn identity determines this
-policy regardless of transport. Only the owner keeps the full-access shell
-exemption. Non-owner shells use the restricted environment. Persistent
-terminals cannot enforce a per-command ticket, so opening them and sending
-input are blocked when isolation is required. Use `run_shell` instead.
+untrusted remote shell launch (`private`, `group`, `stranger`), even in
+sessions where the global permission mode is full access. The turn identity
+determines this policy regardless of transport. Trusted identities (`owner` and
+`whitelist`) keep the full-access shell exemption unless `SANDBOX_FAIL_CLOSED=1`
+is set (which still exempts `owner` in full-access mode while forcing
+`whitelist` into the sandbox). Sandboxed remote shells use the restricted
+environment. Persistent terminals cannot enforce a per-command ticket, so
+opening them and sending input are blocked when isolation is required. Use
+`run_shell` instead.
 
 `SANDBOX_FAIL_CLOSED=0` keeps the owner's normal fallback policy. Setting it
 to `1` disallows fallback for all restricted commands and takes precedence over

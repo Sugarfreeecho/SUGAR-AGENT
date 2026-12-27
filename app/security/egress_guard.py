@@ -9,6 +9,7 @@ import platform
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -45,20 +46,36 @@ def sandbox_fail_closed(
     session_id: str = "",
     source: Mapping[str, str] | None = None,
 ) -> bool:
-    """Non-owner turns require OS isolation by default, even in a full-access session."""
+    """Untrusted remote turns (private/group/stranger) require OS isolation by default."""
     env = os.environ if source is None else source
     if str(env.get(FAIL_CLOSED_ENV, "0") or "0").strip().lower() in {"1", "true", "yes", "on"}:
         return True
     if str(env.get(FAIL_CLOSED_REMOTE_ENV, "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
-        return _is_non_owner_turn(session_id)
+        return _is_untrusted_remote_turn(session_id)
     return False
 
 
 def shell_has_full_access(mode: PermissionMode | str | None, session_id: str) -> bool:
-    """Keep the owner's mode without passing it on to a sandboxed remote shell."""
+    """Keep full access for owner and trusted whitelist turns unless fail-closed overrides it."""
     if mode != PermissionMode.FULL_ACCESS:
         return False
     return not (_is_non_owner_turn(session_id) and sandbox_fail_closed(session_id=session_id))
+
+
+def shell_uses_strict_read(active_context: Mapping[str, Any] | None) -> bool:
+    """Return True when the upcoming shell launch runs sandboxed with strict_read ($HOME denied)."""
+    if not active_context:
+        return False
+    context = active_context.get("context")
+    session_id = str(active_context.get("session_id") or "")
+    if shell_has_full_access(getattr(context, "mode", None), session_id):
+        return False
+    fail_closed = sandbox_fail_closed(session_id=session_id)
+    if not egress_helper_enabled() and not fail_closed:
+        return False
+    import session_permissions as sp
+    level = sp.turn_level(session_id) if session_id else sp.OWNER
+    return sp.axes_for(level).directory < 3
 
 
 @dataclass(frozen=True)
@@ -172,6 +189,15 @@ def sandbox_protected_paths(sessions_dir: Path) -> list[str]:
         app_dir / "security", app_dir / ".env", security_state_dir(), sessions_dir,
         *(home / rel for rel in (".ssh", ".aws", ".azure", ".gnupg", ".config/gh")),
     ]
+    if sys.platform == "darwin":
+        candidates.extend(
+            home / rel
+            for rel in (
+                "Library/Keychains",
+                "Library/Cookies",
+                "Library/Application Support/Google/Chrome",
+            )
+        )
     # Include absent locations so creating them later does not silently expand a grant.
     return [str(p) for p in dedupe_paths(candidates, resolve=True)]
 
@@ -190,6 +216,14 @@ def _is_non_owner_turn(session_id: str) -> bool:
         return False
     import session_permissions as sp
     return sp.turn_level(session_id) != sp.OWNER
+
+
+def _is_untrusted_remote_turn(session_id: str) -> bool:
+    """Return True for private/group/stranger turns (below the owner/whitelist tier)."""
+    if not session_id:
+        return False
+    import session_permissions as sp
+    return not sp.trusted_tools_allowed(sp.turn_level(session_id))
 
 
 def _filesystem_grants(
@@ -212,7 +246,7 @@ def _filesystem_grants(
     workspace = Path(raw_workspace).resolve() if has_explicit_workspace else Path.cwd().resolve()
     session_id = str(active_context.get("session_id") or "")
     level = sp.turn_level(session_id) if session_id else sp.OWNER
-    strict_read = level != sp.OWNER
+    strict_read = sp.axes_for(level).directory < 3
 
     scratch = authorized_scratch_dirs([], session_id)
     if has_explicit_workspace and sp.axes_for(level).directory < 3:

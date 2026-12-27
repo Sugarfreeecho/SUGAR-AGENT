@@ -40,13 +40,20 @@ def execution_plugin(monkeypatch):
     ("terminal_open", {"type": "shell"}),
     ("terminal_send", {"sessionId": "existing", "text": "echo ok"}),
 ])
-def test_remote_full_access_cannot_use_unisolated_terminal(execution_plugin, monkeypatch, tmp_path, name, arguments):
+@pytest.mark.parametrize("level,fail_closed", [
+    ("private", "0"),
+    ("whitelist", "1"),
+])
+def test_remote_full_access_cannot_use_unisolated_terminal(
+    execution_plugin, monkeypatch, tmp_path, name, arguments, level, fail_closed
+):
     import session_permissions as sp
     from security import runtime
     from security.models import PERMISSION_PRESETS, PermissionMode
 
     _, module, _, services = execution_plugin
     monkeypatch.setenv("SANDBOX_FAIL_CLOSED_REMOTE", "1")
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED", fail_closed)
     monkeypatch.setenv("EGRESS_HELPER_ENABLED", "0")
     monkeypatch.setitem(module._SCHEMAS, name, {"type": "object"})
     monkeypatch.setattr(runtime, "session_permission_mode", lambda _: PermissionMode.FULL_ACCESS)
@@ -54,10 +61,34 @@ def test_remote_full_access_cannot_use_unisolated_terminal(execution_plugin, mon
                     security_decision=None, run_interrupt_check=lambda: False,
                     security_context=PERMISSION_PRESETS[PermissionMode.FULL_ACCESS])
     context = SimpleNamespace(session_id="remote-pty", service=services.__getitem__)
-    sp.set_turn_actor(context.session_id, level="whitelist")
+    sp.set_turn_actor(context.session_id, level=level)
     try:
         with pytest.raises(PermissionError, match="run_shell"):
             asyncio.run(module._invoke(context, arguments))
+    finally:
+        sp.clear_turn_actor(context.session_id)
+
+
+def test_whitelist_full_access_keeps_terminal_access_by_default(execution_plugin, monkeypatch, tmp_path):
+    import session_permissions as sp
+    from security import runtime
+    from security.models import PERMISSION_PRESETS, PermissionMode
+
+    _, module, _, services = execution_plugin
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED_REMOTE", "1")
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED", "0")
+    monkeypatch.setenv("EGRESS_HELPER_ENABLED", "1")
+    monkeypatch.setitem(module._SCHEMAS, "terminal_open", {"type": "object"})
+    monkeypatch.setattr(runtime, "session_permission_mode", lambda _: PermissionMode.FULL_ACCESS)
+    services.update(tool_name="terminal_open", security_workspace=tmp_path, security_request=None,
+                    security_decision=None, run_interrupt_check=lambda: False,
+                    security_context=PERMISSION_PRESETS[PermissionMode.FULL_ACCESS])
+    context = SimpleNamespace(session_id="wl-pty", service=services.__getitem__)
+    sp.set_turn_actor(context.session_id, level="whitelist", channel="sugar-assistant:qq")
+    try:
+        # Must bypass the sandbox PTY guard and reach backend validation instead.
+        with pytest.raises(ValueError, match="only terminal backend type 'shell' is registered"):
+            asyncio.run(module._invoke(context, {"type": "unsupported"}))
     finally:
         sp.clear_turn_actor(context.session_id)
 

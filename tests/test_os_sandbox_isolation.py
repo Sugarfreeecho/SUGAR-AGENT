@@ -70,7 +70,7 @@ def test_sandbox_fail_closed_blocks_degraded_launch(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("remote_setting", [None, "1"])
-def test_sandbox_fail_closed_remote_only_blocks_non_owner(monkeypatch, tmp_path, remote_setting):
+def test_sandbox_fail_closed_remote_only_blocks_untrusted_remote(monkeypatch, tmp_path, remote_setting):
     import session_permissions as sp
     from security import egress_guard as guard
 
@@ -87,6 +87,16 @@ def test_sandbox_fail_closed_remote_only_blocks_non_owner(monkeypatch, tmp_path,
         ["echo", "ok"], {}, command="echo ok", active_context=_active_ctx(tmp_path, session_id="fc-owner")
     )
     assert owner_launch.enforcement_level == "degraded"
+
+    # Whitelist (trusted tier) also falls back to degraded under SANDBOX_FAIL_CLOSED=0
+    sp.set_turn_actor("fc-wl", level="whitelist", subject="u-wl", channel="sugar-assistant:qq")
+    try:
+        wl_launch = guard.prepare_egress_launch(
+            ["echo", "ok"], {}, command="echo ok", active_context=_active_ctx(tmp_path, session_id="fc-wl")
+        )
+        assert wl_launch.enforcement_level == "degraded"
+    finally:
+        sp.clear_turn_actor("fc-wl")
 
     # Private remote actor fails closed
     sp.set_turn_actor("fc-priv", level="private", subject="u-priv", channel="feishu")
@@ -115,14 +125,21 @@ def test_full_access_shell_respects_remote_identity(monkeypatch, tmp_path, level
     monkeypatch.delenv("SANDBOX_FAIL_CLOSED", raising=False)
     monkeypatch.setenv("SHELL_TEST_SENTINEL", "owner-only")
     sp.set_turn_actor(sid, level=level, channel="feishu")
+    trusted = level in {"owner", "whitelist"}
     try:
-        assert guard.sandbox_fail_closed(session_id=sid, source={}) == (level != "owner")
+        assert guard.sandbox_fail_closed(session_id=sid, source={}) == (not trusted)
         with runtime_files.run_scope(tmp_path, sid, "test"), runtime.execution_scope(**active):
             env = agent_tools._subprocess_env_for_shell()
-            assert ("SHELL_TEST_SENTINEL" in env) == (level == "owner")
-            if level == "owner":
+            assert ("SHELL_TEST_SENTINEL" in env) == trusted
+            if trusted:
                 launch = guard.prepare_egress_launch(["echo"], env, command="echo", active_context=active)
                 assert launch.enforcement_level == "disabled"
+                if level == "whitelist":
+                    # Explicit global SANDBOX_FAIL_CLOSED=1 still isolates whitelist in full_access.
+                    monkeypatch.setenv("SANDBOX_FAIL_CLOSED", "1")
+                    assert not guard.shell_has_full_access(PermissionMode.FULL_ACCESS, sid)
+                    with pytest.raises(PermissionError, match="fail-closed"):
+                        guard.prepare_egress_launch(["echo"], env, command="echo", active_context=active)
             else:
                 with pytest.raises(PermissionError, match="fail-closed"):
                     guard.prepare_egress_launch(["echo"], env, command="echo", active_context=active)
@@ -186,7 +203,7 @@ def test_whitelist_uses_approved_directories_only_for_current_tool(monkeypatch, 
         with dirs.tool_directory_authorization_scope(sid):
             dirs.authorize_dir_for_current_tool(sid, str(approved))
             fs = guard._filesystem_grants(ctx, ["echo"])
-            assert fs["strict_read"]
+            assert fs["strict_read"] is False
             assert str(approved) in fs["write_dirs"]
         assert str(approved) not in guard._filesystem_grants(ctx, ["echo"])["write_dirs"]
     finally:
@@ -270,6 +287,125 @@ def test_private_actor_filesystem_grants_enable_strict_read_and_exclude_owner_di
         assert str(owner_dir.resolve()) not in fs["write_dirs"]
     finally:
         sp.clear_turn_actor("priv-fs")
+
+
+def test_sandbox_protected_paths_includes_macos_sensitive_dirs(monkeypatch, tmp_path):
+    from security import egress_guard as guard
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(guard.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(guard.sys, "platform", "darwin")
+    protected = guard.sandbox_protected_paths(tmp_path / "sessions")
+    for rel in (
+        "Library/Keychains",
+        "Library/Cookies",
+        "Library/Application Support/Google/Chrome",
+    ):
+        assert str((fake_home / rel).resolve()) in protected
+    # Non-sensitive caches such as ms-playwright stay outside protected paths.
+    assert str((fake_home / "Library/Caches/ms-playwright").resolve()) not in protected
+
+    monkeypatch.setattr(guard.sys, "platform", "linux")
+    linux_protected = guard.sandbox_protected_paths(tmp_path / "sessions")
+    assert str((fake_home / "Library/Keychains").resolve()) not in linux_protected
+
+
+def test_shell_uses_strict_read_disables_bash_login_for_strict_sandbox(monkeypatch, tmp_path):
+    import session_permissions as sp
+    from security import egress_guard as guard
+    from security.models import PERMISSION_PRESETS, PermissionMode
+
+    monkeypatch.setenv("EGRESS_HELPER_ENABLED", "1")
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED", "0")
+    monkeypatch.setenv("SANDBOX_FAIL_CLOSED_REMOTE", "1")
+
+    for sid, level, mode, expected in [
+        ("sr-owner-full", "owner", PermissionMode.FULL_ACCESS, False),
+        ("sr-owner-ask", "owner", PermissionMode.ASK_FOR_APPROVAL, False),
+        ("sr-wl-full", "whitelist", PermissionMode.FULL_ACCESS, False),
+        ("sr-wl-ask", "whitelist", PermissionMode.ASK_FOR_APPROVAL, False),
+        ("sr-priv-full", "private", PermissionMode.FULL_ACCESS, True),
+        ("sr-priv-ask", "private", PermissionMode.ASK_FOR_APPROVAL, True),
+    ]:
+        ctx = _active_ctx(tmp_path, session_id=sid)
+        ctx["context"] = PERMISSION_PRESETS[mode]
+        sp.set_turn_actor(sid, level=level, channel="sugar-assistant:qq")
+        try:
+            assert guard.shell_uses_strict_read(ctx) is expected
+        finally:
+            sp.clear_turn_actor(sid)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS live Seatbelt enforcement")
+def test_macos_seatbelt_live_non_login_bash_has_no_profile_eperm_and_enforces_protected_dirs(tmp_path):
+    import shutil
+
+    sandbox_exec = shutil.which("sandbox-exec")
+    bash_exe = shutil.which("bash")
+    if not sandbox_exec or not bash_exe:
+        pytest.skip("sandbox-exec or bash unavailable")
+    helper = _load_posix_helper_module()
+    fake_home = tmp_path / "home"
+    protected_chrome = fake_home / "Library" / "Application Support" / "Google" / "Chrome"
+    allowed_cache = fake_home / "Library" / "Caches" / "ms-playwright"
+    ws = tmp_path / "ws"
+    for d in (protected_chrome, allowed_cache, ws):
+        d.mkdir(parents=True)
+    (fake_home / ".profile").write_text("export SHOULD_NOT_RUN=1\n", encoding="utf-8")
+    (protected_chrome / "Cookies").write_text("secret-cookie", encoding="utf-8")
+    (allowed_cache / "marker.txt").write_text("playwright-ok", encoding="utf-8")
+
+    # 1. strict_read=True with non-login bash -c produces zero ~/.profile EPERM noise.
+    strict_profile = helper._build_macos_seatbelt_profile(
+        {
+            "network": "deny",
+            "filesystem": {
+                "write_dirs": [str(ws)],
+                "deny_read_dirs": [str(protected_chrome)],
+                "strict_read": True,
+            },
+        },
+        home_dir=str(fake_home),
+    )
+    res_strict = subprocess.run(
+        [sandbox_exec, "-p", strict_profile, bash_exe, "-c", "echo clean-ok"],
+        cwd=ws,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fake_home)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_strict.returncode == 0
+    assert res_strict.stdout.strip() == "clean-ok"
+    assert "Operation not permitted" not in res_strict.stderr
+
+    # 2. strict_read=False (whitelist in ask_for_approval) can read ms-playwright, still cannot read Chrome Cookies.
+    wl_profile = helper._build_macos_seatbelt_profile(
+        {
+            "network": "deny",
+            "filesystem": {
+                "write_dirs": [str(ws)],
+                "deny_read_dirs": [str(protected_chrome)],
+                "strict_read": False,
+            },
+        },
+        home_dir=str(fake_home),
+    )
+    res_wl = subprocess.run(
+        [
+            sandbox_exec, "-p", wl_profile, bash_exe, "-c",
+            f'cat "{allowed_cache / "marker.txt"}"; echo ""; ! cat "{protected_chrome / "Cookies"}" 2>/dev/null',
+        ],
+        cwd=ws,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fake_home)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_wl.returncode == 0, res_wl.stderr
+    assert "playwright-ok" in res_wl.stdout
+    assert "secret-cookie" not in res_wl.stdout
 
 
 # ------------------------------------------------------------------ macOS Seatbelt & Linux Landlock plan tests

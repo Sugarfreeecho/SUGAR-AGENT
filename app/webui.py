@@ -10027,8 +10027,8 @@ for _gid, _title, _keys in _ENV_GROUP_ORDER:
 
 _ENV_HINTS: dict[str, str] = {
     "EGRESS_HELPER_ENABLED": "1（默认）启用系统沙箱助手。设为 0 时，需强制隔离的 Shell 命令将被拒绝。",
-    "SANDBOX_FAIL_CLOSED": "0（默认）按身份决定是否允许降级。设为 1 时，沙箱不可用或能力不足会拒绝所有受限 Shell 命令。机主完全访问模式不受影响。",
-    "SANDBOX_FAIL_CLOSED_REMOTE": "1（默认）强制隔离非机主的 Shell 命令，即使全局权限为完全访问。沙箱不可用或能力不足时拒绝执行。设为 0 仍需遵守全局禁止降级设置。",
+    "SANDBOX_FAIL_CLOSED": "0（默认）按身份决定是否允许降级。设为 1 时，沙箱不可用或能力不足会拒绝所有受限 Shell 命令（含白名单在完全访问模式下）。机主完全访问模式不受影响。",
+    "SANDBOX_FAIL_CLOSED_REMOTE": "1（默认）强制隔离非受信任远端身份（private 及以下）的 Shell 命令，即使全局权限为完全访问；机主与白名单沿用全局权限模式。沙箱不可用或能力不足时拒绝执行。设为 0 仍需遵守全局禁止降级设置。",
     "SECURITY_ENABLED": "1（默认）启用请求批准 / 替我审批 / 完全访问三档权限，并恢复此前保存的全局权限模式；设为 0 时强制使用完全访问并隐藏前端权限选择。保存后立即生效，页面刷新后更新界面。",
     "EXTENSION_REGISTRATION_APPROVAL_ENABLED": "0（默认）关闭统一扩展注册审批：MCP 与可执行插件工具、Hook、命令可直接注册；1/true/yes/on 启用首次注册或内容/配置摘要变化后的人工确认。保存后立即刷新扩展。",
     "ASK_USER_ENABLED": "1（默认）允许主 Agent 创建 ask_user 问题；0/false/no/off 禁止。已有待回答问题仍可处理，工具审批不受影响。保存后立即生效。",
