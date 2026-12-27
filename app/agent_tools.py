@@ -572,6 +572,15 @@ _SEARCH_COMMAND_PREFIXES = frozenset({
     "if", "then", "elif", "else", "while", "until", "do", "!",
     "sudo", "doas", "command", "nohup", "time", "env", "xargs", "exec",
 })
+# Only skip the operand for command-position tracking. It remains in the
+# text to be scanned, including any shell expansion it may contain.
+_SEARCH_PREFIX_VALUE_OPTIONS = {
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "sudo": {"-u", "--user", "-g", "--group", "-D", "--chdir"},
+    "doas": {"-u"},
+    "git": {"-C", "-c", "--git-dir", "--work-tree"},
+    "xargs": {"-n", "-P", "-s", "-L", "--max-args", "--max-procs"},
+}
 _SEARCH_PATTERN_FLAGS = frozenset({"pattern", "filter", "include", "exclude"})
 _DOLLAR_EXPANSION_RE = re.compile(r"\$(?:[\(\{\[A-Za-z_0-9@*#?$!^])")
 _ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -669,11 +678,18 @@ def _strip_search_arguments(text: str) -> str:
     at_command = True
     in_search_args = False
     expect_flag_literal = False
+    prefix = ""
+    expect_prefix_value = False
     for start, end, kind, quote, body in _shell_scan_tokens(text):
         if kind == "sep":
             at_command = True
             in_search_args = False
             expect_flag_literal = False
+            prefix = ""
+            expect_prefix_value = False
+            continue
+        if expect_prefix_value:
+            expect_prefix_value = False
             continue
         if kind == "quoted":
             if (in_search_args or expect_flag_literal) and _search_literal_is_data(quote, body):
@@ -683,6 +699,17 @@ def _strip_search_arguments(text: str) -> str:
             continue
         word = body
         lowered = word.lower()
+        if at_command and prefix:
+            if word in _SEARCH_PREFIX_VALUE_OPTIONS.get(prefix, ()):
+                expect_prefix_value = True
+                continue
+            if prefix == "git":
+                # Only the grep subcommand is a search. Other git commands
+                # may contain a later argument named "grep".
+                if not word.startswith("-"):
+                    in_search_args = word == "grep"
+                    at_command = False
+                continue
         # ``-Pattern "..."`` (and friends) take a literal directly, regardless
         # of which cmdlet/alias precedes them.
         if word.startswith("-") and lowered.lstrip("-") in _SEARCH_PATTERN_FLAGS:
@@ -699,7 +726,10 @@ def _strip_search_arguments(text: str) -> str:
                 in_search_args = True
                 at_command = False
                 continue
-            if name in _SEARCH_COMMAND_PREFIXES or word.startswith("-"):
+            if name == "git" or name in _SEARCH_COMMAND_PREFIXES:
+                prefix = name
+                continue
+            if word.startswith("-"):
                 # Prefixes (``sudo``/``xargs``/shell keywords) and their flags
                 # keep the next bare word in command position.
                 continue

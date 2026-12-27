@@ -97,6 +97,11 @@ def test_search_pattern_is_not_a_delete():
     'grep -nE "rm -rf|Remove-Item" "some file.txt"',
     'cat app.log | grep -nE "rm -rf|Remove-Item"',
     'sudo grep -n "rm -rf" /var/log/system.log',
+    'git grep "reboot" README.md',
+    'git grep "rm -rf" README.md',
+    'git -C "my project" --no-pager grep -n "rm -rf" README.md',
+    'env -u LANG grep "rm -rf" README.md',
+    'env --unset "LANG" sudo -u demo rg -n "rm -rf" README.md',
 ])
 def test_search_with_options_is_not_a_delete(command):
     assert dangerous_matches(command) == [], command
@@ -109,6 +114,8 @@ def test_search_with_options_is_not_a_delete(command):
     ('grep "x"; rm -rf /tmp/a', "delete.rm_recursive"),
     ('grep "$(rm -rf /tmp/a)"', "delete.rm_recursive"),
     ('grep -nE "$(rm -rf /tmp/a)" file', "delete.rm_recursive"),
+    ('git grep "reboot" README.md; rm -rf /tmp/a', "delete.rm_recursive"),
+    ('env -u LANG grep "$(rm -rf /tmp/a)" README.md', "delete.rm_recursive"),
     ("grep 'foo\\' ; rm -rf /tmp/a; echo 'x'", "delete.rm_recursive"),
     ('echo "grep " ; rm -rf /tmp/a; echo "hi"', "delete.rm_recursive"),
     ("rm -rf /tmp/a", "delete.rm_recursive"),
