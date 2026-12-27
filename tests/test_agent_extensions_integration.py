@@ -1,5 +1,6 @@
-import json
+import ast
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -558,14 +559,14 @@ def test_setup_without_runtime_fields_preserves_existing_env(tmp_path, monkeypat
 
 def test_agent_loop_wires_hooks_before_safety_approval_and_across_lifecycles():
     source = (ROOT / "app/agent_loop.py").read_text(encoding="utf-8")
-    lifecycle_source = source + "\n".join(
+    lifecycle_sources = [source] + [
         path.read_text(encoding="utf-8")
         for path in (
             ROOT / "app/builtin_host_tools.py",
             ROOT / "plugins/agent-goal/host.py",
             ROOT / "plugins/agent-goal/runtime.py",
         )
-    )
+    ]
     wrapper = source.split(
         "async def _execute_one_impl(tool_call, state, emit, background_marker):", 1
     )[1].split(
@@ -579,11 +580,22 @@ def test_agent_loop_wires_hooks_before_safety_approval_and_across_lifecycles():
     assert 'call["args"] = tool_args' in wrapper
     assert 'call["_hook_approval_spec"]' in wrapper
     assert 'hook_approval_spec = tool_call.get("_hook_approval_spec")' in core
-    assert "hook_approval_spec or _tool_ui_approval_spec" in core
+    approval = " ".join(core.split())
+    deny_at = approval.index("if sec_decision.outcome == DecisionOutcome.DENY:")
+    spec_at = approval.index("hook_approval_spec or _security_approval_spec(")
+    assert deny_at < approval.index("return _blocked_tool_result(", deny_at) < spec_at
+    assert "and not hook_approval_spec" in approval[spec_at:]
     assert wrapper.index("tool_name not in executable_tool_names") < wrapper.index(
         '"PreToolUse"'
     )
     assert 'user_intent=str(state.get("_submitted_user_input") or "")' in core
+    # Some hooks are declared by tools, others are dispatched directly.
+    lifecycle_events = {
+        node.value
+        for module in lifecycle_sources
+        for node in ast.walk(ast.parse(module))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
     for event in (
         "PostToolUse",
         "PostToolUseFailure",
@@ -601,7 +613,7 @@ def test_agent_loop_wires_hooks_before_safety_approval_and_across_lifecycles():
         "Stop",
         "RunFailed",
     ):
-        assert f'"{event}"' in lifecycle_source
+        assert event in lifecycle_events
 
 
 def test_auto_review_override_window_keeps_always_allow_choice():

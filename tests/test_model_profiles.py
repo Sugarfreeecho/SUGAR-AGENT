@@ -58,9 +58,29 @@ def test_models_table_is_bundled_inside_app():
 
     assert model_profiles.MODEL_LIMITS_TABLE_PATH == expected
     assert expected.is_file()
+    # Check the live catalog independently of any particular release or price.
+    lines = expected.read_text(encoding="utf-8").splitlines()
+    rows = [line.strip("|").split("|") for line in lines if line.startswith("| ")][1:]
+    assert rows
+    for row in rows:
+        model_id = row[1].strip()
+        metadata = model_profiles.model_table_metadata_for_model(model_id)
+        assert metadata and metadata["model_id"] == model_id, model_id
+        assert metadata["context_window"] == int(row[3].replace(",", "")), model_id
+        capabilities = model_profiles.infer_model_task_capabilities(model_id)
+        for score, tag in ((row[10], "coding"), (row[11], "agent")):
+            if score.strip() == "-":
+                assert tag not in capabilities["capability_tags"], model_id
 
 
-def test_normalized_custom_model_name_selects_latest_table_match():
+@pytest.fixture
+def capability_table(monkeypatch):
+    # Keep price, modality and score expectations stable across catalog updates.
+    table = Path(__file__).parent / "fixtures" / "models_table.md"
+    monkeypatch.setattr(model_profiles, "MODEL_LIMITS_TABLE_PATH", table)
+
+
+def test_normalized_custom_model_name_selects_latest_table_match(capability_table):
     metadata = model_profiles.model_table_metadata_for_model("deepseekv4")
     limits = model_profiles.infer_model_limits("deepseekv4")
     capabilities = model_profiles.infer_model_task_capabilities("deepseekv4")
@@ -70,7 +90,6 @@ def test_normalized_custom_model_name_selects_latest_table_match():
     assert metadata["intel_score"] == 39.5
     assert metadata["coding_score"] is None
     assert metadata["agentic_score"] is None
-    # Prices follow the 2026-10-10 models table snapshot.
     assert metadata["input_price_per_m"] == 0.3
     assert metadata["output_price_per_m"] == 1.2
     assert limits["context_window"] == 1048576
@@ -105,7 +124,7 @@ def test_normalized_multiple_matches_prefer_latest_release_over_scores(tmp_path,
     assert metadata["created"] == "2026-01-01"
 
 
-def test_table_multimodal_metadata_drives_capability_description():
+def test_table_multimodal_metadata_drives_capability_description(capability_table):
     capabilities = model_profiles.infer_model_task_capabilities("google/gemini-2.5-flash")
 
     assert "multimodal_candidate" in capabilities["capability_tags"]
@@ -113,13 +132,12 @@ def test_table_multimodal_metadata_drives_capability_description():
     assert "多模态输入：图片、音频、视频、文件" in capabilities["capability_description"]
 
 
-def test_model_task_capabilities_come_only_from_table_metadata():
+def test_model_task_capabilities_come_only_from_table_metadata(capability_table):
     cases = {
         "deepseek-v4-flash": {"low_cost_concurrency", "coding", "agent", "long_context"},
         "MiniMax-M3": {"low_cost_concurrency", "multimodal_candidate", "coding", "agent"},
-        "gpt-5.4": {"multimodal_candidate", "coding"},
+        "gpt-5.4": {"multimodal_candidate", "coding", "hard_reasoning", "research"},
         "claude-opus-4.8": {"hard_reasoning", "research", "multimodal_candidate", "coding", "agent"},
-        # 2026-10-10 snapshot prices GLM 5.2 at $7.0/M output, above the low-cost cap.
         "glm-5.2": {"coding", "agent"},
         "gemini-3.1-pro": {"multimodal_candidate", "long_context"},
         "grok-4.5": {"hard_reasoning", "research", "multimodal_candidate", "coding", "agent"},
@@ -137,11 +155,11 @@ def test_model_task_capabilities_come_only_from_table_metadata():
     assert "适合：低成本/多并发、代码、Agent" in deepseek["capability_description"]
     assert "Best for: low-cost/high-concurrency, coding, agent workflows" in deepseek["capability_description_en"]
     # Missing or lower table scores must not inherit capabilities from older releases.
-    # GPT-5.4 now carries intel 39.0 in the table, so its hard_reasoning tag is table-derived.
     for model in ("deepseek-v4-flash", "MiniMax-M3", "glm-5.2", "mimo-v2.5-pro", "kimi-k2.6"):
         tags = set(model_profiles.infer_model_task_capabilities(model)["capability_tags"])
         assert not tags & {"hard_reasoning", "research"}, model
     assert "agent" not in model_profiles.infer_model_task_capabilities("gpt-5.4")["capability_tags"]
+    assert "low_cost_concurrency" not in model_profiles.infer_model_task_capabilities("glm-5.2")["capability_tags"]
 
     unmatched = model_profiles.infer_model_task_capabilities("pixtral-large")
     assert unmatched == {
@@ -152,7 +170,7 @@ def test_model_task_capabilities_come_only_from_table_metadata():
     }
 
 
-def test_long_context_uses_actual_configured_context_not_table_maximum():
+def test_long_context_uses_actual_configured_context_not_table_maximum(capability_table):
     normal = model_profiles.infer_model_task_capabilities(
         "deepseek-v4-pro", context_window=119_808
     )
@@ -167,7 +185,7 @@ def test_long_context_uses_actual_configured_context_not_table_maximum():
     assert "long-context (256,000 tokens configured)" in long["capability_description_en"]
 
 
-def test_negative_router_prices_are_not_treated_as_low_cost():
+def test_negative_router_prices_are_not_treated_as_low_cost(capability_table):
     inferred = model_profiles.infer_model_task_capabilities(
         "openrouter/auto", context_window=512_000
     )
@@ -176,7 +194,7 @@ def test_negative_router_prices_are_not_treated_as_low_cost():
     assert "low_cost_concurrency" not in inferred["capability_tags"]
 
 
-def test_public_profile_adds_automatic_capability_description():
+def test_public_profile_adds_automatic_capability_description(capability_table):
     public = model_profiles.public_profile({
         "name": "Research model",
         "model": "gemini-3.1-pro",
@@ -192,7 +210,7 @@ def test_public_profile_adds_automatic_capability_description():
     assert "Multimodal input: image, audio, video, file" in public["capability_description_en"]
 
 
-def test_model_profile_persists_editable_capability_description(tmp_path):
+def test_model_profile_persists_editable_capability_description(tmp_path, capability_table):
     saved = model_profiles.upsert_profile(
         tmp_path,
         {
@@ -222,7 +240,7 @@ def test_model_profile_persists_editable_capability_description(tmp_path):
     assert automatic["capability_description"] != public["capability_description"]
 
 
-def test_model_profile_multimodal_mode_controls_effective_capability(tmp_path):
+def test_model_profile_multimodal_mode_controls_effective_capability(tmp_path, capability_table):
     automatic = model_profiles.upsert_profile(
         tmp_path,
         {
