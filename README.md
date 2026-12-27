@@ -168,7 +168,6 @@ SugarAgent/
 │   ├── package.json              # npm 依赖与脚本
 │   └── src/
 │       ├── main.js               # 前端入口
-│       ├── shell-body.html       # 主体 HTML 片段
 │       ├── app/
 │       │   ├── index.js          # UI 模块初始化引导
 │       │   ├── config.js         # 运行时配置读取

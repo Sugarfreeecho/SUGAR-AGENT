@@ -481,10 +481,6 @@ async function createBranchFromMessage(wrap, sourceSessionId, sourceSwitchEpoch,
     }
 }
 
-function normalizeBranchFinalText(text) {
-    return String(text || '').replace(/\s+/g, ' ').trim();
-}
-
 function copyMessageText(wrap) {
     const msg = wrap && wrap.querySelector('.message');
     const plain = msg ? (msg.innerText || '') : '';
@@ -3286,19 +3282,6 @@ function workspaceRelFromNormalizedAbs(absNorm, workDir) {
     return null;
 }
 
-function workspaceRelFromForeignWorkspaceAbs(absNorm, workDir) {
-    if (!absNorm || !workDir) return null;
-    var baseName = String(workDir || '').replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean).pop();
-    if (!baseName) return null;
-    var parts = String(absNorm || '').replace(/\\/g, '/').split('/').filter(Boolean);
-    for (var i = parts.length - 2; i >= 0; i -= 1) {
-        if (parts[i].toLowerCase() === baseName.toLowerCase()) {
-            return parts.slice(i + 1).join('/');
-        }
-    }
-    return null;
-}
-
 function stripWorkspaceRootPrefixFromRelPath(relPath) {
     var t = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
     // 路径根 = 当前会话的工作目录（getActiveWorkDir 取不到时回退全局默认目录）
@@ -3418,12 +3401,6 @@ function formatSessionListDate(sess) {
     }
     var prefix = d.getFullYear() === now.getFullYear() ? '' : (d.getFullYear() + '年');
     return prefix + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + time;
-}
-
-function sessionDateIcon() {
-    return window.MyAgentIcons
-        ? window.MyAgentIcons.icon('schedule', 'session-date-ico')
-        : '<span class="ms-icon session-date-ico" aria-hidden="true" data-i18n-skip="1" data-icon="schedule"></span>';
 }
 
 function buildSessionItemTooltipFromParts(name, dateLine, question) {

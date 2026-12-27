@@ -46,8 +46,8 @@ cd ..
 ```
 
 - **源码与 dist 必须同一个提交**；只交源码或只交 dist 都会被拒。
-- `pre-commit` 会先跑 `scripts/update_frontend_version.py`：把 `v5.YYYYMMDD` 戳刷成当天，并自动 `git add` 三个文件
-  （`frontend/index.html`、`frontend/src/shell-body.html`、`app/templates/dist/index.html`）。
+- `pre-commit` 会先跑 `scripts/update_frontend_version.py`：把 `v5.YYYYMMDD` 戳刷成当天，并自动 `git add` 两个文件
+  （`frontend/index.html`、`app/templates/dist/index.html`）。
 - 再跑 `scripts/check_frontend_commit_policy.py` → `scripts/check_frontend_dist_sync.py`：**在临时目录做一次全新 Vite 构建**，与 `app/templates/dist` 逐字节比对（`filecmp`）。不一致即拒绝提交。
 - 常见被拒原因：手改了 dist；改了源码没重新 build；`dist/index.html` 与构建产物差空行；CRLF 混乱。
   处理：`cd frontend && npm run build`，然后 `git add -A -- frontend app/templates/dist` 再提交。

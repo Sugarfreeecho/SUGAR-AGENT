@@ -18,7 +18,8 @@ def typography_page(browser_page):
         "plugins/session-todo/web/session-panel.css",
         "plugins/agent-goal/web/session-panel.css", "plugins/change-review/web/change-review.css",
     ))
-    shell = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
+    index_html = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    shell = index_html.split("<body>", 1)[1].split("</body>", 1)[0].split('<script type="module"', 1)[0]
     layout = (ROOT / "frontend/src/app/modules/layout-panels.js").read_text(encoding="utf-8")
     page.set_content(f"<!doctype html><html><head><meta charset='utf-8'><style>{styles}</style></head><body>{shell}</body></html>")
     page.evaluate("""() => {

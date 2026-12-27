@@ -27,7 +27,6 @@ SHARED = [
     'frontend/src/app/state/session-event-reducer.js',
     'frontend/src/app/modules/dock/embedder/right-column.js',
     'frontend/index.html',
-    'frontend/src/shell-body.html',
     'frontend/src/styles/app.css',
 ]
 

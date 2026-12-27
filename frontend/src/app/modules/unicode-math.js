@@ -590,10 +590,6 @@ function unicodeMathRender(source, state) {
     return out.trim();
 }
 
-function unicodeMathConvertLatex(latex) {
-    return unicodeMathRender(latex, {});
-}
-
 function unicodeMathFindClose(source, start, closer, allowNewline) {
     var i = start;
     while (i < source.length) {

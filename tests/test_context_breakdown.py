@@ -198,15 +198,14 @@ def test_backfill_never_raises_out_of_a_status_read(monkeypatch):
 
 
 def test_context_breakdown_markup_is_in_both_shells():
-    for relative in ("frontend/index.html", "frontend/src/shell-body.html"):
-        html = (ROOT / relative).read_text(encoding="utf-8")
-        assert html.count('id="ctx-breakdown"') == 1
-        assert html.count('class="ctx-card-bar"') == 1
-        assert html.count('class="ctx-card-note"') == 1
-        for lane in ("system_tokens", "tools_tokens", "message_tokens"):
-            assert html.count(f'data-lane="{lane}"') == 1
-        for label in ("系统提示词", "工具定义", "对话消息"):
-            assert label in html
+    html = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert html.count('id="ctx-breakdown"') == 1
+    assert html.count('class="ctx-card-bar"') == 1
+    assert html.count('class="ctx-card-note"') == 1
+    for lane in ("system_tokens", "tools_tokens", "message_tokens"):
+        assert html.count(f'data-lane="{lane}"') == 1
+    for label in ("系统提示词", "工具定义", "对话消息"):
+        assert label in html
 
 
 def test_frontend_passes_the_breakdown_through_the_token_store():

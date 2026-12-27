@@ -360,10 +360,16 @@ def test_streamed_stats_skip_unchanged_dom_and_keep_localization(page, runtime_i
                       "emptyTail": "", "reused": True, "recreated": True, "tailSkip": "true"}
 
 
+def _read_shell_body() -> str:
+    html = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    body = html.split("<body>", 1)[1].split("</body>", 1)[0]
+    return body.split('<script type="module"', 1)[0]
+
+
 def test_streamed_stats_do_not_restyle_unrelated_history(page):
     styles = (ROOT / "frontend/src/styles/app.css").read_text(encoding="utf-8")
     rendering = (ROOT / "frontend/src/app/modules/message-rendering.js").read_text(encoding="utf-8")
-    shell = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
+    shell = _read_shell_body()
     page.set_content(f"<style>{styles}\n*,:before,:after{{animation:none!important;transition:none!important}}</style>{shell}")
     page.evaluate("""() => {
       document.getElementById('chat-stream').innerHTML=
@@ -412,7 +418,7 @@ def test_streamed_stats_do_not_restyle_unrelated_history(page):
 
 def test_streaming_process_panel_avoids_non_composited_sheen_and_widespread_repaints(page):
     styles = (ROOT / "frontend/src/styles/app.css").read_text(encoding="utf-8")
-    shell = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
+    shell = _read_shell_body()
 
     # processInnerSheen must use GPU-composited transform instead of background-position.
     sheen_block = styles.split("@keyframes processInnerSheen {", 1)[1].split("}", 1)[0]

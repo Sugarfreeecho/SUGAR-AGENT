@@ -346,7 +346,7 @@ async function main() {
   assert.equal(sealed.frames.size, 0, 'sealed processes must not leave a perpetual animation callback');
   const follow = runtime({ currentSessionId: 's', liveAutoFollow: true, streamChatNearBottom: true,
     streamProcNearBottom: true, streamScrollFollowRaf: 0, isSubagentStreamCtx: () => false,
-    shouldGateScrollByRunSession: () => false, refreshFeedChunksInCtx() {}, refreshLiveAutoFollowPins() {} });
+    shouldGateScrollByRunSession: () => false, refreshLiveAutoFollowPins() {} });
   Object.assign(follow.context, { chatContainer: port(), processBody: port(),
     getProcessBodyElForCurrentRun: () => follow.context.processBody });
   vm.runInContext(between(scrolling, 'function followStreamProcessScroll(', 'function finishStreamScrollIfFollow('), follow.context);

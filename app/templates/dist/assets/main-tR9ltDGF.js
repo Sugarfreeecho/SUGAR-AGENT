@@ -8543,18 +8543,6 @@ function constrainSkillPickerToTitlebar() {
     e.popover.style.setProperty('--composer-popover-max-height', Math.min(cap, available) + 'px');
 }
 
-function renderSkillPickerLoading() {
-    var e = skillPickerEls();
-    if (!e.popover) return;
-    e.popover.innerHTML = '<div class="skill-picker-empty">正在加载 Skill</div>';
-}
-
-function renderSkillPickerError(err) {
-    var e = skillPickerEls();
-    if (!e.popover) return;
-    e.popover.innerHTML = '<div class="skill-picker-empty">Skill 加载失败：' + skillPickerEscape(err && err.message ? err.message : err) + '</div>';
-}
-
 function skillPickerToggleIcon(action) {
     var name = action === 'enable' ? 'power_settings_new' : 'block';
     return (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon(name) : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';
@@ -10232,12 +10220,6 @@ function queryFeedChunksInCtx(ctx, selector) {
         });
     });
     return out;
-}
-
-function refreshFeedChunksInCtx(ctx, selector) {
-    queryFeedChunksInCtx(ctx, selector).forEach(function (ch) {
-        scheduleFeedChunkOverflowRefresh(ch);
-    });
 }
 
 function feedChunkCollapsedMax(chunk) {
@@ -14856,10 +14838,6 @@ function unicodeMathRender(source, state) {
     return out.trim();
 }
 
-function unicodeMathConvertLatex(latex) {
-    return unicodeMathRender(latex, {});
-}
-
 function unicodeMathFindClose(source, start, closer, allowNewline) {
     var i = start;
     while (i < source.length) {
@@ -15546,10 +15524,6 @@ async function createBranchFromMessage(wrap, sourceSessionId, sourceSwitchEpoch,
         }
         if (branchUiOperationsBySession.get(sourceSessionId) === operation) branchUiOperationsBySession.delete(sourceSessionId);
     }
-}
-
-function normalizeBranchFinalText(text) {
-    return String(text || '').replace(/\\s+/g, ' ').trim();
 }
 
 function copyMessageText(wrap) {
@@ -18353,19 +18327,6 @@ function workspaceRelFromNormalizedAbs(absNorm, workDir) {
     return null;
 }
 
-function workspaceRelFromForeignWorkspaceAbs(absNorm, workDir) {
-    if (!absNorm || !workDir) return null;
-    var baseName = String(workDir || '').replace(/\\\\/g, '/').replace(/\\/+$/, '').split('/').filter(Boolean).pop();
-    if (!baseName) return null;
-    var parts = String(absNorm || '').replace(/\\\\/g, '/').split('/').filter(Boolean);
-    for (var i = parts.length - 2; i >= 0; i -= 1) {
-        if (parts[i].toLowerCase() === baseName.toLowerCase()) {
-            return parts.slice(i + 1).join('/');
-        }
-    }
-    return null;
-}
-
 function stripWorkspaceRootPrefixFromRelPath(relPath) {
     var t = String(relPath || '').replace(/\\\\/g, '/').replace(/^\\/+/, '');
     // 路径根 = 当前会话的工作目录（getActiveWorkDir 取不到时回退全局默认目录）
@@ -18485,12 +18446,6 @@ function formatSessionListDate(sess) {
     }
     var prefix = d.getFullYear() === now.getFullYear() ? '' : (d.getFullYear() + '年');
     return prefix + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + time;
-}
-
-function sessionDateIcon() {
-    return window.MyAgentIcons
-        ? window.MyAgentIcons.icon('schedule', 'session-date-ico')
-        : '<span class="ms-icon session-date-ico" aria-hidden="true" data-i18n-skip="1" data-icon="schedule"></span>';
 }
 
 function buildSessionItemTooltipFromParts(name, dateLine, question) {

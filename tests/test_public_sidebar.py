@@ -14,18 +14,17 @@ def test_public_sidebar_runtime():
 
 
 def test_public_sidebar_shell_markup_in_both_sources():
-    for relative in ("frontend/index.html", "frontend/src/shell-body.html"):
-        html = (ROOT / relative).read_text(encoding="utf-8")
-        assert html.count('class="pubar-head"') == 1
-        assert html.count('class="pubar-tabs" role="tablist"') == 1
-        assert html.count('class="pubar-panes"') == 1
-        assert 'class="pubar-collapse"' not in html  # 头部不再设折叠按钮，开合仅经右缘把手
-        assert html.count('id="plugin-session-panels"') == 1
-        assert html.count('id="todo-edge-tab"') == 1
-        assert 'aria-label="折叠会话状态面板"' in html  # 语义保留在把手上
-        assert html.count('id="pubar-narrow-strip"') == 1  # 窄态条目区（输入框上方）
-        assert html.count('id="pubar-narrow-popover"') == 1  # 条目点击弹出的专用浮窗
-        assert "data-pubar-pane" not in html  # 页签内容宿主由 JS 创建，标记保持最小
+    html = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert html.count('class="pubar-head"') == 1
+    assert html.count('class="pubar-tabs" role="tablist"') == 1
+    assert html.count('class="pubar-panes"') == 1
+    assert 'class="pubar-collapse"' not in html  # 头部不再设折叠按钮，开合仅经右缘把手
+    assert html.count('id="plugin-session-panels"') == 1
+    assert html.count('id="todo-edge-tab"') == 1
+    assert 'aria-label="折叠会话状态面板"' in html  # 语义保留在把手上
+    assert html.count('id="pubar-narrow-strip"') == 1  # 窄态条目区（输入框上方）
+    assert html.count('id="pubar-narrow-popover"') == 1  # 条目点击弹出的专用浮窗
+    assert "data-pubar-pane" not in html  # 页签内容宿主由 JS 创建，标记保持最小
 
 
 def test_public_sidebar_module_is_wired_into_the_bootstrapper():

@@ -69,7 +69,7 @@ def test_advanced_env_does_not_synthesize_agent_team_defaults(tmp_path, monkeypa
 
 
 def test_agent_team_controls_are_present_and_wired():
-    shell = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
+    shell = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
     settings = (ROOT / "frontend/src/app/modules/settings.js").read_text(encoding="utf-8")
     index = (ROOT / "frontend/src/app/index.js").read_text(encoding="utf-8")
     assert "agent-team" not in shell.lower()

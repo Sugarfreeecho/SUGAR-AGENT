@@ -169,44 +169,6 @@ async function loadPluginSessionPanelRenderers(rows) {
     pluginSessionPanelRenderers = loaded;
 }
 
-export function normalizePluginNavigationContributions(rows) {
-    if (!Array.isArray(rows)) return [];
-    const seen = new Set();
-    return rows.slice(0, 64).flatMap(function (raw) {
-        if (!raw || typeof raw !== 'object' || raw.slot !== 'navigation') return [];
-        const pluginId = String(raw.plugin_id || '').trim();
-        const id = String(raw.id || '').trim();
-        const label = String(raw.label || '').trim();
-        const description = String(raw.description || '').trim();
-        const expectedHref = `/plugins/${pluginId}`;
-        const key = `${pluginId}:${id}`;
-        if (!PLUGIN_ID_PATTERN.test(pluginId)
-            || !CONTRIBUTION_ID_PATTERN.test(id)
-            || !label
-            || label.length > 64
-            || description.length > 200
-            || String(raw.href || '') !== expectedHref
-            || seen.has(key)) {
-            return [];
-        }
-        seen.add(key);
-        const parsedOrder = Number(raw.order);
-        return [{
-            pluginId,
-            id,
-            label,
-            description,
-            href: expectedHref,
-            order: Number.isFinite(parsedOrder) ? parsedOrder : 100,
-        }];
-    }).sort(function (left, right) {
-        return left.order - right.order
-            || left.label.localeCompare(right.label)
-            || left.pluginId.localeCompare(right.pluginId)
-            || left.id.localeCompare(right.id);
-    });
-}
-
 function contributionOrder(raw) {
     const parsed = Number(raw && raw.order);
     return Number.isFinite(parsed) ? Math.max(-10000, Math.min(10000, parsed)) : 100;

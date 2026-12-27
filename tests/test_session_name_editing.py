@@ -4,7 +4,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SESSION_MANAGEMENT = ROOT / "frontend/src/app/modules/session-management.js"
 SHARED_DIALOGS = ROOT / "frontend/src/app/modules/shared-state-and-dialogs.js"
-SHELL_BODY = ROOT / "frontend/src/shell-body.html"
 INDEX_HTML = ROOT / "frontend/index.html"
 
 
@@ -49,10 +48,7 @@ def test_switch_session_updates_active_state_without_direct_list_render():
 def test_session_rename_uses_modal_input_for_menu_and_double_click():
     sessions = SESSION_MANAGEMENT.read_text(encoding="utf-8")
     dialogs = SHARED_DIALOGS.read_text(encoding="utf-8")
-    shells = [
-        SHELL_BODY.read_text(encoding="utf-8"),
-        INDEX_HTML.read_text(encoding="utf-8"),
-    ]
+    index_html = INDEX_HTML.read_text(encoding="utf-8")
 
     rename_start = sessions.index("async function renameSessionFromMenu(sess) {")
     rename_end = sessions.index("async function exportSessionFromMenu(sess) {", rename_start)
@@ -63,7 +59,7 @@ def test_session_rename_uses_modal_input_for_menu_and_double_click():
     assert "contentEditable" not in sessions
     assert "nameEl.addEventListener('dblclick'" in sessions
     assert "renameSessionFromMenu(current)" in sessions
-    assert all('id="ui-modal-input"' in shell for shell in shells)
+    assert 'id="ui-modal-input"' in index_html
     assert "closeUiModal(value);" in dialogs
 
 

@@ -11,14 +11,12 @@ Exits 0 always (idempotent); prints the effective version.
 from __future__ import annotations
 
 import re
-import sys
 from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = [
     ROOT / "frontend" / "index.html",
-    ROOT / "frontend" / "src" / "shell-body.html",
     ROOT / "app" / "templates" / "dist" / "index.html",
 ]
 TOKEN_RE = re.compile(r"v\d+\.\d{8}")

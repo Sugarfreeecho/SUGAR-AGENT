@@ -5,13 +5,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_sidebar_runtime_footer_is_present_in_source_markup() -> None:
-    for relative_path in ("frontend/index.html", "frontend/src/shell-body.html"):
-        markup = (ROOT / relative_path).read_text(encoding="utf-8")
-        assert 'class="sidebar-runtime"' in markup
-        assert 'id="sidebar-runtime-link"' in markup
-        assert 'href="/execution-dashboard"' not in markup
-        assert 'id="sidebar-runtime-status"' in markup
-        assert 'id="sidebar-runtime-version"' in markup
+    markup = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert 'class="sidebar-runtime"' in markup
+    assert 'id="sidebar-runtime-link"' in markup
+    assert 'href="/execution-dashboard"' not in markup
+    assert 'id="sidebar-runtime-status"' in markup
+    assert 'id="sidebar-runtime-version"' in markup
     # 执行看板页面已并入设置中心，独立插件页不再存在。
     assert not (ROOT / "plugins/execution-dashboard").exists()
     assert (ROOT / "app/templates/static/settings/sections_usage.js").is_file()
@@ -33,13 +32,9 @@ def test_sidebar_uses_dated_product_version() -> None:
     import re
 
     pattern = re.compile(r'class="sidebar-runtime-version">(v5\.\d{8})</span>')
-    versions = []
-    for relative_path in ("frontend/index.html", "frontend/src/shell-body.html"):
-        markup = (ROOT / relative_path).read_text(encoding="utf-8")
-        match = pattern.search(markup)
-        assert match, f"{relative_path} missing dated sidebar-runtime-version"
-        versions.append(match.group(1))
-    assert len(set(versions)) == 1, f"version mismatch across markup: {versions}"
+    markup = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    match = pattern.search(markup)
+    assert match, "frontend/index.html missing dated sidebar-runtime-version"
 
 
 def test_sidebar_runtime_footer_has_theme_aware_styles() -> None:

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import {
     installPluginUiContributions,
-    normalizePluginNavigationContributions,
     normalizePluginMessageRenderers,
     normalizePluginComposerActions,
     normalizePluginSessionUiResponse,
@@ -41,41 +40,6 @@ assert.deepEqual(normalizePluginSessionPanelRenderers([{
     pluginId: 'session-todo', id: 'current-plan',
     moduleUrl: '/plugin-assets/session-todo/session-panel.js?v=abc',
     styleUrl: '/plugin-assets/session-todo/session-panel.css?v=abc',
-}]);
-
-const rows = normalizePluginNavigationContributions([
-    {
-        plugin_id: 'game-arena',
-        id: 'main',
-        slot: 'navigation',
-        label: '<img src=x onerror=alert(1)>',
-        description: 'safe text',
-        href: '/plugins/game-arena',
-        order: 50,
-    },
-    {
-        plugin_id: 'bad',
-        id: 'main',
-        slot: 'navigation',
-        label: 'Redirect',
-        href: 'https://evil.example',
-    },
-    {
-        plugin_id: 'game-arena',
-        id: 'main',
-        slot: 'navigation',
-        label: 'Duplicate',
-        href: '/plugins/game-arena',
-    },
-]);
-
-assert.deepEqual(rows, [{
-    pluginId: 'game-arena',
-    id: 'main',
-    label: '<img src=x onerror=alert(1)>',
-    description: 'safe text',
-    href: '/plugins/game-arena',
-    order: 50,
 }]);
 
 const messageRows = [

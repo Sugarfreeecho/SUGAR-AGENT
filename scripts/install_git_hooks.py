@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 import stat
 from pathlib import Path
 
@@ -13,7 +12,7 @@ HOOKS = ROOT / ".git" / "hooks"
 
 PRE_COMMIT_BODY = """#!/bin/sh
 python scripts/update_frontend_version.py
-git add frontend/index.html frontend/src/shell-body.html app/templates/dist/index.html 2>/dev/null || true
+git add frontend/index.html app/templates/dist/index.html 2>/dev/null || true
 python scripts/check_frontend_commit_policy.py
 """
 

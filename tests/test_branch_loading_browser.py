@@ -33,7 +33,7 @@ def page():
             function loadSessions() {refreshes++;}
             function isSessionRunning() {return false;}
             var sessionStore={upsert:r=>stored.push(r)};
-        ''' + source[source.index('var branchRequestsByAnchor'):source.index('function normalizeBranchFinalText(')]
+        ''' + source[source.index('var branchRequestsByAnchor'):source.index('function copyMessageText(')]
             + source[source.index('function onMessageToolbarClick('):source.index('function attachMessageToolbar(')]
             + '''document.querySelector('[data-act="branch"]').onclick=()=>onMessageToolbarClick(wrap,'assistant','branch');''')
         yield page

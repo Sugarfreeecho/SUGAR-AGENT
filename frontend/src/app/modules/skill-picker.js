@@ -140,18 +140,6 @@ function constrainSkillPickerToTitlebar() {
     e.popover.style.setProperty('--composer-popover-max-height', Math.min(cap, available) + 'px');
 }
 
-function renderSkillPickerLoading() {
-    var e = skillPickerEls();
-    if (!e.popover) return;
-    e.popover.innerHTML = '<div class="skill-picker-empty">正在加载 Skill</div>';
-}
-
-function renderSkillPickerError(err) {
-    var e = skillPickerEls();
-    if (!e.popover) return;
-    e.popover.innerHTML = '<div class="skill-picker-empty">Skill 加载失败：' + skillPickerEscape(err && err.message ? err.message : err) + '</div>';
-}
-
 function skillPickerToggleIcon(action) {
     var name = action === 'enable' ? 'power_settings_new' : 'block';
     return (window.MyAgentIcons && window.MyAgentIcons.icon) ? window.MyAgentIcons.icon(name) : '<span class="ms-icon" aria-hidden="true" data-i18n-skip="1" data-icon="' + name + '"></span>';

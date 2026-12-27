@@ -153,7 +153,6 @@ def test_permission_mode_ui_regressions():
         encoding="utf-8"
     )
     css = (ROOT / "frontend/src/styles/app.css").read_text(encoding="utf-8")
-    html = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
     index_html = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
     interactions = (ROOT / "frontend/src/app/modules/human-interactions.js").read_text(
         encoding="utf-8"
@@ -199,20 +198,15 @@ def test_permission_mode_ui_regressions():
     assert "maybeShowEgressPartialNotice" in permissions
     assert "permission-mode-ico" in css
     assert "permission-mode-desc" in css
-    assert "Agent 的操作应如何获得审批？" in html
-    assert "permission-mode-option" in html
-    # The vite entry (frontend/index.html) is the file that actually gets
-    # served; shell-body.html must stay in sync with it. The legacy sandbox
-    # badge must be gone from both.
+    # The vite entry (frontend/index.html) is the single source of truth for
+    # the served shell; the legacy sandbox badge must be absent.
     assert "Agent 的操作应如何获得审批？" in index_html
     assert "permission-mode-option" in index_html
-    assert 'id="settings-security-rules-list"' not in html
     assert 'id="settings-security-rules-list"' not in index_html
     assert "id: 'security'" in advanced_settings
     assert "'/api/security/rules?session_id='" in advanced_settings
     assert "'/api/security/extensions'" in advanced_settings
     assert 'data-field="domains"' in advanced_settings
-    assert "permission-sandbox-status" not in html
     assert "permission-sandbox-status" not in index_html
     assert "PERMISSION_MODE_ICONS" in permissions
     assert "permission-mode-ico" in permissions
@@ -259,7 +253,6 @@ def test_permission_mode_ui_regressions():
     assert "allow_external_workspace_ops" in advanced_settings
     assert "settings-external-ops" not in permissions
     assert "settings-external-ops" not in index_html
-    assert "settings-external-ops" not in html
     assert "是否授权目录 {dir_hint}？" in agent_loop
     assert "确认执行工具（已授权目录 {hint}）" in agent_loop
     assert "确认执行工具（已允许本次目录 {hint}）" in agent_loop

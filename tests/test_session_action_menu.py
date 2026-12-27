@@ -5,7 +5,6 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 SESSION_MANAGEMENT = ROOT / "frontend/src/app/modules/session-management.js"
 MESSAGE_RENDERING = ROOT / "frontend/src/app/modules/message-rendering.js"
-SHELL_BODY = ROOT / "frontend/src/shell-body.html"
 INDEX_HTML = ROOT / "frontend/index.html"
 APP_STYLES = ROOT / "frontend/src/styles/app.css"
 
@@ -52,10 +51,10 @@ def test_export_menu_download_runtime():
 def test_titlebar_has_persistent_session_action_menu():
     sessions = SESSION_MANAGEMENT.read_text(encoding="utf-8")
     rendering = MESSAGE_RENDERING.read_text(encoding="utf-8")
-    shells = [SHELL_BODY.read_text(encoding="utf-8"), INDEX_HTML.read_text(encoding="utf-8")]
+    index_html = INDEX_HTML.read_text(encoding="utf-8")
     styles = APP_STYLES.read_text(encoding="utf-8")
 
-    assert all('id="breadcrumb-session-actions"' in shell for shell in shells)
+    assert 'id="breadcrumb-session-actions"' in index_html
     assert "function syncTitlebarSessionMenu(sess)" in sessions
     assert "bindSessionActionMenu(wrap" in sessions
     assert "syncTitlebarSessionMenu(sess" in rendering

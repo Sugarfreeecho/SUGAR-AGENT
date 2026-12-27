@@ -6,11 +6,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_theme_picker_exposes_light_dark_and_purple_variants() -> None:
     """三档主题现在由设置中心承载：聊天页只留齿轮入口 + 浮层。"""
-    for relative_path in ("frontend/index.html", "frontend/src/shell-body.html"):
-        markup = (ROOT / relative_path).read_text(encoding="utf-8")
-        assert 'id="settings-modal-root"' not in markup
-        assert 'id="settings-center-overlay"' in markup
-        assert 'id="sidebar-settings-btn"' in markup
+    markup = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert 'id="settings-modal-root"' not in markup
+    assert 'id="settings-center-overlay"' in markup
+    assert 'id="sidebar-settings-btn"' in markup
 
     section = (ROOT / "app/templates/static/settings/sections_basic.js").read_text(encoding="utf-8")
     assert "{ v: 'light'" in section
@@ -55,7 +54,7 @@ def test_theme_labels_are_translated() -> None:
 
 def test_workspace_side_panels_share_the_same_visual_system() -> None:
     styles = (ROOT / "frontend/src/styles/app.css").read_text(encoding="utf-8")
-    shell = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
+    shell = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
     toc_source = (
         ROOT / "frontend/src/app/modules/toc-todo.js"
     ).read_text(encoding="utf-8")

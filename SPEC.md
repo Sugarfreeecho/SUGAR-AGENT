@@ -314,8 +314,7 @@ Agent 团队调度：活动团队会话跟踪 + 事件驱动调度器（状态�
 
 ### 6.1 页面结构
 
-- `frontend/index.html` 是页面 shell。
-- `frontend/src/shell-body.html` 承载主体 HTML 片段。
+- `frontend/index.html` 是页面 shell，承载主体 HTML 片段。
 - `frontend/src/main.js` 引入 CSS、路径选择器和 UI 入口。
 - `frontend/src/app/index.js` 负责按既有顺序初始化 UI 模块。
 

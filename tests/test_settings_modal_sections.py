@@ -5,16 +5,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_redundant_settings_sections_are_removed() -> None:
-    for relative_path in ("frontend/index.html", "frontend/src/shell-body.html"):
-        markup = (ROOT / relative_path).read_text(encoding="utf-8")
-        assert 'id="settings-ask-user-off"' not in markup
-        assert 'id="settings-ask-user-on"' not in markup
-        assert 'id="settings-ask-user-status"' not in markup
-        assert 'id="settings-execution-dashboard"' not in markup
+    markup = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert 'id="settings-ask-user-off"' not in markup
+    assert 'id="settings-ask-user-on"' not in markup
+    assert 'id="settings-ask-user-status"' not in markup
+    assert 'id="settings-execution-dashboard"' not in markup
 
 
 def test_runtime_footer_remains_the_dashboard_entrypoint() -> None:
-    markup = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
+    markup = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
 
     assert 'id="sidebar-runtime-link"' in markup
     assert 'href="/execution-dashboard"' not in markup
@@ -26,15 +25,14 @@ def test_runtime_footer_remains_the_dashboard_entrypoint() -> None:
 
 def test_gear_entry_opens_the_settings_center_overlay() -> None:
     """左上角齿轮不再弹「界面设置」弹窗，改为应用内浮层打开 /settings。"""
-    for relative_path in ("frontend/index.html", "frontend/src/shell-body.html"):
-        markup = (ROOT / relative_path).read_text(encoding="utf-8")
-        assert 'id="settings-modal-root"' not in markup
-        assert 'id="sidebar-settings-btn"' in markup
-        assert 'id="settings-center-overlay"' in markup
-        assert 'id="settings-center-frame"' in markup
-        # 旧的「高级设置」= 额外标签页，已随弹窗移除
-        assert 'id="settings-env-advanced"' not in markup
-        assert 'window.open(' not in markup
+    markup = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert 'id="settings-modal-root"' not in markup
+    assert 'id="sidebar-settings-btn"' in markup
+    assert 'id="settings-center-overlay"' in markup
+    assert 'id="settings-center-frame"' in markup
+    # 旧的「高级设置」= 额外标签页，已随弹窗移除
+    assert 'id="settings-env-advanced"' not in markup
+    assert 'window.open(' not in markup
 
     settings = (ROOT / "frontend/src/app/modules/settings.js").read_text(encoding="utf-8")
     assert "openSettingsCenter" in settings

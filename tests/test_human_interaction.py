@@ -539,7 +539,6 @@ def test_frontend_human_interaction_contract_is_wired():
 
     root = Path(__file__).resolve().parents[1]
     module = (root / "frontend/src/app/modules/human-interactions.js").read_text(encoding="utf-8")
-    shell = (root / "frontend/src/shell-body.html").read_text(encoding="utf-8")
     index_html = (root / "frontend/index.html").read_text(encoding="utf-8")
     dispatch = (root / "frontend/src/app/modules/event-dispatch.js").read_text(encoding="utf-8")
     rendering = (root / "frontend/src/app/modules/message-rendering.js").read_text(encoding="utf-8")
@@ -547,9 +546,7 @@ def test_frontend_human_interaction_contract_is_wired():
     assert "sessionStorage" in module
     assert "selected_option_ids" in module
     assert "syncHumanInteractionSessionSummary(sid);" in module
-    assert 'id="human-interaction-banner"' in shell
-    # frontend/index.html is Vite's real entrypoint. Checking only the shell
-    # fragment can pass while the banner is absent from the served page.
+    # frontend/index.html is Vite's single shell entrypoint.
     assert 'id="human-interaction-banner"' in index_html
     assert "renderHumanInteractionEvent" in dispatch
     assert "function humanInteractionToolSlot" in module

@@ -64,7 +64,6 @@ def test_send_preflight_does_not_consume_state_before_lock():
 
 
 def test_agent_team_controls_are_present_in_both_html_sources():
-    for relative in ("frontend/index.html", "frontend/src/shell-body.html"):
-        html = (ROOT / relative).read_text(encoding="utf-8")
-        assert 'id="agent-team-modal-root"' not in html
+    html = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert 'id="agent-team-modal-root"' not in html
     assert (ROOT / "plugins/agent-team/web/index.html").is_file()

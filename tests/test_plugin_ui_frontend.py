@@ -255,14 +255,13 @@ def test_change_review_stats_treat_missing_line_counts_as_unmeasured():
 
 
 def test_plugin_navigation_host_is_removed_from_both_html_sources():
-    for relative in ("frontend/index.html", "frontend/src/shell-body.html"):
-        html = (ROOT / relative).read_text(encoding="utf-8")
-        assert 'id="plugin-navigation"' not in html
-        assert html.count('id="plugin-session-panels"') == 1
-        assert html.count('id="plugin-composer-actions"') == 1
-        # 「界面设置」弹窗已由设置中心取代：插件贡献的设置槽位改在设置中心的「插件」分区里汇总
-        assert 'id="settings-modal-root"' not in html
-        assert 'id="plugin-settings-sections"' not in html
+    html = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert 'id="plugin-navigation"' not in html
+    assert html.count('id="plugin-session-panels"') == 1
+    assert html.count('id="plugin-composer-actions"') == 1
+    # 「界面设置」弹窗已由设置中心取代：插件贡献的设置槽位改在设置中心的「插件」分区里汇总
+    assert 'id="settings-modal-root"' not in html
+    assert 'id="plugin-settings-sections"' not in html
 
 
 def test_plugin_settings_contributions_surface_in_the_settings_center():
@@ -348,7 +347,6 @@ def test_game_arena_declares_navigation_without_core_frontend_coupling():
     assert "settings_schema" in manifest
     for relative in (
         "frontend/index.html",
-        "frontend/src/shell-body.html",
         "frontend/src/app/index.js",
         "frontend/src/app/plugin-ui-slots.js",
     ):
@@ -357,7 +355,7 @@ def test_game_arena_declares_navigation_without_core_frontend_coupling():
 
 def test_goal_and_todo_specialized_ui_remains_owned_by_plugins():
     source = (ROOT / "frontend/src/app/plugin-ui-slots.js").read_text(encoding="utf-8")
-    shell = (ROOT / "frontend/src/shell-body.html").read_text(encoding="utf-8")
+    shell = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
     assert "chat-goal-card" not in source
     assert "chat-todo-plan-panel" not in source
     assert "chat-goal-card" not in shell

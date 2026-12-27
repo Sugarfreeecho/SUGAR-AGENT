@@ -386,12 +386,6 @@ function queryFeedChunksInCtx(ctx, selector) {
     return out;
 }
 
-function refreshFeedChunksInCtx(ctx, selector) {
-    queryFeedChunksInCtx(ctx, selector).forEach(function (ch) {
-        scheduleFeedChunkOverflowRefresh(ch);
-    });
-}
-
 function feedChunkCollapsedMax(chunk) {
     var styles = getComputedStyle(chunk);
     var line = parseFloat(styles.getPropertyValue('--line')) || 21.6;

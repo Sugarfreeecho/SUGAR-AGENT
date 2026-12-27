@@ -728,9 +728,8 @@ def test_goal_judge_runs_at_completion_boundary_with_startup_recovery_only():
 
 
 def test_goal_ui_is_plugin_owned_not_built_into_the_main_shell():
-    for relative_path in ("frontend/index.html", "frontend/src/shell-body.html"):
-        markup = (ROOT / relative_path).read_text(encoding="utf-8")
-        assert 'id="chat-goal-card"' not in markup
+    markup = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    assert 'id="chat-goal-card"' not in markup
     assert 'id="review-card"' in (ROOT / "plugins/agent-goal/web/view.js").read_text(encoding="utf-8")
     return
     assert "syncGoalTodoPanelVisibility()" in renderer
