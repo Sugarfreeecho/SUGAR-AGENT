@@ -67,7 +67,7 @@ def bili_page(browser_page, tmp_path):
 
     page.route("**/*", route)
     page.goto("http://bili.test/")
-    page.wait_for_selector('#task-card tr[data-id="first"]')
+    page.wait_for_selector('#task-card tr[data-id="first"]', state="attached")
     yield page, rows, requests, tmp_path
     page.close()
     assert errors == []
@@ -75,9 +75,11 @@ def bili_page(browser_page, tmp_path):
 
 def test_task_editor_statistics_and_scoped_report(bili_page):
     page, rows, requests, tmp_path = bili_page
+    page.locator('[data-tab="inbound"]').click()
+    page.locator('#in-jobs').get_by_text("待核对", exact=False).first.wait_for()
+    page.locator('[data-tab="tasks"]').click()
     assert page.locator('#task-card tr[data-id="first"]').inner_text().find("2 / 5") >= 0
     assert page.locator('#task-card tr[data-id="first"] b').inner_text() == "教程 <测试>"
-    assert page.locator('#in-jobs').inner_text().find("待核对") >= 0
     page.locator('button[data-act="edit"]').click()
     page.wait_for_selector('#task-editor[open]')
     assert page.locator('#task-editor [data-field-id="min_interval_minutes"]').input_value() == "45"
@@ -90,14 +92,29 @@ def test_task_editor_statistics_and_scoped_report(bili_page):
     page.wait_for_selector('#task-editor:not([open])', state="attached")
     assert requests[-1]["daily_quota"] == 0
     assert requests[-1]["name"] == "已编辑任务"
+    page.locator('#task-card').screenshot(path=str(screenshot_dir / "tasks.png"))
     page.locator('button[data-act="report"]').click()
     page.wait_for_function("document.getElementById('report-box').textContent.includes('这条任务的日报')")
-    page.locator('#task-card').screenshot(path=str(screenshot_dir / "tasks.png"))
+    assert page.locator('#report-box').is_visible()
+
+
+def test_task_report_does_not_override_later_tab_choice(bili_page):
+    page, _, _, _ = bili_page
+    page.locator('[data-tab="tasks"]').click()
+    # Switch away in the same turn, before the report request can finish.
+    page.evaluate("""() => {
+        document.querySelector('button[data-act="report"]').click();
+        document.querySelector('[data-tab="settings"]').click();
+    }""")
+    page.wait_for_function("document.getElementById('report-box').textContent.includes('这条任务的日报')")
+    assert page.locator('#settings-form').is_visible()
+    assert page.locator('#report-box').is_hidden()
 
 
 def test_task_form_is_usable_on_narrow_page(bili_page):
     page, rows, requests, _ = bili_page
     page.set_viewport_size({"width": 390, "height": 844})
+    page.locator('[data-tab="tasks"]').click()
     page.locator('#task-add').click()
     page.wait_for_selector('#task-editor[open]')
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
@@ -111,6 +128,7 @@ def test_task_form_is_usable_on_narrow_page(bili_page):
 
 def test_global_settings_render_and_save_host_response(bili_page):
     page, _, requests, _ = bili_page
+    page.locator('[data-tab="settings"]').click()
     switch = page.locator('#settings-form [data-field-id="inbound_reply"]')
     assert switch.input_value() == "true"
     switch.select_option("false")
@@ -121,6 +139,7 @@ def test_global_settings_render_and_save_host_response(bili_page):
 
 def test_full_system_prompt_editor_saves_and_restores_one_kind(bili_page):
     page, _, requests, _ = bili_page
+    page.locator('[data-tab="prompts"]').click()
     editor = page.locator('[data-prompt-kind="dm"]')
     editor.fill('你是专属聊天助手。\n普通 JSON {"a":1} 和 {{uid}} 保持完整。')
     page.locator('[data-prompt-save="dm"]').click()

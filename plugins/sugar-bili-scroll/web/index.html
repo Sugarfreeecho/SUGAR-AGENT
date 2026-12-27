@@ -906,6 +906,9 @@ function taskAdd(){ taskEdit(''); }
 async function taskReport(id){
   const r=await taskCall(API+'/report?task_id='+encodeURIComponent(id));
   $('report-box').textContent=r.exists?r.text:'这条任务今天还没有日报。';
+  // A late response must not take the user away from another tab.
+  if(!$('task-card').classList.contains('on')) return;
+  showTab('report');
   $('report-box').scrollIntoView({behavior:'smooth',block:'center'});
 }
 document.addEventListener('click',async event=>{
