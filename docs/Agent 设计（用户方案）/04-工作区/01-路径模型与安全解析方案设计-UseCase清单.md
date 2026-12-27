@@ -1,6 +1,6 @@
 # 路径模型与安全解析 · 功能方案设计（UseCase 清单）
 
-- 版本：2026-10-11 v5（覆盖至：当前工作区；有效根贯通——子代理/worktree/提示/终端/浏览/扩展与桌面入口）
+- 版本 2026-12-27 v6（补充 Shell 内联代码的路径判定）
 - 用途：逐条审查（四字段格式）。
 - 适用实现：`app/agent_harness.py`（WORK_DIR 与会话目录）、`app/agent_loop.py`（执行根接线）、`app/agent_tools.py`（路径解析）、`app/session_authorized_dirs.py`（规范化）、`app/webui.py::create_session`。
 - 上级：`00-工作区整体设计.md`
@@ -34,7 +34,8 @@
 - **依据**：`_path_is_sensitive_tool_resource / _sensitive_tool_resource_error`。
 
 ### UC-4A5 Shell 路径解析基准（workdir）
-- **触发**：run_shell 命令使用相对路径（含 `..`），或显式传入 `workdir`。
+- **触发条件**为 `run_shell` 命令使用相对路径（含 `..`）、显式传入 `workdir`，或在解释器内联代码中引用路径。
+- **内联代码**中的 POSIX 绝对路径参与目录权限检查。解析 `python -c` 和 `node -e` 时，`split('/')` 中的分隔符不会触发根目录检查。同一段代码中显式读取根目录的路径仍需检查。
 - **预期现象**：相对路径 token 按**生效工作目录**解析（`workdir` 参数；未指定 = 工作区根），与命令实际执行语义一致；`workdir` 在子目录时，`..` 回到工作区其他目录不误判为越界；按基准解析后仍逃出工作区的删除维持强制单次审批（红框，见 ../07-权限审批/02 UC-7B3）。
 - **规则与边界**：Windows 虚拟根 `/foo` → 工作区根（不随 `workdir` 变）；只读 git `-C`/`--git-dir`/`--work-tree` 白名单不受影响；含空格但未加引号的绝对路径视为歧义输入，保持保守（按越界处理）；分类与后续 `required_dirs` 复核使用同一基准，避免二次判定反转。
 - **依据**：`agent_tools._resolve_shell_working_dir` L1070、`_resolve_shell_token_for_workspace_restrict` L1244、`_outside_workspace_tokens` L1288；`security/runtime._effective_shell_base` L201。
@@ -80,7 +81,7 @@
 | UC-4A2 | `agent_tools.py` L233–264 |
 | UC-4A3 | L282–345、`session_authorized_dirs.py` L13–49 |
 | UC-4A4 | L398–445 |
-| UC-4A5 | `agent_tools.py` L1070、L1244–1454；`security/runtime.py` L201、L224 起 |
+| UC-4A5 | `agent_tools._resolve_shell_token_for_workspace_restrict`、`security.runtime._effective_shell_base`、`security.shell_ast.extract_paths_from_code_string` |
 | UC-4A6 | `agent_harness.load_app_dotenv`；`scripts/subagent_ui_verify.py` |
 | UC-4A7 | `webui.create_session`、`SessionManager.get_or_create_session`、`session_work_root* / session_work_dir_projection` 与执行根接线 |
 | UC-4A8 | `agent_subagent.py` worktree 定位/清理、`agent_harness.create_subagent_session`、`agent_loop.py` 提示/终端/权限接线、`webui.py` 浏览接口、`session_authorized_dirs.py` |
@@ -88,6 +89,7 @@
 
 ## 5. 版本记录
 
+- 2026-12-27 v6 补充 UC-4A5 中 POSIX 绝对路径与字符串分隔符的判定规则。
 - 2026-10-11 v5：新增 UC-4A8（有效根贯通：子代理继承与父链补齐、worktree 按项目仓库、提示/终端/权限、浏览/预览会话身份、MCP/插件与 Hook 根注入、`temporary` 清理与超长结果绝对路径）与 UC-4A9（`workspace_paths`/`config_paths` 无副作用解析与桌面/脚本入口）；修正 §3 中"浏览接口仍按全局根"的旧边界。
 - 2026-10-07 v4：新增 UC-4A7，记录会话目录创建校验、不可变语义、默认目录归并、执行/安全/审计根统一和全局集中存储边界；UC-4A1 改为按会话工具工作根描述。
 

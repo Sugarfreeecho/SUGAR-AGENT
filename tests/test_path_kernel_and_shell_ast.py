@@ -119,6 +119,23 @@ def test_shell_ast_python_ast_extracts_home_env_and_literals():
     assert extract_paths_from_code_string(code_safe, language="python", include_relative_traversal=True) == []
 
 
+@pytest.mark.parametrize("interpreter", ["python -c", "node -e"])
+def test_inline_code_checks_absolute_paths_against_workspace(tmp_path, interpreter):
+    ws = tmp_path / "workspace with spaces"
+    ws.mkdir()
+    inside = (ws / "report.txt").as_posix()
+    outside = (tmp_path / "other files" / "report.txt").as_posix()
+    command = f'{interpreter} "parts = \'a/b\'.split(\'/\'); files = [\'{inside}\', \'https://example.org/a\', \'{outside}\']"'
+
+    assert find_outside_workspace_tokens(command, ws) == [outside]
+
+
+def test_inline_code_distinguishes_root_paths_from_separators():
+    assert extract_paths_from_code_string("'/'.join('a/b'.split('/'))", language="python") == []
+    assert extract_paths_from_code_string("os.listdir('/')[0].split('/')", language="python") == ["/"]
+    assert extract_paths_from_code_string("fs.readdirSync('/')[0].split('/')", language="node") == ["/"]
+
+
 def test_shell_ast_readonly_rejects_write_flags_and_scriptblocks():
     assert is_readonly_shell_command("Get-ChildItem app | Select-Object Name 2>$null") is True
     assert is_readonly_shell_command("git status -- app/security/policy.py", allow_git_readonly=True) is True
@@ -207,12 +224,12 @@ def test_pwsh_nested_commands_have_their_own_path_checks(tmp_path, command):
     ("bash", "cat > ../notes.txt input.txt"),
     ("bash", "echo hi | cat > ../notes.txt"),
 ])
-def test_redirects_use_the_directory_before_the_statement(tmp_path, monkeypatch, dialect, command):
-    monkeypatch.setattr("platform.system", lambda: "Linux" if dialect == "bash" else "Windows")
-    parsed = parse_shell_command(command)
+def test_redirects_use_the_directory_before_the_statement(tmp_path, dialect, command):
+    # Select the shell grammar without changing the filesystem semantics of tmp_path.
+    parsed = parse_shell_command(command, shell_kind=dialect)
     assert parsed.dialect == dialect
     assert not is_readonly_shell_command(parsed)
-    outside = find_outside_workspace_tokens(command, tmp_path)
+    outside = find_outside_workspace_tokens(parsed, tmp_path)
     assert [(tmp_path / item).resolve() for item in outside] == [tmp_path.parent / "notes.txt"]
     req = classify_tool("run_shell", {"command": command}, tmp_path)
     assert req.metadata["external_workspace"]

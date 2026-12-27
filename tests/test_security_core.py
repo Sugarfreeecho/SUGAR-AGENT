@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -773,7 +774,8 @@ def test_reviewer_prompt_includes_full_frozen_tool_context(monkeypatch):
     assert prompt["request"]["tool_arguments"]["nested"]["password"] == "[REDACTED]"
 
 
-def test_full_access_does_not_require_a_settings_enablement():
+def test_full_access_does_not_require_a_settings_enablement(tmp_path, monkeypatch):
+    _isolated_security_store(tmp_path, monkeypatch)
     assert security_settings()["full_access_enabled"] is True
 
 
@@ -1183,8 +1185,15 @@ def test_auto_reviewer_deterministically_rejects_credentials_without_model_call(
 
 
 def test_workspace_shell_environment_does_not_inherit_model_credentials(tmp_path, monkeypatch):
+    from types import SimpleNamespace
     from agent_tools import _subprocess_env_for_shell
+    from session_control import integration
+    from session_control.policy import IdentityService
+    from session_control.store import ControlStore
 
+    # CLI task tokens issued here must never touch an installed control service.
+    identities = IdentityService(ControlStore(tmp_path / "control.sqlite3"), None)
+    monkeypatch.setattr(integration, "_application", SimpleNamespace(identities=identities))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-leak")
@@ -1206,7 +1215,9 @@ def test_workspace_shell_environment_does_not_inherit_model_credentials(tmp_path
         decision=decision,
         workspace=workspace,
     ):
-        assert "OPENAI_API_KEY" not in _subprocess_env_for_shell()
+        child_env = _subprocess_env_for_shell()
+        assert "OPENAI_API_KEY" not in child_env
+        assert child_env["MYAGENT_CONTROL_TOKEN"]
 
 
 def test_normalize_permission_mode_accepts_enum_members():
@@ -1487,13 +1498,15 @@ def test_delete_of_home_or_drive_root_stays_forced(tmp_path):
         assert forced_approval_for(decision) is True, target
 
 
-def test_delete_of_system_tree_stays_forced(tmp_path):
-    import os
+_SYSTEM_ROOT, _SYSTEM_SUBDIR = (
+    (os.getenv("SystemRoot") or r"C:\Windows", "System32") if os.name == "nt" else ("/usr", "bin")
+)
 
+
+def test_delete_of_system_tree_stays_forced(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    sys_root = os.environ.get("SystemRoot") or str(Path(workspace.anchor or "/") / "Windows")
-    target = Path(sys_root) / "System32" / "drivers"
+    target = Path(_SYSTEM_ROOT) / _SYSTEM_SUBDIR / "drivers"
     request = classify_tool(
         "run_shell",
         {"command": f'Remove-Item -Recurse -Force "{target}"'},
@@ -1511,18 +1524,19 @@ def test_delete_of_system_tree_stays_forced(tmp_path):
 @pytest.mark.parametrize(
     ("command", "workdir"),
     [
-        (r"Get-ChildItem C:\Windows | Remove-Item -Recurse -Force", None),
+        (f'Get-ChildItem "{_SYSTEM_ROOT}" | Remove-Item -Recurse -Force', None),
         ("rm -rf ~", None),
         ("Remove-Item -Recurse -Force ~", None),
         ("Remove-Item -Recurse -Force $env:SystemRoot", None),
-        (r"cd C:\Windows; Remove-Item -Recurse -Force .", None),
-        (r"cd C:\Windows; Remove-Item -Recurse -Force System32", None),
-        ("Remove-Item -Recurse -Force System32", r"C:\Windows"),
+        (f'cd "{_SYSTEM_ROOT}"; Remove-Item -Recurse -Force .', None),
+        (f'cd "{_SYSTEM_ROOT}"; Remove-Item -Recurse -Force {_SYSTEM_SUBDIR}', None),
+        (f"Remove-Item -Recurse -Force {_SYSTEM_SUBDIR}", _SYSTEM_ROOT),
         ("rm -rf /", None),
     ],
 )
-def test_protected_delete_evasions_stay_forced(command, workdir, tmp_path):
+def test_protected_delete_evasions_stay_forced(command, workdir, tmp_path, monkeypatch):
     """管道、~、环境变量、cd/workdir+裸名、rm -rf / 均不得绕过系统/根目录红线。"""
+    monkeypatch.setenv("SystemRoot", _SYSTEM_ROOT)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     args = {"command": command}

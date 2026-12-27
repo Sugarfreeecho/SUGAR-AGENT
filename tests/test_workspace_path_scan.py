@@ -53,10 +53,10 @@ def test_nested_quotes_inside_workspace_command_is_allowed(tmp_path):
 @pytest.mark.parametrize(
     "cmd",
     [
-        'type ..\\..\\secret.txt; echo "unclosed',
-        'type "..\\..\\my secret.txt"; echo "unclosed',
+        f'type {Path("../../secret.txt")}; echo "unclosed',
+        f'type "{Path("../../my secret.txt")}"; echo "unclosed',
         'cd ..; echo "unclosed',
-        'echo "unclosed; type ..\\..\\secret.txt; echo "a" "still_open',
+        f'echo "unclosed; type {Path("../../secret.txt")}; echo "a" "still_open',
         'cat ../../secret.txt; echo "unclosed',
     ],
 )
@@ -376,8 +376,20 @@ def test_private_tier2_process_exec_shares_session_tempoutput_and_isolates_other
     monkeypatch.setattr(agent_harness, "WORK_DIR", work_root)
     monkeypatch.setattr(agent_harness, "SESSIONS_DIR", work_root / "sessions")
 
+    # IM main sessions must delegate run_shell. Exercise the directory rules
+    # with the same private identity on both sides of that boundary.
     sp.set_turn_actor("s-alice", level="private", subject="u-alice", channel="feishu")
     try:
+        _, main_decision, _ = authorize_tool(
+            session_id="s-alice",
+            tool_name="run_shell",
+            arguments={"command": f'python "{own_script}"'},
+            workspace=ws,
+        )
+        assert main_decision.outcome == DecisionOutcome.DENY
+        assert main_decision.rule_id == "im.main_session.delegate_to_subagent"
+        sp.set_turn_actor("s-alice", level="private", subject="u-alice", channel="feishu", is_subagent=True)
+
         # Same-session TempOutput script is executable under private (directory axis 2).
         req_own, dec_own, _ = authorize_tool(
             session_id="s-alice",
@@ -468,7 +480,7 @@ def test_private_tier2_readonly_commands_allow_readable_roots_but_block_exec_and
     monkeypatch.setattr(agent_harness, "SKILLS_DIR", work_root / "skills")
     monkeypatch.setattr(agent_harness, "SESSIONS_DIR", work_root / "sessions")
 
-    sp.set_turn_actor("s-priv", level="private", subject="u1", channel="feishu")
+    sp.set_turn_actor("s-priv", level="private", subject="u1", channel="feishu", is_subagent=True)
     try:
         # Read-only inspection commands against runtime/app, plugins/*, skills/*, own tool-results -> ALLOW
         for cmd in [
@@ -525,39 +537,37 @@ def test_leading_cd_sets_relative_path_base_and_conservatively_blocks_escapes(tm
     sub.mkdir(parents=True)
     outputs.mkdir(parents=True)
 
-    assert _effective_shell_base(
-        "", ws, command=r'cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\outputs"'
-    ) == sub.resolve()
-    assert _effective_shell_base(
-        "", ws, command=r'Set-Location -LiteralPath "skills_src\commercial-area-network-report"; ls ..\..\outputs'
-    ) == sub.resolve()
-    assert _effective_shell_base(
-        "", ws, command=r'sl "skills_src\commercial-area-network-report"; type ..\..\outputs\r.html'
-    ) == sub.resolve()
-    assert _effective_shell_base(
-        "", ws, command=r'chdir /d "skills_src\commercial-area-network-report" && dir ..\..\outputs'
-    ) == sub.resolve()
-    # Mid-command in-workspace cd is now supported per-statement (and _effective_shell_base tracks it).
-    assert _effective_shell_base(
-        "", ws, command=r'echo ok; cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\outputs"'
-    ) == sub.resolve()
+    # Backslashes are literal filename characters on POSIX.
+    rel_sub = sub.relative_to(ws)
+    rel_outputs = Path("../../outputs")
+    report = rel_outputs / "r.html"
+    cd_and_list = f'cd {rel_sub}; Get-ChildItem "{rel_outputs}"'
+    escape = f'cd {Path("../outside")}; type secret.txt'
+    for command in [
+        cd_and_list,
+        f'Set-Location -LiteralPath "{rel_sub}"; ls {rel_outputs}',
+        f'sl "{rel_sub}"; type {report}',
+        f'chdir /d "{rel_sub}" && dir {rel_outputs}',
+        f'echo ok; {cd_and_list}',
+    ]:
+        assert _effective_shell_base("", ws, command=command) == sub.resolve(), command
     # Escaping leading or mid-command cd is never adopted as base.
-    assert _effective_shell_base("", ws, command=r"cd ..\outside; type secret.txt") is None
-    assert _effective_shell_base("", ws, command=r"echo ok; cd ..\outside; type secret.txt") is None
+    assert _effective_shell_base("", ws, command=escape) is None
+    assert _effective_shell_base("", ws, command=f"echo ok; {escape}") is None
 
     store = SecurityStore(tmp_path / "security.db")
     monkeypatch.setattr("security.runtime.security_store", lambda _root=None: store)
 
-    sp.set_turn_actor("s-cd", level="private", subject="u2", channel="feishu")
+    sp.set_turn_actor("s-cd", level="private", subject="u2", channel="feishu", is_subagent=True)
     try:
         for ok_cmd in [
-            r'cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\outputs"',
-            f'cd "{sub}"; python "..\\..\\outputs\\run.py"',
-            r'Set-Location -Path "skills_src\commercial-area-network-report"; Get-ChildItem "..\..\outputs"',
-            r'sl skills_src\commercial-area-network-report; type "..\..\outputs\r.html"',
-            r'echo ok; cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\outputs"',
-            r'cd skills_src; cd commercial-area-network-report; Get-ChildItem "..\..\outputs"',
-            "echo ok\ncd skills_src\\commercial-area-network-report\nGet-ChildItem \"..\\..\\outputs\"",
+            cd_and_list,
+            f'cd "{sub}"; python "{rel_outputs / "run.py"}"',
+            f'Set-Location -Path "{rel_sub}"; Get-ChildItem "{rel_outputs}"',
+            f'sl {rel_sub}; type "{report}"',
+            f'echo ok; {cd_and_list}',
+            f'cd skills_src; cd commercial-area-network-report; Get-ChildItem "{rel_outputs}"',
+            f'echo ok\ncd {rel_sub}\nGet-ChildItem "{rel_outputs}"',
         ]:
             req, dec, _ = authorize_tool(
                 session_id="s-cd",
@@ -569,12 +579,12 @@ def test_leading_cd_sets_relative_path_base_and_conservatively_blocks_escapes(tm
             assert dec.outcome == DecisionOutcome.ALLOW, f"expected ALLOW for: {ok_cmd!r}, got {dec}"
 
         for bad_cmd in [
-            r'Get-ChildItem "..\..\outputs"',
-            r'cd skills_src; Get-ChildItem "..\..\outputs"',
+            f'Get-ChildItem "{rel_outputs}"',
+            f'cd skills_src; Get-ChildItem "{rel_outputs}"',
             # Pre-cd relative escape must still be caught even when a later cd enters a subdirectory.
-            r'Get-ChildItem "..\..\outputs"; cd skills_src\commercial-area-network-report',
-            r'echo ok; cd skills_src\commercial-area-network-report; Get-ChildItem "..\..\..\outside.txt"',
-            r'cd ..\outside; type secret.txt',
+            f'Get-ChildItem "{rel_outputs}"; cd {rel_sub}',
+            f'echo ok; cd {rel_sub}; Get-ChildItem "{Path("../../../outside.txt")}"',
+            escape,
         ]:
             _req, dec, _ = authorize_tool(
                 session_id="s-cd",
@@ -590,7 +600,6 @@ def test_leading_cd_sets_relative_path_base_and_conservatively_blocks_escapes(tm
 
 def test_env_vars_interpreter_code_and_regex_tokens_in_private_shell(tmp_path, monkeypatch):
     """Regression suite for env-var bypasses, interpreter code-string bypasses, and regex false positives."""
-    import os
     import session_permissions as sp
     from security.models import DecisionOutcome
     from security.runtime import authorize_tool
@@ -598,27 +607,32 @@ def test_env_vars_interpreter_code_and_regex_tokens_in_private_shell(tmp_path, m
 
     ws = tmp_path / "Sugar Assistant" / "chat_priv"
     ws.mkdir(parents=True)
-    home = os.path.expanduser("~")
+    home = tmp_path / "user-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    config = Path(".welink-cli-bridge/config.json")
+    cookies = Path(".sugar/huawei_cookies.json")
 
     store = SecurityStore(tmp_path / "security.db")
     store.set_global_permission_mode("ask_for_approval")
     monkeypatch.setattr("security.runtime.security_store", lambda _root=None: store)
     monkeypatch.setenv("SECURITY_ENABLED", "1")
 
-    sp.set_turn_actor("s-scan", level="private", subject="u-priv", channel="sugar-assistant:feishu")
+    sp.set_turn_actor("s-scan", level="private", subject="u-priv", channel="sugar-assistant:feishu", is_subagent=True)
     try:
         # 1. Security: $env:/$HOME and interpreter inline code escapes MUST be denied for private
         must_deny = [
-            r'Get-Content "$env:USERPROFILE\.welink-cli-bridge\config.json"',
-            r'Get-Content "${env:USERPROFILE}\.sugar\huawei_cookies.json"',
-            r'Get-Content "$HOME\.ssh\id_rsa"',
-            r'$f="$env:USERPROFILE\.welink-cli-bridge\config.json"; Get-Content $f',
-            f'cd "{ws}"; python -c "import io; print(io.open(r\'{home}\\.sugar\\huawei_cookies.json\').read())"',
+            f'Get-Content "{Path("$env:USERPROFILE") / config}"',
+            f'Get-Content "{Path("${env:USERPROFILE}") / cookies}"',
+            f'Get-Content "{Path("$HOME/.ssh/id_rsa")}"',
+            f'$f="{Path("$env:USERPROFILE") / config}"; Get-Content $f',
+            f'cd "{ws}"; python -c "import io; print(io.open(r\'{home / cookies}\').read())"',
             'python -c "from pathlib import Path; print((Path.home() / \'.sugar\' / \'huawei_cookies.json\').read_text())"',
             'python -c "import os; print(open(os.path.expanduser(\'~/.sugar/huawei_cookies.json\')).read())"',
             'python -c "open(\'../../secret.txt\').read()"',
-            f'node -e "require(\'fs\').readFileSync(\'{home}\\.sugar\\huawei_cookies.json\')"',
-            r'powershell -Command "Get-Content $env:USERPROFILE\.welink-cli-bridge\config.json"',
+            f'node -e "require(\'fs\').readFileSync(\'{(home / cookies).as_posix()}\')"',
+            f'powershell -Command "Get-Content {Path("$env:USERPROFILE") / config}"',
         ]
         for cmd in must_deny:
             _, dec, _ = authorize_tool(
@@ -640,7 +654,7 @@ def test_env_vars_interpreter_code_and_regex_tokens_in_private_shell(tmp_path, m
             r'Select-String -Path a.txt -Pattern "\.pdf|download"',
             r'Select-String -Path a.txt -Pattern "\s+"',
             r'Select-String -Path a.txt -Pattern "\[OK\]|\[FAIL\]|\[STUB\]"',
-            f'$src="{ws}\\downloads\\a.zip"; Get-Item $src',
+            f'$src="{ws / "downloads" / "a.zip"}"; Get-Item $src',
         ]
         for cmd in must_allow:
             _, dec, _ = authorize_tool(

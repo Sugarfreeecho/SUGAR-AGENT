@@ -758,7 +758,11 @@ def _normalize_code_literal(cand: str, *, include_relative_traversal: bool) -> O
         s = exp
     if "%" in s:
         s = os.path.expandvars(s)
-    if _DRIVE_SLASH_RE.match(s) or re.match(r"^\\\\[A-Za-z0-9._$?-]+\\", s) or s == "~" or s.startswith(("~/", "~\\")):
+    # Keep POSIX absolute literals from both Python ASTs and other interpreters.
+    # The workspace resolver applies the platform's root and device rules.
+    if s == "~" or s.startswith(("/", "~/", "~\\")):
+        return s
+    if _DRIVE_SLASH_RE.match(s) or re.match(r"^\\\\[A-Za-z0-9._$?-]+\\", s):
         return s
     return s if (include_relative_traversal and _CODE_CLEAN_TRAVERSAL_RE.match(s)) else None
 
@@ -773,9 +777,22 @@ def _extract_paths_from_python_ast(code: str, *, include_relative_traversal: boo
             continue
     if tree is None:
         return None
+    # A slash used to split or join strings is a delimiter. Keep other
+    # occurrences in the same expression, including explicit root paths.
+    separators: set[ast.AST] = set()
+    if "'/'" in src or '"/"' in src:
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+                continue
+            if call.func.attr in {"split", "rsplit", "partition", "rpartition"} and call.args:
+                separators.add(call.args[0])
+            elif call.func.attr == "join":
+                separators.add(call.func.value)
     found: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value == "/" and node in separators:
+                continue
             if (item := _normalize_code_literal(node.value, include_relative_traversal=include_relative_traversal)):
                 found.append(item)
         elif isinstance(node, ast.Call):
@@ -806,9 +823,14 @@ def extract_paths_from_code_string(
     if language in {"python", "python2", "python3", "pythonw", "py"}:
         if (ast_paths := _extract_paths_from_python_ast(text, include_relative_traversal=include_relative_traversal)) is not None:
             return ast_paths
+    separators = {
+        m.start(1) for m in re.finditer(r"""\.split\s*\(\s*['"](/)['"]""", text)
+    }
     found: list[str] = []
     for pat in (r'"([^"\r\n]*)"', r"'([^'\r\n]*)'", *(r.pattern for r in _CODE_UNQUOTED_PATTERNS)):
         for m in re.finditer(pat, text, re.IGNORECASE):
+            if m.start(1) in separators:
+                continue
             if (item := _normalize_code_literal(_collapse_code_bs(m.group(1)), include_relative_traversal=include_relative_traversal)):
                 found.append(item)
     if _CODE_HOME_API_RE.search(text):
