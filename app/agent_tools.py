@@ -43,7 +43,6 @@ from path_kernel import (
 from security.shell_ast import (
     ParsedShell,
     expand_shell_env_vars as _expand_shell_env_vars,
-    extract_absolute_paths as _ast_extract_absolute_paths,
     find_outside_workspace_tokens as _ast_find_outside_workspace_tokens,
     is_readonly_git_scope_ok as _ast_is_readonly_git_scope_ok,
 )
@@ -845,11 +844,6 @@ def _agent_self_protection_reason(command: str) -> Optional[str]:
         )
 
     return None
-
-
-def _extract_absolute_paths(command: str) -> list[str]:
-    """Extract absolute / UNC / home path literals via the unified AST parser."""
-    return _ast_extract_absolute_paths(command, platform_name=platform.system())
 
 
 def _is_path_under(p: Path, root: Path) -> bool:
@@ -2740,25 +2734,6 @@ def _human_file_size(num: int) -> str:
 
 _READ_FILE_VIRTUAL_LINE_CHARS = 1000
 _LS_DEFAULT_LINE_COUNT_MAX_BYTES = 5 * 1024 * 1024
-
-
-def _virtualize_text_lines(lines: List[str], max_chars: int = _READ_FILE_VIRTUAL_LINE_CHARS) -> List[str]:
-    virtual: List[str] = []
-    limit = max(1, int(max_chars or _READ_FILE_VIRTUAL_LINE_CHARS))
-    for line in lines:
-        has_newline = line.endswith("\n")
-        body = line[:-1] if has_newline else line
-        if body == "":
-            virtual.append("\n" if has_newline else "")
-            continue
-        for i in range(0, len(body), limit):
-            chunk = body[i : i + limit]
-            if i + limit < len(body):
-                chunk += "\n"
-            elif has_newline:
-                chunk += "\n"
-            virtual.append(chunk)
-    return virtual
 
 
 def read_file(

@@ -22,7 +22,7 @@ from remote_control.gateway import (
 )
 from remote_control.protocol import ProtocolError, parse_request
 from remote_control.service import ControlDependencies, RemoteControlError
-from remote_control.store import DevicePrincipal, IdempotencyConflict, PairingCodeError, RemoteControlStore
+from remote_control.store import DevicePrincipal, PairingCodeError, RemoteControlStore
 from session_control.errors import ControlError
 from session_control.policy import IdentityService
 from session_control.service import SessionControlService
@@ -139,15 +139,6 @@ def test_store_pairing_device_auth_and_revoke(tmp_path):
 
     assert store.revoke_device(issued["device_id"]) is True
     assert store.authenticate_device(issued["device_token"]) is None
-
-
-def test_store_idempotency_is_durable_and_method_bound(tmp_path):
-    store = RemoteControlStore(tmp_path)
-    response = {"accepted": True, "run_id": "r1"}
-    store.put_idempotent("d1", "key-1", "session.send", response, ttl_seconds=60)
-    assert store.get_idempotent("d1", "key-1", "session.send") == response
-    with pytest.raises(IdempotencyConflict):
-        store.get_idempotent("d1", "key-1", "session.interrupt")
 
 
 def test_protocol_rejects_invalid_frames():

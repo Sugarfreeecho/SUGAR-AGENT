@@ -702,16 +702,6 @@ def plugin_runtime_errors() -> tuple[str, ...]:
     return get_plugin_runtime_registry().errors
 
 
-async def plugin_command_descriptions() -> list[Dict[str, Any]]:
-    loaded = load_plugins()
-    registry = get_plugin_runtime_registry()
-    runtime_rows = await asyncio.to_thread(
-        registry.command_descriptions,
-        loaded.plugins,
-    )
-    return _plugin_command_catalog(loaded, runtime_rows)
-
-
 async def start_plugin_background_services(*, loaded: PluginLoadResult | None = None) -> list[Dict[str, Any]]:
     """Start manifest-declared services by activating their isolated workers."""
 

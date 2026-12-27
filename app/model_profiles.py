@@ -829,11 +829,6 @@ def normalize_failed_modalities(value: Any) -> dict[str, dict[str, str]]:
     return normalized
 
 
-def infer_multimodal_input(model_id: str, profile_name: str = "") -> bool:
-    inferred = infer_model_task_capabilities(model_id, profile_name)
-    return "multimodal_candidate" in set(inferred.get("capability_tags") or ())
-
-
 def profile_input_modalities(profile: object) -> list[str]:
     if not isinstance(profile, dict):
         return ["text"]
@@ -926,20 +921,6 @@ def extract_context_window_from_error(error_body: Any) -> int:
         if tokens > 0:
             return tokens
     return 0
-
-
-def probe_context_window_from_error(
-    client: httpx.Client,
-    base_url: str,
-    headers: dict[str, str],
-    model_id: str,
-    timeout: float = CONTEXT_PROBE_TIMEOUT,
-    llm_type: str = "openai-compatible",
-) -> int:
-    """Compatibility wrapper that keeps only the probed token count."""
-    return probe_context_window_from_error_detail(
-        client, base_url, headers, model_id, timeout=timeout, llm_type=llm_type
-    )[0]
 
 
 def _probe_failure_snippet(value: Any, limit: int = 400) -> str:
@@ -2485,46 +2466,6 @@ def get_profile(project_root: Path, profile_id: str) -> Optional[dict]:
         if isinstance(profile, dict) and profile.get("id") == profile_id:
             return dict(profile)
     return None
-
-
-def fallback_chain(project_root: Path, selected_profile_id: str = "") -> list[dict]:
-    selected = get_profile(project_root, selected_profile_id)
-    chain: list[dict] = []
-    seen: set[str] = set()
-    if is_usable_profile(selected):
-        chain.append(selected)
-        seen.add(str(selected.get("id") or ""))
-    # Determine primary provider for fallback filtering: only switch to same llm_type (provider)
-    primary_provider = None
-    if chain:
-        try:
-            primary_provider = resolve_profile_provider(chain[0])
-        except Exception:
-            primary_provider = None
-    else:
-        # No selected profile; primary will be the top priority profile
-        for profile in sorted_profiles(project_root):
-            if is_usable_profile(profile):
-                try:
-                    primary_provider = resolve_profile_provider(profile)
-                except Exception:
-                    primary_provider = None
-                break
-    for profile in sorted_profiles(project_root):
-        if not is_usable_profile(profile):
-            continue
-        pid = str(profile.get("id") or "")
-        if pid and pid not in seen:
-            # Only fallback to same provider type (llm_type)
-            if primary_provider is not None:
-                try:
-                    if resolve_profile_provider(profile) != primary_provider:
-                        continue
-                except Exception:
-                    continue
-            chain.append(dict(profile))
-            seen.add(pid)
-    return chain
 
 
 def profile_cache_key(profile: dict) -> str:

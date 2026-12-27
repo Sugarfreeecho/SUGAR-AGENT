@@ -241,12 +241,26 @@ def test_set_latest_uses_one_transaction_and_preserves_concurrent_revisions(tmp_
 
 @pytest.mark.parametrize('contents', [b'', b'a\r\nb\rc\n', b'x' * 3001 + b'\nlast', '中文🙂\n'.encode() * 350, b'bad\xff\nvalid\n'])
 def test_sparse_text_range_matches_virtual_lines_and_reuses_offsets(tmp_path, contents):
-    import agent_tools
     from tool_text_range import read_range
+
+    def expected_virtual_lines(lines, width=1000):
+        out = []
+        for line in lines:
+            has_newline = line.endswith('\n')
+            body = line[:-1] if has_newline else line
+            if body == '':
+                out.append('\n' if has_newline else '')
+                continue
+            for i in range(0, len(body), width):
+                chunk = body[i:i + width]
+                if i + width < len(body) or has_newline:
+                    chunk += '\n'
+                out.append(chunk)
+        return out
 
     path = tmp_path / 'input.txt'
     path.write_bytes(contents)
-    expected = agent_tools._virtualize_text_lines(path.read_text(encoding='utf-8', errors='replace').splitlines(keepends=True))
+    expected = expected_virtual_lines(path.read_text(encoding='utf-8', errors='replace').splitlines(keepends=True))
     for start, end in [(1, 2), (2, 4), (127, 135), (300, 315), (1000, 1100)]:
         total, rows, stable = read_range(path, start, end)
         assert stable

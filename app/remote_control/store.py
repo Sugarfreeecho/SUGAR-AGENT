@@ -25,10 +25,6 @@ class PairingCodeError(RemoteStoreError):
     pass
 
 
-class IdempotencyConflict(RemoteStoreError):
-    pass
-
-
 @dataclass(frozen=True)
 class DevicePrincipal:
     device_id: str
@@ -62,7 +58,7 @@ def _pairing_hash(code: str, salt: bytes) -> bytes:
 
 
 class RemoteControlStore:
-    """Small durable store for devices, pairings, idempotency and audit."""
+    """Small durable store for devices, pairings and audit."""
 
     def __init__(self, state_dir: Path):
         self.state_dir = Path(state_dir)
@@ -101,15 +97,6 @@ class RemoteControlStore:
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
                     consumed_at REAL
-                );
-                CREATE TABLE IF NOT EXISTS idempotency (
-                    principal_id TEXT NOT NULL,
-                    idem_key TEXT NOT NULL,
-                    method TEXT NOT NULL,
-                    response_json TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL,
-                    PRIMARY KEY (principal_id, idem_key)
                 );
                 CREATE TABLE IF NOT EXISTS audit_log (
                     audit_id TEXT PRIMARY KEY,
@@ -249,43 +236,6 @@ class RemoteControlStore:
                 "UPDATE devices SET revoked_at=? WHERE device_id=? AND revoked_at IS NULL",
                 (time.time(), str(device_id or "").strip()),
             ).rowcount == 1
-
-    def get_idempotent(self, principal_id: str, key: str, method: str) -> dict[str, Any] | None:
-        now = time.time()
-        with self._lock, self._connect() as conn:
-            conn.execute("DELETE FROM idempotency WHERE expires_at < ?", (now,))
-            row = conn.execute(
-                "SELECT method, response_json FROM idempotency WHERE principal_id=? AND idem_key=?",
-                (principal_id, key),
-            ).fetchone()
-        if row is None:
-            return None
-        if row["method"] != method:
-            raise IdempotencyConflict("idempotency key was already used for another method")
-        return json.loads(row["response_json"])
-
-    def put_idempotent(
-        self,
-        principal_id: str,
-        key: str,
-        method: str,
-        response: dict[str, Any],
-        *,
-        ttl_seconds: int,
-    ) -> None:
-        now = time.time()
-        encoded = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
-        with self._lock, self._connect() as conn:
-            existing = conn.execute(
-                "SELECT method FROM idempotency WHERE principal_id=? AND idem_key=?",
-                (principal_id, key),
-            ).fetchone()
-            if existing is not None and existing["method"] != method:
-                raise IdempotencyConflict("idempotency key was already used for another method")
-            conn.execute(
-                "INSERT OR REPLACE INTO idempotency VALUES (?, ?, ?, ?, ?, ?)",
-                (principal_id, key, method, encoded, now, now + ttl_seconds),
-            )
 
     def audit(
         self,

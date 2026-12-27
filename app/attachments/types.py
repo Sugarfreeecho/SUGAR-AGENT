@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Literal, TypedDict
+from typing import TypedDict
 
 # Formats accepted at attachment/upload/read_file admission boundaries.
 ADMISSIBLE_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
@@ -17,23 +17,6 @@ class ImageAttachmentRef(_RequiredImageRef, total=False):
     name: str
     originalDimensions: dict
     source: dict
-
-
-class _RequiredTextPart(TypedDict):
-    type: Literal["text"]
-    text: str
-
-
-class TextPart(_RequiredTextPart, total=False):
-    imagesAdmitted: bool
-
-
-class ImagePart(TypedDict):
-    type: Literal["image"]
-    attachment: ImageAttachmentRef
-
-
-CoreContent = str | list[TextPart | ImagePart]
 
 
 class FileAttachmentRef(TypedDict):

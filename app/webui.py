@@ -1794,8 +1794,9 @@ def _runtime_v2_extensions_snapshot(sid: str) -> dict:
     return {"extensions": store.read_all_lightweight(sid)}
 
 
-def _runtime_v2_filtered_active_runs(sid: str) -> list[dict]:
-    snapshot = _runtime_v2_snapshot(sid)
+def _runtime_v2_filtered_active_runs(sid: str, *, snapshot: Optional[dict] = None) -> list[dict]:
+    if snapshot is None:
+        snapshot = _runtime_v2_snapshot(sid)
     active_runs = snapshot.get("active_runs") if isinstance(snapshot, dict) else None
     if not isinstance(active_runs, list) or not active_runs:
         return []
@@ -2091,10 +2092,8 @@ def _runtime_v2_chat_protocol_enabled(requested: str, sid: Optional[str]) -> boo
 
 
 def _runtime_v2_debug_state(include_archived: bool = True) -> dict:
-    try:
-        from runtime_v2.config import runtime_version
-    except Exception:
-        runtime_version = lambda: 1
+    from runtime_v2.config import runtime_version
+
     sessions = session_manager.list_sessions(include_archived=include_archived)
     active_runs: list[dict] = []
     session_rows: list[dict] = []
@@ -2104,7 +2103,7 @@ def _runtime_v2_debug_state(include_archived: bool = True) -> dict:
             continue
         snapshot = _runtime_v2_snapshot(sid)
         snapshot_active = snapshot.get("active_runs") if isinstance(snapshot, dict) else []
-        filtered_active = _runtime_v2_filtered_active_runs(sid)
+        filtered_active = _runtime_v2_filtered_active_runs(sid, snapshot=snapshot)
         if filtered_active:
             active_runs.extend([dict(run, session_id=sid) for run in filtered_active if isinstance(run, dict)])
         session_rows.append({
@@ -4263,7 +4262,8 @@ async def runtime_v2_session_events(
 ):
     """Read-only Runtime V2 event log page for debugging and audit."""
     try:
-        events = _runtime_v2_event_dicts(
+        events = await asyncio.to_thread(
+            _runtime_v2_event_dicts,
             session_id,
             after_seq=int(after_seq or 0),
             before_seq=before_seq,
@@ -4290,7 +4290,8 @@ async def runtime_v2_events(
 ):
     """Read-only Runtime V2 after-seq event page for reconnect/debug clients."""
     try:
-        events = _runtime_v2_event_dicts(
+        events = await asyncio.to_thread(
+            _runtime_v2_event_dicts,
             session_id,
             after_seq=int(after_seq or 0),
             limit=int(limit or 200),
@@ -4371,7 +4372,7 @@ async def runtime_v2_session_stream(
 @fastapi_app.get("/runtime-v2/runs")
 async def runtime_v2_runs(include_archived: bool = Query(True)):
     """Read-only Runtime V2 active run view."""
-    state = _runtime_v2_debug_state(include_archived=include_archived)
+    state = await asyncio.to_thread(_runtime_v2_debug_state, include_archived)
     return JSONResponse(content={
         "runtime_version": state.get("runtime_version"),
         "active_run_count": state.get("active_run_count", 0),
@@ -8438,7 +8439,8 @@ async def enqueue_session_runtime_sync(session_id: str):
 
 
 @fastapi_app.post("/sessions/runtime/sync-all/enqueue")
-async def enqueue_all_runtime_sync(limit: int = Query(0, ge=0, le=10000), check_needed: bool = Query(True)):
+def enqueue_all_runtime_sync(limit: int = Query(0, ge=0, le=10000), check_needed: bool = Query(True)):
+    """Run session discovery and per-session filesystem checks in FastAPI's thread pool."""
     rows = session_manager.list_sessions(include_archived=True)
     if limit and limit > 0:
         rows = rows[:limit]

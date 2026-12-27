@@ -220,13 +220,6 @@ def _workflow_callbacks():
     _WORKFLOW_CALLBACKS_CACHE_AT = now
     return _WORKFLOW_CALLBACKS_CACHE
 
-
-def _invalidate_workflow_callbacks_cache() -> None:
-    """Force the next lookup to re-activate. Called when callbacks change."""
-    global _WORKFLOW_CALLBACKS_CACHE, _WORKFLOW_CALLBACKS_CACHE_AT
-    _WORKFLOW_CALLBACKS_CACHE = None
-    _WORKFLOW_CALLBACKS_CACHE_AT = 0.0
-
 EXECUTOR_STREAM = os.getenv("EXECUTOR_STREAM", "true").lower() in ("1", "true", "yes")
 NETWORK_RECONNECT_MAX_ATTEMPTS = max(0, int(os.getenv("NETWORK_RECONNECT_MAX_ATTEMPTS", "5")))
 LOCAL_NETWORK_POLL_SECONDS = max(1.0, float(os.getenv("LOCAL_NETWORK_POLL_SECONDS", "5")))
@@ -2253,33 +2246,6 @@ def _assistant_tool_call_ids(msg: Any) -> List[str]:
         tid = str(raw or "").strip()
         ids.append(tid or f"__missing_tool_call_id_{idx}")
     return ids
-
-
-def _first_unclosed_tool_call_index(messages: List[Any]) -> Optional[int]:
-    i = 0
-    n = len(messages)
-    while i < n:
-        ids = _assistant_tool_call_ids(messages[i])
-        if not ids:
-            i += 1
-            continue
-        required = set(ids)
-        seen: List[str] = []
-        j = i + 1
-        while j < n and isinstance(messages[j], ToolMessage):
-            seen.append(str(getattr(messages[j], "tool_call_id", "") or "").strip())
-            j += 1
-        if len(seen) < len(ids) or not required.issubset(set(seen)):
-            return i
-        i = j
-    return None
-
-
-def _truncate_unclosed_tool_call_tail(messages: List[Any]) -> tuple[List[Any], Optional[int]]:
-    idx = _first_unclosed_tool_call_index(list(messages or []))
-    if idx is None:
-        return list(messages or []), None
-    return list(messages or [])[:idx], idx
 
 
 def _drop_orphan_tool_messages(messages: List[Any]) -> tuple[List[Any], List[int]]:

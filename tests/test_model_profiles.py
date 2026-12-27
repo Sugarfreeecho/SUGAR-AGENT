@@ -150,7 +150,6 @@ def test_model_task_capabilities_come_only_from_table_metadata():
         "capability_description_en": "",
         "capability_source": "unavailable",
     }
-    assert model_profiles.infer_multimodal_input("pixtral-large") is False
 
 
 def test_long_context_uses_actual_configured_context_not_table_maximum():
@@ -535,7 +534,7 @@ def test_probe_context_window_from_http_400_error():
         )
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        value = model_profiles.probe_context_window_from_error(
+        value, detail = model_profiles.probe_context_window_from_error_detail(
             client,
             "https://api.example.com/v1",
             {"Authorization": "Bearer test"},
@@ -543,6 +542,7 @@ def test_probe_context_window_from_http_400_error():
         )
 
     assert value == 128000
+    assert detail == ""
     assert seen_urls == ["https://api.example.com/v1/chat/completions"]
 
 
@@ -1031,7 +1031,6 @@ def test_model_profile_can_be_disabled_and_reenabled_without_deleting_config(tmp
     assert model_profiles.is_usable_profile(disabled) is False
     assert model_profiles.public_profile(disabled)["enabled"] is False
     assert model_profiles.top_profile(tmp_path)["id"] == backup["id"]
-    assert [item["id"] for item in model_profiles.fallback_chain(tmp_path, primary["id"])] == [backup["id"]]
     assert model_profiles.get_profile(tmp_path, primary["id"])["model"] == "model-a"
 
     restored = model_profiles.set_profile_enabled(tmp_path, primary["id"], True)

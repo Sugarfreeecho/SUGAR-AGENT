@@ -329,13 +329,14 @@ def test_posix_root_and_file_urls_preserved_on_non_windows(tmp_path, monkeypatch
 
 @pytest.mark.skipif(platform.system() != "Windows", reason="Windows UNC/backslash semantics")
 def test_fallback_extractors_filter_pure_backslashes_but_keep_unc(tmp_path):
-    from agent_tools import _extract_absolute_paths, _outside_workspace_tokens
+    from agent_tools import _outside_workspace_tokens
+    from security.shell_ast import extract_absolute_paths
 
     ws = tmp_path / "ws"
     ws.mkdir()
 
-    # Pure backslash tokens must not leak through _extract_absolute_paths or regex fallback.
-    assert _extract_absolute_paths(r"echo \\\\") == []
+    # Pure backslash tokens must not leak through extract_absolute_paths or regex fallback.
+    assert extract_absolute_paths(r"echo \\\\") == []
     assert _outside_workspace_tokens(r"echo \\\\", ws) == []
     assert _outside_workspace_tokens('echo "\\\\\\\\"; echo "unclosed', ws) == []
 

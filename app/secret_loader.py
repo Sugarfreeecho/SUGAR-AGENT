@@ -23,12 +23,6 @@ def _get_project_root() -> Path:
     """获取项目根目录（app/的上级）"""
     return Path(__file__).resolve().parent.parent
 
-def _encrypt(data: str) -> bytes:
-    """XOR加密 + Base64编码"""
-    data_bytes = data.encode('utf-8')
-    encrypted = bytes([b ^ XOR_KEY[i % len(XOR_KEY)] for i, b in enumerate(data_bytes)])
-    return base64.b64encode(encrypted)
-
 def _decrypt(encrypted_data: bytes) -> str:
     """Base64解码 + XOR解密"""
     encrypted = base64.b64decode(encrypted_data)
@@ -60,8 +54,3 @@ def load_encrypted_config() -> dict:
                 continue
     
     return {}
-
-def load_encrypted_api_key() -> str:
-    """兼容旧接口：只加载API密钥"""
-    config = load_encrypted_config()
-    return config.get("OPENAI_API_KEY", "")
