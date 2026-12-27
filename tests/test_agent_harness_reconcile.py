@@ -1561,3 +1561,58 @@ def test_runtime_v2_append_pending_subagent_result_writes_only_v2_store(tmp_path
     assert len(rows) == 1
     assert rows[0]["agent_id"] == "agent1"
     assert rows[0]["after_final_index"] == 1
+
+
+def test_active_run_claims_dead_previous_run_subagent_result_for_same_actor(tmp_path, monkeypatch):
+    import agent_harness
+    import session_lifecycle
+    import session_permissions as sp
+    from runtime_v2 import RuntimeSubagentStore
+
+    store = RuntimeSubagentStore(tmp_path)
+    store.append_pending_result("parent", {
+        "actor": {"level": "whitelist", "subject": "user-a", "channel": "qq"},
+        "result_id": "r-dead-same",
+        "agent_id": "agent-dead",
+        "status": "completed",
+        "result": "done from turn 1",
+        "parent_run_id": "run-1",
+        "delivery_scope": "parent_run",
+        "delivery_state": "pending",
+    })
+    store.append_pending_result("parent", {
+        "actor": {"level": "whitelist", "subject": "user-a", "channel": "qq"},
+        "result_id": "r-live-other",
+        "agent_id": "agent-live",
+        "status": "completed",
+        "result": "owned by live run",
+        "parent_run_id": "run-live",
+        "delivery_scope": "parent_run",
+        "delivery_state": "pending",
+    })
+    store.append_pending_result("parent", {
+        "actor": {"level": "whitelist", "subject": "user-b", "channel": "qq"},
+        "result_id": "r-other-actor",
+        "agent_id": "agent-other-actor",
+        "status": "completed",
+        "result": "other actor",
+        "parent_run_id": "run-1",
+        "delivery_scope": "parent_run",
+        "delivery_state": "pending",
+    })
+
+    monkeypatch.setattr(session_lifecycle, "is_run_live", lambda sid, rid="": rid == "run-live")
+    mgr = _manager_with(
+        repository=_Repository(tmp_path),
+        _runtime_v2_primary=lambda: True,
+        _runtime_subagent_store=lambda: store,
+        _load_metadata=lambda sid: {},
+    )
+    sp.set_turn_actor("parent", level="whitelist", subject="user-a", channel="qq")
+    try:
+        claimed = agent_harness.SessionManager.claim_pending_subagent_notifications(
+            mgr, "parent", "claim-run-2", parent_run_id="run-2",
+        )
+    finally:
+        sp.clear_turn_actor("parent")
+    assert [row["result_id"] for row in claimed] == ["r-dead-same"]

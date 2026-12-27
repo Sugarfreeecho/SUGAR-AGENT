@@ -372,13 +372,38 @@ async def _fail_unstarted_subagent(child_id: str, parent_session_id: str,
             child_id, {"subagent_run_status": "failed", "subagent_ok": False,
                        "subagent_error": error})),
         ("final", lambda: session_manager.append_ui_event(
-            child_id, {"type": "final", "content": result})),
+            child_id, {"type": "final", "content": result, **({"run_id": run_id} if run_id else {})})),
     ):
         try:
             action()
         except Exception:
             logger.warning("failed to persist unstarted subagent %s %s", child_id, label,
                            exc_info=True)
+    if run_id and _runtime_v2_primary():
+        mirror_fn = getattr(session_manager, "_runtime_mirror", None)
+        if callable(mirror_fn):
+            try:
+                mirror_fn().mirror_run_failed(
+                    child_id, error, run_id=run_id,
+                    payload={"mode": "subagent", "operation_id": f"terminal:{run_id}"},
+                )
+            except Exception:
+                logger.warning("failed to persist unstarted subagent run_failed: %s", child_id,
+                               exc_info=True)
+    try:
+        from session_event_bus import publish_session_event
+        await publish_session_event(
+            child_id,
+            {"type": "final", "content": result, **({"run_id": run_id} if run_id else {})},
+        )
+        if run_id:
+            await publish_session_event(
+                child_id,
+                {"type": "run_failed", "run_id": run_id, "error": error, "ephemeral": True},
+            )
+    except Exception:
+        logger.warning("failed to publish unstarted subagent terminal: %s", child_id,
+                       exc_info=True)
     if emit:
         try:
             emitted = emit({"type": "subagent_finish", "agent_id": child_id,
@@ -422,6 +447,7 @@ class SubagentTaskRegistry:
         self._tasks: Dict[str, asyncio.Task] = {}
         self._run_ids: Dict[str, str] = {}
         self._parent_by_child: Dict[str, str] = {}
+        self._parent_run_by_child: Dict[str, str] = {}
         # Chat runs live on per-session worker event loops while Web API
         # cancellation runs on the ASGI loop.  The registry is therefore
         # cross-thread state and must not use a loop-bound asyncio.Lock.
@@ -433,7 +459,26 @@ class SubagentTaskRegistry:
         if callable(notify):
             notify(child_id, {"subagent_running"})
 
-    async def reserve(self, child_id: str, run_id: str, *, parent_session_id: str = "") -> bool:
+    def set_parent_run(self, child_id: str, parent_run_id: str) -> None:
+        rid = str(parent_run_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            if child_id in self._run_ids:
+                self._parent_run_by_child[child_id] = rid
+
+    def parent_run(self, child_id: str, fallback: str = "") -> str:
+        with self._lock:
+            current = str(self._parent_run_by_child.get(child_id) or "").strip()
+        return current or str(fallback or "").strip()
+
+    async def reserve(
+        self,
+        child_id: str,
+        run_id: str,
+        *,
+        parent_session_id: str = "",
+    ) -> bool:
         """Atomically reserve the single execution slot for a subagent."""
         with self._lock:
             current_run_id = self._run_ids.get(child_id)
@@ -445,6 +490,7 @@ class SubagentTaskRegistry:
             pid = (parent_session_id or "").strip()
             if pid:
                 self._parent_by_child[child_id] = pid
+            self._parent_run_by_child.pop(child_id, None)
         self._notify_activity_changed(child_id)
         return True
 
@@ -479,6 +525,7 @@ class SubagentTaskRegistry:
                         self._tasks.pop(child_id, None)
                         self._run_ids.pop(child_id, None)
                         self._parent_by_child.pop(child_id, None)
+                        self._parent_run_by_child.pop(child_id, None)
                 self._notify_activity_changed(child_id)
                 try:
                     done_task.result()
@@ -536,6 +583,7 @@ class SubagentTaskRegistry:
             self._tasks.pop(child_id, None)
             self._run_ids.pop(child_id, None)
             self._parent_by_child.pop(child_id, None)
+            self._parent_run_by_child.pop(child_id, None)
         self._notify_activity_changed(child_id)
         return True
 
@@ -2069,6 +2117,8 @@ async def _execute_subagent_run(
             child_id, subagent_run_id, parent_session_id=parent_session_id,
         )
     )
+    if acquired and parent_run_id and hasattr(subagent_registry, "set_parent_run"):
+        subagent_registry.set_parent_run(child_id, str(parent_run_id).strip())
     if not acquired:
         if pre_reserved_run_id:
             return await _fail_unstarted_subagent(
@@ -2212,6 +2262,101 @@ async def _execute_subagent_run(
 
     child_emit.tool_batch = child_emit_batch
 
+    async def _publish_child_bus_only(ev: Dict[str, Any]) -> None:
+        try:
+            from session_event_bus import publish_session_event
+            await publish_session_event(child_id, dict(ev))
+        except Exception:
+            logger.warning("could not publish child lifecycle event %s", child_id, exc_info=True)
+
+    def _persist_child_lifecycle_sync(
+        event_type: str,
+        *,
+        error: str = "",
+        reason: str = "",
+    ) -> None:
+        if not subagent_run_id or not _runtime_v2_primary():
+            return
+        mirror_fn = getattr(session_manager, "_runtime_mirror", None)
+        if not callable(mirror_fn):
+            return
+        payload: Dict[str, Any] = {"mode": "subagent"}
+        if event_type != "run_started":
+            payload["operation_id"] = f"terminal:{subagent_run_id}"
+        if reason:
+            payload["reason"] = reason
+        try:
+            mirror = mirror_fn()
+            if event_type == "run_started":
+                mirror.mirror_run_started(child_id, run_id=subagent_run_id, payload=payload)
+            elif event_type == "run_finished":
+                mirror.mirror_run_finished(child_id, run_id=subagent_run_id, payload=payload)
+            elif event_type == "run_interrupted":
+                mirror.mirror_run_interrupted(child_id, run_id=subagent_run_id, payload=payload)
+            elif event_type == "run_failed":
+                mirror.mirror_run_failed(
+                    child_id, error=error or reason or "failed",
+                    run_id=subagent_run_id, payload=payload,
+                )
+        except Exception:
+            logger.warning(
+                "could not persist child %s for %s", event_type, child_id, exc_info=True
+            )
+
+    def _current_parent_run_id() -> str:
+        reader = getattr(subagent_registry, "parent_run", None)
+        if callable(reader):
+            return reader(child_id, str(parent_run_id or "").strip())
+        return str(parent_run_id or "").strip()
+
+    async def _emit_child_terminal(
+        *,
+        status: str,
+        final_text: str = "",
+        error: str = "",
+        reason: str = "",
+        persist_final: bool = True,
+    ) -> None:
+        final_ev = None
+        if final_text:
+            final_ev = {
+                "type": "final",
+                "content": final_text,
+                **({"run_id": subagent_run_id} if subagent_run_id else {}),
+            }
+            if persist_final:
+                try:
+                    session_manager.append_ui_event(child_id, dict(final_ev))
+                except Exception:
+                    logger.warning("could not persist child final: %s", child_id, exc_info=True)
+        terminal_type = (
+            "run_finished" if status == "completed"
+            else "run_interrupted" if status == "interrupted"
+            else "run_failed"
+        )
+        _persist_child_lifecycle_sync(terminal_type, error=error, reason=reason)
+        terminal_ev: Dict[str, Any] = {
+            "type": terminal_type,
+            "run_id": subagent_run_id,
+            "ephemeral": True,
+        }
+        if reason:
+            terminal_ev["reason"] = reason
+        if error and terminal_type == "run_failed":
+            terminal_ev["error"] = error
+        if terminal_type in {"run_interrupted", "run_failed"}:
+            try:
+                await asyncio.shield(persist_execution_event(session_manager, child_id, dict(terminal_ev)))
+            except BaseException:
+                logger.warning("could not close child execution journal: %s", child_id, exc_info=True)
+        try:
+            if final_ev is not None:
+                await asyncio.shield(_publish_child_bus_only(final_ev))
+            if subagent_run_id:
+                await asyncio.shield(_publish_child_bus_only(terminal_ev))
+        except BaseException:
+            logger.warning("could not publish child terminal events: %s", child_id, exc_info=True)
+
     def _append_parent_pending_result(
         *,
         status: str,
@@ -2257,7 +2402,7 @@ async def _execute_subagent_run(
                      "status": status, "result": body, "error": err,
                      "output_file": output_file,
                      "finished_at": datetime.now(timezone.utc).isoformat(),
-                     "parent_run_id": str(parent_run_id or "").strip(),
+                     "parent_run_id": _current_parent_run_id(),
                      "actor": parent_actor},
                 )
             except Exception:
@@ -2305,13 +2450,16 @@ async def _execute_subagent_run(
             ("child metadata", lambda: session_manager.patch_subagent_metadata(
                 child_id, {"subagent_ok": False, "subagent_error": err})),
             ("child final", lambda: session_manager.append_ui_event(
-                child_id, {"type": "final", "content": result_text})),
+                child_id, {"type": "final", "content": result_text, "run_id": subagent_run_id})),
         ):
             try:
                 action()
             except Exception:
                 logger.warning("subagent startup failure could not write %s: %s", label,
                                child_id, exc_info=True)
+        await _emit_child_terminal(
+            status="failed", final_text=result_text, error=err, persist_final=False,
+        )
         try:
             output_file = session_manager.write_subagent_output(child_id, result_text)
         except Exception:
@@ -2325,7 +2473,7 @@ async def _execute_subagent_run(
                      "description": description, "subagent_type": subagent_type,
                      "status": "failed", "result": result_text, "error": err,
                      "output_file": output_file,
-                     "parent_run_id": str(parent_run_id or "").strip(),
+                     "parent_run_id": _current_parent_run_id(),
                      "actor": parent_actor,
                      "finished_at": datetime.now(timezone.utc).isoformat()},
                 )
@@ -2426,6 +2574,11 @@ async def _execute_subagent_run(
                 "attachments": image_attachments or [],
                 "agent_id": child_id, "_subagent_forward": True,
             })
+        await _await_subagent_write(_persist_child_lifecycle_sync, "run_started")
+        if subagent_run_id:
+            await _publish_child_bus_only(
+                {"type": "run_started", "run_id": subagent_run_id, "ephemeral": True}
+            )
         try:
             state_out = await react_node(state, emit=child_emit)
         except asyncio.CancelledError:
@@ -2434,9 +2587,8 @@ async def _execute_subagent_run(
             session_manager.patch_subagent_metadata(
                 child_id, {"subagent_ok": False, "subagent_error": "interrupted"}
             )
-            session_manager.append_ui_event(
-                child_id,
-                {"type": "final", "content": interrupted_text},
+            await _emit_child_terminal(
+                status="interrupted", final_text=interrupted_text, reason="interrupted",
             )
             output_file = session_manager.write_subagent_output(
                 child_id,
@@ -2462,9 +2614,8 @@ async def _execute_subagent_run(
                 child_id, {"subagent_ok": False, "subagent_error": str(e)}
             )
             result_text = f"Error: subagent 执行异常：{e}"
-            session_manager.append_ui_event(
-                child_id,
-                {"type": "final", "content": result_text},
+            await _emit_child_terminal(
+                status="failed", final_text=result_text, error=str(e),
             )
             output_file = session_manager.write_subagent_output(child_id, result_text)
             _append_parent_pending_result(
@@ -2491,8 +2642,6 @@ async def _execute_subagent_run(
                 cleanup_git_worktree_for_session(child_id)
 
         final_response = str(state_out.get("final_response") or "").strip()
-        if final_response:
-            session_manager.append_ui_event(child_id, {"type": "final", "content": final_response})
         _persist_subagent_run_state(child_id, state_out)
         interrupted = _is_subagent_user_interrupt_final(final_response)
         limit_reached = bool(state_out.get("react_limit_reached"))
@@ -2500,6 +2649,12 @@ async def _execute_subagent_run(
         run_error = str(state_out.get("_run_error") or "").strip()
         pending_status = "interrupted" if interrupted else ("failed" if (run_error or limit_reached or missing_final) else "completed")
         subagent_error = "max_react_iter" if limit_reached else ("interrupted" if interrupted else (run_error or ("missing_final" if missing_final else "")))
+        await _emit_child_terminal(
+            status=pending_status,
+            final_text=final_response,
+            error=subagent_error,
+            reason="interrupted" if pending_status == "interrupted" else "",
+        )
         result_text = _format_subagent_result(
             child_session_id=child_id,
             description=description,
@@ -2781,6 +2936,8 @@ async def _run_single_subagent(
             )
             if not queued.get("ok"):
                 return f"Error: could not steer subagent: {queued.get('error')}"
+            if parent_run_id and hasattr(subagent_registry, "set_parent_run"):
+                subagent_registry.set_parent_run(child_id, str(parent_run_id))
             aborted = False
             if steer_mode == "interrupt" and not queued.get("deduplicated"):
                 aborted = abort_session_steer_run(child_id, reason="parent_steer")

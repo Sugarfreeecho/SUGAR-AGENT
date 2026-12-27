@@ -5426,18 +5426,12 @@ class SessionManager:
         if last_idx < 0:
             return []
         actor = get_turn_actor(session_id)
-        last_user = next((i for i in range(last_idx, -1, -1) if events[i].get("type") == "user"), -1)
-        # Older projections may omit run IDs. Reject a stale result when its
-        # recorded run or its original anchor proves it predates this user turn.
-        previous_runs = {str(e["run_id"]) for e in events[:max(0, last_user)]
-                         if e.get("type") == "final" and e.get("run_id")}
         changed = False
         out: List[dict] = []
         for item in rows:
             if (item.get("delivery_state", "pending") != "pending"
                     or not self._pending_subagent_notification_line(item)
-                    or not subagent_actor_snapshot(item.get("actor"))
-                    or str(item.get("parent_run_id") or "") in previous_runs):
+                    or not subagent_actor_snapshot(item.get("actor"))):
                 continue
             if not prepare and not same_subagent_actor(actor, item["actor"]):
                 continue
@@ -5447,7 +5441,8 @@ class SessionManager:
                     anchor = int(item["after_final_index"])
                 except (TypeError, ValueError):
                     continue
-                if anchor <= last_user or anchor > last_idx:
+                # Reject anchors pointing past the visible tail (history was truncated/rewritten).
+                if anchor < 0 or anchor > last_idx:
                     continue
             if anchor != last_idx:
                 if self._pending_subagent_owner_run_live(session_id, item):
@@ -5644,7 +5639,15 @@ class SessionManager:
                 continue
             if not self._pending_subagent_notification_line(item):
                 continue
-            selected = bool(rid and str(item.get("parent_run_id") or "").strip() == rid)
+            item_parent_run = str(item.get("parent_run_id") or "").strip()
+            selected = bool(rid and item_parent_run == rid)
+            if (not selected and rid and allowed_ids is None
+                    and item.get("after_final_index") is None
+                    and not self._pending_subagent_owner_run_live(session_id, item)):
+                # A background child started by an earlier (now dead) run finished while
+                # this same-actor run is active; deliver it right away instead of letting
+                # the parent emit a stale reply and wait for an extra wakeup run.
+                selected = True
             if not rid and last_idx >= 0 and item.get("after_final_index") is not None:
                 try:
                     selected = int(item.get("after_final_index")) == last_idx

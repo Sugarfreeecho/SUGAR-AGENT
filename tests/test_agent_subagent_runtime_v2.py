@@ -1190,6 +1190,8 @@ def test_subagent_events_wake_the_child_page_stream(monkeypatch, tmp_path):
 
     published = []
 
+    appended_ui = []
+
     class Manager:
         sessions_dir = tmp_path
 
@@ -1197,7 +1199,7 @@ def test_subagent_events_wake_the_child_page_stream(monkeypatch, tmp_path):
             pass
 
         def append_ui_event(self, _sid, _event):
-            pass
+            appended_ui.append((_sid, dict(_event)))
 
         def upsert_subagent_task(self, _parent, _child, _patch):
             pass
@@ -1236,8 +1238,18 @@ def test_subagent_events_wake_the_child_page_stream(monkeypatch, tmp_path):
     ))
     assert "finished" in result
     assert [(sid, event["type"]) for sid, event in published] == [
-        ("child", "llm_response_delta"), ("child", "tool_call"),
+        ("child", "run_started"),
+        ("child", "llm_response_delta"),
+        ("child", "tool_call"),
+        ("child", "final"),
+        ("child", "run_finished"),
     ]
+    run_id = published[0][1]["run_id"]
+    assert run_id
+    assert published[-2][1]["run_id"] == run_id
+    assert published[-1][1]["run_id"] == run_id
+    assert appended_ui[-1][1]["type"] == "final"
+    assert appended_ui[-1][1]["run_id"] == run_id
 
 
 def test_deleting_foreground_subagent_does_not_cancel_parent_task(monkeypatch, tmp_path):
@@ -1524,3 +1536,40 @@ def test_registry_wait_bridges_background_task_from_another_loop():
     result = asyncio.run(registry.wait("child", timeout=1.0))
 
     assert result == "child done"
+
+
+def test_steer_updates_running_subagent_parent_run_id(monkeypatch):
+    import agent_loop
+    import agent_subagent
+
+    registry = agent_subagent.SubagentTaskRegistry()
+    queued_calls = []
+
+    monkeypatch.setattr(agent_subagent, "subagent_registry", registry)
+    monkeypatch.setattr(agent_subagent.session_manager, "validate_subagent_resume", lambda p, c: c)
+    monkeypatch.setattr(agent_subagent, "_check_subagent_reuse_identity", lambda p, c: "")
+    monkeypatch.setattr(
+        agent_loop,
+        "enqueue_session_steer",
+        lambda child_id, prompt, **kwargs: queued_calls.append((child_id, prompt, kwargs))
+        or {"ok": True, "item": {"id": "steer-1"}, "deduplicated": False},
+    )
+    monkeypatch.setattr(agent_loop, "abort_session_steer_run", lambda child_id, reason="": True)
+
+    async def scenario():
+        assert await registry.reserve("child-1", "sub-run-1", parent_session_id="parent-1")
+        registry.set_parent_run("child-1", "parent-run-1")
+        assert registry.parent_run("child-1") == "parent-run-1"
+        reply = await agent_subagent._run_single_subagent(
+            tool_args={"action": "steer", "resume": "child-1", "prompt": "switch plan"},
+            parent_session_id="parent-1",
+            parent_run_id="parent-run-2",
+            parent_actor={"level": "owner"},
+        )
+        assert "Queued steer" in reply
+        assert registry.parent_run("child-1") == "parent-run-2"
+        await registry.unregister("child-1", "sub-run-1")
+        assert registry.parent_run("child-1", "fallback") == "fallback"
+
+    asyncio.run(scenario())
+    assert queued_calls[0][2]["source_run_id"] == "parent-run-2"

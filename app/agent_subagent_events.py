@@ -52,6 +52,10 @@ SUBAGENT_PARENT_FORWARD_BLOCKED_TYPES = frozenset(
         "todo_plan",
         "context_tokens",
         "context_injection",
+        "run_started",
+        "run_finished",
+        "run_failed",
+        "run_interrupted",
     }
 )
 

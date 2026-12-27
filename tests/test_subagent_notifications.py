@@ -203,7 +203,7 @@ def test_busy_parent_retries_then_consumes_late_results_once(wakeup):
     assert not w.admission["busy"]
 
 
-def test_children_finishing_after_separate_continuations_stay_in_original_user_turn(wakeup):
+def test_children_finishing_after_separate_continuations_and_newer_user_turn_still_wake_parent(wakeup):
     from agent_subagent_notifications import _continue
     w = wakeup
 
@@ -212,15 +212,27 @@ def test_children_finishing_after_separate_continuations_stay_in_original_user_t
         await _continue(w.manager, w.owner)
         w.complete("child-2")
         await _continue(w.manager, w.owner)
-        # A new human turn prevents an old child result from waking this turn.
+        # A background child spawned in an earlier turn that finishes after a newer
+        # user turn still belongs to this conversation and must wake the parent.
         w.manager.append_ui_event(w.owner, {"type": "user", "content": "new task"})
         w.manager.append_ui_event(w.owner, {"type": "final", "content": "new answer", "run_id": "new-run"})
-        w.complete("stale-child")
+        w.complete("cross-turn-child")
+        assert await _continue(w.manager, w.owner) is False
+        # An anchor pointing past the visible tail (truncated history) must stay skipped.
+        w.manager.append_pending_subagent_result(w.owner, {
+            "actor": {"level": "owner"},
+            "agent_id": "truncated-child",
+            "run_id": "truncated-run",
+            "parent_run_id": "parent-run",
+            "status": "completed",
+            "result": "truncated result",
+            "after_final_index": 999,
+        })
         assert await _continue(w.manager, w.owner) is False
 
     w.run(scenario())
-    assert len(w.calls) == 2
-    assert w.delivered == ["child-1 result", "child-2 result"]
+    assert len(w.calls) == 3
+    assert w.delivered == ["child-1 result", "child-2 result", "cross-turn-child result"]
     assert w.manager.has_pending_subagent_notifications(w.owner)
 
 
