@@ -438,3 +438,12 @@ def test_browser_use_prompt_guidance_forbids_self_reload_on_disconnect():
     guidance = manager.prompt_guidance()
     assert "browser_disconnected" in guidance
     assert 'reload_plugin("browser-use")' in guidance
+    assert "run_shell" in guidance
+    assert "browser_*" in guidance
+
+
+def test_system_tool_contract_guides_preferring_browser_use_over_run_shell():
+    zh = (ROOT / "app" / "prompt.md").read_text(encoding="utf-8")
+    en = (ROOT / "app" / "prompt.en.md").read_text(encoding="utf-8")
+    assert "browser-use" in zh and "browser_*" in zh and "run_shell" in zh
+    assert "browser-use" in en and "browser_*" in en and "run_shell" in en

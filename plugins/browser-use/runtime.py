@@ -208,6 +208,7 @@ class BrowserManager:
             return ""
         return ("The browser_* tools use the user's existing paired browser through Playwright. "
                 "Use these extension-backed tools for browser tasks, including tasks requested in the sidebar. "
+                "Prefer these browser_* tools over launching Chrome/Chromium or Playwright scripts via run_shell (which run in an isolated shell/sandbox and do not share the user's paired browser session). "
                 "A separate Playwright MCP instance is a different browser and must not be used as an automatic fallback. "
                 "Use browser_get_context to resolve the user's current page or selected text, then browser_snapshot/browser_find to read content as needed; do not ask the user to manually attach a snapshot. "
                 "A sidebar message can include an automatic browser page reference. Its task page is fixed for that run, even if the user changes active tabs; explicit browser_tabs selection can change the task page. "
