@@ -115,6 +115,10 @@ class FeishuTransportAdapter:
         "• /help：显示帮助\n"
         "普通文本会持久排队发送到当前会话；运行结果由后端接收并投递。"
     )
+    STEER_ACKS = {
+        "append": "已追加到当前对话。",
+        "interrupt": "已打断当前回复，正在按新消息继续处理。",
+    }
 
     def __init__(
         self,
@@ -254,6 +258,16 @@ class FeishuTransportAdapter:
     def _chat_subject(message: FeishuInboundMessage) -> str:
         """群/会话维度的归属主体：同群成员共享同一 created_by。"""
         return "feishu-chat:" + str(message.chat_id or "")
+
+    @classmethod
+    def _steer_mode(cls, result: Any) -> str:
+        item = result.get("item") if isinstance(result, dict) else None
+        mode = str(item.get("mode") or "") if isinstance(item, dict) else ""
+        return mode if mode in cls.STEER_ACKS else ""
+
+    @classmethod
+    def _steer_ack(cls, mode: str) -> str:
+        return cls.STEER_ACKS.get(mode, "已收到，正在处理。")
 
     def _admission_error(self, message: FeishuInboundMessage) -> str:
         if not message.message_id or not message.chat_id or not message.sender_open_id:
@@ -607,6 +621,19 @@ class FeishuTransportAdapter:
                     },
                     idempotency_key=f"{message.message_id}:steer",
                 )
+            steer_mode = self._steer_mode(result)
+            if steer_mode:
+                # Accepted as a steer into the active turn. The original
+                # message's relay carries the final answer; this message only
+                # acknowledges and must not wait on the steer's synthetic run_id.
+                relay_task.cancel()
+                await asyncio.gather(relay_task, return_exceptions=True)
+                await self._reply(
+                    message.message_id,
+                    self._steer_ack(steer_mode),
+                    purpose="accepted",
+                )
+                return
             run_ref["run_id"] = str(result.get("run_id") or "")
             await self._reply(
                 message.message_id,
@@ -668,11 +695,13 @@ class FeishuTransportAdapter:
                     receipt, _ = await self.service.execute(principal, "operation.get", {"id": row["operation_id"]})
                     if receipt.get("session_id") != row["session_id"]:
                         raise ControlError("idempotency_conflict", "Delivery belongs to another session", status=409)
-                    if receipt["status"] == "succeeded" and (receipt.get("item") or {}).get("mode") == "append":
-                        # The original run delivers the combined answer. This
-                        # operation only confirms the follow-up was appended.
+                    steer_mode = self._steer_mode(receipt) if receipt["status"] == "succeeded" else ""
+                    if steer_mode:
+                        # The original run delivers the combined/interrupted
+                        # answer. This operation only confirms the follow-up
+                        # was merged into the active turn.
                         if not row.get("acknowledged"):
-                            await self._reply(mid, "已追加到当前对话。", purpose="accepted")
+                            await self._reply(mid, self._steer_ack(steer_mode), purpose="accepted")
                             row["acknowledged"] = True
                         await asyncio.to_thread(self.state_store.save_delivery, mid, row, completed=True)
                         continue

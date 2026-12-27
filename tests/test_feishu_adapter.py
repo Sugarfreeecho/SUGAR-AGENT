@@ -106,6 +106,30 @@ class _FakeService:
         return stream()
 
 
+class _AutoSteerService(_FakeService):
+    """Mimics host auto-steer: session.send returns a steered receipt."""
+
+    def __init__(self, steer_mode):
+        super().__init__()
+        self.steer_mode = steer_mode
+        self.steered = []
+
+    async def execute(self, principal, method, params, *, idempotency_key=""):
+        result, replay = await super().execute(
+            principal, method, params, idempotency_key=idempotency_key
+        )
+        if method == "session.send" and params.get("message") == "followup":
+            self.steered.append((params["session_id"], params["message"], self.steer_mode))
+            return {
+                "ok": True,
+                "session_id": params["session_id"],
+                "operation_id": "steer-op",
+                "run_id": "control-steer",
+                "item": {"id": "followup", "mode": self.steer_mode, "state": "queued"},
+            }, replay
+        return result, replay
+
+
 def _config(tmp_path, **overrides):
     values = {
         "enabled": True,
@@ -191,6 +215,43 @@ def test_text_message_creates_session_sends_and_relays_final(tmp_path):
     assert methods == ["session.create", "session.send"]
     assert service.calls[-1][3] == "om_1"
     assert [reply[1] for reply in sdk.replies] == ["已收到，正在处理。", "分析完成"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "ack"),
+    [
+        ("append", "已追加到当前对话。"),
+        ("interrupt", "已打断当前回复，正在按新消息继续处理。"),
+    ],
+)
+def test_steer_receipt_acks_and_leaves_final_answer_to_original_relay(tmp_path, mode, ack):
+    sdk = _FakeSDK()
+    service = _AutoSteerService(mode)
+    adapter = FeishuTransportAdapter(
+        _config(tmp_path),
+        service,
+        FeishuStateStore(tmp_path),
+        sdk_transport=sdk,
+    )
+
+    async def scenario():
+        await adapter.handle_event(_event("m1", "first"))
+        await adapter.handle_event(_event("m2", "followup"))
+        assert service.steered == [("s1", "followup", mode)]
+        assert [r[1] for r in sdk.replies if r[0] == "m2"] == [ack]
+        await service.queues["s1"].put(
+            {"type": "final", "run_id": "r1", "content": "first answer"}
+        )
+        await asyncio.sleep(0.05)
+        assert [(r[0], r[1]) for r in sdk.replies if r[1] == "first answer"] == [
+            ("m1", "first answer")
+        ]
+        assert all("（空响应）" not in r[1] for r in sdk.replies)
+        assert [
+            task for task in asyncio.all_tasks() if task is not asyncio.current_task()
+        ] == []
+
+    asyncio.run(scenario())
 
 
 def test_duplicate_event_does_not_send_twice(tmp_path):

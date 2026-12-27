@@ -228,7 +228,9 @@ async def test_feishu_group_interrupts_only_the_active_senders_followup(composed
         assert sid == created["session_id"]
         await adapter.handle_event(_event("m2", "follow-up", chat_type="group"))
         assert steered == [(sid, "follow-up", "interrupt")]
-        assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已收到，正在处理。", "（空响应）"]
+        assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已打断当前回复，正在按新消息继续处理。"]
+        assert all("（空响应）" not in r[1] for r in sdk.replies)
+        assert all(row["message_id"] != "m2" for row in store.pending_deliveries())
         other = _event("m3", "another sender", chat_type="group", open_id="ou_2")
         other["event"]["sender"]["sender_id"]["union_id"] = "on_2"
         await adapter.handle_event(other)
@@ -240,6 +242,7 @@ async def test_feishu_group_interrupts_only_the_active_senders_followup(composed
         await adapter.pump_deliveries()
         assert [(mid, text) for mid, text, _ in sdk.replies if text.startswith("answer:")] == [
             ("m1", "answer:first"), ("m3", "answer:another sender")]
+        assert [r[1] for r in sdk.replies if r[0] == "m2"] == ["已打断当前回复，正在按新消息继续处理。"]
     finally:
         release.set()
         await c.control.close()
