@@ -522,8 +522,11 @@ def test_chat_input_supports_clipboard_files_and_images_as_paths():
     session_management = (ROOT / "frontend/src/app/modules/session-management.js").read_text(encoding="utf-8")
     sse = (ROOT / "frontend/src/app/modules/sse-handling.js").read_text(encoding="utf-8")
     assert "function isChatFileUploadBusy()" in session_management
-    assert "sendBtn.textContent = '上传中';" in session_management
-    assert "sendBtn.disabled = true;" in session_management
+    assert "uploadBusy = isChatFileUploadBusy()" in session_management
+    uploading = session_management.split("if (uploadBusy) {", 1)[1].split("return;", 1)[0]
+    assert "setSendButtonUi('progress_activity', '上传中', { spin: true })" in uploading
+    assert "sendBtn.disabled = true;" in uploading
+    assert "sendBtn.setAttribute('aria-label', tip)" in session_management
     assert "isChatFileUploadBusy()) return;" in sse
     assert "if (isChatFileUploadBusy()) return false;" in sse
     assert "if (state.uploadBusy) return false;" in sse
@@ -545,10 +548,13 @@ def test_image_followup_allows_manual_send_and_keeps_structured_attachments():
 def test_branch_completion_does_not_hijack_a_later_session_switch():
     source = (ROOT / "frontend/src/app/modules/message-rendering.js").read_text(encoding="utf-8")
 
-    assert "const sourceSwitchEpoch" in source
-    assert "const sourceStillActive = currentSessionId === sourceSessionId" in source
-    assert "sourceSwitchEpoch === switchSessionEpoch" in source
-    assert "if (!sourceStillActive)" in source
+    toolbar = source.split("function onMessageToolbarClick(", 1)[1]
+    assert "createBranchFromMessage(wrap, sourceSessionId, sourceSwitchEpoch," in toolbar
+    guard = source.split("sourceStillActive =", 1)[1].split(";", 1)[0]
+    assert "currentSessionId === sourceSessionId" in guard
+    assert "sourceSwitchEpoch === switchSessionEpoch" in guard
+    active = source.split("if (sourceStillActive) {", 1)[1].split("} else {", 1)[0]
+    assert "switchSession(res.session_id," in active
 
 
 def test_chat_busy_response_rolls_back_optimistic_message_into_queue():
@@ -1124,7 +1130,9 @@ def test_frontend_session_restore_distinguishes_loaded_cached_and_running_sessio
     assert "restoredFromCache && !sessionHadUnreadResult && !sessionIsRunningNow" in sessions
     assert "sessionIsRunningNow && typeof scrollCurrentRunningProcessToBottom" in sessions
     assert "var allAggs = stream.querySelectorAll('.process-aggregate');" in scroll
-    assert "var initialScrollMode = 'bottom';" in sessions
+    assert "initialScrollMode = 'entry-bottom';" in sessions
+    entry = rendering.split("if (mode === 'entry-bottom') {", 1)[1].split("return;", 1)[0]
+    assert "startHistoryEntryScroll(sessionId)" in entry
     assert "loadSessionMessages(sessionId, initialScrollMode," in sessions
     startup = (ROOT / "frontend/src/app/modules/layout-panels.js").read_text(encoding="utf-8")
     assert "switchSession(targetSession, { initialLoad: true })" in startup
@@ -1145,20 +1153,28 @@ def test_frontend_loaded_session_defers_layout_refresh_until_smooth_bottom_finis
     assert "img.loading = 'eager';" in rendering
     assert "img.setAttribute('data-history-image-fallback', '1');" in rendering
     assert "}, 2400);" in rendering
-    assert "function prepareWorkspaceImageLayout(root)" in (ROOT / "frontend/src/app/modules/workspace-media.js").read_text(encoding="utf-8")
+    media = (ROOT / "frontend/src/app/modules/workspace-media.js").read_text(encoding="utf-8")
+    assert "function prepareWorkspaceImageLayout(root, sessionId)" in media
     assert "chatContainer.addEventListener('scrollend', onScrollEnd);" in rendering
     assert "retargetCount < 1" in rendering
     assert "if (typeof isHistorySmoothScrollActive === 'function' && isHistorySmoothScrollActive()) return;" in scroll
     assert "&& typeof isHistorySmoothScrollActive === 'function'" in scroll
     assert "&& isHistorySmoothScrollActive()" in scroll
-    image_wait_at = sessions.index("await waitForHistoryImageLayout(")
-    metadata_wait_at = sessions.index("await prepareWorkspaceImageLayout(")
+    prepare_at = sessions.index("imagePreparation = prepareWorkspaceImageLayout(getVisibleChatStream(), sessionId)")
+    metadata_wait_at = sessions.index("if (scrollBehavior === 'smooth-bottom') await imagePreparation", prepare_at)
+    image_wait_at = sessions.index("await waitForHistoryImageLayout(", metadata_wait_at)
     hydrate_at = sessions.index("finishHistoryHydration();", image_wait_at)
     interactions_at = sessions.index("bindExistingLogInteractions();", hydrate_at)
-    smooth_at = sessions.index("applyChatScrollAfterHistoryLoad(sessionId, historyScrollBehavior);", interactions_at)
+    entry_layout_at = sessions.index(
+        "if (historyScrollBehavior === 'bottom' || historyScrollBehavior === 'entry-bottom') finalizeExistingLogLayout();",
+        interactions_at,
+    )
+    smooth_at = sessions.index("applyChatScrollAfterHistoryLoad(sessionId, historyScrollBehavior);", entry_layout_at)
     wait_at = sessions.index("await waitForChatScrollAfterHistoryLoad(sessionId, historyScrollBehavior);", smooth_at)
-    layout_at = sessions.index("finalizeExistingLogLayout();", wait_at)
-    assert metadata_wait_at < image_wait_at < hydrate_at < interactions_at < smooth_at < wait_at < layout_at
+    assert (
+        "if (historyScrollBehavior !== 'bottom' && historyScrollBehavior !== 'entry-bottom') "
+        "finalizeExistingLogLayout();"
+    ) in sessions[wait_at:]
     assert "historyScrollBehavior === 'smooth-bottom' && initialSmoothReachedBottom" in sessions
     assert "historyScrollBehavior = 'bottom';" in sessions
 
@@ -1200,7 +1216,11 @@ def test_frontend_run_state_cleanup_is_run_id_scoped():
     assert "function endRunForClient(sessionId, ctx, opts)" in sse
     assert "runCtx.runId = clientRunId;" in sse
     assert "clearSessionRunStateIfMatch(runSessionId, clientRunId)" in sse
-    assert "clearSessionRunStateIfMatch(sid, opts.runId || (ctx && ctx.runId))" in sse
+    end_run = sse.split("function endRunForClient(sessionId, ctx, opts)", 1)[1].split("\n}", 1)[0]
+    assert "expectedRunId = String(opts.runId || (ctx && ctx.runId) || '')" in end_run
+    mismatch_at = end_run.index("if (expectedRunId && knownRunId && knownRunId !== expectedRunId) return;")
+    assert mismatch_at < end_run.index("clearSessionRunStateIfMatch(sid, expectedRunId)")
+    assert mismatch_at < end_run.index("markSessionRunInactive(sid)")
     assert "run && (run.reattached || staleSubmittedStream || run.transportClosed)" in sessions
     assert "run.submitted && run.ctx && run.ctx.streamConsuming" in sessions
     assert "abortSessionRun(sid, 'reconcile-finished')" in sessions

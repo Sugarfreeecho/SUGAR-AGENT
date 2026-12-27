@@ -338,15 +338,27 @@ def test_clipboard_upload_rejects_oversized_batch_and_cleans_prior_files(monkeyp
 
 
 def test_clipboard_upload_middleware_rejects_oversized_request_before_routing(monkeypatch):
-    from types import SimpleNamespace
+    from starlette.requests import Request
+    import local_access
     import webui
 
+    monkeypatch.setenv("MYAGENT_LOCAL_TOKEN_STRICT", "1")
+    monkeypatch.setattr(local_access, "local_token", lambda: "upload-test")
     monkeypatch.setattr(webui, "CHAT_UPLOAD_MAX_TOTAL_BYTES", 10)
     monkeypatch.setattr(webui, "_CHAT_UPLOAD_MULTIPART_OVERHEAD_BYTES", 2)
-    request = SimpleNamespace(
-        url=SimpleNamespace(path="/api/upload-chat-files"),
-        headers={"content-length": "13"},
-    )
+    request = Request({
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/upload-chat-files",
+        "query_string": b"",
+        "client": ("127.0.0.1", 50000),
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (local_access.TOKEN_HEADER.encode(), b"upload-test"),
+            (b"content-length", b"13"),
+        ],
+    })
     routed = False
 
     async def call_next(_request):

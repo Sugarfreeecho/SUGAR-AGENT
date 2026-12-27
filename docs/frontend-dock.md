@@ -29,7 +29,7 @@ WebUI 按 dsh 的三段式布局：最左会话列表、中间会话、右侧一
 ```
 ┌─ embedder（产品层）──────────────────────────────────────────────────────┐
 │  right-column.js  右侧轨道、拖宽柄、角落按钮、三个内置页、公开 API        │
-│  surface-store.js 每会话停靠面 { layout, history, minted }（区域 right） │
+│  surface-store.js 每会话停靠面 { layout, minted }（区域 right）          │
 │  tab-registry.js  标签类型注册表（band 解析、资源地址）                   │
 │  integration.js   已删除（原主区挂载）                                    │
 │                                                                          │
@@ -40,7 +40,7 @@ WebUI 按 dsh 的三段式布局：最左会话列表、中间会话、右侧一
 │                                                                          │
 │  ┌─ engine（纯逻辑，无 DOM、无框架、无宿主概念）──────────────────────┐  │
 │  │  types / tree / constraints / geometry / operations / planner /    │  │
-│  │  sequence / controller                                             │  │
+│  │  controller                                                        │  │
 │  └────────────────────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
@@ -59,20 +59,19 @@ WebUI 按 dsh 的三段式布局：最左会话列表、中间会话、右侧一
 | `modules/dock/engine/geometry.js` | 落点几何、插入槽、房间规则（`dockHalvesFit`）、拖动阈值 |
 | `modules/dock/engine/operations.js` | `dockApplyOp` / `dockReplay`（闭合操作联合） |
 | `modules/dock/engine/planner.js` | 每个交互 = `(state, mint, …) → ops[]`；空数组 = 无操作 |
-| `modules/dock/engine/sequence.js` | 意图级历史、focus 合并、`DockSequencer` |
-| `modules/dock/engine/controller.js` | `DockController`（subscribe/getSnapshot） |
+| `modules/dock/engine/controller.js` | `dockCreateInitialState` 创建初始布局 |
 | `modules/dock/renderer/dock-surface.js` | 停靠面渲染 + tab/分隔条手势（只报告净结果） |
 | `modules/dock/renderer/float-layer.js` | 浮动面板：移动/缩放/放回/关闭 |
 | `modules/dock/renderer/gesture.js` | 指针捕获 + 窗口监听兜底 + 单手势控制器 |
 | `modules/dock/renderer/measure.js` | 每次提交/尺寸变化后读矩形，产出房间规则读数 |
-| `modules/dock/embedder/surface-store.js` | 每会话 `{ layout, history, minted }`；产品动作（区域 `right`） |
+| `modules/dock/embedder/surface-store.js` | 为每个会话保存 `{ layout, minted }` 并处理详情栏操作 |
 | `modules/dock/embedder/tab-registry.js` | 标签类型注册表（band 解析、资源地址） |
 | `modules/dock/embedder/right-column.js` | 详情栏：轨道、拖宽、角落按钮、三页、公开 API |
 | `styles/dock.css` | 全部样式（仅用现有主题变量） |
-| `tests/dock-engine.test.mjs` | 引擎的 node 断言（24 项） |
+| `tests/dock-engine.test.mjs` | 布局引擎和会话状态的 Node 测试 |
 | `workspace/分屏功能需求/dock_verify/dock_smoke.py` | 真实浏览器冒烟（详情栏） |
 
-`app/index.js` 的拼接顺序：原有模块 → 引擎 8 件 → 渲染 4 件 → 嵌入 3 件
+`app/index.js` 依次加载原有模块、布局引擎、渲染器和嵌入模块
 （`right-column.js` 最后加载，装配 `MyAgentDock` 并派发 `myagent:dock-ready`）。
 
 ## 3. 入口按钮（与 dsh 相同）
@@ -194,10 +193,7 @@ MyAgentDock.sessionId()
 
 ## 7. 每会话状态与序列化
 
-每会话一份 `{ layout, history, minted }`（区域 `right`），切会话切换栏状态、切回
-保留、刷新回收起默认（memory-only，与 dsh 一致）。`SurfaceState` 是纯数据，可序列
-化后 `dockReplay` 还原出逐 id 相同的树；接入方式为把 JSON 写入 `localStorage`
-并在初始化时 replay。
+每个会话在内存中保留当前布局和 ID 计数器 `{ layout, minted }`。切回会话时恢复该布局，刷新后回到默认收起状态。每次操作先应用布局变化，再合并空面板或补充默认标签。详情栏不保存逐次布局操作的历史。
 
 会话身份提交后同步发送 `myagent:session-change`，详情栏直接跟随该事件，草稿态进入
 独立的应用 surface；不依赖会话列表高亮或等待消息历史加载。较早会话切换的异步回调
@@ -208,7 +204,7 @@ MyAgentDock.sessionId()
 
 ```bash
 cd frontend
-node tests/dock-engine.test.mjs        # 引擎 24 项断言（无浏览器）
+node tests/dock-engine.test.mjs        # 布局引擎与会话状态（无浏览器）
 npm run build                          # 同步 app/templates/dist
 npm run verify:dist                    # dist 与源码一致性
 python ../workspace/分屏功能需求/dock_verify/dock_smoke.py   # 真实浏览器冒烟（需服务在 8192）
@@ -222,7 +218,7 @@ python ../workspace/分屏功能需求/dock_verify/dock_smoke.py   # 真实浏�
 
 - **无主区会话分屏**：dsh 的 dockkit 只在右栏；本项目按其形态收敛，主区恢复原有
   单会话视图（早期双挂载实验已移除）。
-- **撤销/重做无 UI**：引擎保留完整历史（`undo/redo` 于 store 可用），本期无入口。
+- **布局变更**不提供撤销或重做。文件修改历史仍支持撤销和恢复。
 - **持久化默认关闭**：dsh 为 memory-only；本实现具备 replay 确定性与序列化格式。
 - **文本读取**：新增了一个最小后端接口（见第 4 节），这是相对 dsh（其远程工作区
   天然可读）唯一需要补的后端面；其余内容类型都复用既有接口。

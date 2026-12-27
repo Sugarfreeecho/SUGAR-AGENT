@@ -353,11 +353,14 @@ def test_editable_fields_keep_native_menu_and_provider_can_override_xterm_textar
     assert menu(page).get_by_role("menuitem", name="Paste terminal").is_visible()
 
 
-def test_dock_context_menu_preserves_protected_tabs_and_offers_float(page):
+def dock_view_source():
     files = [f"dock/engine/{name}.js" for name in ("types", "tree", "constraints", "geometry", "operations", "planner", "controller")]
-    files += [f"dock/renderer/{name}.js" for name in ("gesture", "measure", "dock-surface", "float-layer")]
-    source = "\n".join((ROOT / "frontend/src/app/modules" / file).read_text(encoding="utf-8") for file in files)
-    page.add_script_tag(content=source + """
+    files += [f"dock/renderer/{name}.js" for name in ("icons", "gesture", "measure", "dock-surface", "float-layer")]
+    return "\n".join((ROOT / "frontend/src/app/modules" / file).read_text(encoding="utf-8") for file in files)
+
+
+def test_dock_context_menu_preserves_protected_tabs_and_offers_float(page):
+    page.add_script_tag(content=dock_view_source() + """
       var host=document.createElement('div');host.style.cssText='width:800px;height:500px';document.body.append(host);
       var state=dockCreateInitialState(dockCreateMinter(0),id=>({id,kind:'document',contentId:'a',title:'A'}));
       var pane=state.nodes[state.rootId], first=pane.activeTabId;
@@ -388,10 +391,7 @@ def test_dock_context_menu_preserves_protected_tabs_and_offers_float(page):
 
 
 def test_dock_tab_menu_offers_refresh_only_for_pages_that_can_refresh(page):
-    files = [f"dock/engine/{name}.js" for name in ("types", "tree", "constraints", "geometry", "operations", "planner", "controller")]
-    files += [f"dock/renderer/{name}.js" for name in ("gesture", "measure", "dock-surface", "float-layer")]
-    source = "\n".join((ROOT / "frontend/src/app/modules" / file).read_text(encoding="utf-8") for file in files)
-    page.add_script_tag(content=source + """
+    page.add_script_tag(content=dock_view_source() + """
       var host=document.createElement('div');host.style.cssText='width:800px;height:500px';document.body.append(host);
       var state=dockCreateInitialState(dockCreateMinter(0),id=>({id,kind:'document',contentId:'a',title:'A'}));
       var pane=state.nodes[state.rootId], plain=pane.activeTabId;

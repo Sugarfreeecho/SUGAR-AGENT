@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_llm_stream_full_text_browser import function_source
+
 playwright = pytest.importorskip('playwright.sync_api')
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,7 +35,8 @@ def page():
             function loadSessions() {refreshes++;}
             function isSessionRunning() {return false;}
             var sessionStore={upsert:r=>stored.push(r)};
-        ''' + source[source.index('var branchRequestsByAnchor'):source.index('function copyMessageText(')]
+        ''' + function_source(source, 'findOwningUserWrapForAssistant')
+            + source[source.index('var branchRequestsByAnchor'):source.index('function copyMessageText(')]
             + source[source.index('function onMessageToolbarClick('):source.index('function attachMessageToolbar(')]
             + '''document.querySelector('[data-act="branch"]').onclick=()=>onMessageToolbarClick(wrap,'assistant','branch');''')
         yield page
@@ -100,9 +103,13 @@ def test_timeout_retry_keeps_same_server_request_id(page):
     page.wait_for_function('branchUiOperationsBySession.size===0')
 
 
-def test_leaving_source_does_not_force_navigation_when_creation_finishes(page):
+@pytest.mark.parametrize("return_to_source", [False, True])
+def test_leaving_source_does_not_force_navigation_when_creation_finishes(page, return_to_source):
     begin(page)
-    page.evaluate("currentSessionId='other';switchSessionEpoch++;resolveRequest({ok:true,session_id:'new'})")
+    page.evaluate("currentSessionId='other';switchSessionEpoch++")
+    if return_to_source:
+        page.evaluate("currentSessionId='source';switchSessionEpoch++")
+    page.evaluate("resolveRequest({ok:true,session_id:'new'})")
     page.wait_for_function('branchUiOperationsBySession.size===0')
     assert page.evaluate('switches.length') == 0
     assert '可在会话列表打开' in page.locator('.branch-operation-status').inner_text()

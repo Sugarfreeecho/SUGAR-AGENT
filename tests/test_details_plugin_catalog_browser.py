@@ -37,7 +37,7 @@ def test_guide_groups_plugin_contributions_and_catalog_updates(details_page):
         dockRightIntents().floatTab(tab.id,{x:220,y:100,width:420,height:500});
     }""")
     assert page.locator('.dock-float [data-dock-plugin-catalog]').is_visible()
-    assert page.locator('.dock-float .dock-page-title-icon svg').count() == 1
+    assert page.locator('.dock-float .dock-page-title-icon .ms-icon[data-icon="extension"]').count() == 1
     page.evaluate('rows=>MyAgentDock.syncPluginPages(rows)', [])
     assert page.locator('.dock-float .dock-plugin-catalog-empty').is_visible()
     assert page.locator('.dock-plugin-page').count() == 0
@@ -54,11 +54,13 @@ def test_browser_chrome_focus_navigation_and_unknown_address(details_page):
     browser.wait_for()
     assert browser.locator('.dock-browser-placeholder').is_visible()
     assert browser.locator('.dock-browser-toolbar').evaluate('el=>el.getBoundingClientRect().height') == 38
-    assert browser.locator('.dock-browser-tool svg').count() == 5
+    assert browser.locator('.dock-browser-tool .ms-icon').evaluate_all(
+        'icons => icons.map(icon => icon.dataset.icon)'
+    ) == ['arrow_back', 'arrow_forward', 'refresh', 'subdirectory_arrow_left', 'open_in_new']
     assert browser.locator('.dock-browser-tool').evaluate_all(
         'buttons=>buttons.every(button=>button.textContent.trim()==="" && button.getBoundingClientRect().width===28)'
     )
-    assert page.locator('.dock-chip.is-active .dock-page-title-icon svg').count() == 1
+    assert page.locator('.dock-chip.is-active .dock-page-title-icon .ms-icon[data-icon="language"]').count() == 1
     assert page.locator('.dock-chip.is-active .dock-page-title-label').evaluate('el=>el.clientWidth>=el.scrollWidth')
     go = browser.locator('[aria-label="前往"]')
     assert not go.is_visible()

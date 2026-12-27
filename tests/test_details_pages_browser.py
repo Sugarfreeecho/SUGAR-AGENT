@@ -60,9 +60,9 @@ def details_page(browser_page, request):
             const sidebar=document.createElement('aside'); sidebar.id='sidebar';
             document.querySelector('.app').prepend(sidebar);
         }""")
+    page.add_script_tag(path=str(ROOT / 'frontend/src/app/folder-icons.js'))
     source = '''var currentSessionId='s1',composerDraftRevision=0;
       var sessionStore={setCurrentSession(id){this.currentSessionId=id}};
-      window.MyAgentIcons={svg:()=>'<svg></svg>'};
       function getActiveWorkDir(){return 'D:/fixture'}
       function getWorkspaceRequestContext(){return {session_id:'s1'}}
       function workspaceApiUrl(endpoint, params, context){

@@ -11,6 +11,7 @@ def _selector_declarations(styles: str, selector: str) -> dict[str, str]:
     assert blocks, f"Missing CSS rule for {selector}"
     declarations = {}
     for block in blocks:
+        block = re.sub(r"/\*.*?\*/", "", block, flags=re.DOTALL)
         for declaration in block.split(";"):
             name, separator, value = declaration.partition(":")
             if separator:
@@ -21,13 +22,18 @@ def _selector_declarations(styles: str, selector: str) -> dict[str, str]:
 def test_all_themes_define_distinct_floating_surfaces() -> None:
     styles = (ROOT / "frontend/src/styles/app.css").read_text(encoding="utf-8")
 
-    assert "--floating-surface: rgba(41, 41, 63, 0.98);" in styles
-    assert "--floating-surface: rgba(44, 44, 46, 0.99);" in styles
-    assert "--floating-surface: rgba(255, 255, 255, 0.99);" in styles
-    assert styles.count("--floating-border:") == 3
-    assert styles.count("--floating-shadow:") == 3
-    assert styles.count("--floating-hover:") == 3
-    assert styles.count("--floating-selected:") == 3
+    surfaces = {
+        ":root": "rgba(41, 41, 63, 0.98)",
+        ":root.theme-dark": "rgba(44, 44, 46, 0.99)",
+        ":root.theme-light": "rgba(255, 255, 255, 0.99)",
+        ":root.theme-paper": "rgba(252, 253, 249, 0.99)",
+    }
+    assert set(re.findall(r"(?m)^(:root(?:\.theme-[\w-]+)?)\s*\{", styles)) == set(surfaces)
+    for selector, surface in surfaces.items():
+        declarations = _selector_declarations(styles, selector)
+        assert declarations["--floating-surface"] == surface, selector
+        for name in ("surface-raised", "border", "shadow", "hover", "selected"):
+            assert declarations.get(f"--floating-{name}"), (selector, name)
 
 
 def test_floating_components_share_the_theme_surface_contract() -> None:
