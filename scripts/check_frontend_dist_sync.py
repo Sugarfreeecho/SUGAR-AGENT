@@ -64,7 +64,18 @@ def main() -> int:
 
         env = os.environ.copy()
         env["GENERAL_AGENT_DIST_DIR"] = str(expected_dist)
-        cmd = ["npm.cmd" if os.name == "nt" else "npm", "run", "build"]
+        npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+        if npm:
+            cmd = [npm, "run", "build"]
+        else:
+            # Some desktop development environments have Node and the
+            # installed frontend dependencies but no npm launcher.
+            vite = FRONTEND / "node_modules" / "vite" / "bin" / "vite.js"
+            node = shutil.which("node")
+            if not node or not vite.is_file():
+                print("Missing frontend toolchain. Install Node and run npm ci in frontend/.", file=sys.stderr)
+                return 2
+            cmd = [node, str(vite), "build"]
         proc = subprocess.run(
             cmd,
             cwd=FRONTEND,

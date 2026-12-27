@@ -558,8 +558,9 @@ def test_frontend_human_interaction_contract_is_wired():
     assert "analyzeHumanApproval(card)" in module
     assert "requestHumanApprovalDenial(card)" in module
     assert "payload.rejection_reason = String(rejectionReason || '').trim()" in module
-    assert "请填写拒绝原因。" in module
-    assert "拒绝原因会随审批结果返回给 Agent。" in module
+    assert "拒绝原因（可选）" in module
+    assert "await resolveHumanApproval(card, 'deny', reason)" in module
+    assert "拒绝原因会随审批结果返回给 Agent，留空则只告知已拒绝。" in module
     assert "/analyze'" in module
     assert "以上仅为分析建议，审批仍由你决定。" in module
     assert "human-always-btn', '始终允许'" in module
@@ -663,7 +664,6 @@ def test_frontend_human_interaction_contract_is_wired():
     assert "submitComposerWithPendingQuestionGuard" not in sse
     settings = (root / "frontend/src/app/modules/settings.js").read_text(encoding="utf-8")
     webui = (root / "app/webui.py").read_text(encoding="utf-8")
-    assert 'id="settings-ask-user-on"' not in shell
     assert 'id="settings-ask-user-on"' not in index_html
     assert "saveAskUserFeature" not in settings
     assert '"/api/features/ask-user"' in webui

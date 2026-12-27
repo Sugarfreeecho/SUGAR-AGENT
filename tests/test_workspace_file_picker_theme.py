@@ -5,7 +5,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_workspace_file_picker_uses_shared_surface_tokens() -> None:
-    picker = (ROOT / "frontend/src/vendor/myagent_path_picker.js").read_text(encoding="utf-8")
+    picker = (ROOT / "app/templates/static/myagent_path_picker.js").read_text(encoding="utf-8")
 
     assert ".workspace-file-popover{" in picker
     assert "background:var(--surface-glass2" in picker
@@ -17,7 +17,7 @@ def test_workspace_file_picker_uses_shared_surface_tokens() -> None:
 
 
 def test_workspace_file_picker_limits_accent_to_selection() -> None:
-    picker = (ROOT / "frontend/src/vendor/myagent_path_picker.js").read_text(encoding="utf-8")
+    picker = (ROOT / "app/templates/static/myagent_path_picker.js").read_text(encoding="utf-8")
 
     assert ".workspace-file-item:hover,.workspace-file-item.is-active{background:rgba(255,255,255,.055)" in picker
     assert ".workspace-file-item.is-selected{background:rgba(var(--accent-rgb" in picker

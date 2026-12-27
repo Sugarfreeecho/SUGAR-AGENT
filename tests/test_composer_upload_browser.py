@@ -79,7 +79,7 @@ def upload_page(browser_page):
     setup += function_source(settings, "appendUploadedTextToDraft")
     setup += function_source(actions, "setCurrentSessionState")
     page.add_script_tag(content=setup)
-    page.add_script_tag(path=str(ROOT / "frontend/src/vendor/myagent_path_picker.js"))
+    page.add_script_tag(path=str(ROOT / "app/templates/static/myagent_path_picker.js"))
     page.add_script_tag(content="""
       MyAgentPathPicker.attachChatPicker(document.getElementById('pick'), messageInput,
         {appendUploadedText: appendUploadedTextToDraft});

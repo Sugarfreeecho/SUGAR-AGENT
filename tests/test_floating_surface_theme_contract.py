@@ -32,7 +32,7 @@ def test_all_themes_define_distinct_floating_surfaces() -> None:
 
 def test_floating_components_share_the_theme_surface_contract() -> None:
     styles = (ROOT / "frontend/src/styles/app.css").read_text(encoding="utf-8")
-    picker = (ROOT / "frontend/src/vendor/myagent_path_picker.js").read_text(encoding="utf-8")
+    picker = (ROOT / "app/templates/static/myagent_path_picker.js").read_text(encoding="utf-8")
 
     shared_surface_selectors = (
         "#ui-hover-tooltip",

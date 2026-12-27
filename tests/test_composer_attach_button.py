@@ -8,8 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 APP_CSS = ROOT / "frontend/src/styles/app.css"
 SPEECH_CSS = ROOT / "plugins/voice-input/web/voice.css"
-VENDOR = ROOT / "frontend/src/vendor/myagent_path_picker.js"
 STATIC_VENDOR = ROOT / "app/templates/static/myagent_path_picker.js"
+FRONTEND_MAIN = ROOT / "frontend/src/main.js"
 
 ATTACH_BASE = re.compile(r"\.input-wrapper \.path-browse-btn--ghost \{(?P<body>[^}]*)\}")
 ATTACH_ICON = re.compile(r"\.input-wrapper \.path-browse-btn--ghost svg \{(?P<body>[^}]*)\}")
@@ -61,7 +61,7 @@ def test_attach_highlight_reuses_the_speech_button_palette() -> None:
 
 
 def test_attach_button_keeps_the_highlight_while_the_panel_is_open() -> None:
-    vendor = VENDOR.read_text(encoding="utf-8")
+    vendor = STATIC_VENDOR.read_text(encoding="utf-8")
 
     assert "button.setAttribute('aria-haspopup', 'dialog');" in vendor
     assert "button.classList.toggle('is-open', open);" in vendor
@@ -71,4 +71,5 @@ def test_attach_button_keeps_the_highlight_while_the_panel_is_open() -> None:
 
 
 def test_static_path_picker_copy_stays_in_sync() -> None:
-    assert VENDOR.read_bytes() == STATIC_VENDOR.read_bytes()
+    assert STATIC_VENDOR.is_file()
+    assert "../../app/templates/static/myagent_path_picker.js" in FRONTEND_MAIN.read_text(encoding="utf-8")

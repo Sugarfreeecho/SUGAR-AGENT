@@ -354,7 +354,7 @@ def test_editable_fields_keep_native_menu_and_provider_can_override_xterm_textar
 
 
 def test_dock_context_menu_preserves_protected_tabs_and_offers_float(page):
-    files = [f"dock/engine/{name}.js" for name in ("types", "tree", "constraints", "geometry", "operations", "planner", "sequence", "controller")]
+    files = [f"dock/engine/{name}.js" for name in ("types", "tree", "constraints", "geometry", "operations", "planner", "controller")]
     files += [f"dock/renderer/{name}.js" for name in ("gesture", "measure", "dock-surface", "float-layer")]
     source = "\n".join((ROOT / "frontend/src/app/modules" / file).read_text(encoding="utf-8") for file in files)
     page.add_script_tag(content=source + """
@@ -388,7 +388,7 @@ def test_dock_context_menu_preserves_protected_tabs_and_offers_float(page):
 
 
 def test_dock_tab_menu_offers_refresh_only_for_pages_that_can_refresh(page):
-    files = [f"dock/engine/{name}.js" for name in ("types", "tree", "constraints", "geometry", "operations", "planner", "sequence", "controller")]
+    files = [f"dock/engine/{name}.js" for name in ("types", "tree", "constraints", "geometry", "operations", "planner", "controller")]
     files += [f"dock/renderer/{name}.js" for name in ("gesture", "measure", "dock-surface", "float-layer")]
     source = "\n".join((ROOT / "frontend/src/app/modules" / file).read_text(encoding="utf-8") for file in files)
     page.add_script_tag(content=source + """

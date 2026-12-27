@@ -52,7 +52,6 @@ import dockConstraintsSource from './modules/dock/engine/constraints.js?raw';
 import dockGeometrySource from './modules/dock/engine/geometry.js?raw';
 import dockOperationsSource from './modules/dock/engine/operations.js?raw';
 import dockPlannerSource from './modules/dock/engine/planner.js?raw';
-import dockSequenceSource from './modules/dock/engine/sequence.js?raw';
 import dockControllerSource from './modules/dock/engine/controller.js?raw';
 import dockIconsSource from './modules/dock/renderer/icons.js?raw';
 import dockGestureSource from './modules/dock/renderer/gesture.js?raw';
@@ -221,7 +220,6 @@ const uiSources = [
     dockGeometrySource,
     dockOperationsSource,
     dockPlannerSource,
-    dockSequenceSource,
     dockControllerSource,
     dockIconsSource,
     dockGestureSource,

@@ -497,7 +497,6 @@ def test_model_profile_selector_fences_cross_session_responses():
 
 def test_chat_input_supports_clipboard_files_and_images_as_paths():
     sources = [
-        ROOT / "frontend/src/vendor/myagent_path_picker.js",
         ROOT / "app/templates/static/myagent_path_picker.js",
     ]
     for path in sources:
@@ -532,7 +531,7 @@ def test_chat_input_supports_clipboard_files_and_images_as_paths():
 
 def test_image_followup_allows_manual_send_and_keeps_structured_attachments():
     sse = (ROOT / "frontend/src/app/modules/sse-handling.js").read_text(encoding="utf-8")
-    picker = (ROOT / "frontend/src/vendor/myagent_path_picker.js").read_text(encoding="utf-8")
+    picker = (ROOT / "app/templates/static/myagent_path_picker.js").read_text(encoding="utf-8")
 
     assert "attachments: Array.isArray(attachments) ? attachments.slice() : []" in sse
     assert "if (options.pendingQuestion || attachments.length)" not in sse

@@ -89,7 +89,7 @@ def details_page(browser_page, request):
     source += function_source((ROOT / 'frontend/src/app/state/session-actions.js').read_text(
         encoding='utf-8'), 'setCurrentSessionState')
     for folder, names in [
-        ('engine', ['types', 'tree', 'constraints', 'geometry', 'operations', 'planner', 'sequence', 'controller']),
+        ('engine', ['types', 'tree', 'constraints', 'geometry', 'operations', 'planner', 'controller']),
         ('renderer', ['icons', 'gesture', 'measure', 'dock-surface', 'float-layer']),
         ('embedder', ['surface-store', 'tab-registry', 'page-host', 'browser-page', 'office-preview', 'right-column']),
     ]:

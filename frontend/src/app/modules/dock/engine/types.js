@@ -39,9 +39,7 @@ const DOCK_SPLIT_PREFIX = 'split-';
 const DOCK_TAB_PREFIX = 'tab-';
 
 /**
- * Create an id source. One instance belongs to one surface's sequence, so the
- * counter (and the ids built from it) are part of what a recorded surface
- * carries forward for replay.
+ * Create an id source. Each surface keeps the counter across layout changes.
  * @param {number} seed Number the first id counts from; defaults to 0.
  * @returns {{ next: (prefix: string) => string }} the monotonic mint.
  */
@@ -56,16 +54,6 @@ function dockCreateMinter(seed) {
             return counter;
         },
     };
-}
-
-/** True when a value has the pane-node discriminant. */
-function dockIsPaneNode(node) {
-    return !!node && typeof node === 'object' && node.kind === 'pane';
-}
-
-/** True when a value has the split-node discriminant. */
-function dockIsSplitNode(node) {
-    return !!node && typeof node === 'object' && node.kind === 'split';
 }
 
 /**

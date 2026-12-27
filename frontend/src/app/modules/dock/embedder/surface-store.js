@@ -3,11 +3,8 @@
  * plain data so the engine's pure functions are the only thing that ever
  * computes a layout.
  *
- * Every action follows the same steps — mint the ids the intent needs, ask the
- * engine's planner what operations carry it out, let the settle planner keep
- * every pane populated, record it all as one history entry — and then assigns
- * the session's whole surface back in one go. Nothing here reaches into a
- * surface to edit a layout in place.
+ * Each action applies its plan, settles empty panes, and replaces the session's
+ * surface in one go. Only the current layout and id counter survive the action.
  *
  * The settle step is this product's rule, not the engine's: an intent never
  * leaves an expanded column with an empty pane — emptied side panes merge away,
@@ -59,7 +56,6 @@ function dockCreateSurface() {
     const counter = dockCreateMinter(0);
     return {
         layout: dockCreateInitialState(counter, undefined, 'push'),
-        history: DOCK_EMPTY_HISTORY,
         minted: counter.used(),
     };
 }
@@ -100,35 +96,21 @@ function dockSeat(sessionId, next, area) {
     return true;
 }
 
-/** A mint that counts, so the surface can carry its position forward. */
-function dockCountingMint(from) {
-    const minter = dockCreateMinter(from);
-    return minter;
-}
-
 /**
- * Run one planner against a surface, settle what it left behind, and record the
- * whole intent as one history entry.
+ * Apply a plan and settle the resulting layout.
  * @param {object} surface The session's current surface.
  * @param {Function} plan `(state, mint) => ops`.
  * @param {Function} seed Thunk returning the tab a reseeded pane should hold.
  * @returns {object} the next surface, or the same one when nothing changed.
  */
 function dockAdvance(surface, plan, seed) {
-    const minter = dockCountingMint(surface.minted);
-    const makeTab = (id) => {
-        const spec = seed();
-        return { id: id, kind: spec.kind, contentId: spec.contentId, title: spec.title };
-    };
+    const minter = dockCreateMinter(surface.minted);
     const planned = plan(surface.layout, minter) || [];
     if (planned.length === 0) return surface;
-    // The settle planner reads the state the intent produces, so it is applied
-    // to a scratch copy first; the record then applies both parts once. The
-    // seed factory is withheld while the intent leaves the column collapsed.
     const after = dockReplay(surface.layout, planned);
-    const settled = dockPlanSettle(after, minter, after.expanded ? makeTab : undefined);
-    const stepped = dockRecord(surface.history, surface.layout, planned.concat(settled));
-    return { layout: stepped.state, history: stepped.history, minted: minter.used() };
+    const seedTab = after.expanded ? (id) => dockSeedRecord(id, seed()) : undefined;
+    const settled = dockPlanSettle(after, minter, seedTab);
+    return { layout: dockReplay(after, settled), minted: minter.used() };
 }
 
 /** Whether the product allows another split: engine budget plus this product's two-pane ceiling. */
@@ -228,9 +210,7 @@ function dockActionSplitPane(sessionId, paneId, seed, settled, area) {
 }
 
 /**
- * One entry carries the whole open: revealing the column (an open behind a
- * collapsed panel is not an open), focusing or seating the tab, and closing the
- * tab it replaces.
+ * Reveal the column, focus or seat the tab, and close the tab it replaces.
  * @param {string} sessionId The session whose surface receives the open.
  * @param {object} intent `{ kind, contentId, title, paneId?, replaceTab?, revealIfOpened? }`.
  * @param {Function} seed Thunk returning the default tab for an emptied pane.

@@ -5,12 +5,14 @@ The version token looks like ``v5.20260920`` (``v<major>.<YYYYMMDD>``) and is
 embedded in the frontend shell and the built dist. On every commit this script
 rewrites the date part to the current local date, keeping the major prefix.
 
-Exits 0 always (idempotent); prints the effective version.
+The pre-commit hook stages only the files whose stamp changed.
 """
 
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -22,11 +24,14 @@ TARGETS = [
 TOKEN_RE = re.compile(r"v\d+\.\d{8}")
 
 
-def main() -> int:
+def main(*, stage: bool = False) -> int:
     stamp = f"v5.{date.today():%Y%m%d}"
-    changed = False
+    changes = {}
     for path in TARGETS:
         if not path.exists():
+            if stage:
+                print(f"Missing version target: {path.relative_to(ROOT)}", file=sys.stderr)
+                return 1
             continue
         # Read and write with newline="" so the stamp edit never rewrites line
         # endings. Default text mode translates LF <-> CRLF on Windows, which
@@ -36,14 +41,22 @@ def main() -> int:
             text = handle.read()
         new_text, n = TOKEN_RE.subn(stamp, text)
         if n and new_text != text:
-            with path.open("w", encoding="utf-8", newline="") as handle:
-                handle.write(new_text)
-            print(f"[version] {path.relative_to(ROOT)} -> {stamp}")
-            changed = True
+            changes[path] = new_text
         elif n:
             print(f"[version] {path.relative_to(ROOT)} already {stamp}")
-    if not changed:
+    if not changes:
         print(f"[version] no change (stamp {stamp})")
+        return 0
+    paths = [path.relative_to(ROOT).as_posix() for path in changes]
+    if stage and subprocess.run(["git", "diff", "--quiet", "--", *paths], cwd=ROOT).returncode:
+        print("Stage or set aside unstaged HTML edits before updating the version:", *paths, file=sys.stderr)
+        return 1
+    for path, new_text in changes.items():
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(new_text)
+        print(f"[version] {path.relative_to(ROOT)} -> {stamp}")
+    if stage:
+        return subprocess.run(["git", "add", "--", *paths], cwd=ROOT).returncode
     return 0
 
 

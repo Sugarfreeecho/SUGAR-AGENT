@@ -3,9 +3,7 @@
  * to the operations that carry it out.
  *
  * Planners mint the ids their operations create and enforce the interaction
- * limits, but they hold no state and apply nothing. A planner returning no
- * operations means the intent changes nothing; the caller records nothing and
- * notifies nobody.
+ * limits. An empty plan lets the caller keep the current surface unchanged.
  */
 
 /** Distance each newly floated panel steps down and right from the last. */
@@ -108,27 +106,10 @@ function dockPlanSplitPane(state, mint, paneId, makePaneTab) {
         newPaneId: newPaneId,
         newSplitId: mint.next(DOCK_SPLIT_PREFIX),
     }];
-    // Seeding is its own operation inside the same intent: the record keeps the
-    // two apart, one step back undoes both — and the factory decides whether
-    // there is anything to seat.
+    // The factory decides whether the new pane needs an initial tab.
     const seed = makePaneTab === undefined ? undefined : makePaneTab(mint.next(DOCK_TAB_PREFIX));
     if (seed !== undefined) ops.push({ type: 'openTab', paneId: newPaneId, tab: seed, index: 0 });
     return ops;
-}
-
-/**
- * Seat the embedder's seeded tab at the end of a docked pane's strip.
- * @param {object} state Current layout.
- * @param {{next:Function}} mint Id source for the new tab.
- * @param {string} paneId The pane whose strip asked; must be docked.
- * @param {Function} [makeTab] Builds the seeded tab; omit to plan nothing.
- * @returns {object[]} the operations, or none when there is nothing to seat.
- */
-function dockPlanAddTab(state, mint, paneId, makeTab) {
-    if (makeTab === undefined) return DOCK_NOTHING;
-    const pane = dockGetPane(state, paneId);
-    if (pane.host !== 'dock') return DOCK_NOTHING;
-    return [{ type: 'openTab', paneId: paneId, tab: makeTab(mint.next(DOCK_TAB_PREFIX)), index: pane.tabs.length }];
 }
 
 /**
@@ -305,8 +286,7 @@ function dockPlanResizeSplit(splitId, sizes, minimum) {
  * A pane empties when its last tab is closed, moved out, or floated; each such
  * pane is merged away, innermost first, until none remains. The root pane cannot
  * be merged, so it is reseeded instead — with the factory's tab, or left empty
- * when the embedder supplies none. The returned operations continue the intent
- * they follow, so a caller records both as one entry.
+ * when the embedder supplies none. Apply the returned operations to this layout.
  * @param {object} state The layout after the intent's own operations.
  * @param {{next:Function}} mint Id source for the reseeded tab.
  * @param {Function} [makeTab] Builds the tab an emptied root pane is reseeded with.

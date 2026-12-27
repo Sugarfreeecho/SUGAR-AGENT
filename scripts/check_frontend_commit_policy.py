@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Guard frontend source/dist consistency before committing or pushing.
 
-This wrapper is intentionally small: it runs the reproducible dist check and,
-when invoked inside a Git worktree, warns about suspicious staged changes such
-as dist-only edits or source-only edits.
+The pre-commit hook updates the version stamp before checking staged inputs
+and generated files. Running without flags only checks the current index.
 
 Frontend-related files trigger the check; pure backend commits skip it so the
 reproducible Vite build is not run on every commit.
@@ -24,63 +23,92 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-FRONTEND_PREFIXES = ("frontend/", "app/templates/dist/")
+DIST = "app/templates/dist/"
+SHARED_PICKER = "app/templates/static/myagent_path_picker.js"
 
 
-def _run(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
+def _is_source(path: str) -> bool:
+    return path.startswith("frontend/src/") or path in ("frontend/index.html", SHARED_PICKER)
+
+
+def _git_paths(*args: str) -> list[str]:
+    output = subprocess.check_output(["git", *args], cwd=ROOT)
+    return [os.fsdecode(name) for name in output.split(b"\0") if name]
 
 
 def _changed_paths(pushed: bool) -> list[str]:
     if pushed:
         # Nothing is staged at push time; inspect the commit being pushed.
-        proc = _run(["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])
-    else:
-        proc = _run(["git", "diff", "--cached", "--name-only"])
-    if proc.returncode != 0:
-        return []
-    return [line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()]
+        return _git_paths("diff-tree", "--root", "--no-commit-id", "--name-only", "-z", "-r", "HEAD")
+    return _git_paths("diff", "--cached", "--name-only", "-z")
 
 
 def _is_frontend_related(paths: list[str]) -> bool:
-    return any(p.startswith(FRONTEND_PREFIXES) for p in paths)
+    return any(_is_source(p) or p.startswith(("frontend/", DIST)) for p in paths)
 
 
 def _warn_staged_shape(paths: list[str]) -> int:
     if not paths:
         return 0
-    src_changed = any(p.startswith("frontend/src/") or p.startswith("frontend/index.html") for p in paths)
-    dist_changed = any(p.startswith("app/templates/dist/") for p in paths)
+    src_changed = any(map(_is_source, paths))
+    dist_changed = any(p.startswith(DIST) for p in paths)
     if src_changed and not dist_changed:
         print("Frontend source changed but app/templates/dist is not staged.", file=sys.stderr)
         print("Run `npm run build` from frontend/ and stage the generated dist.", file=sys.stderr)
         return 1
     if dist_changed and not src_changed:
         print("Frontend dist changed without matching frontend source changes.", file=sys.stderr)
-        print("Do not hand-edit dist; make the source change under frontend/src and rebuild.", file=sys.stderr)
+        print(f"Stage the matching frontend source or {SHARED_PICKER} and rebuild.", file=sys.stderr)
         return 1
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--pushed", action="store_true", help="inspect HEAD instead of the index (pre-push)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pre-commit", action="store_true", help="update and stage the version stamp first")
+    mode.add_argument("--pushed", action="store_true", help="inspect HEAD instead of the index (pre-push)")
     args = parser.parse_args()
+
+    if args.pre_commit:
+        from update_frontend_version import main as update_version
+
+        if update_version(stage=True):
+            return 1
 
     if os.environ.get("SKIP_FRONTEND_CHECK") == "1":
         return 0
+
+    if not args.pre_commit and not args.pushed:
+        # Old generated hooks invoke this script without flags after ignoring
+        # a failed git add containing the removed shell template.
+        from install_git_hooks import has_legacy_pre_commit
+
+        if has_legacy_pre_commit():
+            print("Outdated pre-commit hook. Run python scripts/install_git_hooks.py and retry.", file=sys.stderr)
+            return 1
 
     paths = _changed_paths(args.pushed)
     if not _is_frontend_related(paths):
         return 0
 
-    # The staged-shape warning only makes sense for the index (pre-commit).
-    shape_rc = 0 if args.pushed else _warn_staged_shape(paths)
-    dist_rc = subprocess.run(
+    if not args.pushed and _warn_staged_shape(paths):
+        return 1
+
+    # Vite checks files on disk. A locally present, untracked hash-named
+    # bundle can otherwise hide a broken checkout after git add -u.
+    missing = _git_paths("ls-files", "--others", "--exclude-standard", "-z", "--", DIST)
+    revision = ["HEAD"] if args.pushed else []
+    missing += _git_paths("diff", "--name-only", "-z", *revision, "--", DIST)
+    if missing:
+        print("Frontend dist has changes outside the commit:", *missing, sep="\n  ", file=sys.stderr)
+        print("Stage the complete build with git add -A -- app/templates/dist.", file=sys.stderr)
+        return 1
+
+    return subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "check_frontend_dist_sync.py")],
         cwd=ROOT,
     ).returncode
-    return shape_rc or dist_rc
 
 
 if __name__ == "__main__":

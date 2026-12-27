@@ -24,14 +24,14 @@ const FILES = [
     'geometry.js',
     'operations.js',
     'planner.js',
-    'sequence.js',
     'controller.js',
+    '../embedder/surface-store.js',
 ];
 
 const GLUE = `
 globalThis.__dockApi = {
     DOCK_PANE_PREFIX, DOCK_SPLIT_PREFIX, DOCK_TAB_PREFIX, DOCK_FLOAT_PREFIX,
-    dockCreateMinter, dockIsPaneNode, dockIsSplitNode, dockAssertNever,
+    dockCreateMinter, dockAssertNever,
     dockGetNode, dockGetPane, dockGetSplit, dockGetTab, dockFloatRect, dockFloatIndex,
     dockOnlyTabId, dockFindParent, dockFindTabPane, dockPaneIds, dockNormalizeSizes,
     dockWithNodes, dockWithTabs, dockInsertAt, dockRemoveAt, dockNeighbourTabId,
@@ -44,12 +44,11 @@ globalThis.__dockApi = {
     dockFloatRectAt,
     dockApplyOp, dockReplay,
     dockFindPaneContentTab, dockFindContentTab, dockActiveDockPaneId, dockPlanSetExpanded,
-    dockPlanSetMode, dockPlanSplitPane, dockPlanAddTab, dockPlanOpenContent, dockPlanDuplicateTab,
+    dockPlanSetMode, dockPlanSplitPane, dockPlanOpenContent, dockPlanDuplicateTab,
     dockPlanPlaceTab, dockPlanDropTab, dockPlanFloatTab, dockPlanUnfloatPane, dockPlanResizeSplit,
     dockPlanSettle,
-    dockIsFocusOp, dockCanStepBack, dockCanStepForward, dockRecordedOps, dockRecord, dockStepBack,
-    dockStepForward, DOCK_EMPTY_HISTORY, DockSequencer,
-    dockCreateInitialState, DockController,
+    dockCreateInitialState, dockCreateSurface, dockAdvance,
+    dockActionSetExpanded, dockActionSplitPane, dockActionCloseTab, dockSurfaceOf, dockForgetSession,
 };
 `;
 
@@ -114,13 +113,11 @@ test('split creates an equal sibling and its inverse restores the exact tree', (
     assert.equal(api.dockPaneIds(after).length, 2);
     const split = api.dockGetSplit(after, after.rootId);
     assert.deepEqual(split.sizes, [0.5, 0.5]);
-    // One intent, one entry; stepping back restores the original tree exactly.
-    const recorded = api.dockRecord(api.DOCK_EMPTY_HISTORY, state, ops);
-    const back = api.dockStepBack(recorded.history, recorded.state);
-    assert.deepEqual(back.state, state);
-    // And redo replays to the same ids without minting during apply.
-    const forward = api.dockStepForward(back.history, back.state);
-    assert.deepEqual(forward.state, after);
+    const applied = api.dockApplyOp(state, ops[0]);
+    assert.deepEqual(applied.state, after);
+    const reverted = api.dockReplay(after, applied.inverse);
+    assert.deepEqual(reverted, state);
+    assert.deepEqual(api.dockReplay(reverted, ops), after);
 });
 
 test('applyOp(split) inverse is merge + resize and reverts sizes', () => {
@@ -261,41 +258,40 @@ test('floating panes do not count against the docked pane budget', () => {
     assert.equal(api.dockCanSplit(current), true);
 });
 
-// ── history ──────────────────────────────────────────────────────────────────
-test('records one entry per intent and drops the redo branch on a new record', () => {
-    const { mint: share, state } = surfaceWithTab();
-    let history = api.DOCK_EMPTY_HISTORY;
-    let current = state;
-    const stepped = api.dockRecord(history, current, api.dockPlanSplitPane(current, share, current.rootId));
-    history = stepped.history;
-    current = stepped.state;
-    assert.equal(history.entries.length, 1);
-    assert.equal(history.cursor, 1);
-    const back = api.dockStepBack(history, current);
-    assert.equal(api.dockCanStepForward(back.history), true);
-    const recordAfterUndo = api.dockRecord(back.history, back.state, api.dockPlanSetExpanded(back.state, true));
-    assert.equal(api.dockCanStepForward(recordAfterUndo.history), false);
-    assert.equal(recordAfterUndo.history.entries.length, 1);
+// ── surface lifecycle ────────────────────────────────────────────────────────
+test('repeated layout changes keep only the current layout and id counter', () => {
+    const initial = api.dockCreateSurface();
+    const seed = () => ({ kind: 'guide', contentId: 'myagent-page://guide', title: 'Guide' });
+    assert.strictEqual(api.dockAdvance(initial, () => [], seed), initial);
+    let surface = initial;
+    for (let i = 0; i < 1000; i += 1) {
+        surface = api.dockAdvance(surface, state => api.dockPlanSetExpanded(state, !state.expanded), seed);
+    }
+    assert.deepEqual(Object.keys(surface).sort(), ['layout', 'minted']);
+    assert.equal(surface.minted, initial.minted + 1);
+    assert.equal(Object.keys(surface.layout.tabs).length, 1);
+    assert.equal(Object.keys(initial.layout.tabs).length, 0);
 });
 
-test('a run of consecutive focus-only intents steps as one', () => {
-    const { mint: share, state } = surfaceWithTab();
-    let history = api.DOCK_EMPTY_HISTORY;
-    let current = state;
-    const withSplit = api.dockRecord(
-        history,
-        current,
-        api.dockPlanSplitPane(current, share, current.rootId, (id) => ({ id, kind: 'conversation', contentId: 's-2', title: 'Two' }))
-    );
-    history = withSplit.history;
-    current = withSplit.state;
-    const ids = api.dockPaneIds(current);
-    const focusA = api.dockRecord(history, current, [{ type: 'focusPane', paneId: ids[0] }]);
-    const focusB = api.dockRecord(focusA.history, focusA.state, [{ type: 'focusTab', tabId: current.nodes[ids[1]].tabs[0] }]);
-    assert.ok(api.dockIsFocusOp({ type: 'focusPane' }));
-    const back = api.dockStepBack(focusB.history, focusB.state);
-    assert.equal(back.history.cursor, 1);
-    assert.deepEqual(back.state.activePaneId, withSplit.state.activePaneId);
+test('closing a split merges its empty pane and closing the last guide collapses the right column', () => {
+    const seed = () => ({ kind: 'guide', contentId: 'myagent-page://guide', title: 'Guide' });
+    const layout = () => api.dockSurfaceOf('s', 'right').layout;
+    api.dockActionSetExpanded('s', true, seed, 'right');
+    const root = layout().rootId;
+    const original = layout().nodes[root].activeTabId;
+    let sibling;
+    assert.ok(api.dockActionSplitPane('s', root, seed, id => { sibling = id; }, 'right'));
+    const second = layout().nodes[sibling].activeTabId;
+    assert.notEqual(second, original);
+    assert.ok(api.dockActionCloseTab('s', second, seed, 'right'));
+    assert.equal(layout().rootId, root);
+    assert.equal(layout().nodes[root].activeTabId, original);
+    assert.ok(api.dockActionCloseTab('s', original, seed, 'right'));
+    assert.equal(layout().expanded, false);
+    assert.deepEqual(layout().tabs, {});
+    api.dockActionSetExpanded('s', true, seed, 'right');
+    assert.ok(![original, second].includes(layout().nodes[root].activeTabId));
+    api.dockForgetSession('s');
 });
 
 test('replay determinism: same initial state + same sequence reproduce the same ids', () => {
@@ -395,61 +391,6 @@ test('passedThreshold is the 4px drag gate', () => {
     assert.equal(api.dockPassedThreshold(10, 10, 10, 13), false);
     assert.equal(api.dockPassedThreshold(10, 10, 14, 10), true);
     assert.equal(api.DOCK_DRAG_THRESHOLD, 4);
-});
-
-// ── controller ───────────────────────────────────────────────────────────────
-test('DockController records intents, notifies once, and steps focus runs as one', () => {
-    const controller = new api.DockController({
-        makeInitialTab: (id) => ({ id, kind: 'conversation', contentId: 's-1', title: 'One' }),
-        makePaneTab: (id) => ({ id, kind: 'conversation', contentId: 's-2', title: 'Two' }),
-    });
-    let notifications = 0;
-    const dispose = controller.subscribe(() => { notifications += 1; });
-    controller.splitPane();
-    assert.equal(notifications, 1);
-    const first = controller.getSnapshot();
-    assert.equal(first.state.expanded, false);
-    assert.equal(api.dockPaneIds(first.state).length, 2);
-    controller.focusPane(api.dockPaneIds(first.state)[0]);
-    controller.focusPane(api.dockPaneIds(first.state)[1]);
-    assert.equal(notifications, 3);
-    assert.equal(controller.undo(), true);
-    assert.equal(notifications, 4);
-    assert.equal(controller.getSnapshot().cursor, 1);
-    assert.equal(controller.getSnapshot().canSplit, true);
-    dispose();
-    controller.splitPane();
-    assert.equal(notifications, 4, 'disposed listener no longer notified');
-});
-
-test('a planner that plans nothing records nothing and notifies nobody', () => {
-    const controller = new api.DockController();
-    let notifications = 0;
-    controller.subscribe(() => { notifications += 1; });
-    controller.setExpanded(false); // already collapsed
-    assert.equal(notifications, 0);
-    assert.equal(controller.ops.length, 0);
-    controller.setExpanded(true);
-    assert.equal(notifications, 1);
-    controller.setExpanded(true);
-    assert.equal(notifications, 1);
-});
-
-test('undo restores the exact previous state object shape after several intents', () => {
-    const controller = new api.DockController({
-        makeInitialTab: (id) => ({ id, kind: 'conversation', contentId: 's-1', title: 'One' }),
-    });
-    const original = controller.getSnapshot().state;
-    controller.setExpanded(true);
-    controller.splitPane();
-    controller.setMode('fullscreen');
-    assert.equal(controller.undo(), true);
-    assert.equal(controller.getSnapshot().state.mode, 'push');
-    assert.equal(controller.undo(), true);
-    assert.equal(api.dockPaneIds(controller.getSnapshot().state).length, 1);
-    assert.equal(controller.undo(), true);
-    assert.deepEqual(controller.getSnapshot().state, original);
-    assert.equal(controller.undo(), false);
 });
 
 console.log('\n' + passed + ' checks passed' + (process.exitCode ? ' — WITH FAILURES' : ''));

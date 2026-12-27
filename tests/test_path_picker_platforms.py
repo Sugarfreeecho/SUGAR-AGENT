@@ -248,6 +248,7 @@ def test_path_picker_vendor_copy_matches_static_asset():
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
-    static_copy = (root / "app/templates/static/myagent_path_picker.js").read_text(encoding="utf-8")
-    vendor_copy = (root / "frontend/src/vendor/myagent_path_picker.js").read_text(encoding="utf-8")
-    assert static_copy == vendor_copy
+    static_asset = root / "app/templates/static/myagent_path_picker.js"
+    main_entry = (root / "frontend/src/main.js").read_text(encoding="utf-8")
+    assert static_asset.is_file()
+    assert "../../app/templates/static/myagent_path_picker.js" in main_entry
