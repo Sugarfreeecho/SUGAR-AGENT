@@ -559,12 +559,168 @@ NON_DELETE_DANGEROUS_PATTERNS = [spec[2] for spec in NON_DELETE_DANGEROUS_SPECS]
 DANGEROUS_PATTERNS = DELETION_DANGEROUS_PATTERNS + NON_DELETE_DANGEROUS_PATTERNS
 
 # ``-Pattern``/grep arguments are search text, not commands: a grep for
-# "RMDir" must not look like a deletion. Here-string bodies are kept (they are
-# usually piped into an interpreter), but string literals inside them are data.
-_SEARCH_ARGUMENT_RE = re.compile(
-    r"(?is)(-pattern|-filter|-include|-exclude|\bgrep(?:\.exe)?|\bselect-string|\brg)\s+"
-    r"(['\"])(?:\\.|(?!\2).)*\2"
-)
+# "RMDir" must not look like a deletion. Search commands commonly put options
+# between the command name and the pattern (``grep -nE "rm -rf" file``,
+# ``rg -n "rm -rf" .``), so tokenise the command instead of matching only the
+# bare ``grep "..."`` form. Only provably-data literals are blanked: single
+# quotes are literal in POSIX shells and PowerShell; double-quoted literals
+# only when they contain no expansion (``$var``/``$(...)``/backtick) and no
+# embedded quote whose escaping differs between bash and PowerShell.
+# ``grep "$(rm -rf /)"`` therefore keeps its text and stays red-lined.
+_SEARCH_COMMAND_NAMES = frozenset({"grep", "egrep", "fgrep", "rg", "select-string"})
+_SEARCH_COMMAND_PREFIXES = frozenset({
+    "if", "then", "elif", "else", "while", "until", "do", "!",
+    "sudo", "doas", "command", "nohup", "time", "env", "xargs", "exec",
+})
+_SEARCH_PATTERN_FLAGS = frozenset({"pattern", "filter", "include", "exclude"})
+_DOLLAR_EXPANSION_RE = re.compile(r"\$(?:[\(\{\[A-Za-z_0-9@*#?$!^])")
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_TOKEN_BREAK_CHARS = frozenset(" \t\r\n;|&(){},")
+_SHELL_SEPARATOR_CHARS = frozenset("\r\n;|&(){}")
+
+
+def _shell_scan_tokens(text: str) -> List[Tuple[int, int, str, str, str]]:
+    """Split ``text`` into lightweight shell-ish tokens.
+
+    Returns ``(start, end, kind, quote, body)`` tuples. ``kind`` is ``"sep"``
+    for a statement/pipeline separator, ``"quoted"`` when the token is exactly
+    one quoted literal (``quote``/``body`` then hold its quote char/content),
+    and ``"word"`` for anything else. Quote handling follows bash rules well
+    enough to tell command position from quoted data; it never executes text.
+    """
+    tokens: List[Tuple[int, int, str, str, str]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t,":
+            i += 1
+            continue
+        if ch in _SHELL_SEPARATOR_CHARS:
+            tokens.append((i, i + 1, "sep", "", ch))
+            i += 1
+            continue
+        start = i
+        quote = ""
+        body = ""
+        while i < n:
+            ch = text[i]
+            if ch in _SHELL_TOKEN_BREAK_CHARS:
+                break
+            if ch in "'\"":
+                if ch == "'":
+                    closing = text.find("'", i + 1)
+                    if closing < 0:
+                        i = n
+                        break
+                    content = text[i + 1:closing]
+                else:
+                    closing = i + 1
+                    while closing < n:
+                        c = text[closing]
+                        if c == "\\":
+                            closing += 2
+                            continue
+                        if c == '"':
+                            break
+                        closing += 1
+                    if closing >= n:
+                        i = n
+                        break
+                    content = text[i + 1:closing]
+                if i == start and (
+                    closing + 1 >= n
+                    or text[closing + 1] in _SHELL_TOKEN_BREAK_CHARS
+                ):
+                    quote = ch
+                    body = content
+                i = closing + 1
+                continue
+            if ch == "\\":
+                i += 2
+                continue
+            i += 1
+        if i > start:
+            end = min(i, n)
+            kind = "quoted" if quote else "word"
+            tokens.append((start, end, kind, quote, body if quote else text[start:end]))
+        elif i == start:
+            i += 1
+    return tokens
+
+
+def _search_literal_is_data(quote: str, body: str) -> bool:
+    """Return whether a quoted search argument can never execute/expand."""
+    if quote == "'":
+        return True
+    # Double quotes: reject variable/command expansion (bash and PowerShell),
+    # backticks, and embedded quotes (``\"`` escapes a quote in bash but ends
+    # the string in PowerShell, so the literal boundary would be ambiguous).
+    if "`" in body or '"' in body or _DOLLAR_EXPANSION_RE.search(body):
+        return False
+    return True
+
+
+def _strip_search_arguments(text: str) -> str:
+    """Blank out search-command arguments that are provably data."""
+    if not text:
+        return text
+    removals: List[Tuple[int, int]] = []
+    at_command = True
+    in_search_args = False
+    expect_flag_literal = False
+    for start, end, kind, quote, body in _shell_scan_tokens(text):
+        if kind == "sep":
+            at_command = True
+            in_search_args = False
+            expect_flag_literal = False
+            continue
+        if kind == "quoted":
+            if (in_search_args or expect_flag_literal) and _search_literal_is_data(quote, body):
+                removals.append((start, end))
+            expect_flag_literal = False
+            at_command = False
+            continue
+        word = body
+        lowered = word.lower()
+        # ``-Pattern "..."`` (and friends) take a literal directly, regardless
+        # of which cmdlet/alias precedes them.
+        if word.startswith("-") and lowered.lstrip("-") in _SEARCH_PATTERN_FLAGS:
+            expect_flag_literal = True
+            continue
+        expect_flag_literal = False
+        if in_search_args:
+            continue
+        if at_command:
+            name = lowered.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            if name.endswith(".exe"):
+                name = name[:-4]
+            if name in _SEARCH_COMMAND_NAMES:
+                in_search_args = True
+                at_command = False
+                continue
+            if name in _SEARCH_COMMAND_PREFIXES or word.startswith("-"):
+                # Prefixes (``sudo``/``xargs``/shell keywords) and their flags
+                # keep the next bare word in command position.
+                continue
+            if word == "=" or _ENV_ASSIGNMENT_RE.match(word):
+                continue
+            at_command = False
+    if not removals:
+        return text
+    parts: List[str] = []
+    cursor = 0
+    for start, end in removals:
+        if start < cursor:
+            continue
+        parts.append(text[cursor:start])
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+# Here-string bodies are kept (they are usually piped into an interpreter),
+# but string literals inside them are data.
 _HERESTRING_RE = re.compile(r"(?s)@(['\"])(.*?)\1@")
 _INNER_STRING_RE = re.compile(r"(['\"])(?:\\.|(?!\1).)*\1")
 # Quoted URL literals (e.g. ``-Uri "https://...&format=json"``) are data, not
@@ -597,8 +753,8 @@ def _danger_scan_text(command: str) -> str:
     text = str(command or "")
     if not text:
         return ""
-    # Keep the flag, drop its argument: the flag itself is never dangerous.
-    text = _SEARCH_ARGUMENT_RE.sub(r"\1 ", text)
+    # Drop search-pattern arguments that are provably data.
+    text = _strip_search_arguments(text)
 
     def _strip_inner(match: "re.Match[str]") -> str:
         quote, body = match.group(1), match.group(2)

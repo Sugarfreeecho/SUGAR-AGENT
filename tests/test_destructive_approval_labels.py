@@ -86,6 +86,39 @@ def test_search_pattern_is_not_a_delete():
     assert dangerous_matches(command) == []
 
 
+@pytest.mark.parametrize("command", [
+    'grep -nE "rm -rf|Remove-Item" file',
+    'grep -rn "rm -rf" .',
+    'rg -n "rm -rf" .',
+    'rg -n --glob "*.py" "rm -rf" .',
+    "grep -rn 'rm -rf' .",
+    'select-string -Pattern "rm -rf" file',
+    'Select-String -Path a.txt -Pattern "Remove-Item -Recurse -Force"',
+    'grep -nE "rm -rf|Remove-Item" "some file.txt"',
+    'cat app.log | grep -nE "rm -rf|Remove-Item"',
+    'sudo grep -n "rm -rf" /var/log/system.log',
+])
+def test_search_with_options_is_not_a_delete(command):
+    assert dangerous_matches(command) == [], command
+    meta = dict(classify_tool("run_shell", {"command": command}, WORKSPACE).metadata)
+    assert meta["destructive"] is False, (command, meta)
+    assert meta["deletion"] is False, (command, meta)
+
+
+@pytest.mark.parametrize("command,expected_kind", [
+    ('grep "x"; rm -rf /tmp/a', "delete.rm_recursive"),
+    ('grep "$(rm -rf /tmp/a)"', "delete.rm_recursive"),
+    ('grep -nE "$(rm -rf /tmp/a)" file', "delete.rm_recursive"),
+    ("grep 'foo\\' ; rm -rf /tmp/a; echo 'x'", "delete.rm_recursive"),
+    ('echo "grep " ; rm -rf /tmp/a; echo "hi"', "delete.rm_recursive"),
+    ("rm -rf /tmp/a", "delete.rm_recursive"),
+    ("Remove-Item -Recurse -Force C:\\tmp\\a", "delete.remove_item_recursive_force"),
+])
+def test_search_stripping_never_hides_a_real_delete(command, expected_kind):
+    hits = dangerous_matches(command)
+    assert any(hit["kind"] == expected_kind for hit in hits), (command, hits)
+
+
 def test_here_string_literal_is_not_a_delete():
     command = (
         "cd \"D:\\x\"; @'\n"
