@@ -1,0 +1,2 @@
+# prepare_archived_stream.py (cl100k_base)
+tiktoken==0.9.0

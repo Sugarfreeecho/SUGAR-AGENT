@@ -98,14 +98,13 @@ MyAgent 全局统一使用一套持久权限模式，主界面提供三档固定
 
 | 分类 | 依赖 |
 |------|------|
-| LLM 交互 | `openai`, `tiktoken`, `tokenizers` |
+| LLM 交互 | `openai`, `tokenizers` |
 | 文档处理 | `pdfplumber`, `pymupdf`, `pypdf`, `openpyxl`, `markitdown[pptx]` |
 | 网络工具 | `aiohttp`, `httpx`, `ddgs` (DuckDuckGo Search) |
 | 数据分析 | `pandas`, `matplotlib`, `pillow` |
 | 系统监控 | `psutil` |
-| 可观测性 | `prometheus-client`, `sentry-sdk` |
 
-完整依赖列表见 [app/requirements.txt](app/requirements.txt)。
+应用依赖见 [app/requirements.txt](app/requirements.txt)。运行归档流式回放脚本 `scripts/performance/prepare_archived_stream.py` 前，请在仓库根目录执行 `python -m pip install -r scripts/performance/requirements.txt` 安装分词依赖 `tiktoken`。
 
 ACP v1 双向接入：通过 `app/acp_stdio.py` 向编辑器或 DSH 提供 Agent；通过 ACP Agents 插件的 `acp_task` 委派给配置的外部 Agent。启动参数、目标配置及能力范围见 [ACP 使用说明](plugins/acp-agents/README.md)，协议设计见 [ACP 规格](docs/acp.md)。
 

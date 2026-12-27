@@ -5,7 +5,7 @@
 #   playwright      —— 浏览器自动化（含浏览器内核，>300MB）
 #   matplotlib      —— 图表绘制
 #   pandas          —— 数据分析
-#   pymupdf         —— PDF 渲染（保留轻量的 pdfplumber 用于取文本/表格）
+#   pymupdf         —— PDF 渲染
 #   markitdown      —— 文档转 Markdown
 #   coverage / pytest / pytest-asyncio  —— 开发与测试工具
 #   python-magic    —— Windows 上需额外 libmagic
@@ -16,7 +16,8 @@
 #
 # 已从 app/requirements.txt 与本清单移除的无直接引用依赖：
 #   aiofiles / cachetools / chardet / jinja2 / loguru / prometheus-client / sentry-sdk /
-#   sse-starlette / tiktoken（及其传递残留 regex / markupsafe / win32-setctime）
+#   tiktoken（及其传递残留 regex / markupsafe / win32-setctime）
+# sse-starlette 由 mcp 引入，保留在桌面运行时的传递依赖中。
 ddgs==9.0
 defusedxml
 agent-client-protocol==0.12.1

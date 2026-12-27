@@ -239,13 +239,7 @@ Projector 根据这些事件生成：
 - `visible_messages`：当前前端可见历史。
 - `model_messages`：当前可组装给模型的历史，支持压缩摘要替代早期消息。
 
-新增对比脚本：
-
-```text
-python scripts/compare_runtime_v2_session.py <session_id>
-```
-
-它只读旧 `ui_events.json` 和 Runtime V2 投影，输出缺失、额外、重复、顺序差异。用途是定位旧路径与 V2 投影从哪一步开始分叉。
+排查旧会话与 V2 投影的差异时，可用下节的事件接口按序号读取原始事件，再对照旧 `ui_events.json` 和投影中的 `visible_messages`，检查缺失、额外、重复和顺序差异。
 
 ### 阶段 C：只读调试接口
 

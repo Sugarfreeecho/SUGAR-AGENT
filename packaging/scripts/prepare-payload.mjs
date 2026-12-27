@@ -66,11 +66,11 @@ const EXCLUDED_PACKAGES = [
   'playwright（浏览器自动化，含浏览器内核 >300MB）',
   'matplotlib（图表绘制）',
   'pandas（数据分析）',
-  'pymupdf（PDF 渲染；保留 pdfplumber）',
+  'pymupdf（PDF 渲染）',
   'markitdown（文档转 Markdown）',
   'coverage / pytest / pytest-asyncio / python-magic（开发与测试）',
   'aiohttp 及其传递依赖（唯一使用者 sugar-bili-scroll，独立功能不随包分发）',
-  'aiofiles / cachetools / chardet / jinja2 / loguru / prometheus-client / sentry-sdk / sse-starlette / tiktoken / regex / markupsafe / win32-setctime（代码无引用）',
+  'aiofiles / cachetools / chardet / jinja2 / loguru / prometheus-client / sentry-sdk / tiktoken / regex / markupsafe / win32-setctime（代码无引用）',
   'pdfplumber / pdfminer.six / pypdfium2 / pypdf（pdf 技能已移出打包白名单）',
 ]
 
