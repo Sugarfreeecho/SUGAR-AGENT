@@ -21,6 +21,7 @@
 ddgs==9.0
 defusedxml
 agent-client-protocol==0.12.1
+croniter==6.0.0  # 定时任务调度器（session_control/scheduling.py）解析 cron 表达式
 fastapi==0.136.1
 httptools==0.6.1
 httpx
@@ -43,4 +44,5 @@ tokenizers==0.15.0
 tree-sitter==0.26.1
 tree-sitter-bash==0.25.1
 tree-sitter-pwsh==0.38.1
+tzdata>=2025.2  # 定时任务调度器（session_control/scheduling.py）时区数据
 uvicorn

@@ -334,7 +334,7 @@ function verifyImports() {
     'import importlib, importlib.util, sys',
     'mods = ["fastapi","uvicorn","httpx","openai","PIL","jsonschema","mcp",',
     '        "openpyxl","psutil","dotenv","yaml","orjson",',
-    '        "tokenizers","multipart"]',
+    '        "tokenizers","multipart","croniter","tzdata"]',
     'missing = []',
     'for name in mods:',
     '    try: importlib.import_module(name)',
