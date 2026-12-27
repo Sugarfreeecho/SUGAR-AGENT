@@ -82,6 +82,29 @@ xattr -dr com.apple.quarantine /Applications/SugarAgent.app
 codesign -dv --verbose=4 /Applications/SugarAgent.app   # 应看到 Signature=adhoc
 ```
 
+### 覆盖升级（保留用户数据 / 插件 / 自装 Python 包）
+
+dmg 是整包拖拽替换，不执行安装脚本；覆盖升级请用 zip 包 + 仓库里的升级脚本：
+
+```bash
+bash packaging/scripts/upgrade-mac.sh /path/to/SugarAgent-1.5.9-arm64.zip
+bash packaging/scripts/upgrade-mac.sh /path/to/SugarAgent-1.5.9-arm64.zip --no-launch
+```
+
+脚本先把旧 app 的 `.config`（含 `.config/python-site`）、`workspace`、`.sugaragent`、`plugins`、
+`python/lib/python*/site-packages` 备份到
+`~/Library/Application Support/SugarAgent-upgrade-backup/<时间戳>/`，替换 `/Applications/SugarAgent.app` 后：
+
+- `.config` / `workspace` / `.sugaragent` 完整回填（旧数据优先）；
+- `plugins`：新包已有的同名插件用新包；旧包独有的第三方插件整目录回填；
+- `python/lib/python*/site-packages`：只补新包没有的顶层路径，不覆盖新包自带的官方包 / 版本；
+  旧版官方包遗留、新包已不再提供的文件不回填；旧包独有的用户包（含 `dist-info`）会补回。
+  按顶层路径合并，不合并同名目录内部：共享命名空间（如 `google.*`）里的用户包若与新包顶层目录同名会被跳过；
+  新版本移除的官方包会作为“旧包独有”保留（与 Windows 跳过 `site-packages` 删除的行为一致）。
+
+支持 `--app PATH` / `--backup-root DIR`（或 `SUGARAGENT_APP_PATH` / `SUGARAGENT_UPGRADE_BACKUP_ROOT`）
+覆盖默认路径，便于测试或多实例使用。备份失败、替换失败或回填失败都会明确报错并给出备份路径与回滚提示。
+
 ## 5. 数据位置
 
 | 内容 | 路径 |
@@ -148,6 +171,7 @@ xcrun stapler staple build/dist-mac/SugarAgent-1.5.6-arm64.dmg
 - `electron-builder.config.cjs`：`mac` 段（icon、category、`dir` 目标、Info.plist 权限文案）
 - `scripts/prepare-payload-macos.mjs`：macOS 载荷（Python/Node/浏览器组件）
 - `scripts/build-mac.mjs`：一键出包（签名 + dmg/zip）
+- `scripts/upgrade-mac.sh`：覆盖升级（备份/回填用户数据、第三方插件与 site-packages 用户包）
 - `scripts/make-mac-kit.mjs`：把 Mac 构建所需的全部文件打成一个迁移 zip（`npm run kit:mac`）
 - `scripts/make-icons.py`：同时产出 `app.icns`、`trayTemplate*.png`
 - `browser-runtime-darwin.lock.json`：macOS 内置 Node 的固定版本与 SHA-256（与 Windows 的 `browser-runtime.lock.json` 分开，避免改变后者参与的载荷摘要）
