@@ -2,7 +2,7 @@
 # SugarAgent macOS 升级脚本：替换 .app 的同时保住用户态，对齐 Windows NSIS 的覆盖升级行为。
 #
 # 为什么需要它：桌面版把用户数据放在 app 包内部
-#   Contents/Resources/runtime/{.config,workspace,plugins,.sugaragent}
+#   Contents/Resources/runtime/{app/.env,.config,workspace,plugins,.sugaragent}
 #   Contents/Resources/runtime/python/lib/python*/site-packages
 # 直接替换 /Applications/SugarAgent.app 会把会话、模型档案、装在插件目录里的第三方插件代码，
 # 以及用户额外 pip 安装的 Python 包一起删掉（2026-12-12 升级 1.5.8 时就是这么丢掉 sugar-assistant 的）。
@@ -17,7 +17,7 @@
 #   SUGARAGENT_UPGRADE_BACKUP_ROOT   默认 ~/Library/Application Support/SugarAgent-upgrade-backup
 #
 # 保留策略（与 Windows NSIS 对齐）：
-#   · .config（含 .config/python-site）/ workspace / .sugaragent：旧包有就完整回填。
+#   · app/.env、.config（含 .config/python-site）、workspace、.sugaragent：旧包有就完整回填。
 #   · plugins：新包已有的同名插件用新包（不混入旧文件）；旧包独有的第三方插件整目录回填。
 #   · python/lib/python*/site-packages：只补新包没有的包，不覆盖新包自带的官方包 / 版本：
 #       - 新包已有的 distribution（按 dist-info / egg-info 的 Name 归一化判断）整个跳过，
@@ -36,7 +36,8 @@ BACKUP_ROOT="${SUGARAGENT_UPGRADE_BACKUP_ROOT:-$HOME/Library/Application Support
 LAUNCH=1
 ZIP=""
 STAGING=""
-KEEP_STAGING=0
+SWITCHING=0
+COMMITTED=0
 OLD_APP=""
 BACKUP=""
 
@@ -59,12 +60,34 @@ die() { printf '✖ %s\n' "$*" >&2; exit 1; }
 cleanup() {
   local code=$?
   trap - EXIT
-  if [ -n "$STAGING" ] && [ -d "$STAGING" ] && [ "$KEEP_STAGING" = "0" ]; then
+  trap '' HUP INT TERM
+  set +e
+  # Never clean up the only copy of the old bundle on an unexpected exit.
+  if [ "$SWITCHING" = 1 ] && [ "$COMMITTED" = 0 ]; then
+    [ "$code" != 0 ] || code=1
+    if [ -d "$OLD_APP" ] || [ "$has_old_app" = 0 ]; then
+      if [ -d "$APP" ] && { ! stop_running_app || ! mv "$APP" "$STAGING/failed.app"; }; then
+        warn "无法安全移走新版本，已保留临时目录：$STAGING"
+        exit "$code"
+      fi
+      if [ -d "$OLD_APP" ]; then
+        if ! mv "$OLD_APP" "$APP"; then
+          warn "回滚失败，旧版本保留在：$OLD_APP"
+          exit "$code"
+        fi
+        warn "已回滚到旧版本：$APP"
+      fi
+    fi
+  fi
+  if [ -n "$STAGING" ] && [ -d "$STAGING" ]; then
     rm -rf "$STAGING" 2>/dev/null || true
   fi
   exit "$code"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -84,7 +107,7 @@ while [ $# -gt 0 ]; do
       exit 0
       ;;
     -*)
-      die "未知参数：$1（用法见 --help）"
+      die "未知参数：${1}（用法见 --help）"
       ;;
     *)
       [ -z "$ZIP" ] || die "多余参数：$1"
@@ -102,19 +125,34 @@ case "$ZIP_LOWER" in
 esac
 [ -f "$ZIP" ] || die "找不到安装包：$ZIP"
 
+[ -n "$APP" ] && [ -n "$BACKUP_ROOT" ] || die "应用路径和备份目录不能为空"
 APP_PARENT="$(dirname "$APP")"
 mkdir -p "$APP_PARENT" || die "无法创建目录：$APP_PARENT"
+APP_PARENT="$(cd "$APP_PARENT" && pwd -P)"
+APP="$APP_PARENT/$(basename "$APP")"
+[ ! -L "$APP" ] || die "目标是符号链接，请指定真实应用路径：$APP"
+[ ! -e "$APP" ] || [ -d "$APP" ] || die "目标不是应用目录：$APP"
 STAGING="$(mktemp -d "$APP_PARENT/.sugaragent-upgrade.XXXXXX")" || die "无法创建临时目录：$APP_PARENT"
 
 log "· 解包 $(basename "$ZIP")（先解到临时目录校验）"
-if ! ditto -x -k "$ZIP" "$STAGING"; then
+if ! ditto -x -k "$ZIP" "$STAGING/unpacked"; then
   die "解包失败：${ZIP}（文件损坏或不是 zip）；旧 app 未改动"
 fi
-NEW_APP="$STAGING/SugarAgent.app"
+NEW_APP="$STAGING/unpacked/SugarAgent.app"
 NEW_R="$NEW_APP/Contents/Resources/runtime"
-[ -d "$NEW_APP" ] || die "安装包里没有 SugarAgent.app：${ZIP}；旧 app 未改动"
+[ -d "$NEW_APP" ] && [ ! -L "$NEW_APP" ] || die "安装包里没有 SugarAgent.app：${ZIP}；旧 app 未改动"
 [ -d "$NEW_R" ] || die "安装包缺少 Contents/Resources/runtime：${ZIP}；旧 app 未改动"
-[ -f "$NEW_R/app/main.py" ] || die "安装包 runtime 不完整（缺少 app/main.py）：${ZIP}；旧 app 未改动"
+[ -s "$NEW_R/app/main.py" ] || die "安装包 runtime 不完整（缺少 app/main.py）：${ZIP}；旧 app 未改动"
+[ -s "$NEW_R/runtime-manifest.json" ] || die "安装包缺少 runtime-manifest.json"
+for exe in "$NEW_APP/Contents/MacOS/SugarAgent" "$NEW_R/python/bin/python3" "$NEW_R/node/node"; do
+  [ -f "$exe" ] && [ -x "$exe" ] || die "安装包缺少可执行程序：$exe"
+done
+[ -s "$NEW_APP/Contents/Resources/app.asar" ] || die "安装包缺少桌面入口 app.asar"
+[ "$(plutil -extract CFBundleExecutable raw -o - "$NEW_APP/Contents/Info.plist" 2>/dev/null)" = SugarAgent ] ||
+  die "安装包的 Info.plist 无效"
+# build-mac.mjs verifies even ad-hoc signatures. Check the pristine bundle
+# before inserting any user files, and before stopping the working installation.
+codesign --verify --deep --strict "$NEW_APP" || die "安装包签名校验失败，旧 app 未改动"
 
 has_old_app=0
 OLD_R=""
@@ -123,37 +161,45 @@ if [ -d "$APP" ]; then
   OLD_R="$APP/Contents/Resources/runtime"
   [ -d "$OLD_R" ] || die "旧 app 缺少 Contents/Resources/runtime，拒绝继续（避免误删）：$OLD_R"
 
-  if [ -n "$BACKUP_ROOT" ]; then
-    STAMP="$(date +%Y%m%d-%H%M%S)"
-    BACKUP="$BACKUP_ROOT/$STAMP"
-    [ ! -e "$BACKUP" ] || BACKUP="$BACKUP_ROOT/$STAMP-$$"
-    if ! mkdir -p "$BACKUP"; then
-      BACKUP=""
-      die "无法创建备份目录：${BACKUP_ROOT}（权限或磁盘空间不足）。旧 app 未被修改，可直接重试"
-    fi
-  fi
+  mkdir -p "$BACKUP_ROOT" || die "无法创建备份目录：$BACKUP_ROOT"
+  BACKUP_ROOT="$(cd "$BACKUP_ROOT" && pwd -P)"
+  case "$BACKUP_ROOT/" in "$APP/"*) die "备份目录不能位于被替换的应用内" ;; esac
+  BACKUP="$(mktemp -d "$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S).XXXXXX")" || die "无法创建备份目录：$BACKUP_ROOT"
 else
   log "· 没有已安装的 app（${APP}），按全新安装处理"
 fi
 
+# macOS ps comm reports the executable path without argv. An editor may have
+# a workspace file open without belonging to this instance.
+app_pids() {
+  ps -axww -o pid=,comm= | UPGRADE_APP="$APP" awk '
+    {
+      pid = $1
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+      if (index($0, ENVIRON["UPGRADE_APP"] "/Contents/") == 1) print pid
+    }'
+}
+
 stop_running_app() {
-  local pids
-  pids="$(pgrep -f "$APP" 2>/dev/null | grep -v -x "$$" | grep -v -x "$PPID" || true)"
+  local pids pid exe attempt
+  pids="$(app_pids)" || { warn "无法确认运行进程"; return 1; }
   [ -n "$pids" ] || return 0
   log "· 停止正在运行的 SugarAgent"
-  pkill -TERM -f "$APP/Contents/MacOS/SugarAgent" 2>/dev/null || true
-  sleep 4
-  pids="$(pgrep -f "$APP" 2>/dev/null | grep -v -x "$$" | grep -v -x "$PPID" || true)"
-  if [ -n "$pids" ]; then
-    while IFS= read -r pid; do
-      [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
-    done <<< "$pids"
-    sleep 2
-  fi
-  pids="$(pgrep -f "$APP" 2>/dev/null | grep -v -x "$$" | grep -v -x "$PPID" || true)"
-  if [ -n "$pids" ]; then
-    warn "仍有进程占用 ${APP}（PID: $(printf '%s' "$pids" | tr '\n' ' ')），替换可能失败"
-  fi
+  # Electron handles SIGTERM and shuts down its backend. The same bundled
+  # Python or Node binary may also be running an independent user task.
+  while IFS= read -r pid; do
+    exe="$(ps -p "$pid" -o comm= 2>/dev/null)" || continue
+    if [ "$exe" = "$APP/Contents/MacOS/SugarAgent" ]; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done <<< "$pids"
+  for ((attempt=0; attempt<15; attempt++)); do
+    sleep 1
+    pids="$(app_pids)" || { warn "无法确认运行进程"; return 1; }
+    [ -n "$pids" ] || return 0
+  done
+  warn "仍有进程占用 ${APP}，已停止升级（PID: $(echo "$pids" | tr '\n' ' ')）"
+  return 1
 }
 
 backup_user_data() {
@@ -167,6 +213,10 @@ backup_user_data() {
   }
 
   log "· 备份用户态 → $BACKUP"
+  if [ -f "$R/app/.env" ]; then
+    mkdir -p "$BACKUP/app"
+    cp -p "$R/app/.env" "$BACKUP/app/.env" || die "备份 app/.env 失败"
+  fi
   for part in .config workspace plugins .sugaragent; do
     if [ -d "$R/$part" ]; then
       cp_backup_part "$R/$part" "$BACKUP/$part" "$part"
@@ -189,58 +239,6 @@ backup_user_data() {
   if [ "$had_site" = "0" ]; then
     log "  （旧包没有 python/lib/python*/site-packages，跳过）"
   fi
-}
-
-if [ "$has_old_app" = "1" ]; then
-  stop_running_app
-  backup_user_data "$OLD_R"
-  log "· 备份大小：$(du -sh "$BACKUP" 2>/dev/null | awk '{print $1}')（${BACKUP}）"
-fi
-
-log "· 替换 $APP"
-if [ "$has_old_app" = "1" ]; then
-  OLD_APP="$STAGING/SugarAgent.app.old"
-  if ! mv "$APP" "$OLD_APP"; then
-    die "无法移走旧 app（权限不足或仍被占用）：${APP}；旧 app 未被修改，可直接重试"
-  fi
-fi
-if ! mv "$NEW_APP" "$APP"; then
-  if [ -n "$OLD_APP" ] && [ -d "$OLD_APP" ]; then
-    if ! mv "$OLD_APP" "$APP"; then
-      KEEP_STAGING=1
-      die "安装新 app 失败，且回滚旧 app 也失败；旧 app 暂存于：$OLD_APP"
-    fi
-  fi
-  die "安装新 app 失败：${NEW_APP} → ${APP}；旧 app 未被修改"
-fi
-
-if codesign --verify --deep --strict "$APP" >/dev/null 2>&1; then
-  log "  · 签名校验通过"
-else
-  log "  ! 签名校验未通过（未公证属正常，仍可运行）"
-fi
-
-R="$APP/Contents/Resources/runtime"
-
-rollback_and_die() {
-  local msg="$1"
-  printf '✖ %s\n' "$msg" >&2
-  if [ -n "$BACKUP" ] && [ -d "$BACKUP" ]; then
-    printf '  用户数据备份仍保留在：%s\n' "$BACKUP" >&2
-  fi
-  if [ -n "$OLD_APP" ] && [ -d "$OLD_APP" ]; then
-    printf '  → 正在回滚到旧版本…\n' >&2
-    if rm -rf "$APP" && mv "$OLD_APP" "$APP"; then
-      printf '  · 已回滚，旧版本保持原样可用\n' >&2
-    else
-      KEEP_STAGING=1
-      printf '  ! 自动回滚失败：旧版本暂存在 %s，请手动移回 %s\n' "$OLD_APP" "$APP" >&2
-    fi
-  else
-    rm -rf "$APP" 2>/dev/null || true
-    printf '  → 这是全新安装，已移除不完整的新 app；请修复后重试\n' >&2
-  fi
-  exit 1
 }
 
 normalize_dist_name() {
@@ -315,22 +313,27 @@ merge_site_packages() {
   local copied=0 skipped_existing=0 skipped_stale=0
 
   rm -rf "$work"
-  mkdir -p "$work" || rollback_and_die "无法创建临时目录：$work"
+  mkdir -p "$work" || die "无法创建临时目录：$work"
   : > "$work/new_dists.txt"
   : > "$work/superseded_toplevel.txt"
-  : > "$work/copied_toplevel.txt"
   : > "$work/new_original.txt"
+  # Capture find failures here. Process substitution would hide the exit
+  # status and could silently leave a partial set of packages behind.
+  find "$new_site" -mindepth 1 -maxdepth 1 -print0 > "$work/new.entries"
+  find "$old_site" -mindepth 1 -maxdepth 1 -print0 > "$work/old.entries"
+  find "$new_site" -mindepth 1 -maxdepth 1 \( -name '*.dist-info' -o -name '*.egg-info' \) -print0 > "$work/new.meta"
+  find "$old_site" -mindepth 1 -maxdepth 1 \( -name '*.dist-info' -o -name '*.egg-info' \) -print0 > "$work/old.meta"
 
   # 记录合并前新包已有的顶层路径，后面判断“旧包独有包是否与新包冲突”要用原始名单
   while IFS= read -r -d '' entry; do
     basename "$entry" >> "$work/new_original.txt"
-  done < <(find "$new_site" -mindepth 1 -maxdepth 1 -print0)
+  done < "$work/new.entries"
 
   # 新包已有的 distribution 名单（PEP 503 归一化名称）
   while IFS= read -r -d '' meta; do
     name="$(metadata_dist_name "$meta" || true)"
     [ -n "$name" ] && printf '%s\n' "$name" >> "$work/new_dists.txt"
-  done < <(find "$new_site" -mindepth 1 -maxdepth 1 \( -name '*.dist-info' -o -name '*.egg-info' \) -print0)
+  done < "$work/new.meta"
   if [ -s "$work/new_dists.txt" ]; then
     sort -u "$work/new_dists.txt" > "$work/new_dists.sorted"
     mv "$work/new_dists.sorted" "$work/new_dists.txt"
@@ -343,7 +346,7 @@ merge_site_packages() {
     if grep -Fqx "$name" "$work/new_dists.txt"; then
       dist_owned_toplevel "$meta" "$name" >> "$work/superseded_toplevel.txt" 2>/dev/null || true
     fi
-  done < <(find "$old_site" -mindepth 1 -maxdepth 1 \( -name '*.dist-info' -o -name '*.egg-info' \) -print0)
+  done < "$work/old.meta"
   if [ -s "$work/superseded_toplevel.txt" ]; then
     sort -u "$work/superseded_toplevel.txt" > "$work/superseded_toplevel.sorted"
     mv "$work/superseded_toplevel.sorted" "$work/superseded_toplevel.txt"
@@ -366,12 +369,11 @@ merge_site_packages() {
       continue
     fi
     if ! cp -R "$entry" "$new_site/$base"; then
-      rollback_and_die "回填 Python 包 ${base} 失败：${entry} → ${new_site}/${base}"
+      die "回填 Python 包 ${base} 失败：${entry} → ${new_site}/${base}"
     fi
-    printf '%s\n' "$base" >> "$work/copied_toplevel.txt"
     copied=$((copied + 1))
     echo "  + ${base}（Python 包）"
-  done < <(find "$old_site" -mindepth 1 -maxdepth 1 -print0)
+  done < "$work/old.entries"
 
   # 再处理旧包独有的 dist-info / egg-info 元数据
   owned_file="$work/owned.tmp"
@@ -399,10 +401,10 @@ merge_site_packages() {
       continue
     fi
     if ! cp -R "$meta" "$new_site/$base"; then
-      rollback_and_die "回填 Python 包元数据 ${base} 失败：${meta} → ${new_site}/${base}"
+      die "回填 Python 包元数据 ${base} 失败：${meta} → ${new_site}/${base}"
     fi
     echo "  + ${base}（Python 包元数据）"
-  done < <(find "$old_site" -mindepth 1 -maxdepth 1 \( -name '*.dist-info' -o -name '*.egg-info' \) -print0)
+  done < "$work/old.meta"
 
   log "  · Python 包合并：新增 ${copied} 项，新包已有同名路径跳过 ${skipped_existing} 项，旧版官方遗留跳过 ${skipped_stale} 项"
 }
@@ -412,18 +414,22 @@ restore_user_data() {
   local part entry name
 
   log "· 还原用户数据"
+  if [ -f "$BACKUP/app/.env" ]; then
+    cp -p "$BACKUP/app/.env" "$R/app/.env" || die "还原 app/.env 失败"
+  fi
   for part in .config workspace .sugaragent; do
     if [ -d "$BACKUP/$part" ]; then
-      rm -rf "$R/$part" || rollback_and_die "清理新包 ${part} 失败"
-      mkdir -p "$R" || rollback_and_die "创建 runtime 目录失败：$R"
-      cp -R "$BACKUP/$part" "$R/$part" || rollback_and_die "还原 ${part} 失败：${BACKUP}/${part} → ${R}/${part}"
+      rm -rf "$R/$part" || die "清理新包 ${part} 失败"
+      mkdir -p "$R" || die "创建 runtime 目录失败：$R"
+      cp -R "$BACKUP/$part" "$R/$part" || die "还原 ${part} 失败：${BACKUP}/${part} → ${R}/${part}"
       log "  + $part"
     fi
   done
 
   if [ -d "$BACKUP/plugins" ]; then
     log "· 回填插件（同名用新包，旧包独有才补）"
-    mkdir -p "$R/plugins" || rollback_and_die "创建 plugins 目录失败：$R/plugins"
+    mkdir -p "$R/plugins" || die "创建 plugins 目录失败：$R/plugins"
+    find "$BACKUP/plugins" -mindepth 1 -maxdepth 1 -print0 > "$STAGING/plugins.entries"
     while IFS= read -r -d '' entry; do
       name="$(basename "$entry")"
       case "$name" in
@@ -433,11 +439,11 @@ restore_user_data() {
         echo "  = ${name}（新包已自带，跳过）"
       else
         if ! cp -R "$entry" "$R/plugins/$name"; then
-          rollback_and_die "回填插件 ${name} 失败：${entry} → ${R}/plugins/${name}"
+          die "回填插件 ${name} 失败：${entry} → ${R}/plugins/${name}"
         fi
         echo "  + ${name}"
       fi
-    done < <(find "$BACKUP/plugins" -mindepth 1 -maxdepth 1 -print0)
+    done < "$STAGING/plugins.entries"
   fi
 
   local old_site pyver new_site candidate
@@ -466,27 +472,61 @@ restore_user_data() {
   shopt -u nullglob
 }
 
-if [ "$has_old_app" = "1" ]; then
-  restore_user_data "$R"
-else
-  log "· 全新安装，无需还原用户数据"
+desktop_ready() {
+  local pid="$1" status="$HOME/Library/Application Support/SugarAgent/desktop-status.json"
+  local port backend instance reply="$STAGING/ready.json"
+  [ -s "$status" ] || return 1
+  # Electron writes "ready" only after matching the backend lifecycle instance.
+  # Bind that report to our launch and the actual socket, even if 8192 is busy.
+  cp "$status" "$STAGING/desktop.json" || return 1
+  status="$STAGING/desktop.json"
+  [ "$(plutil -extract desktopPid raw -o - "$status")" = "$pid" ] || return 1
+  [ "$(plutil -extract runtimeDir raw -o - "$status")" = "$APP/Contents/Resources/runtime" ] || return 1
+  [ "$(plutil -extract backendState raw -o - "$status")" = ready ] || return 1
+  port="$(plutil -extract port raw -o - "$status")" || return 1
+  backend="$(plutil -extract backendPid raw -o - "$status")" || return 1
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$backend" =~ ^[1-9][0-9]*$ ]] || return 1
+  lsof -nP -a -p "$backend" -iTCP:"$port" -sTCP:LISTEN -t >/dev/null || return 1
+  [ "$(curl --noproxy '*' -fsS -m 3 -o "$reply" -w '%{http_code}' "http://127.0.0.1:$port/api/ready")" = 200 ] || return 1
+  [ "$(plutil -extract ok raw -o - "$reply")" = true ] || return 1
+  [ "$(plutil -extract protocol raw -o - "$reply")" = myagent-lifecycle-v1 ] || return 1
+  instance="$(plutil -extract instance_id raw -o - "$reply")" || return 1
+  [ -n "$instance" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  log "· 新实例已就绪（端口 ${port}）"
+}
+
+if [ "$has_old_app" = 1 ]; then
+  stop_running_app || die "无法安全停止旧版本，未执行替换"
+  backup_user_data "$OLD_R"
+  restore_user_data "$NEW_R"
+  remaining="$(app_pids)"
+  [ -z "$remaining" ] || die "备份期间应用重新启动，已取消替换"
 fi
 
-if [ -f "$APP/Contents/Info.plist" ]; then
-  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || true)"
-  [ -n "$VERSION" ] && log "· 版本：$VERSION"
+log "· 替换 $APP"
+OLD_APP="$STAGING/previous.app"
+SWITCHING=1
+if [ "$has_old_app" = 1 ]; then
+  mv "$APP" "$OLD_APP" || die "无法移走旧 app：$APP"
 fi
+mv "$NEW_APP" "$APP" || die "无法安装新 app：$APP"
 
-if [ "$LAUNCH" = "1" ]; then
-  log "· 启动（清掉 ELECTRON_RUN_AS_NODE，避免退化成纯 Node 模式）"
-  ( cd /tmp && env -u ELECTRON_RUN_AS_NODE "$APP/Contents/MacOS/SugarAgent" >/tmp/sugaragent-launch.log 2>&1 & )
-  sleep 25
-  curl -sS -m 8 -o /dev/null -w "  · 后端 /api/ready → %{http_code}\n" http://127.0.0.1:8192/api/ready || echo "  ! 后端未就绪，看 /tmp/sugaragent-launch.log"
+if [ "$LAUNCH" = 1 ]; then
+  launch_log="$(mktemp "${TMPDIR:-/tmp}/sugaragent-launch.XXXXXX")"
+  log "· 启动并等待新实例就绪，日志：$launch_log"
+  (cd /tmp && exec env -u ELECTRON_RUN_AS_NODE "$APP/Contents/MacOS/SugarAgent") >"$launch_log" 2>&1 &
+  launch_pid=$!
+  deadline=$((SECONDS + 190))
+  until desktop_ready "$launch_pid" 2>>"$launch_log"; do
+    kill -0 "$launch_pid" 2>/dev/null || die "新实例启动失败，日志：$launch_log"
+    [ "$SECONDS" -lt "$deadline" ] || die "新实例未就绪，日志：$launch_log"
+    sleep 1
+  done
 fi
-
-echo
-if [ -n "$BACKUP" ] && [ -d "$BACKUP" ]; then
-  echo "备份留在：${BACKUP}（确认无误后可删）"
-else
-  echo "全新安装完成（没有旧版本需要备份）"
+COMMITTED=1
+log "· 安装完成：$APP"
+version="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist" 2>/dev/null)" && log "· 版本：$version"
+if [ -n "$BACKUP" ]; then
+  log "备份留在：${BACKUP}（确认无误后可删）"
 fi

@@ -91,19 +91,24 @@ bash packaging/scripts/upgrade-mac.sh /path/to/SugarAgent-1.5.9-arm64.zip
 bash packaging/scripts/upgrade-mac.sh /path/to/SugarAgent-1.5.9-arm64.zip --no-launch
 ```
 
-脚本先把旧 app 的 `.config`（含 `.config/python-site`）、`workspace`、`.sugaragent`、`plugins`、
-`python/lib/python*/site-packages` 备份到
-`~/Library/Application Support/SugarAgent-upgrade-backup/<时间戳>/`，替换 `/Applications/SugarAgent.app` 后：
+脚本先在应用同级的临时目录解压，检查桌面入口、内置 Python、Node、运行时清单和签名。校验通过后，
+脚本按可执行文件路径停止目标实例。若仍有进程占用应用，升级会中止。
 
-- `.config` / `workspace` / `.sugaragent` 完整回填（旧数据优先）；
-- `plugins`：新包已有的同名插件用新包；旧包独有的第三方插件整目录回填；
-- `python/lib/python*/site-packages`：只补新包没有的顶层路径，不覆盖新包自带的官方包 / 版本；
-  旧版官方包遗留、新包已不再提供的文件不回填；旧包独有的用户包（含 `dist-info`）会补回。
-  按顶层路径合并，不合并同名目录内部：共享命名空间（如 `google.*`）里的用户包若与新包顶层目录同名会被跳过；
-  新版本移除的官方包会作为“旧包独有”保留（与 Windows 跳过 `site-packages` 删除的行为一致）。
+用户数据先备份到 `~/Library/Application Support/SugarAgent-upgrade-backup/<时间戳>.<随机后缀>/`，
+再回填到临时目录中的新应用。备份可能包含密钥，请妥善保管。
+
+- `app/.env` 保留原文件权限。`.config`（含 `.config/python-site`）、`workspace`、`.sugaragent` 完整回填。
+- `plugins` 保留新包自带的插件，补回旧版独有的第三方插件。
+- `python/lib/python*/site-packages` 只补新包缺少的顶层路径和用户包元数据。
+  同名发行包以新版为准，不回填旧版本遗留的模块。同名目录内部不合并，使用共享命名空间（如 `google.*`）
+  的用户包可能需要重新安装。新版本整体移除的官方包会作为旧包独有的包保留。
+
+回填完成才替换应用。默认启动新版本，按 `desktop-status.json` 记录的进程和实际端口检查服务就绪状态。
+替换或启动失败时脚本会尝试恢复旧版。若无法安全回滚，脚本保留临时目录并打印路径。
+`--no-launch` 跳过启动和就绪检查，适合只安装不运行的场景。
 
 支持 `--app PATH` / `--backup-root DIR`（或 `SUGARAGENT_APP_PATH` / `SUGARAGENT_UPGRADE_BACKUP_ROOT`）
-覆盖默认路径，便于测试或多实例使用。备份失败、替换失败或回填失败都会明确报错并给出备份路径与回滚提示。
+覆盖默认路径，便于测试或多实例使用。请将备份目录设在应用包外。
 
 ## 5. 数据位置
 
@@ -112,6 +117,7 @@ bash packaging/scripts/upgrade-mac.sh /path/to/SugarAgent-1.5.9-arm64.zip --no-l
 | 桌面壳状态与日志 | `~/Library/Application Support/SugarAgent/`（`logs/desktop.log`、`backend-*.log`） |
 | 工作区 | `<App>/Contents/Resources/runtime/workspace`（不可写时回退到 `~/Library/Application Support/SugarAgent/workspace`） |
 | 模型/插件配置 | `<App>/Contents/Resources/runtime/.config` |
+| 环境变量配置 | `<App>/Contents/Resources/runtime/app/.env` |
 | 内置运行时 | `<App>/Contents/Resources/runtime/{python,node,app,plugins}` |
 
 内置后端仍监听 `127.0.0.1:8192`，被占用时顺延到 8199。
