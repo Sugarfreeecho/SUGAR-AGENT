@@ -16,9 +16,6 @@ SETTINGS_SECTIONS = {
     "general", "models", "skills", "plugins", "hooks", "mcp", "usage",
     "security", "schedules", "env", "paths",
 }
-_PLUGIN_SECTION = re.compile(
-    r"plugin:[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9][a-z0-9._-]{0,127}"
-)
 _SECTION_PARAM = re.compile(
     r"(?:general|models|skills|plugins|hooks|mcp|usage|security|schedules|env|paths"
     r"|plugin:[a-z0-9][a-z0-9._-]{0,127}:[a-z0-9][a-z0-9._-]{0,127})"

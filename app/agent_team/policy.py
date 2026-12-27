@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from typing import Any
 
 _WRITE_TOOLS_DEFAULT = {
     "write_file",

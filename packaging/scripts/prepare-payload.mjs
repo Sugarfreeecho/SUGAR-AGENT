@@ -68,9 +68,9 @@ const EXCLUDED_PACKAGES = [
   'pandas（数据分析）',
   'pymupdf（PDF 渲染；保留 pdfplumber）',
   'markitdown（文档转 Markdown）',
-  'sentry-sdk / coverage / pytest / pytest-asyncio / python-magic（开发与监控）',
+  'coverage / pytest / pytest-asyncio / python-magic（开发与测试）',
   'aiohttp 及其传递依赖（唯一使用者 sugar-bili-scroll，独立功能不随包分发）',
-  'aiofiles / cachetools / chardet / jinja2 / loguru / tiktoken / regex / markupsafe / win32-setctime（代码无引用）',
+  'aiofiles / cachetools / chardet / jinja2 / loguru / prometheus-client / sentry-sdk / sse-starlette / tiktoken / regex / markupsafe / win32-setctime（代码无引用）',
   'pdfplumber / pdfminer.six / pypdfium2 / pypdf（pdf 技能已移出打包白名单）',
 ]
 
@@ -334,7 +334,7 @@ function verifyImports() {
     'import importlib, importlib.util, sys',
     'mods = ["fastapi","uvicorn","httpx","openai","PIL","jsonschema","mcp",',
     '        "openpyxl","psutil","dotenv","yaml","orjson",',
-    '        "tokenizers","sse_starlette","multipart"]',
+    '        "tokenizers","multipart"]',
     'missing = []',
     'for name in mods:',
     '    try: importlib.import_module(name)',

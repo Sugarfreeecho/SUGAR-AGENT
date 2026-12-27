@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any, Awaitable, Callable, Mapping
 
@@ -81,9 +80,3 @@ async def call(caller: str, name: str, method: str, params: Mapping[str, Any] | 
 
 def audit() -> list[dict[str, Any]]:
     return list(_AUDIT)
-
-
-def call_in_loop(caller: str, name: str, method: str, params: Mapping[str, Any] | None = None):
-    """在事件循环线程里排一个任务，返回 asyncio.Task；调用方自己决定是否等待。"""
-    loop = asyncio.get_running_loop()
-    return loop.create_task(call(caller, name, method, params))

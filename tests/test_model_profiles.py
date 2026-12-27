@@ -1103,11 +1103,10 @@ def test_settings_model_profile_list_wires_drag_drop_reordering():
 def test_probe_failure_surfaces_raw_error_in_model_config_ui():
     root = Path(__file__).resolve().parents[1]
     html = (root / "app/templates/static/settings/sections_basic.js").read_text(encoding="utf-8")
-    i18n = (root / "app" / "templates" / "static" / "setup_i18n.js").read_text(encoding="utf-8")
 
     assert "const detail = String(result.probe_error || '').trim();" in html
     assert "上下文探测失败，已使用列表/默认窗口：" in html
-    assert "Context probe failed; using listed/default window: $1" in i18n
+    assert "Context probe failed; using listed/default window: " in html
 
 
 def test_reorder_profiles_persists_dragged_priority(tmp_path):

@@ -74,7 +74,6 @@ MAX_XML_PART_BYTES = 24 * 1024 * 1024
 MAX_MEDIA_PART_BYTES = 12 * 1024 * 1024
 MAX_DOCX_BLOCKS = 6000
 MAX_DECK_SLIDES = 60
-MAX_DECK_SHAPES = 400
 MAX_SHEET_ROWS = 400
 MAX_SHEET_COLUMNS = 64
 MAX_SHEETS = 24
@@ -91,9 +90,6 @@ NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 NS_WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 NS_V = "urn:schemas-microsoft-com:vml"
-
-_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
-_REL_NS_STRICT = "http://purl.oclc.org/ooxml/package/relationships"
 
 _HIGHLIGHT_COLORS = {
     "yellow": "#fff3a3",

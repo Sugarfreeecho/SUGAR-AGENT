@@ -12,7 +12,7 @@ import webbrowser
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Sequence
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 

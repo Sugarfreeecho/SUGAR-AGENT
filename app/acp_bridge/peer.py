@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 
 import acp
 from acp import schema as s
-from .client import AgentTarget, DelegationClient, _reap, _descendants
+from .client import DelegationClient, _reap, _descendants
 
 
 class ResponseClient(DelegationClient):

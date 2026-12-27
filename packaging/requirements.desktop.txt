@@ -7,14 +7,16 @@
 #   pandas          —— 数据分析
 #   pymupdf         —— PDF 渲染（保留轻量的 pdfplumber 用于取文本/表格）
 #   markitdown      —— 文档转 Markdown
-#   sentry-sdk / coverage / pytest / pytest-asyncio  —— 开发与监控工具
+#   coverage / pytest / pytest-asyncio  —— 开发与测试工具
 #   python-magic    —— Windows 上需额外 libmagic
 #   aiohttp / aiosignal / async-timeout / frozenlist / multidict / yarl / propcache
 #                   —— 唯一使用者是不随包分发的 sugar-bili-scroll
-#   aiofiles / cachetools / chardet / jinja2 / loguru / tiktoken / regex / markupsafe / win32-setctime
-#                   —— 当前代码没有引用（分词走 tokenizers），2026-10-25 清理
 #   lark-oapi       —— 飞书远程控制按需启用（FEISHU_ENABLED=1 前自行 pip 安装），默认不随包
 #   pdfplumber / pdfminer.six / pypdfium2 / pypdf —— 只服务 pdf 技能，该技能已移出打包白名单
+#
+# 已从 app/requirements.txt 与本清单移除的无直接引用依赖：
+#   aiofiles / cachetools / chardet / jinja2 / loguru / prometheus-client / sentry-sdk /
+#   sse-starlette / tiktoken（及其传递残留 regex / markupsafe / win32-setctime）
 ddgs==9.0
 defusedxml
 agent-client-protocol==0.12.1
@@ -36,7 +38,6 @@ pywin32; sys_platform == "win32"
 pyyaml
 requests
 ripgrep==14.1.0
-sse-starlette
 tokenizers==0.15.0
 tree-sitter==0.26.1
 tree-sitter-bash==0.25.1

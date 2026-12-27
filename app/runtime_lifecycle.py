@@ -14,7 +14,6 @@ import json
 import os
 import secrets
 import sqlite3
-import threading
 import time
 import uuid
 import sys
@@ -23,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 TERMINAL = frozenset({"completed", "denied", "cancelled", "failed"})
-EXECUTING = frozenset({"authorized", "checkpointed", "draining", "stopping", "starting", "recovering"})
 ENV_PREFIX = "MYAGENT_LIFECYCLE_"
 # Flipped as soon as a prepare starts dismantling the runtime. A failed handoff
 # after that point can no longer keep serving, so the process has to exit.

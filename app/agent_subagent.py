@@ -30,7 +30,6 @@ from run_ownership import current_process_identity
 from agent_harness import (
     SUBAGENT_BEST_OF_N,
     SUBAGENT_MAX_DEPTH,
-    SUBAGENT_MAX_REACT_ITER,
     WORK_DIR,
     UserMessage,
     _dict_to_message,
@@ -50,7 +49,7 @@ from agent_subagent_events import (
     should_persist_ui_event,
     tag_subagent_forward_event,
 )
-from agent_local_timing import local_operation, local_step
+from agent_local_timing import local_operation
 from session_permissions import get_turn_actor, same_subagent_actor, subagent_actor_snapshot
 
 # 只读（含 web，explore 默认）

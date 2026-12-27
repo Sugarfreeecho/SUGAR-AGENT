@@ -344,34 +344,6 @@ def test_max_rounds_fallback_without_dropping_does_not_mark_truncated():
     assert not any("Conversation truncated" in str(getattr(m, "content", "")) for m in out)
 
 
-def test_context_window_override_drives_auto_compress_entry(monkeypatch):
-    import agent_memory
-
-    hist = [
-        agent_memory.UserMessage(content="one"),
-        agent_memory.AssistantMessage(content="answer"),
-        agent_memory.UserMessage(content="two"),
-        agent_memory.AssistantMessage(content="answer"),
-    ]
-
-    monkeypatch.setattr(agent_memory, "CONTEXT_WINDOW", 1_000_000)
-    monkeypatch.setattr(agent_memory, "_full_pack_tokens_for_session_preview", lambda *a, **k: 100)
-
-    assert agent_memory.context_will_attempt_compress(
-        hist,
-        "00000000-0000-0000-0000-000000000001",
-        force_user_compact=False,
-        key_context="",
-    ) is False
-    assert agent_memory.context_will_attempt_compress(
-        hist,
-        "00000000-0000-0000-0000-000000000001",
-        force_user_compact=False,
-        key_context="",
-        context_window=50,
-    ) is True
-
-
 @pytest.mark.parametrize("current_tokens, expected", [(599, True), (600, True), (601, False)])
 def test_compress_completion_targets_context_window(monkeypatch, current_tokens, expected):
     import agent_memory

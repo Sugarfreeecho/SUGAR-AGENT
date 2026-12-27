@@ -23,7 +23,7 @@ except ImportError:  # pragma: no cover - 以 app.* 包路径导入时
 
 from .loader import discover_plugins, load_plugin
 from .models import PluginDefinition
-from .security import PluginError, PluginValidationError, is_path_within, safe_plugin_path
+from .security import PluginError, is_path_within, safe_plugin_path
 
 
 CommandRunner = Callable[[Sequence[str], Path, float], subprocess.CompletedProcess[str]]

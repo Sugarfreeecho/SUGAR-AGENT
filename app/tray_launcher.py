@@ -261,12 +261,6 @@ def _activation_from_protocol_uri(raw_uri: str) -> dict:
     }
 
 
-def _session_from_protocol_uri(raw_uri: str) -> str:
-    """Backward-compatible session-only view of a notification URI."""
-
-    return _activation_from_protocol_uri(raw_uri)["session"]
-
-
 def _bring_window_to_foreground(hwnd: int) -> bool:
     """Raise ``hwnd`` to the foreground, verifying the system actually did it.
 
@@ -638,13 +632,6 @@ class TrayLauncher:
         self._start_process_watchdog()
         win32gui.PumpMessages()
         return 0
-
-    def _print_banner(self) -> None:
-        print("=" * 50)
-        print(f"              {APP_NAME}")
-        print("=" * 50)
-        print(MSG_STARTING)
-        print(f"{MSG_LOG}: {LOG_FILE}")
 
     def _check_files(self) -> bool:
         ok = True
@@ -1314,9 +1301,6 @@ class TrayLauncher:
                 return True
             time.sleep(0.2)
         return not self._is_listening()
-
-    def _stop_process_on_port(self) -> None:
-        _stop_listener_on_port()
 
     def _on_destroy(self, hwnd, msg, wparam, lparam):
         try:

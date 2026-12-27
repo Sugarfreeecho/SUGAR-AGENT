@@ -21,7 +21,7 @@ import os
 import re
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 from urllib.parse import urlsplit
@@ -45,7 +45,6 @@ from .types import (
     LLMRequestContext,
     LLMRequestPurpose,
     TransportEvent,
-    response_status_code,
     safe_response_text,
 )
 
@@ -1146,16 +1145,6 @@ class OpenAIResponsesTransport:
             raise
         responses_capability_cache.update(self.issuer, compact=True)
         return checkpoint
-
-    @staticmethod
-    def _stateful_fallback_reason(exc: BaseException) -> str:
-        info = classify_responses_error(exc)
-        if info.kind in {
-            ResponsesErrorKind.INVALID_PREVIOUS,
-            ResponsesErrorKind.UNSUPPORTED_STATE,
-        }:
-            return info.kind.value
-        return ""
 
     @staticmethod
     def _events(

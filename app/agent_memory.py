@@ -1604,7 +1604,7 @@ def _compress_entry_state(
     tools: Optional[List[Mapping[str, Any]]] = None,
 ) -> Tuple[List, bool, int, int, int, bool, bool]:
     """
-    压缩入口判定（context_will_attempt_compress 与 _compress_unified_in_place 共用）。
+    压缩入口判定（供 _compress_unified_in_place 使用）。
     整包 token 与右上角一致：`estimate_full_input_tokens_for_llm_history`。
     返回 (work, should_run, tail_keep, ut, full_pack, pack_over, ctx_force)。
     """
@@ -1946,29 +1946,6 @@ def _compress_unified_in_place(
             key_context=key_context,
         )
         return fb, key_context, True, hints, False, None
-
-
-def context_will_attempt_compress(
-    llm_history: List,
-    session_id: str,
-    *,
-    force_user_compact: bool,
-    key_context: str = "",
-    context_window: Optional[int] = None,
-) -> bool:
-    """在可能进入慢路径（实际会改 llm_history）时为 True。"""
-    token = _ACTIVE_CONTEXT_WINDOW.set(int(context_window)) if context_window else None
-    try:
-        _work, should_run, *_rest = _compress_entry_state(
-            llm_history,
-            session_id,
-            force_user_compact=force_user_compact,
-            key_context=key_context,
-        )
-        return should_run
-    finally:
-        if token is not None:
-            _ACTIVE_CONTEXT_WINDOW.reset(token)
 
 
 def run_context_policy(

@@ -99,11 +99,6 @@ class HookManager:
         self._loaded_sources = loaded.loaded_sources
         return self._definitions
 
-    def set_plugin_sources(self, sources: Sequence[SourceLike], *, reload: bool = True) -> None:
-        self._plugin_sources = tuple(sources)
-        if reload:
-            self.reload()
-
     def replace_definitions(self, definitions: Iterable[HookDefinition]) -> None:
         checked: List[HookDefinition] = []
         for definition in definitions:

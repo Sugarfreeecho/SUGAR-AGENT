@@ -96,7 +96,6 @@ from config_paths import resolve_legacy_config_path
 from notification_providers import notify_user, notification_provider_ids
 
 _PATH_PICKER_JS_PATH = Path(__file__).resolve().parent / "templates" / "static" / "myagent_path_picker.js"
-_SETUP_I18N_JS_PATH = Path(__file__).resolve().parent / "templates" / "static" / "setup_i18n.js"
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 _DIST_INDEX = _TEMPLATES_DIR / "dist" / "index.html"
 _DIST_ASSETS = _TEMPLATES_DIR / "dist" / "assets"
@@ -3209,14 +3208,6 @@ async def serve_path_picker_js():
     return Response(content=content, media_type="application/javascript")
 
 
-@fastapi_app.get("/static/setup_i18n.js")
-async def serve_setup_i18n_js():
-    content = _read_text_cached(_SETUP_I18N_JS_PATH, "")
-    if not content:
-        return JSONResponse({"error": "not found"}, status_code=404)
-    return Response(content=content, media_type="application/javascript")
-
-
 def _safe_upload_filename(name: str) -> str:
     raw = Path(str(name or "upload.bin")).name.strip()
     if not raw or raw in (".", ".."):
@@ -5199,24 +5190,6 @@ async def delete_model_profile(profile_id: str):
         _invalidate_executor_config_cache()
         refresh_executor_client_from_env()
     return JSONResponse({"ok": ok})
-
-
-def _profile_api_key_for(profile_id, api_key, provider_id="") -> str:
-    """档案/服务商密钥只写不回显：编辑或同服务商新增模型时留空自动复用已存密钥。"""
-    key = str(api_key or "").strip()
-    if key:
-        return key
-    prov_id = str(provider_id or "").strip()
-    if prov_id:
-        provider = model_profiles.get_provider(PROJECT_ROOT, prov_id) or {}
-        prov_key = str(provider.get("api_key") or "").strip()
-        if prov_key:
-            return prov_key
-    pid = str(profile_id or "").strip()
-    if not pid:
-        return ""
-    saved = model_profiles.get_profile(PROJECT_ROOT, pid) or {}
-    return str(saved.get("api_key") or "").strip()
 
 
 def _resolve_model_endpoint_credentials(payload: dict) -> dict:
@@ -8151,7 +8124,6 @@ async def get_session_message_count(session_id: str):
             }, status_code=500)
 
     return await asyncio.to_thread(_build_count_response)
-    """仅返回 ui_events 条数，供发送前对齐 eventIndex，避免下载整份 JSON。"""
 
 
 @fastapi_app.get("/sessions/{session_id}/history_snapshot")

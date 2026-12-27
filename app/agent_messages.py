@@ -41,9 +41,6 @@ class UserMessage:
             return "\n".join(parts)
         return str(self.content)
 
-    def is_multimodal(self) -> bool:
-        return isinstance(self.content, list)
-
 
 class SystemMessage:
     """系统提示或内部状态行（多轮中可能映射为带前缀的 user，由 agent_loop 决定）。"""

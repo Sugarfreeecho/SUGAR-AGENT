@@ -15,7 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 from agent_local_timing import LocalOperationTrace
 
 log = logging.getLogger(__name__)

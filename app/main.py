@@ -12,7 +12,6 @@ import threading
 import time
 import webbrowser
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 import uvicorn
 

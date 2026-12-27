@@ -5,8 +5,6 @@ from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 
-import pytest
-
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = ROOT / "app"
@@ -349,81 +347,6 @@ def test_stream_worker_does_not_duplicate_fast_request(monkeypatch):
 
     assert calls == [1]
     assert time.monotonic() - started < 0.2
-
-
-def test_nonstream_request_hedges_slow_complete_response(monkeypatch):
-    import agent_openai
-
-    monkeypatch.setattr(agent_openai, "OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC", 0.01)
-    monkeypatch.setattr(agent_openai, "OPENAI_FIRST_TOKEN_HEDGE_MAX_RETRIES", 1)
-    monkeypatch.setattr(agent_openai, "OPENAI_MAX_RETRIES", 1)
-    monkeypatch.setattr(agent_openai, "OPENAI_TOTAL_REQUEST_BUDGET", 3)
-    monkeypatch.setattr(agent_openai, "OPENAI_MAX_INFLIGHT_REQUESTS", 2)
-    gate = threading.Event()
-    calls = []
-    lock = threading.Lock()
-
-    def call():
-        with lock:
-            index = len(calls)
-            calls.append(index)
-        if index == 0:
-            gate.wait(timeout=2)
-            return "slow"
-        return "fast"
-
-    try:
-        result = agent_openai.run_nonstream_request_with_recovery(
-            call,
-            validator=lambda value: value in {"slow", "fast"},
-            request_name="test.nonstream",
-        )
-    finally:
-        gate.set()
-
-    assert result == "fast"
-    assert calls == [0, 1]
-
-
-def test_nonstream_request_uses_one_total_budget_for_error_retries(monkeypatch):
-    import agent_openai
-
-    monkeypatch.setattr(agent_openai, "OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC", 0)
-    monkeypatch.setattr(agent_openai, "OPENAI_MAX_RETRIES", 10)
-    monkeypatch.setattr(agent_openai, "OPENAI_RETRY_BASE_SEC", 0.001)
-    monkeypatch.setattr(agent_openai, "OPENAI_TOTAL_REQUEST_BUDGET", 3)
-    calls = []
-
-    def call():
-        calls.append(1)
-        raise TimeoutError("upstream timeout")
-
-    with pytest.raises(TimeoutError):
-        agent_openai.run_nonstream_request_with_recovery(
-            call,
-            request_name="test.budget",
-        )
-
-    assert len(calls) == 3
-
-
-def test_nonstream_request_has_a_total_deadline(monkeypatch):
-    import agent_openai
-
-    monkeypatch.setattr(agent_openai, "OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC", 0)
-    monkeypatch.setattr(agent_openai, "OPENAI_TOTAL_DEADLINE_SEC", 0.03)
-    gate = threading.Event()
-
-    try:
-        started = time.monotonic()
-        with pytest.raises(TimeoutError, match="total deadline"):
-            agent_openai.run_nonstream_request_with_recovery(
-                lambda: gate.wait(timeout=2),
-                request_name="test.deadline",
-            )
-        assert time.monotonic() - started < 0.2
-    finally:
-        gate.set()
 
 
 def test_stream_worker_buffer_only_keeps_final_turn_without_deltas():

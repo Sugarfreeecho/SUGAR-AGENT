@@ -24,7 +24,6 @@ from typing import Iterable, Optional
 _NAME = ".history-search-global.sqlite3"
 _VERSION = 3
 _SKIP_BYTES = 256 * 1024 * 1024
-_CHUNK = 1024 * 1024
 _WORKER_IDLE_SECONDS = 2.0
 
 _guard = threading.Lock()

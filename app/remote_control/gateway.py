@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import ipaddress
 import secrets
 import time
 from dataclasses import dataclass
@@ -20,12 +19,6 @@ from .service import ControlDependencies, RemoteControlError
 from .store import DevicePrincipal, PairingCodeError, RemoteControlStore
 
 _DEVICE_COOKIE = "sugaragent_remote_token"
-
-
-def _is_loopback(host: str) -> bool:
-    from local_access import is_loopback_host
-
-    return is_loopback_host(host)
 
 
 def _is_direct_loopback_request(request: Request) -> bool:

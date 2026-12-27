@@ -303,9 +303,6 @@ class PluginManager:
 
         return enabled
 
-    def is_hidden_in_settings(self, plugin_id: str) -> bool:
-        return tiers.hidden_in_settings(plugin_id)
-
     def set_enabled(self, plugin_id: str, enabled: bool) -> Mapping[str, object]:
         namespace = normalize_namespace(plugin_id)
         known = {plugin.plugin_id for plugin in self.discover()}

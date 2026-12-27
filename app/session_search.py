@@ -7,7 +7,6 @@ import hashlib
 import json
 from pathlib import Path
 import queue
-import re
 import sqlite3
 import threading
 import time

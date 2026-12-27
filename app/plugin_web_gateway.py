@@ -8,7 +8,6 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Mapping
-from urllib.parse import urlsplit
 
 from agent_extensions import load_plugins
 from plugins import PluginRuntimeError, get_plugin_runtime_registry

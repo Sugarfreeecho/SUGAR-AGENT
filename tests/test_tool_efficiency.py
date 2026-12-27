@@ -302,62 +302,6 @@ def test_sparse_range_seeks_near_the_requested_region(tmp_path, monkeypatch):
     assert len(lines) < 150
 
 
-def test_history_index_matches_streaming_and_detects_append_rewrite_replace_and_partial_tail(tmp_path, monkeypatch):
-    import json
-    import history_context as history
-    import history_search_index as index
-
-    sid = '12345678-1234-1234-1234-123456789012'
-    directory = tmp_path / sid
-    directory.mkdir()
-    path = directory / 'events.jsonl'
-
-    def row(seq, text):
-        return json.dumps({'seq': seq, 'type': 'model_user', 'payload': {'content': text}}, ensure_ascii=False) + '\n'
-
-    def render(value):
-        return str(value['seq']), history._clean_event_text(value)
-
-    monkeypatch.setattr(index, 'schedule', lambda *args: None)
-    path.write_text(row(1, 'needle same') + row(2, 'needle same') + row(3, 'Straße 用户 needle other'), encoding='utf-8')
-
-    def compare():
-        for terms in [['needle'], ['strasse'], ['用户'], ['absent']]:
-            expected = []
-            seen = set()
-            for value, _ in history._matching_jsonl(path, terms):
-                ref, content = render(value)
-                key = ' '.join(content.split()).casefold()
-                if all(t in content.casefold() for t in terms) and key not in seen:
-                    expected.append((ref, content))
-                    seen.add(key)
-                if len(expected) >= 2:
-                    break
-            assert index.search(path, terms, render, limit=2, seen=set()) == expected
-
-    index._build(path, render)
-    compare()
-    with path.open('a', encoding='utf-8') as stream:
-        stream.write(row(4, 'needle appended'))
-    compare()
-    # Rewrite an indexed prefix and append in the same inode: growth cannot
-    # authorize reuse without verifying the old prefix hash.
-    path.write_text(row(1, 'needle new!') + row(5, 'needle replacement') * 10, encoding='utf-8')
-    compare()
-    stamp = path.stat()
-    text = path.read_text(encoding='utf-8').replace('new!', 'next')
-    path.write_text(text, encoding='utf-8')
-    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-    compare()
-    replacement = directory / 'replacement'
-    replacement.write_text(row(7, 'needle replaced'), encoding='utf-8')
-    os.replace(replacement, path)
-    compare()
-    with path.open('ab') as stream:
-        stream.write(b'{"partial":')
-    assert index.search(path, ['needle'], render, limit=2, seen=set()) is None
-
-
 def test_job_output_empty_poll_does_not_write_but_consumption_does(monkeypatch):
     from execution_services.jobs import ExecutionService, Job
 

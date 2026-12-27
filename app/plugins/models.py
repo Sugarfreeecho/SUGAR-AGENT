@@ -224,10 +224,6 @@ class PluginLoadResult:
         return self.hook_sources
 
     @property
-    def hook_paths(self) -> Tuple[Path, ...]:
-        return tuple(source.path for source in self.hook_sources)
-
-    @property
     def hook_source_specs(self) -> Tuple[Dict[str, Any], ...]:
         """Mappings accepted directly by ``hooks.HookManager``."""
 

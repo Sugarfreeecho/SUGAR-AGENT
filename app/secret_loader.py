@@ -14,7 +14,6 @@ secret_loader — 配置加密加载模块
 
 import base64
 import json
-import os
 from pathlib import Path
 
 # 加密密钥（与generate_key.py中保持一致）
