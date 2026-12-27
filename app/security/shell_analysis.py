@@ -40,6 +40,46 @@ _UPLOAD_FLAGS = {
     "-f", "--form", "--form-string", "-t", "--upload-file",
 }
 _LOCAL_DATA_COMMANDS = {"echo", "printf", "write-output", "cat", "type", "get-content"}
+_DNS_LOOKUP_COMMANDS = {"dig", "nslookup", "nslookup.exe", "host"}
+_DNS_RECORD_TYPES = frozenset({
+    "a", "aaaa", "any", "caa", "cname", "ds", "dnskey", "https", "mx", "naptr",
+    "ns", "nsec", "nsec3", "ptr", "rrsig", "soa", "spf", "srv", "svcb", "tlsa", "txt",
+    "in", "ch", "hs",
+})
+_DIG_VALUE_FLAGS = frozenset({"-b", "-c", "-f", "-k", "-p", "-q", "-t", "-x", "-y"})
+_HOST_VALUE_FLAGS = frozenset({"-c", "-m", "-p", "-r", "-t", "-w"})
+_DNS_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:-]*[A-Za-z0-9])?$")
+
+
+def _dns_destinations(executable: str, args: list[str]) -> tuple[EgressDestination, ...]:
+    found: list[EgressDestination] = []
+    seen: set[str] = set()
+    skip_next = False
+    value_flags = _DIG_VALUE_FLAGS if executable == "dig" else _HOST_VALUE_FLAGS if executable == "host" else frozenset()
+    for raw in args:
+        token = _clean_token(raw)
+        if not token:
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        low = token.lower()
+        if executable == "dig" and token.startswith("+"):
+            continue
+        if token.startswith("-"):
+            if low in value_flags:
+                skip_next = True
+            continue
+        candidate = token[1:] if executable == "dig" and token.startswith("@") else token
+        if not candidate or candidate.lower() in _DNS_RECORD_TYPES:
+            continue
+        if "$" in candidate or not _DNS_HOST_RE.match(candidate):
+            continue
+        host = candidate.rstrip(".").lower()
+        if host and host not in seen:
+            seen.add(host)
+            found.append(EgressDestination(host, 53, "dns", ""))
+    return tuple(found)
 
 
 def _clean_token(token: str) -> str:
@@ -237,6 +277,11 @@ def _segment(cmd: ShellCommand) -> CommandSegment:
     elif executable == "twine" and low_args and low_args[0] == "upload":
         family, operation, intent = "twine", "upload", EgressIntent.UPLOAD
         sources = [_clean_token(v) for v in args[1:] if not _clean_token(v).startswith("-")]
+    elif executable in _DNS_LOOKUP_COMMANDS:
+        family = executable.removesuffix(".exe")
+        operation = "lookup"
+        intent = EgressIntent.READ
+        destinations = destinations or _dns_destinations(family, args)
     elif executable in {"ssh", "ftp", "telnet", "nc", "ncat"}:
         family, operation, intent = executable, "interactive", EgressIntent.INTERACTIVE
     elif executable in {"powershell", "pwsh", "cmd", "bash", "sh", "zsh"}:

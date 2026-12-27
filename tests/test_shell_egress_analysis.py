@@ -29,6 +29,11 @@ from security.shell_analysis import analyze_shell_command
         ("docker push registry.example.com/team/image:latest", EgressIntent.UPLOAD, "docker"),
         ("npm publish", EgressIntent.UPLOAD, "npm"),
         ("twine upload dist/*", EgressIntent.UPLOAD, "twine"),
+        ("dig +short example.com", EgressIntent.READ, "dig"),
+        ("dig @8.8.8.8 example.com A", EgressIntent.READ, "dig"),
+        ("nslookup example.com", EgressIntent.READ, "nslookup"),
+        ("nslookup.exe -type=TXT example.com 1.1.1.1", EgressIntent.READ, "nslookup"),
+        ("host -t AAAA example.com", EgressIntent.READ, "host"),
         ("echo https://example.com", EgressIntent.NONE, ""),
         ('python -c "import socket; socket.create_connection((\'example.com\',443))"', EgressIntent.UNKNOWN, "python"),
         ('node -e "require(\'net\').connect(443,\'example.com\')"', EgressIntent.UNKNOWN, "node"),
@@ -46,6 +51,17 @@ def test_pipe_into_upload_records_stdin_source():
     analysis = analyze_shell_command("type report.csv | curl -d @- https://example.com/upload")
     assert analysis.intent == EgressIntent.UPLOAD
     assert "stdin" in analysis.data_sources
+
+
+def test_dns_lookup_extracts_targets_and_loop_marks_network_unknown():
+    direct = analyze_shell_command("dig @8.8.8.8 +short example.com A")
+    assert direct.intent == EgressIntent.READ
+    assert [(d.host, d.port, d.scheme) for d in direct.destinations] == [
+        ("8.8.8.8", 53, "dns"),
+        ("example.com", 53, "dns"),
+    ]
+    looped = analyze_shell_command("for h in example.com; do dig +short $h; done")
+    assert looped.intent == EgressIntent.UNKNOWN
 
 
 def test_trusted_upload_still_asks_but_trusted_read_is_allowed(tmp_path):
