@@ -715,11 +715,11 @@ def test_runtime_v2_clear_todo_writes_empty_snapshot(tmp_path):
     assert extension["value"]["cleared"] is True
 
 
-def test_runtime_v2_repair_and_reconcile_skip_legacy_rebuilds():
+def test_runtime_v2_reconcile_skips_legacy_rebuilds():
     import agent_harness
 
     def fail_legacy(*args, **kwargs):
-        raise AssertionError("Runtime V2 repair/reconcile must not touch legacy history")
+        raise AssertionError("Runtime V2 reconcile must not touch legacy history")
 
     mgr = _manager_with(
         _runtime_v2_primary=lambda: True,
@@ -731,10 +731,8 @@ def test_runtime_v2_repair_and_reconcile_skip_legacy_rebuilds():
         _save_work_messages=fail_legacy,
     )
 
-    repaired = agent_harness.SessionManager.repair_compacted_llm_history_from_ui(mgr, "s1")
     reconciled = agent_harness.SessionManager.reconcile_llm_work_to_ui_user_count(mgr, "s1")
 
-    assert repaired is False
     assert reconciled is False
 
 
@@ -1251,10 +1249,15 @@ def test_runtime_v2_pending_subagent_continue_uses_v2_ui_projection(tmp_path):
     mgr.repository.load_json_list = fail_legacy
 
     assert agent_harness.SessionManager.can_continue_after_subagents(mgr, "parent") is True
-    lines = agent_harness.SessionManager.consume_pending_subagent_notifications(mgr, "parent")
+    claimed = agent_harness.SessionManager.claim_pending_subagent_notifications(
+        mgr, "parent", "claim-v2"
+    )
 
-    assert len(lines) == 1
-    assert "Subagent agent1" in lines[0]
+    assert len(claimed) == 1
+    assert "Subagent agent1" in mgr._pending_subagent_notification_line(claimed[0])
+    assert agent_harness.SessionManager.resolve_pending_subagent_claim(
+        mgr, "parent", "claim-v2", consumed=True
+    ) == 1
     assert store.list_pending_results("parent") == []
 
 
@@ -1289,44 +1292,6 @@ def test_result_completed_during_parent_run_is_not_bound_to_previous_final(tmp_p
     assert agent_harness.SessionManager.can_continue_after_subagents(mgr, "parent") is False
 
 
-def test_parent_run_consumes_own_result_once_without_final(tmp_path):
-    import agent_harness
-    from runtime_v2 import RuntimeSubagentStore
-
-    store = RuntimeSubagentStore(tmp_path)
-    store.append_pending_result("parent", {
-        "actor": {"level": "owner"},
-        "result_id": "result-1",
-        "agent_id": "agent1",
-        "status": "completed",
-        "result": "done",
-        "parent_run_id": "run-1",
-        "delivery_scope": "parent_run",
-        "delivery_state": "pending",
-    })
-    def fail_ui_load(_session_id):
-        raise AssertionError("current-run consume must not read UI history")
-
-    mgr = _manager_with(
-        repository=_Repository(tmp_path),
-        _runtime_v2_primary=lambda: True,
-        _runtime_subagent_store=lambda: store,
-        _load_metadata=lambda sid: {},
-        _load_ui_events_for_active_runtime=fail_ui_load,
-    )
-
-    first = agent_harness.SessionManager.consume_pending_subagent_notifications(
-        mgr, "parent", parent_run_id="run-1"
-    )
-    second = agent_harness.SessionManager.consume_pending_subagent_notifications(
-        mgr, "parent", parent_run_id="run-1"
-    )
-
-    assert len(first) == 1
-    assert second == []
-    assert store.list_pending_results("parent") == []
-
-
 def test_empty_pending_subagent_notifications_do_not_load_ui_history():
     import agent_harness
 
@@ -1338,9 +1303,6 @@ def test_empty_pending_subagent_notifications_do_not_load_ui_history():
         _load_ui_events_for_active_runtime=fail_ui_load,
     )
 
-    assert agent_harness.SessionManager.consume_pending_subagent_notifications(
-        mgr, "parent"
-    ) == []
     assert agent_harness.SessionManager.claim_pending_subagent_notifications(
         mgr, "parent", "claim-1"
     ) == []

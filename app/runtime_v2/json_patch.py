@@ -113,15 +113,6 @@ def _is_append_only(before: Any, after: Any) -> bool:
     return after[:len(before)] == before
 
 
-def _is_trimmed_prefix(before: Any, after: Any) -> bool:
-    """True when ``after`` is a contiguous tail slice of ``before``."""
-    if not isinstance(before, list) or not isinstance(after, list):
-        return False
-    if not after or len(after) >= len(before):
-        return False
-    return before[-len(after):] == after
-
-
 def top_level_patch(before: Any, after: Any) -> List[dict]:
     """Diff two namespace values into top-level operations.
 

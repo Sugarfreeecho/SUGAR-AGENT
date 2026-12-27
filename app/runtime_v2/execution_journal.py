@@ -12,7 +12,6 @@ import math
 import threading
 import time
 from datetime import datetime
-from typing import Any
 from agent_local_timing import local_timed, local_step, mark_local
 
 from .event_log import SessionEventLog

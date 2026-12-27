@@ -26,7 +26,6 @@ import threading
 from collections import Counter
 from agent_fact_commit import run_fact_commit
 from ui_process_timing import UiProcessTiming
-from datetime import datetime
 import inspect
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -94,13 +93,11 @@ from agent_harness import (
 from agent_memory import (
     auto_length_strategy_status_line,
     compress_tail_fallback,
-    context_will_attempt_compress,
     run_context_policy,
     run_edit_key_context_instruction,
 )
 from agent_openai import (
     AssistantTurn,
-    _LogicalRequestBudget,
     chat_completion,
     compact_responses_history,
     extract_usage_dict,
@@ -283,12 +280,6 @@ def _read_tool_timeout_sec() -> float:
         except (TypeError, ValueError):
             pass
     return _parse_read_tool_timeout_sec(os.getenv("READ_TOOL_TIMEOUT_SEC"))
-TODO_UPDATE_REMINDER_START_ROUNDS = max(
-    0, int(os.getenv("TODO_UPDATE_REMINDER_START_ROUNDS", "20"))
-)
-TODO_UPDATE_REMINDER_INTERVAL_ROUNDS = max(
-    1, int(os.getenv("TODO_UPDATE_REMINDER_INTERVAL_ROUNDS", "5"))
-)
 execution_metrics.configure(
     session_manager.sessions_dir,
     path_resolver=session_manager._resolve_session_path,
@@ -2895,8 +2886,6 @@ from session_lifecycle import (
     AUTO_RESUME_INTERRUPT_REASONS,
     MANUAL_STOP_INTERRUPT_REASONS,
 )
-
-_EXPLICIT_USER_INTERRUPT_REASONS = MANUAL_STOP_INTERRUPT_REASONS
 
 
 def _interrupt_terminal_text(session_id: str, *, parent: bool = False) -> str:

@@ -339,7 +339,6 @@ class RuntimeUiProjectionTests(unittest.TestCase):
             ])
 
             self.assertEqual([ev["type"] for ev in events], ["user", "final"])
-            self.assertFalse(projection.needs_legacy_backfill("s1"))
 
     def test_read_ui_events_does_not_replace_partial_runtime_projection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -937,7 +936,6 @@ class RuntimeUiProjectionTests(unittest.TestCase):
             mirror.mirror_ui_event("s1", {"type": "user", "content": "runtime"})
             projection = RuntimeUiProjection(tmp)
 
-            self.assertFalse(projection.needs_legacy_backfill("s1"))
             count = projection.ensure_backfilled_from_legacy("s1", [
                 {"type": "user", "content": "legacy"},
             ])

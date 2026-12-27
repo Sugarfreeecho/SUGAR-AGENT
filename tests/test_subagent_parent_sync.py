@@ -110,9 +110,11 @@ def test_manual_child_run_updates_catalog_and_delivers_result_once(family, termi
     row = next(row for row in finished["subagents"] if row["id"] == child)
     assert not row["running"] and row["status"] == status
     assert Path(row["output_file"]).read_text(encoding="utf-8") == "manual result"
-    notifications = manager.consume_pending_subagent_notifications(parent)
-    assert len(notifications) == 1 and "manual result" in notifications[0]
-    assert manager.consume_pending_subagent_notifications(parent) == []
+    claimed = manager.claim_pending_subagent_notifications(parent, "claim-manual")
+    assert len(claimed) == 1 and "manual result" in manager._pending_subagent_notification_line(claimed[0])
+    assert manager.claim_pending_subagent_notifications(parent, "claim-manual-2") == []
+    assert manager.resolve_pending_subagent_claim(parent, "claim-manual", consumed=True) == 1
+    assert manager.claim_pending_subagent_notifications(parent, "claim-manual-3") == []
     assert not manager.has_pending_subagent_notifications(unrelated)
 
 

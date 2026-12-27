@@ -1186,9 +1186,6 @@ def test_runtime_v2_persist_does_not_save_legacy_histories(monkeypatch, tmp_path
         def update_session(self, *args, **kwargs):
             raise AssertionError("Runtime V2 persist must not write work_messages")
 
-        def update_session_model_state(self, *args, **kwargs):
-            raise AssertionError("Runtime V2 persist must not write legacy llm_history")
-
         def _save_llm_history(self, *args, **kwargs):
             raise AssertionError("Runtime V2 persist must not save legacy llm_history")
 

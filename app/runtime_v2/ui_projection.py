@@ -17,7 +17,6 @@ from .derived_cache import estimate_bytes, file_identity, seal_source, source_bo
 from .ui_row_store import UiRowStore
 from .blob_store import BlobStore
 from .mirror import RuntimeMirror
-from .config import runtime_v2_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -298,27 +297,6 @@ class RuntimeUiProjection:
         return events
 
     @staticmethod
-    def _apply_visible_range_to_runtime_seqs(runtime_seqs: List[int], payload: dict) -> List[int]:
-        if payload.get("to_ui_index") is not None:
-            try:
-                return runtime_seqs[:max(0, int(payload.get("to_ui_index")))]
-            except (TypeError, ValueError):
-                return runtime_seqs
-        out = runtime_seqs
-        from_seq = RuntimeUiProjection._int_or_none(payload.get("from_seq"))
-        to_seq = RuntimeUiProjection._int_or_none(payload.get("to_seq"))
-        if from_seq is not None:
-            out = [seq for seq in out if int(seq) >= from_seq]
-        if to_seq is not None:
-            # A truncate operation is always a prefix operation: the caller
-            # supplies ``target_seq`` only as an audit/anchor value, while
-            # ``to_seq`` is the final retained boundary.  Keeping events at
-            # and after target_seq here used to resurrect the deleted/rewrite
-            # tail in the UI, even though the model projection had removed it.
-            out = [seq for seq in out if int(seq) <= to_seq]
-        return out
-
-    @staticmethod
     def _apply_visible_range_to_projected_events(events: List[dict], payload: dict) -> List[dict]:
         if payload.get("to_ui_index") is not None:
             try:
@@ -430,9 +408,6 @@ class RuntimeUiProjection:
     def read_ui_events_fast(self, session_id: str) -> List[dict]:
         return self._projected_ui_events_cached(session_id)
 
-    def needs_legacy_backfill(self, session_id: str) -> bool:
-        return runtime_v2_enabled() and not self._has_ui_projectable_events(session_id)
-
     def _has_ui_projectable_events(self, session_id: str) -> bool:
         for event in self.event_log.iter_events(session_id):
             if self.event_to_ui(event) is not None:
@@ -466,9 +441,6 @@ class RuntimeUiProjection:
         prefix_sigs = cls._event_signatures(prefix)
         row_sigs = cls._event_signatures(rows)
         return len(prefix_sigs) <= len(row_sigs) and row_sigs[:len(prefix_sigs)] == prefix_sigs
-
-    def count_ui_events(self, session_id: str) -> int:
-        return len(self.read_ui_events(session_id))
 
     def _project_visible_ui_entries(
         self,

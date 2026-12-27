@@ -1073,12 +1073,6 @@ def _append_session_index(session_id: str, log_path: Path) -> None:
     except OSError:
         pass
 
-# ANSI 颜色码
-COLOR_WHITE = "\033[97m"
-COLOR_BLUE = "\033[94m"
-COLOR_YELLOW = "\033[93m"
-COLOR_RESET = "\033[0m"
-
 def setup_logging(user_input: str, session_id: str = "", *, name_hint: str = ""):
     """初始化日志，每次运行创建独立日志文件；正文只以指纹形式落盘。"""
     for handler in logging.root.handlers[:]:
@@ -5533,54 +5527,6 @@ class SessionManager:
         return True
 
     @pending_results_transaction
-    def consume_pending_subagent_notifications(
-        self, session_id: str, *, parent_run_id: str = ""
-    ) -> List[str]:
-        """读取并消费可注入的后台 subagent 通知，供父 react_node 注入。"""
-        rows = self._load_pending_subagent_results(session_id)
-        if not rows:
-            return []
-        run_id = str(parent_run_id or "").strip()
-        events: List[dict] = []
-        last_idx = -1
-        if not run_id:
-            events = self._load_ui_events_for_active_runtime(session_id)
-            last_idx = self._latest_final_index_without_later_user(events)
-        lines: List[str] = []
-        keep: List[dict] = []
-        from session_permissions import get_turn_actor, same_subagent_actor
-        actor = get_turn_actor(session_id)
-        for item in rows:
-            line = self._pending_subagent_notification_line(item)
-            if not line or not same_subagent_actor(actor, item.get("actor")):
-                keep.append(item)
-                continue
-            if str(item.get("delivery_state") or "pending") != "pending":
-                keep.append(item)
-                continue
-            item_run_id = str(item.get("parent_run_id") or "").strip()
-            if run_id and item_run_id == run_id:
-                lines.append(line)
-                continue
-            if run_id or not events or last_idx < 0:
-                keep.append(item)
-                continue
-            try:
-                if item.get("after_final_index") is None:
-                    keep.append(item)
-                    continue
-                anchor = int(item.get("after_final_index"))
-            except (TypeError, ValueError):
-                keep.append(item)
-                continue
-            if anchor == last_idx:
-                lines.append(line)
-            else:
-                keep.append(item)
-        self._save_pending_subagent_results(session_id, keep)
-        return lines
-
-    @pending_results_transaction
     def prune_pending_subagent_notifications_from_index(self, session_id: str, before_index: int) -> int:
         """Drop pending subagent notifications anchored at or after a truncated UI index."""
         rows = self._load_pending_subagent_results(session_id)
@@ -6146,9 +6092,6 @@ class SessionManager:
 
         walk(root_id, self._get_session_path(root_id))
         return out
-
-    def count_subagents(self, root_session_id: str) -> int:
-        return len(self.list_subagents_flat(root_session_id))
 
     def patch_subagent_metadata(self, child_session_id: str, patch: Dict[str, Any]) -> None:
         """合并更新 subagent metadata 字段。"""
@@ -7423,81 +7366,6 @@ class SessionManager:
             logger.warning("branch_session_at_event_index 失败: %s", e)
             return {"ok": False, "error": "exception", "detail": str(e)}
 
-    def repair_compacted_llm_history_from_ui(self, session_id: str) -> bool:
-        """
-        已压缩会话：按当前 ui_events / work_messages 重新对齐 llm_history（与改写/分支同一套边界逻辑）。
-        若 llm 已被错误撑大且 metadata 有 branched_from，先尝试从源会话恢复 llm 再对齐。
-        """
-        try:
-            if self._runtime_v2_primary():
-                logger.info("skip legacy compacted llm repair in Runtime V2: session=%s", session_id)
-                return False
-            events = self._load_ui_events(session_id)
-            if not llm_history_dicts_appear_compacted(
-                [x for x in self._load_llm_history(session_id) or [] if isinstance(x, dict)]
-            ):
-                return False
-            llm_raw = self._load_llm_history(session_id)
-            work_raw = self._load_work_messages(session_id)
-            meta = self._load_metadata(session_id)
-            parent_id = str((meta or {}).get("branched_from") or "").strip()
-            if parent_id and not llm_history_dicts_appear_compacted(
-                [x for x in (llm_raw or []) if isinstance(x, dict)]
-            ):
-                try:
-                    pllm = self._load_llm_history(parent_id)
-                    if llm_history_dicts_appear_compacted(
-                        [x for x in pllm if isinstance(x, dict)]
-                    ):
-                        llm_raw = pllm
-                        logger.info(
-                            "repair：llm 非压缩形态，已从源会话 %s 恢复后再对齐",
-                            parent_id,
-                        )
-                except Exception:
-                    pass
-            bbi = meta.get("branch_before_index") if isinstance(meta, dict) else None
-            if parent_id and bbi is not None:
-                bi = int(bbi)
-                new_llm, new_work, consumed = self._rebuild_llm_work_from_ui(
-                    session_id,
-                    events[:bi],
-                    all_events=events,
-                    before_index=bi,
-                    for_branch=True,
-                    llm_raw=llm_raw,
-                    work_raw=work_raw,
-                )
-            else:
-                new_llm, new_work, consumed = self._rebuild_llm_work_from_ui(
-                    session_id,
-                    events,
-                    all_events=events,
-                    before_index=len(events),
-                    for_branch=True,
-                    llm_raw=llm_raw,
-                    work_raw=work_raw,
-                )
-            if new_llm == llm_raw and new_work == work_raw:
-                return False
-            self._save_llm_history(session_id, new_llm)
-            self._save_work_messages(session_id, new_work)
-            self._save_dialogue_history(
-                session_id, self.dialogue_dicts_from_ui_events_file(session_id)
-            )
-            if consumed:
-                self.remove_llm_compress_prefix_backup(session_id, consumed)
-            logger.info(
-                "repair_compacted_llm_history_from_ui: session=%s llm %s→%s",
-                session_id,
-                len(llm_raw),
-                len(new_llm),
-            )
-            return True
-        except Exception as e:
-            logger.warning("repair_compacted_llm_history_from_ui 失败: %s", e)
-            return False
-
     def reconcile_llm_work_to_ui_user_count(self, session_id: str, include_work: bool = True) -> bool:
         """
         以 ui_events 中 type=user 条数为边界，只裁剪 llm_history / work_messages 尾部多写盘回合。
@@ -8485,42 +8353,6 @@ class SessionManager:
             for sess in self.index:
                 if sess["id"] == session_id:
                     sess["name"] = metadata.get("name", sess.get("name", "新会话"))
-                    sess["updated_at"] = now_iso
-                    if "archived" in metadata:
-                        sess["archived"] = bool(metadata["archived"])
-                    if "pinned" in metadata:
-                        sess["pinned"] = bool(metadata["pinned"])
-                    if "favorite" in metadata:
-                        sess["favorite"] = bool(metadata["favorite"])
-                    if "todo" in metadata:
-                        sess["todo"] = bool(metadata["todo"])
-                    if "goal_review_pending" in metadata:
-                        sess["goal_review_pending"] = bool(metadata["goal_review_pending"])
-                    if "pinned_at" in metadata:
-                        sess["pinned_at"] = metadata.get("pinned_at")
-                    elif metadata.get("pinned") is False:
-                        sess["pinned_at"] = None
-                    break
-            self._save_index()
-
-    def update_session_model_state(
-        self,
-        session_id: str,
-        llm_history: List[dict],
-        key_context: str,
-        metadata: dict = None,
-        dialogue_history: List[dict] = None,
-    ):
-        """更新模型主链状态，不读写旧版 work_messages.json。"""
-        self._save_llm_history(session_id, llm_history)
-        self._save_key_context(session_id, key_context)
-        if dialogue_history is not None:
-            self._save_dialogue_history(session_id, dialogue_history)
-        if metadata:
-            self._save_metadata(session_id, metadata)
-            now_iso = _utc_now_iso()
-            for sess in self.index:
-                if sess["id"] == session_id:
                     sess["updated_at"] = now_iso
                     if "archived" in metadata:
                         sess["archived"] = bool(metadata["archived"])
@@ -9964,23 +9796,6 @@ def apply_model_concurrency_for_session_run(
     )
     return overflow_client, ov_model, ov_max_out, ov_ctx, new_lease, notice
 
-
-def resolve_executor_config_for_session_run(
-    session_id: str,
-    *,
-    lease: Optional[ModelConcurrencyLease] = None,
-) -> Tuple[Any, str, int, int, Optional[ModelConcurrencyLease], Optional[Dict[str, Any]]]:
-    """Resolve executor config for an active session turn with concurrency-limit routing."""
-    client, model, max_out, ctx_window = resolve_executor_config_for_session(session_id)
-    return apply_model_concurrency_for_session_run(
-        session_id,
-        client,
-        model,
-        max_out,
-        ctx_window,
-        lease=lease,
-    )
-
 # ==================== Todo 计划（todo_plan.md）与 key_context 兼容 ====================
 _TODO_SECTION_LINE_RE = re.compile(r"^## Todo 计划\s*$", re.MULTILINE)
 
@@ -10048,11 +9863,6 @@ def _extract_todo_plan_section_raw(kc: str) -> str:
     if mnext:
         return tail[: len(TODO_SECTION_HEADER) + mnext.start()].strip()
     return tail.strip()
-
-
-_KEY_COMPRESS_H2 = re.compile(r"^## 上下文(?:压缩|摘要)[^\n]*$", re.MULTILINE)
-_NEXT_SAME_TIER_H2 = re.compile(r"\n(## [^#])")
-
 
 
 def merge_compress_summary_into_key_context(existing: str, summary_body: str) -> str:

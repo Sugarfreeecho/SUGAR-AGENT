@@ -1281,9 +1281,6 @@ class RuntimeProjector:
         judge_seq = replaced_by if replaced_by is not None else cls._int_or_none(row.get("seq"))
         return cls._seq_in_range(judge_seq, payload)
 
-    def _truncate_snapshot_rows(self, snapshot: dict, payload: dict) -> None:
-        snapshot["messages"] = self._truncate_rows(snapshot.get("messages") or [], payload)
-
     def _truncate_snapshot_model_rows(self, snapshot: dict, payload: dict) -> None:
         snapshot["raw_model_messages"] = self._truncate_rows(
             snapshot.get("raw_model_messages") or [],

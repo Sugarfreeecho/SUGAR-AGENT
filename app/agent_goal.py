@@ -1,7 +1,6 @@
 """Durable, session-scoped Goal lifecycle for SugarAgent."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 import logging
@@ -32,7 +31,6 @@ _LEGACY_LOCKS: Dict[str, threading.RLock] = {}
 _LEGACY_LOCKS_GUARD = threading.Lock()
 _ACTIVE_GOAL_SESSIONS: set[str] = set()
 _GOAL_ACTIVITY_LOCK = threading.Lock()
-_GOAL_ACTIVITY_LISTENERS: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
 _MANAGER_CACHE: "weakref.WeakKeyDictionary[Any, GoalManager]" = weakref.WeakKeyDictionary()
 _MANAGER_CACHE_LOCK = threading.Lock()
 logger = logging.getLogger(__name__)
@@ -147,37 +145,15 @@ def _track_goal_state(
         and str(goal.get("status") or "") == "active"
     )
     with _GOAL_ACTIVITY_LOCK:
-        was_active = sid in _ACTIVE_GOAL_SESSIONS
         if is_active:
             _ACTIVE_GOAL_SESSIONS.add(sid)
         else:
             _ACTIVE_GOAL_SESSIONS.discard(sid)
-        listeners = list(_GOAL_ACTIVITY_LISTENERS) if notify or was_active != is_active else []
-    for loop, event in listeners:
-        try:
-            loop.call_soon_threadsafe(event.set)
-        except RuntimeError:
-            pass
 
 
 def active_goal_session_ids() -> list[str]:
     with _GOAL_ACTIVITY_LOCK:
         return sorted(_ACTIVE_GOAL_SESSIONS)
-
-
-def subscribe_goal_activity(
-    loop: asyncio.AbstractEventLoop,
-) -> tuple[asyncio.Event, Callable[[], None]]:
-    event = asyncio.Event()
-    listener = (loop, event)
-    with _GOAL_ACTIVITY_LOCK:
-        _GOAL_ACTIVITY_LISTENERS.add(listener)
-
-    def unsubscribe() -> None:
-        with _GOAL_ACTIVITY_LOCK:
-            _GOAL_ACTIVITY_LISTENERS.discard(listener)
-
-    return event, unsubscribe
 
 
 def goal_enabled() -> bool:

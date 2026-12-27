@@ -787,21 +787,11 @@ class RuntimeHistoryOpsTests(unittest.TestCase):
             mirror.mirror_ui_event("source", {"type": "user", "content": "u2"})
 
             ops = RuntimeHistoryOps(tmp)
-            ops.observe_legacy_branch(
-                "source",
-                source_session_id="source",
-                new_session_id="branch",
-                before_index=2,
-                new_event_count=2,
-                name="branch name",
-            )
             ops.create_branch("branch", source_session_id="source", branch_from_seq=2, name="branch name")
 
-            source_snapshot = ops.snapshots.read("source")
             branch_snapshot = ops.snapshots.read("branch")
             branch_events = RuntimeUiProjection(tmp).read_ui_events("branch")
 
-            self.assertEqual(source_snapshot["legacy_observations"][0]["payload"]["new_session_id"], "branch")
             self.assertEqual(branch_snapshot["history_ops"][0]["type"], "history_branch_created")
             self.assertEqual([m["payload"]["content"] for m in branch_snapshot["visible_messages"]], ["u1", "a1"])
             self.assertEqual([ev["content"] for ev in branch_events], ["u1", "a1"])

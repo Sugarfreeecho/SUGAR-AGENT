@@ -345,17 +345,6 @@ class RuntimeHistoryOps:
         )
         return projection.read_ui_events_through_runtime_seq(source_session_id, branch_from_seq)
 
-    def _branch_ui_seed_rows(
-        self,
-        session_id: str,
-        source_session_id: str,
-        source_events: list[dict],
-    ) -> list[dict]:
-        rows, _source_seqs = self._branch_ui_seed_rows_with_source_seqs(
-            session_id, source_session_id, source_events
-        )
-        return rows
-
     def _branch_ui_seed_rows_with_source_seqs(
         self,
         session_id: str,
@@ -937,14 +926,6 @@ class RuntimeHistoryOps:
                     break
         return [*kept_replaced, *kept_tail_rows]
 
-    def change_model_window(self, session_id: str, *, from_seq: Optional[int] = None, to_seq: Optional[int] = None, reason: str = "") -> RuntimeEvent:
-        payload = {"reason": reason}
-        if from_seq is not None:
-            payload["from_seq"] = int(from_seq)
-        if to_seq is not None:
-            payload["to_seq"] = int(to_seq)
-        return self._append_and_snapshot(session_id, "model_window_changed", payload)
-
     def append_model_message(self, session_id: str, role: str, content: str = "", **payload) -> RuntimeEvent:
         role = str(role or "").strip()
         event_type_by_role = {
@@ -1197,74 +1178,6 @@ class RuntimeHistoryOps:
             "boundary_for_branch": bool(boundary_for_branch),
         })
 
-    def observe_legacy_tail_restored(
-        self,
-        session_id: str,
-        *,
-        tail_count: int,
-        merged_event_count: int,
-    ) -> RuntimeEvent:
-        return self._append_and_snapshot(session_id, "legacy_tail_restored_observed", {
-            "tail_count": int(tail_count),
-            "merged_event_count": int(merged_event_count),
-        })
-
-    def observe_legacy_branch(
-        self,
-        session_id: str,
-        *,
-        source_session_id: str,
-        new_session_id: str,
-        before_index: int,
-        new_event_count: int,
-        name: str = "",
-    ) -> RuntimeEvent:
-        return self._append_and_snapshot(session_id, "legacy_branch_observed", {
-            "source_session_id": source_session_id,
-            "new_session_id": new_session_id,
-            "before_index": int(before_index),
-            "new_event_count": int(new_event_count),
-            "name": name,
-        })
-
-    def observe_legacy_subagent_deleted(
-        self,
-        session_id: str,
-        *,
-        child_session_id: str,
-        descendant_count: int = 0,
-    ) -> RuntimeEvent:
-        return self._append_and_snapshot(session_id, "legacy_subagent_deleted_observed", {
-            "child_session_id": child_session_id,
-            "descendant_count": int(descendant_count),
-        })
-
-    def observe_legacy_virtual_subagent_deleted(
-        self,
-        session_id: str,
-        *,
-        task_id: str,
-    ) -> RuntimeEvent:
-        return self._append_and_snapshot(session_id, "legacy_virtual_subagent_deleted_observed", {
-            "task_id": task_id,
-        })
-
-    def observe_legacy_compress(
-        self,
-        session_id: str,
-        *,
-        summary: str = "",
-        source_seq: Optional[int] = None,
-        reason: str = "",
-    ) -> RuntimeEvent:
-        payload = {
-            "summary": summary,
-            "reason": reason,
-        }
-        if source_seq is not None:
-            payload["source_seq"] = int(source_seq)
-        return self._append_and_snapshot(session_id, "legacy_compress_observed", payload)
-
     def _append_and_snapshot(self, session_id: str, event_type: str, payload: dict, run_id: Optional[str] = None) -> RuntimeEvent:
         t0 = time.perf_counter()
         logger.info(
@@ -1356,78 +1269,6 @@ class RuntimeHistoryOps:
         )
         return event
 
-
-    def _seed_branch_visible_history(self, session_id: str, source_session_id: str, branch_from_seq: int) -> int:
-        if self._has_projectable_ui_events(session_id):
-            return 0
-        projected_count = self._seed_branch_from_projected_ui(session_id, source_session_id, int(branch_from_seq))
-        if projected_count:
-            return projected_count
-        count = 0
-        for source_event in self.event_log.iter_events(source_session_id):
-            if int(source_event.seq) > int(branch_from_seq):
-                break
-            if not self._is_branch_seed_event(source_event):
-                continue
-            if self._is_branch_runtime_metric_event(source_event):
-                continue
-            copied = self._append_and_snapshot(
-                session_id,
-                source_event.type,
-                self._copy_blob_refs(source_session_id, session_id, dict(source_event.payload or {})),
-                run_id=source_event.run_id,
-            )
-            count += 1 if copied is not None else 0
-        return count
-
-    def _seed_branch_from_projected_ui(self, session_id: str, source_session_id: str, branch_from_seq: int) -> int:
-        try:
-            from .mirror import RuntimeMirror
-            from .ui_projection import RuntimeUiProjection
-
-            projection = RuntimeUiProjection(
-                self.event_log.root,
-                path_resolver=self._path_resolver,
-            )
-            end_index = projection.runtime_seq_to_ui_end_index(source_session_id, int(branch_from_seq))
-            if end_index is None:
-                return 0
-            source_events = projection.read_ui_events(source_session_id)[:max(0, int(end_index))]
-            if not source_events:
-                return 0
-            mirror = RuntimeMirror(
-                self.event_log.root,
-                path_resolver=self._path_resolver,
-            )
-            count = 0
-            for event in source_events:
-                if not isinstance(event, dict):
-                    continue
-                seed = dict(event)
-                seed.pop("runtime_seq", None)
-                seed.pop("runtime_event_type", None)
-                seed.pop("rewritten", None)
-                seed.pop("rewritten_by_seq", None)
-                seed.pop("session_id", None)
-                if self._is_projected_ui_runtime_metric(seed):
-                    continue
-                mirrored = mirror.mirror_ui_event(session_id, seed)
-                if mirrored is None:
-                    mirrored = mirror.append(session_id, "ui_event", self._copy_blob_refs(source_session_id, session_id, seed))
-                count += 1 if mirrored is not None else 0
-            return count
-        except Exception:
-            return 0
-
-    def _seed_branch_model_history(self, session_id: str, source_session_id: str, branch_from_seq: int) -> int:
-        if self._has_model_history(session_id):
-            return 0
-        messages = self._source_model_message_dicts_at_seq(source_session_id, int(branch_from_seq))
-        if not messages:
-            return 0
-        self.replace_model_history(session_id, messages, reason="branch_model_seed")
-        return len(messages)
-
     def _source_snapshot_at_seq(
         self,
         source_session_id: str,
@@ -1504,10 +1345,6 @@ class RuntimeHistoryOps:
             self.projector.apply(snapshot, source_event)
         self.projector.finalize(snapshot)
         return snapshot
-
-    def _source_model_message_dicts_at_seq(self, source_session_id: str, branch_from_seq: int) -> list[dict]:
-        snapshot = self._source_snapshot_at_seq(source_session_id, branch_from_seq)
-        return self._model_message_dicts_from_snapshot(snapshot)
 
     @staticmethod
     def _common_head_tail(current: list[dict], target: list[dict]) -> tuple[int, int]:
@@ -1592,17 +1429,6 @@ class RuntimeHistoryOps:
             return parent_id, int(mapped_seq)
         except Exception:
             return None
-
-    def _has_model_history(self, session_id: str) -> bool:
-        snapshot = self.snapshots.read(session_id)
-        rows = snapshot.get("raw_model_messages") if isinstance(snapshot, dict) else None
-        return bool(rows)
-
-    def _has_projectable_ui_events(self, session_id: str) -> bool:
-        return any(
-            self._is_branch_seed_event(event) and not self._is_branch_runtime_metric_event(event)
-            for event in self.event_log.iter_events(session_id)
-        )
 
     def _copy_blob_refs(self, source_session_id: str, target_session_id: str, payload: dict) -> dict:
         source_dir = self.event_log.session_dir(source_session_id)
