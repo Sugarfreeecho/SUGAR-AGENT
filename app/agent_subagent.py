@@ -61,7 +61,7 @@ STRICT_READONLY_TOOLS = frozenset(
     {"read_file", "ls", "list_dir", "glob", "grep", "activate_skill"}
 )
 GENERAL_TOOLS_EXCLUDE = frozenset({
-    "update_todo", "context_manage", "ask_user", "reload_plugin", "request_restart",
+    "context_manage", "ask_user", "reload_plugin", "request_restart",
 })
 
 SUBAGENT_TYPES = frozenset(
@@ -89,14 +89,13 @@ _PROCESS_INSTANCE_ID = f"{os.getpid()}-{uuid.uuid4().hex}"
 _PROCESS_OWNER_PID, _PROCESS_OWNER_STARTED_AT = current_process_identity()
 
 SUBAGENT_RUN_INSTRUCTION = (
-    "你是隔离运行的 subagent。你只能依赖当前 subagent 的 system/key_context、"
-    "父 Agent 本次下发的任务说明和附件；不要假设能看到父会话、用户原话或父 Agent 的工具结果。"
-    "父 Agent 通常只消费你的最终输出，因此最终输出必须自包含。\n"
+    "你是独立运行的子代理。请根据本会话上下文、父代理下发的任务说明和附件开展工作。"
+    "多步骤任务可用简短的公开回复说明阶段性发现，最终输出应自包含。\n"
     "工作规则：\n"
     "1. 先识别目标、范围、约束、交付物和验收方式，只处理下发任务授权的范围。\n"
     "2. 先检查实际文件、数据或运行状态再下结论。分析任务保持只读；"
     "只有任务明确要求实施时才修改，并做与风险相称的验证。\n"
-    "3. 不要向用户追问，也不要等待父 Agent 回复。非关键事实缺失时采用最小合理假设并明确标注；"
+    "3. 非关键事实缺失时采用最小合理假设并明确标注，"
     "关键输入缺失时说明已检查内容、具体阻塞和所需信息。\n"
     "4. 最终输出按顺序给出：结果或结论、关键证据、修改文件与验证、假设/风险/未完成项。"
     "省略空项和过程性寒暄。"
@@ -972,11 +971,13 @@ def _patch_subagent_run_lifecycle(
     if status == "running":
         patch["subagent_run_started_at"] = now
         patch["subagent_run_finished_at"] = ""
+        patch["subagent_error"] = ""
+        patch["result_preview"] = ""
     else:
         patch["subagent_run_finished_at"] = now
     if error:
         patch["subagent_run_error"] = str(error)[:4000]
-    elif status == "completed":
+    elif status in {"running", "completed"}:
         patch["subagent_run_error"] = ""
     session_manager.patch_subagent_metadata(child_id, patch)
 
@@ -1329,13 +1330,15 @@ def build_subagent_user_message(
         f"- 权限模式：{access_mode}",
         f"- 会话模式：{'续接已有 subagent' if is_resume else '新任务'}",
     ]
+    if subagent_type == "generalPurpose" and not readonly:
+        parts.append("- 进展：多步骤任务可用 update_todo 维护当前子会话的计划。")
     if best_of_total > 1 and best_of_attempt > 0:
         parts.append(
             f"- Best-of-N：尝试 **{best_of_attempt}/{best_of_total}**；"
-            "采用真正不同的策略，不要只改写常规方案。"
+            "采用独立的解决策略。"
         )
     if is_resume:
-        parts.append("\n续接要求：沿用已验证的状态，只执行下面的追加指令；除非必要，不要重做已完成工作。")
+        parts.append("\n续接要求：沿用已验证的状态，继续处理下面的追加指令。")
     parts.append("\n### 父 Agent 指令\n")
     parts.append((prompt or "").strip())
     attach_block = load_file_attachments_block(list(file_attachments or []), attachment_work_dir)
@@ -1344,7 +1347,7 @@ def build_subagent_user_message(
     parts.extend([
         "\n### 返回父 Agent\n",
         "最终回答必须独立可读，先给结果，再给关键证据；如有修改，列出文件和验证结果；"
-        "如未完成，明确阻塞、已尝试内容和下一步。不要只汇报过程。",
+        "如未完成，明确阻塞、已尝试内容和下一步。",
     ])
     return "\n".join(parts)
 
@@ -1369,7 +1372,49 @@ def _get_subagent_final_result(child_id: str) -> str:
 
 
 def _running_checker(child_id: str) -> bool:
-    return subagent_registry.is_running(child_id)
+    from session_lifecycle import is_run_active
+
+    return subagent_registry.is_running(child_id) or is_run_active(child_id)
+
+
+def _visible_child_metadata(parent_session_id: str, *, direct: bool = False) -> List[dict]:
+    actor = get_turn_actor(parent_session_id)
+    return session_manager.list_subagents_flat(
+        parent_session_id, metadata_only=True,
+        visible=lambda cid, meta: (
+            (not direct or meta.get("parent_session_id") == parent_session_id)
+            and not _subagent_access_error(actor, cid, meta)
+        ),
+    )
+
+
+def format_subagent_directory(parent_session_id: str) -> str:
+    """A bounded, actor-scoped snapshot for delegation and context rebuilds."""
+    from agent_subagent_progress import brief
+
+    try:
+        entries = []
+        for child in _visible_child_metadata(parent_session_id, direct=True):
+            cid, meta = child["id"], child["meta"]
+            if meta.get("archived") or meta.get("best_of_run_id"):
+                continue
+            running = _running_checker(cid)
+            status = str(meta.get("subagent_run_status") or "")
+            if not running and status in {"running", "orphaned", "unknown"}:
+                continue
+            label = "运行中 · steer" if running else {
+                "failed": "上次失败 · resume", "interrupted": "已中断 · resume",
+            }.get(status, "空闲 · resume")
+            desc = brief(meta.get("subagent_description") or meta.get("name"), 80)
+            kind = "readonly" if meta.get("readonly_strict") else meta.get("subagent_type")
+            entries.append((running, str(meta.get("updated_at") or ""),
+                            f"- {cid} · {kind or 'generalPurpose'} · {label} · {desc}"))
+        if entries:
+            rows = sorted(entries, reverse=True)[:10]
+            return "当前可复用的子代理（ID · 类型 · 状态与建议操作 · 任务）\n" + "\n".join(r[2] for r in rows)
+    except Exception:
+        logger.warning("Could not build subagent directory for %s", parent_session_id, exc_info=True)
+    return ""
 
 
 def _visible_subagents(parent_session_id: str) -> List[dict]:
@@ -1450,103 +1495,111 @@ def _format_subagent_status_report(parent_session_id: str, resume_raw: str = "")
             )
             lines.append(f"  file_changes: {summary}")
         lines.append("")
-    lines.append(
-        "提示：收集完整结果用 task(action='collect', resume=<ID>)；"
-        "汇总全部结果用 task(action='collect')。"
-    )
+    lines.append("相关工作可复用直属子代理，运行中用 steer 追加要求，空闲时用 resume 继续。")
     return "\n".join(lines).rstrip()
 
 
 async def _format_subagent_collect_result(parent_session_id: str, resume_raw: str = "") -> str:
+    # Snapshot reads involve filesystem I/O. Never join the child's worker or
+    # occupy the parent's event loop while reading a long-running session.
+    actor = get_turn_actor(parent_session_id)
+    report, consumed = await asyncio.to_thread(_collect_available, parent_session_id, resume_raw, actor)
+    if not same_subagent_actor(actor, get_turn_actor(parent_session_id)):
+        return "Error: 当前会话身份已变化。"
+    # A cancelled snapshot read must never clear a notification in its worker.
+    if consumed:
+        await asyncio.to_thread(
+            session_manager.clear_pending_subagent_results_by_agent_ids,
+            parent_session_id, [r["agent_id"] for r in consumed],
+            result_ids={r["result_id"] for r in consumed if r.get("result_id")},
+        )
+    return report
+
+
+def _collect_available(parent_session_id: str, resume_raw: str, actor: dict) -> tuple[str, List[dict]]:
+    from agent_subagent_progress import brief, read_progress
+    from agent_subagent_results import TERMINAL_SUBAGENT_STATUSES
+
     if resume_raw:
         child_id = session_manager.validate_subagent_resume(parent_session_id, resume_raw)
         if not child_id:
-            return f"Error: 无法收集 subagent {resume_raw!r}（不存在或不属于当前会话）。"
-        denied = _check_subagent_reuse_identity(parent_session_id, child_id)
+            return f"Error: 无法收集 subagent {resume_raw!r}（不存在或不属于当前会话）。", []
+        meta = session_manager._load_metadata(child_id) or {}
+        denied = _subagent_access_error(actor, child_id, meta)
         if denied:
-            return denied
-        if subagent_registry.is_running(child_id):
-            waited = await subagent_registry.wait(child_id)
-            denied = _check_subagent_reuse_identity(parent_session_id, child_id)
-            if denied:
-                return denied
-            if subagent_registry.is_running(child_id):
-                return (
-                    f"Subagent {child_id} 仍在运行。"
-                    f"请稍后 task(action='collect', resume={child_id!r}) 再试。"
-                )
-            if isinstance(waited, str) and waited.strip():
-                return waited
-        meta = session_manager._load_metadata(child_id)
-        desc = str(
-            meta.get("subagent_description") or meta.get("name") or child_id[:8]
-        ).strip()
-        stype = str(meta.get("subagent_type") or "").strip()
-        body = _get_subagent_final_result(child_id)
-        if not body:
-            preview = ""
-            for n in _visible_subagents(parent_session_id):
-                if n.get("id") == child_id:
-                    preview = str(n.get("result_preview") or "").strip()
-                    break
-            body = preview or "(无 final 输出；subagent 可能未完成或被中断)"
-        session_manager.clear_pending_subagent_results_by_agent_ids(parent_session_id, [child_id])
-        return _format_subagent_result(
-            child_session_id=child_id,
-            description=desc,
-            subagent_type=stype,
-            final_response=body,
-            resumed=True,
-        )
+            return denied, []
+        children = [{"id": child_id, "meta": meta}]
+    else:
+        children = _visible_child_metadata(parent_session_id)
 
-    flat = _visible_subagents(parent_session_id)
-    actor = get_turn_actor(parent_session_id)
-    pending_rows = [
+    # Snapshot the pending IDs before reading any results. A completion racing
+    # this collect (or a later run of the same child) keeps its own notification.
+    pending = [
         row for row in session_manager._load_pending_subagent_results(parent_session_id)
         if row.get("delivery_state", "pending") == "pending"
+        and row.get("status") in TERMINAL_SUBAGENT_STATUSES
         and (same_subagent_actor(actor, row.get("actor"))
              or ("actor" not in row and actor["level"] == "owner"))
     ]
-    if not flat and not pending_rows:
-        return "当前会话下没有 subagent 结果可收集。"
+    consumed = []
+    sections = []
+    for child in children:
+        cid, meta = child["id"], child["meta"]
+        desc = brief(meta.get("subagent_description") or meta.get("name"), 160)
+        run_id = str(meta.get("subagent_run_id") or "")
+        running = _running_checker(cid)
+        active_id = subagent_registry.running_runs().get(cid)
+        if active_id and active_id != run_id:
+            sections.append(f"子代理 {cid}（{desc}）· 正在启动，完成后系统会自动通知。")
+            continue
+        progress, final = read_progress(session_manager, cid, meta, running=running, v2=_runtime_v2_primary())
+        # A manual restart can change ownership while reading the projection.
+        current = session_manager._load_metadata(cid) or {}
+        if _subagent_access_error(actor, cid, current):
+            return "Error: 当前身份与子代理身份不一致。", []
+        if (current.get("subagent_run_id") or "") != run_id:
+            sections.append(f"子代理 {cid} 已切换执行轮次。")
+            continue
+        if running:
+            sections.append(f"子代理 {cid}（{desc}）· 运行中\n{progress}\n任务完成后系统会自动通知。")
+            continue
 
-    lines = [f"Subagent 结果汇总（共 {len(flat)} 个）", ""]
-    for n in flat:
-        cid = str(n.get("id") or "")
-        desc = str(n.get("description") or cid[:8])
-        status = str(n.get("status") or "")
-        if n.get("running"):
-            lines.append(f"### {cid} ({desc}) — **运行中**")
-            lines.append(
-                f"（尚未完成；用 task(action='status', resume={cid!r}) 查看状态，"
-                f"完成后用 task(action='collect', resume={cid!r}) 收集结果。）"
-            )
-        else:
-            body = _get_subagent_final_result(cid) or str(n.get("result_preview") or "").strip()
-            if not body:
-                body = str(n.get("error") or "(无输出)")
-            lines.append(f"### {cid} ({desc}) — {status}")
-            lines.append(body)
-        lines.append("")
+        rows = [r for r in pending if r.get("agent_id") == cid and (r.get("run_id") or "") == run_id]
+        row = rows[-1] if rows else {}
+        status = current.get("subagent_run_status") or row.get("status")
+        error = brief(current.get("subagent_run_error") or row.get("error") or current.get("subagent_error"), 400)
+        if not status:
+            status = ("interrupted" if meta.get("interrupt_requested") or "interrupt" in error.lower()
+                      else "failed" if error or meta.get("subagent_ok") is False
+                      else "completed" if final else "unknown")
+        label = {"completed": "已完成", "failed": "失败", "interrupted": "已中断",
+                 "orphaned": "执行已失联"}.get(status, "暂无活动执行")
+        body = str(final or row.get("result") or current.get("result_preview") or "")
+        parts = [f"子代理 {cid}（{desc}）· {label}", progress, body]
+        if error and error not in body:
+            parts.append("原因：" + error)
+        if not body and not error:
+            parts.append("暂无最终输出。")
+        sections.append("\n".join(p for p in parts if p))
+        if status in TERMINAL_SUBAGENT_STATUSES and (body or error):
+            consumed.extend(rows)
 
-    unconsumed = [
-        item
-        for item in pending_rows
-        if str(item.get("status") or "") == "completed"
-        and str(item.get("result") or "").strip()
-    ]
-    if unconsumed:
-        lines.append("---")
-        lines.append("后台完成通知（尚未注入父对话）：")
-        for item in unconsumed:
-            aid = str(item.get("agent_id") or "")
-            desc = str(item.get("description") or "")
-            result = str(item.get("result") or "").strip()
-            lines.append(f"- {aid} ({desc}): {result[:4000]}")
-    read_ids = [str(n.get("id") or "").strip() for n in flat if not n.get("running")]
-    read_ids.extend(str(item.get("agent_id") or "").strip() for item in unconsumed)
-    session_manager.clear_pending_subagent_results_by_agent_ids(parent_session_id, read_ids)
-    return "\n".join(lines).rstrip()
+    if not resume_raw:
+        # A best-of-n aggregate has no child session of its own.
+        for row in pending:
+            if row.get("subagent_type") == "best-of-n-runner" and (row.get("result") or row.get("error")):
+                sections.append(row.get("result") or row["error"])
+                consumed.append(row)
+    if not sections:
+        return "当前会话下没有 subagent 结果可收集。", []
+    return "\n\n".join(sections), consumed
+
+
+def _busy_subagent_result(child_id: str) -> str:
+    return (
+        f"Error: Subagent {child_id} is already running. 本次补充要求尚未投递，"
+        f"可通过 task(action='steer', resume={child_id!r}, steer_mode='append', prompt=...) 追加。"
+    )
 
 
 def _format_subagent_result(
@@ -1562,8 +1615,7 @@ def _format_subagent_result(
         return (
             f"Subagent running in background (ID: {child_session_id}, type: {subagent_type}, "
             f"description: {description}). "
-            f"Use task(action='collect', resume={child_session_id!r}) to collect the result when finished, "
-            f"or task(action='status') for overall status."
+            "后台任务完成后系统会自动通知。可以继续处理其他工作，或结束当前轮次。"
         )
     if status == "interrupted":
         tag = "续接已中断" if resumed else "已中断"
@@ -2125,11 +2177,7 @@ async def _execute_subagent_run(
                 "execution was interrupted before start", parent_emit,
                 run_id=pre_reserved_run_id,
             )
-        return (
-            f"Subagent {child_id} is already running. "
-            f"Use task(action='status', resume={child_id!r}) or "
-            f"task(action='interrupt', resume={child_id!r})."
-        )
+        return _busy_subagent_result(child_id)
     session_manager.clear_interrupt(child_id)
 
     state: Dict[str, Any] = {}
@@ -2917,7 +2965,7 @@ async def _run_single_subagent(
             _steer_err = _check_subagent_reuse_identity(parent_session_id, child_id)
             if _steer_err:
                 return _steer_err
-            if not subagent_registry.is_running(child_id):
+            if not _running_checker(child_id):
                 return (
                     f"Error: subagent {child_id} is not running; use "
                     "action=resume for a follow-up after completion."
@@ -3076,25 +3124,16 @@ async def _run_single_subagent(
             return _resume_err
         resumed = True
         original_meta = session_manager._load_metadata(child_id) or {}
+        description = str(tool_args.get("description") or "").strip() or str(
+            original_meta.get("subagent_description") or original_meta.get("name") or description
+        )
         subagent_type = str(original_meta.get("subagent_type") or subagent_type)
         readonly_strict = bool(original_meta.get("readonly_strict", readonly_strict))
-        if subagent_registry.is_running(child_id):
-            if interrupt:
+        if _running_checker(child_id):
+            if interrupt and subagent_registry.is_running(child_id):
                 await subagent_registry.cancel(child_id)
             else:
-                waited = await subagent_registry.wait(child_id)
-                if subagent_registry.is_running(child_id):
-                    return (
-                        f"Subagent {child_id} still running. "
-                        f"Use task(action='status', resume={child_id!r}) or task(action='interrupt', resume={child_id!r})."
-                    )
-                if not prompt:
-                    if isinstance(waited, str):
-                        return waited
-                    return (
-                        f"Subagent {child_id} finished but returned no result. "
-                        f"Use task(action='resume', resume={child_id!r}, prompt=...) to follow up."
-                    )
+                return _busy_subagent_result(child_id)
             session_manager.clear_interrupt(child_id)
     else:
         child_id = session_manager.create_subagent_session(

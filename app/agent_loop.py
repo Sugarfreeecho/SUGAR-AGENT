@@ -873,6 +873,7 @@ def _blocked_tool_result(
     *,
     paused: bool = False,
     identity_denial: Dict[str, Any] | None = None,
+    session_id: str = "",
 ) -> Dict[str, Any]:
     status = "paused" if paused else "blocked"
     message = f"Hook {status} `{tool_name}`: {reason}"
@@ -881,6 +882,12 @@ def _blocked_tool_result(
         custom_guidance = str(identity_denial.get("llm_guidance") or "").strip()
         if custom_guidance:
             llm_message = custom_guidance
+            if session_id and identity_denial.get("rule") == "im.main_session.delegate_to_subagent":
+                from agent_subagent import format_subagent_directory
+
+                directory = format_subagent_directory(session_id)
+                if directory:
+                    llm_message += "\n\n" + directory
         else:
             # 身份档位只作用于本轮。给模型的话必须中性，否则拒绝记录会留在
             # 上下文里，让后续更高权限的轮次误以为该工具永久不可用。
@@ -4029,6 +4036,31 @@ def _persist_completed_tool_batch(state: State, messages: List[Any]) -> bool:
     return True
 
 
+def _refresh_subagent_directory(
+    state: State, messages: List[Any], *, native_request: Optional[List[Any]] = None,
+) -> None:
+    """Rebuild only at compaction. Normal turns already append tool results and notifications."""
+    from agent_subagent import format_subagent_directory
+
+    marker = "[子代理目录]\n"
+    if native_request is None:
+        messages[:] = [m for m in messages if not (
+            isinstance(m, SystemMessage) and str(m.content).startswith(marker)
+        )]
+        state.pop("_prompt_turn_cache", None)
+    directory = format_subagent_directory(state["session_id"])
+    if directory:
+        # messages_for_openai_turns emits runtime notes in place, outside instructions.
+        note = SystemMessage(content=marker + directory)
+        messages.append(note)
+        if native_request is not None:
+            # A native checkpoint references the exact prior request prefix.
+            # Append the note to both its durable tail and this in-flight request.
+            state["llm_history"] = messages
+            _persist_state_with_model_append(state, note)
+            native_request.extend(messages_for_openai_turns([note]))
+
+
 def _persist_state_with_model_replace(state: State, messages: List[Any], reason: str) -> None:
     if _runtime_v2_is_primary():
         _runtime_v2_replace_model_history(state, messages, reason)
@@ -6774,7 +6806,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
         pending_notes = [line for line in pending_notes if line]
         if pending_notes:
             try:
-                note = SystemMessage(content="[后台 Subagent 已完成]\n" + "\n".join(pending_notes))
+                note = SystemMessage(content="[后台子代理更新]\n" + "\n".join(pending_notes))
                 llm_history.append(note)
                 work_messages.append(note)
                 state["llm_history"] = llm_history
@@ -7389,6 +7421,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                                 else "automatic"
                             ),
                         )
+                        _refresh_subagent_directory(state, llm_history, native_request=llm_messages)
                         transport_request_context = _llm_request_context(state["session_id"])
                         refreshed_estimate = _responses_compacted_input_estimate(
                             iter_client,
@@ -7547,6 +7580,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
             else:
                 nl, nk, chg = llm_history, (state.get("key_context", "") or ""), False
             if chg:
+                _refresh_subagent_directory(state, nl)
                 state["llm_history"] = nl
                 state["dialogue"] = derive_dialogue_from_assistant_history(nl)
                 state["key_context"] = nk
@@ -7689,6 +7723,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         tools=combined_tools,
                     ) < old_tok:
                         llm_history = new_llm_history
+                        _refresh_subagent_directory(state, llm_history)
                         state["llm_history"] = llm_history
                         _persist_state_with_model_replace(state, new_llm_history, "emergency_truncate")
                         logger.info(
@@ -7827,7 +7862,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                             )
                     return _blocked_tool_result(
                         tool_name, tool_args, tool_id, sec_decision.reason,
-                        identity_denial=id_denial,
+                        identity_denial=id_denial, session_id=state["session_id"],
                     )
                 state["_identity_denial_streak"] = 0
                 # Reconstruct/freeze the conversation only for an actual
@@ -10938,6 +10973,13 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 state["llm_history"] = llm_history
                 state["work_messages"] = work_messages
                 if isinstance(replacement_history, list):
+                    state.pop("_prompt_turn_cache", None)
+                    from agent_subagent import format_subagent_directory
+
+                    directory = format_subagent_directory(state["session_id"])
+                    if directory:
+                        # Keep parallel tool results adjacent to their assistant call.
+                        tool_msg_llm.content = f"{tool_msg_llm.content}\n\n{directory}"
                     _persist_state_with_model_replace(
                         state, llm_history, "manual_context_manage"
                     )

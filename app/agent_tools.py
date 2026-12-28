@@ -4822,10 +4822,10 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _openai_function_schema(
         "task",
-        "Delegate a bounded, self-contained subtask to an isolated subagent, or manage an existing one. "
-        "Start/resume with a self-contained handoff (objective, paths, constraints, acceptance); never "
-        "assume it sees this chat. Foreground waits for the result; background returns an id. Reuse an "
-        "existing subagent before starting a new one; resume only for a real follow-up, never to poll. "
+        "Delegate a bounded task with a self-contained handoff (objective, paths, constraints, acceptance). "
+        "Reuse an existing subagent for related work: steer while running, resume when idle. "
+        "Start a new child for independent work. Foreground returns the result. Background returns an ID "
+        "and automatically delivers a completion notification. Continue other work or finish this turn. "
         "The parent verifies evidence and synthesizes the answer. Modes, media and worktree details: "
         "sugar-agent-manual -> references/03-tools.md.",
         {
@@ -4842,18 +4842,16 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "worktree",
                 ],
                 "description": (
-                    "Choose exactly one action and prefer interacting with an existing suitable subagent over creating a similar one. "
-                    "start: create a new subagent only after checking status when prior related delegation may exist; provide description "
-                    "and prompt, omit resume. resume: continue the same objective with a new instruction, clarification, correction, or "
-                    "additional work; requires resume ID and non-empty prompt, and the ID must be a direct child. Also use foreground "
-                    "resume to ask that subagent for a complete first-hand account when the user requests execution-process details. "
-                    "status: non-blocking state only, not execution details; use it before start when unsure whether a reusable subagent exists; omit resume to "
-                    "list all actual subagents recursively, or pass one direct-child ID. "
-                    "There is no multi-ID subset form. "
-                    "collect: wait for/read existing final output, not a complete process record, before deciding whether follow-up work is needed; resume is optional "
-                    "(empty = all), and consumed pending results are cleared. "
+                    "Prefer a suitable existing subagent for related work. "
+                    "resume: continue a direct child's work with a new instruction, clarification or correction. "
+                    "This requires resume ID and non-empty prompt. For a complete first-hand account of execution, ask the child via resume. "
+                    "steer: send a follow-up to a running child using its resume ID and prompt. "
+                    "start: create an independent subagent with description and prompt. "
+                    "status: list states and IDs when choosing a child. "
+                    "collect: non-blocking snapshot of current progress (plan, public updates, tools and blockers) or final output. "
+                    "Both status and collect take one direct-child ID in resume, or omit it to list all actual subagents recursively. "
+                    "Reading a finished result consumes its pending notification. "
                     "interrupt: cancel a running subagent; requires resume ID. "
-                    "steer: queue a durable instruction for a currently running subagent. "
                     "switch_model: change an existing subagent to a registered model profile at a safe generation boundary; "
                     "requires resume ID and model_profile_id, preserves the same child history/worktree, and may include an optional prompt. "
                     "worktree: inspect, diff, retain, merge, or discard a managed task worktree."
@@ -4862,14 +4860,13 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "description": {
                 "type": "string",
                 "description": (
-                    "start only, after the reuse check: specific 3–7 word title describing a genuinely new or deliberately "
-                    "independent delegated deliverable; avoid generic or duplicate labels."
+                    "start: specific 3–7 word title describing the task, so it is easy to find and reuse later."
                 ),
             },
             "prompt": {
                 "type": "string",
                 "description": (
-                    "start/resume, or optional for switch_model: self-contained handoff. Include objective; scope and exact paths; relevant facts or prior "
+                    "start/resume/steer, or optional for switch_model: self-contained handoff. Include objective; scope and exact paths; relevant facts or prior "
                     "findings; constraints and non-goals; expected deliverable; and how to verify completion. Include exact errors, "
                     "data, and decisions the subagent cannot infer. For resume, provide only the new instruction and changed facts. "
                     "If the handoff references images, wrap each exact local image path in double quotes so it can be detected reliably; "
@@ -4920,23 +4917,20 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "run_in_background": {
                 "type": "boolean",
                 "description": (
-                    "start/resume only. false: wait and return the subagent final output in this tool call. "
-                    "true: return an ID immediately; use only if the parent can continue without the result. "
-                    "Background tasks should be independent of the parent's immediate next step and of other subagents' write scopes. "
-                    "After a completion notification, use collect to read it; use status for a non-blocking check."
+                    "start/resume. false: wait and return the final output when the next step depends on it. "
+                    "true: return an ID immediately and receive an automatic notification on completion. "
+                    "Continue independent work or finish this turn while the subagent runs. "
+                    "Give parallel workers separate write scopes. IM main sessions use background execution."
                 ),
                 "default": False,
             },
             "resume": {
                 "type": "string",
                 "description": (
-                    "A single subagent ID string; arrays and multiple IDs are unsupported. Required for resume/interrupt/switch_model. "
-                    "Prefer reusing this ID with action=resume when the new request continues, clarifies, corrects, or extends that "
-                    "subagent's objective; do not start a replacement subagent for the same scope. "
-                    "For status/collect, omit it to target all subagents recursively; when supplied from a root session, "
-                    "the ID must be a direct child even though the all-subagents view includes nested descendants. "
-                    "A virtual best-of-n runner ID is not a resumable child; inspect its attempts with status-all or collect its returned output. "
-                    "Use 'self' only with action=resume plus prompt to fork the parent conversation into a new subagent."
+                    "One direct-child ID for resume, steer, interrupt, switch_model or worktree. "
+                    "Reuse this ID when a request continues, clarifies, corrects, or extends the same task. "
+                    "For status/collect, omit the ID for all descendants. Best-of-n attempts have individual child IDs. "
+                    "Use 'self' with action=resume and prompt to fork the parent conversation into a new subagent."
                 ),
                 "default": "",
             },

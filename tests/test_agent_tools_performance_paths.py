@@ -425,18 +425,19 @@ def test_task_schema_uses_action_discriminator():
     # The description stays short and defers the playbook to the skill reference.
     assert len(schema["description"]) <= 600
     assert "self-contained handoff" in schema["description"]
-    assert "never to poll" in schema["description"]
-    assert "Reuse an existing subagent before starting a new one" in schema["description"]
+    assert "Reuse an existing subagent for related work" in schema["description"]
+    assert "steer while running, resume when idle" in schema["description"]
     assert "sugar-agent-manual" in schema["description"]
     assert "requires resume ID and non-empty prompt" in props["action"]["description"]
     assert "complete first-hand account" in props["action"]["description"]
-    assert "status: non-blocking state only, not execution details" in props["action"]["description"]
-    assert "collect: wait for/read existing final output, not a complete process record" in props["action"]["description"]
-    assert "prefer interacting with an existing suitable subagent" in props["action"]["description"]
-    assert "use it before start" in props["action"]["description"]
+    assert "status: list states and IDs" in props["action"]["description"]
+    assert "collect: non-blocking snapshot of current progress" in props["action"]["description"]
+    assert "automatic notification" in props["run_in_background"]["description"]
+    assert "collect" not in props["run_in_background"]["description"]
+    assert "finish this turn" in props["run_in_background"]["description"]
     assert "continues, clarifies, corrects, or extends" in props["resume"]["description"]
     assert "list all actual subagents recursively" in props["action"]["description"]
-    assert "There is no multi-ID subset form" in props["action"]["description"]
+    assert "one direct-child ID" in props["action"]["description"]
     assert "objective; scope and exact paths" in props["prompt"]["description"]
     assert "files, commands/tools, observations" in props["prompt"]["description"]
     assert "subagent's own history" in props["prompt"]["description"]
@@ -444,6 +445,20 @@ def test_task_schema_uses_action_discriminator():
     assert "model_profile_id" in props
     assert "omit by default" in props["model_profile_id"]["description"]
     assert "low-cost/high-concurrency batch work" in props["model_profile_id"]["description"]
+    assert "Never guess, abbreviate" in props["model_profile_id"]["description"]
+    assert "current message/attachment chain actually accept image input" in props["model_profile_id"]["description"]
+    assert "use action=switch_model to change it" in props["model_profile_id"]["description"]
+    assert "switch_model" in props["action"]["enum"]
+    assert "model" not in props
+    assert props["subagent_type"]["default"] == "generalPurpose"
+    assert "One direct-child ID" in props["resume"]["description"]
+    assert "omit the ID for all descendants" in props["resume"]["description"]
+    assert "Best-of-n attempts have individual child IDs" in props["resume"]["description"]
+    assert "check_status" not in props
+    assert "collect_result" not in props
+
+
+def test_shell_and_patch_tool_descriptions():
     run_shell_description = next(
         row["function"]["description"] for row in agent_tools.OPENAI_TOOL_DEFINITIONS
         if row["function"]["name"] == "run_shell"
@@ -455,17 +470,6 @@ def test_task_schema_uses_action_discriminator():
         row["function"]["description"] for row in agent_tools.OPENAI_TOOL_DEFINITIONS
         if row["function"]["name"] == "apply_patch"
     )
-    assert "Never guess, abbreviate" in props["model_profile_id"]["description"]
-    assert "current message/attachment chain actually accept image input" in props["model_profile_id"]["description"]
-    assert "use action=switch_model to change it" in props["model_profile_id"]["description"]
-    assert "switch_model" in props["action"]["enum"]
-    assert "model" not in props
-    assert props["subagent_type"]["default"] == "generalPurpose"
-    assert "arrays and multiple IDs are unsupported" in props["resume"]["description"]
-    assert "all-subagents view includes nested descendants" in props["resume"]["description"]
-    assert "virtual best-of-n runner ID is not a resumable child" in props["resume"]["description"]
-    assert "check_status" not in props
-    assert "collect_result" not in props
 
 
 def test_system_prompt_keeps_cross_tool_rules_without_repeating_tool_schemas():

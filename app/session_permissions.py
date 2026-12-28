@@ -368,13 +368,11 @@ def im_main_session_tool_allowed(tool_name: str) -> bool:
 def im_main_session_delegation_guidance(tool_name: str) -> str:
     """IM 主会话拦截写工具时返回给模型的明确引导文案（不暗示永久禁用）。"""
     return (
-        f"IM 主会话仅直接执行只读工具与小Sugar助手插件工具，`{tool_name}` 属于写工具/副作用操作，"
-        "未在主会话直接执行（工具本身未被禁用，子代理可正常使用）。"
-        "请立即改用 `task` 工具委派给后台子代理完成："
-        "固定使用 `subagent_type=\"generalPurpose\"` 与 `run_in_background=true`；"
-        "按任务类型归类并填好 `description`，若已有同类子代理优先用 `action=\"resume\"`/`\"steer\"` 复用"
-        "（可先用 `action=\"status\"` 查看），无同类再 `action=\"start\"`，"
-        "并在 `prompt` 中一次性写清目标、路径、约束、验收标准及附件。"
+        f"请通过 task 后台委派本次 `{tool_name}` 操作，完成后系统会自动通知。"
+        "相关任务优先复用已有子代理：运行中用 action=\"steer\" 追加要求，空闲时用 action=\"resume\" 继续，"
+        "通过 resume 指定子代理 ID。独立任务用 action=\"start\"，填写简短的 description，"
+        "选择 subagent_type=\"generalPurpose\" 和 run_in_background=true。"
+        "在 prompt 中说明目标、路径、约束、验收标准及附件。"
     )
 
 

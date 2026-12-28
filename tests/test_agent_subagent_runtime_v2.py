@@ -459,9 +459,10 @@ def test_subagent_prompt_is_self_contained_and_has_a_completion_contract():
     assert "尝试 **2/3**" in message
 
     instruction = agent_subagent.SUBAGENT_RUN_INSTRUCTION
-    assert "不要假设能看到父会话" in instruction
+    assert "本会话上下文、父代理下发的任务说明和附件" in instruction
     assert "只有任务明确要求实施时才修改" in instruction
-    assert "最终输出必须自包含" in instruction
+    assert "最终输出应自包含" in instruction
+    assert "update_todo" in message
 
 
 def test_subagent_prompt_and_file_attachment_share_image_modality_routing(tmp_path, monkeypatch):

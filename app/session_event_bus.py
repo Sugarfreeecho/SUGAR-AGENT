@@ -347,6 +347,19 @@ def _live_delta_replay_unlocked(sid: str) -> list[dict]:
     return replay
 
 
+def live_tool_progress(session_id: str, run_id: str) -> list[dict]:
+    """Read the child's own in-flight tools, excluding generated argument deltas."""
+    if not run_id:
+        return []
+    with _lock:
+        return [
+            dict(row) for row in _live_state_snapshots.get(session_id, {}).values()
+            if row.get("type") in {"tool_pending", "tool_execution_state"}
+            and not row.get("_subagent_forward")
+            and (row.get("run_id") or row.get("runId")) == run_id
+        ]
+
+
 def _live_state_replay_unlocked(sid: str) -> list[dict]:
     return [dict(event) for event in _live_state_snapshots.get(sid, {}).values()]
 

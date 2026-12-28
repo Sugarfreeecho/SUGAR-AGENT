@@ -38,8 +38,15 @@ def format_pending_subagent_notification(item: Dict[str, Any]) -> str:
     body = result or (f"Error: {error}" if error else "")
     if not body:
         return ""
+    label = {"completed": "已完成", "failed": "失败", "interrupted": "已中断"}[status]
+    if item.get("subagent_type") == "best-of-n-runner":
+        header = f"多方案任务 {aid}（{desc}）· {label}"
+    else:
+        header = f"Subagent {aid}（{desc}）· {label} · 相关工作可用 resume 继续"
+    lines = [f"- {header}", body[:4000]]
+    if error and error not in lines[-1]:
+        lines.append(f"原因：{error[:400]}")
     output_file = str(item.get("output_file") or "").strip()
     if output_file:
-        body = f"{body}\nOutput file: {output_file}"
-    label = "Subagent" if status == "completed" else f"Subagent {status}"
-    return f"- {label} {aid} ({desc}): {body[:4000]}"
+        lines.append(f"Output file: {output_file}")
+    return "\n".join(lines)

@@ -5631,7 +5631,9 @@ class SessionManager:
         return changed
 
     @pending_results_transaction
-    def clear_pending_subagent_results_by_agent_ids(self, session_id: str, agent_ids: List[str]) -> int:
+    def clear_pending_subagent_results_by_agent_ids(
+        self, session_id: str, agent_ids: List[str], *, result_ids: Optional[set[str]] = None,
+    ) -> int:
         """清除已被显式读取/注入的 subagent pending 结果，避免重复续跑。"""
         ids = {str(x or "").strip() for x in (agent_ids or []) if str(x or "").strip()}
         if not ids:
@@ -5646,6 +5648,7 @@ class SessionManager:
         for item in rows:
             aid = str(item.get("agent_id") or item.get("task_id") or "").strip()
             if (aid in ids and item.get("delivery_state", "pending") == "pending"
+                    and (result_ids is None or item.get("result_id") in result_ids)
                     and (same_subagent_actor(actor, item.get("actor"))
                          or ("actor" not in item and actor["level"] == "owner"))):
                 removed += 1
@@ -5943,6 +5946,7 @@ class SessionManager:
         running_checker: Optional[Callable[[str], bool]] = None,
         include_dialogue_turns: bool = True,
         visible: Optional[Callable[[str, dict], bool]] = None,
+        metadata_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """递归列出 root 会话下所有 subagent（含嵌套），供 UI 树展示。"""
         root_id = self._normalize_session_id(root_session_id)
@@ -5975,6 +5979,14 @@ class SessionManager:
                     except Exception:
                         pass
                 if visible is not None and not visible(cid, meta):
+                    continue
+                if metadata_only:
+                    # Delegation hints and collect need a cheap, validated index.
+                    # Avoid loading dialogue, projections and metrics for every child.
+                    if not meta.get("is_subagent") or meta.get("parent_session_id") != parent_id:
+                        continue
+                    out.append({"id": cid, "meta": meta})
+                    walk(cid, child_path)
                     continue
                 desc = (
                     str(meta.get("subagent_description") or meta.get("name") or cid[:8])
