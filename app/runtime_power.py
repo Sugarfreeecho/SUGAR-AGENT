@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import ctypes
 import logging
 import os
@@ -275,16 +276,18 @@ class _RuntimeSuspensionBroker:
         self.task: Optional[asyncio.Task] = None
         self.subscribers: dict[
             object,
-            tuple[RuntimeSuspensionMonitor, Callable[[RuntimeResume], Awaitable[None]]],
+            tuple[RuntimeSuspensionMonitor, Callable[[RuntimeResume], Awaitable[None]], contextvars.Context],
         ] = {}
 
     async def _dispatch(self, event: RuntimeResume) -> None:
         rows = list(self.subscribers.values())
         callbacks = []
-        for monitor, callback in rows:
+        for monitor, callback, context in rows:
             monitor.accumulated_suspend_seconds += event.suspended_seconds
             monitor._suspend_since_progress_seconds += event.suspended_seconds
-            callbacks.append(callback(event))
+            # A shared detector must not lend the first IM turn's principal,
+            # tool scope or session configuration to another turn's callback.
+            callbacks.append(context.run(lambda: asyncio.ensure_future(callback(event))))
         if callbacks:
             await asyncio.gather(*callbacks, return_exceptions=True)
 
@@ -294,14 +297,14 @@ class _RuntimeSuspensionBroker:
         callback: Callable[[RuntimeResume], Awaitable[None]],
     ) -> object:
         token = object()
-        self.subscribers[token] = (monitor, callback)
+        self.subscribers[token] = (monitor, callback, contextvars.copy_context())
         if self.task is None or self.task.done():
             self.detector = RuntimeSuspensionMonitor()
             detector = self.detector
             async def dispatch_current(event):
                 if self.detector is detector:
                     await self._dispatch(event)
-            self.task = asyncio.create_task(detector.run(dispatch_current))
+            self.task = contextvars.Context().run(asyncio.create_task, detector.run(dispatch_current))
         return token
 
     async def unsubscribe(self, token: object) -> None:

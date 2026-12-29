@@ -1622,7 +1622,9 @@ class SessionControlService:
                 self.coordinator.release(sid, token)
                 return "done"
             self.cancellations.setdefault(op["id"], threading.Event())
-            future = self.resources.runtime.try_submit(source, self._run, op, cfg, token)
+            from agent_async_runtime import shared_runs
+            worker = self._run_async if shared_runs() else self._run
+            future = self.resources.runtime.try_submit(source, worker, op, cfg, token)
             if future is None:
                 self.coordinator.release(sid, token)
                 self.store.update_operation(op["id"], expected="running", status="queued")
@@ -1650,14 +1652,18 @@ class SessionControlService:
             return "done"
 
     def _run(self, op, cfg, token):
+        """Compatibility entry for the blocking run pool."""
+        asyncio.run(self._run_async(op, cfg, token))
+
+    async def _run_async(self, op, cfg, token):
         try:
             # Set identity only after reservation. A parked or busy operation
             # must never replace the actor of a still-running user turn.
             request = op["request"]
-            self._apply_turn_actor(Principal(**request["_principal"]), request, op["session_id"])
-            self._run_owned(op, cfg)
+            await asyncio.to_thread(self._apply_turn_actor, Principal(**request["_principal"]), request, op["session_id"])
+            await self._run_owned(op, cfg)
         except BaseException as exc:
-            self.store.update_operation(op["id"], status="unknown", error={"code": "worker_interrupted", "message": str(exc)})
+            await asyncio.to_thread(self.store.update_operation, op["id"], status="unknown", error={"code": "worker_interrupted", "message": str(exc)})
         finally:
             # 轮次结束即清身份：卡片、审计仍按当时的记录，但下一轮重新判定。
             from session_permissions import clear_turn_actor
@@ -1665,18 +1671,19 @@ class SessionControlService:
             hook = self.callbacks.get("source_after_run", {}).get(op["request"].get("_source", {}).get("id"))
             if hook:
                 try:
-                    hook(op["session_id"], op["run_id"], self.store.get_operation(op["id"]))
+                    await asyncio.to_thread(
+                        lambda: hook(op["session_id"], op["run_id"], self.store.get_operation(op["id"])))
                 except Exception:
                     log.exception("Plugin result accounting failed")
             self.coordinator.release(op["session_id"], token)
 
-    def _run_owned(self, op, cfg):
+    async def _run_owned(self, op, cfg):
         sid, p = op["session_id"], op["request"]
         final, failure = None, None
         committed = False
         cancellation = self.cancellations.setdefault(op["id"], threading.Event())
         if cancellation.is_set():
-            self.store.update_operation(op["id"], status="stopped")
+            await asyncio.to_thread(self.store.update_operation, op["id"], status="stopped")
             return
         preparation = LocalOperationTrace('control_run_prepare', session_id=sid, run_id=op['run_id'])
         preparation_logged = False
@@ -1685,7 +1692,7 @@ class SessionControlService:
         from runtime_v2.event_log import SessionEventLog
         events = SessionEventLog(self.manager.sessions_dir, self.manager._resolve_session_path)
         with preparation.step('history_tail'):
-            tail = events.read_latest(sid, 1)
+            tail = await asyncio.to_thread(events.read_latest, sid, 1)
         start_seq = tail[-1].seq if tail else 0
         turn_id = p.get("_legacy_followup_id", op["id"]) if op["method"] == "session.send" else op["run_id"]
         def committed_final():
@@ -1709,12 +1716,15 @@ class SessionControlService:
             turn_complete = False
             async for event in generator:
                 kind = event.get("type")
+                if (kind is None and event.get("protocol") == "runtime_v2" and event.get("skip_ui")
+                        and (event.get("runtime_event") or {}).get("type") == "user_turn_committed"):
+                    kind = "user_turn_committed"
                 if kind in {"final", "assistant_final_committed", "error", "run_failed", "run_interrupted"}:
                     op["_steer_closed"] = True
                 if not turn_complete and kind in {"run_started", "user_steer", "llm_response", "tool_pending", "tool_call", "approval_requested", "tool_approval_required", "question_requested", "final", "error", "run_failed"}:
                     value = copy.deepcopy(event)
                     if kind == "final":
-                        answer = committed_final()
+                        answer = await asyncio.to_thread(committed_final)
                         if answer is None:
                             continue
                         value["content"] = answer
@@ -1727,12 +1737,12 @@ class SessionControlService:
                         value = {k: v for k, v in value.items() if k in {"type", "tool", "tool_call_id", "approval_id", "execution_status", "content"}}
                         value["result"] = "[Large tool payload omitted from operation transport]"
                     value["run_id"] = op["run_id"]
-                    self.store.append_operation_event(op["id"], value)
+                    await asyncio.to_thread(self.store.append_operation_event, op["id"], value)
                     if kind in {"approval_requested", "tool_approval_required", "question_requested"} and p.get("_automation_id"):
                         self.monitors.wake(self.monitor_key)
                 if kind in {"user", "user_turn_committed"}:
                     committed = True
-                    self.store.update_operation(op["id"], delivery="committed")
+                    await asyncio.to_thread(self.store.update_operation, op["id"], delivery="committed")
                 if kind in {"final", "assistant_final_committed"} and final is None:
                     final = event.get("content", event.get("payload", {}).get("content", ""))
                 if kind in {"error", "run_failed"}:
@@ -1744,8 +1754,8 @@ class SessionControlService:
                     raise ControlError("execution_cancelled", "Execution was cancelled", status=403)
                 self.authorize(principal, op["method"], p)
             with preparation.step('clear_interrupt'):
-                self.manager.clear_interrupt(sid, op["run_id"])
-            turn_principal = self._turn_principal(principal, p, sid)
+                await asyncio.to_thread(self.manager.clear_interrupt, sid, op["run_id"])
+            turn_principal = await asyncio.to_thread(self._turn_principal, principal, p, sid)
             with runtime_scope(sid, cfg, authority, turn_principal):
                 from contextlib import ExitStack
                 with ExitStack() as scopes:
@@ -1758,21 +1768,21 @@ class SessionControlService:
                         raise ControlError("forbidden", "Subagent batch verifier unavailable", status=403)
                     if hook:
                         with preparation.step('source_before_run'):
-                            hook(sid, op["run_id"], {**p, "_operation_id": op["id"]})
+                            await asyncio.to_thread(hook, sid, op["run_id"], {**p, "_operation_id": op["id"]})
                     preparation.finish(slow_ms=100)
                     preparation_logged = True
-                    asyncio.run(consume())
+                    await consume()
             # Only this operation's durable turn can complete its execution.
-            final = committed_final()
+            final = await asyncio.to_thread(committed_final)
             stopped = should_stop(sid)
             status = "succeeded" if final is not None else "stopped" if stopped else "failed" if failure else "unknown"
-            self.store.update_operation(op["id"], status=status, result={"content": final, "turn_id": turn_id},
+            await asyncio.to_thread(self.store.update_operation, op["id"], status=status, result={"content": final, "turn_id": turn_id},
                                         error={"code": "run_failed", "message": failure} if failure and final is None else None)
         except BaseException as exc:
             if not preparation_logged:
                 preparation.finish(slow_ms=100)
-            final = committed_final()
-            self.store.update_operation(op["id"], status="succeeded" if final is not None else "coalesced" if getattr(exc, "code", "") == "intent_obsolete" else "stopped" if cancellation.is_set() else "interrupted" if isinstance(exc, asyncio.CancelledError) else "failed",
+            final = await asyncio.to_thread(committed_final)
+            await asyncio.to_thread(self.store.update_operation, op["id"], status="succeeded" if final is not None else "coalesced" if getattr(exc, "code", "") == "intent_obsolete" else "stopped" if cancellation.is_set() else "interrupted" if isinstance(exc, asyncio.CancelledError) else "failed",
                 result={"content": final, "turn_id": turn_id}, error=None if final is not None else {"code": "run_failed", "message": str(exc)})
 
     async def adopt_followups(self):

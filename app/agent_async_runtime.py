@@ -104,3 +104,35 @@ class SharedLoop:
                 runner.loop.call_soon_threadsafe(runner.drain, context=contextvars.Context())
         if wait and runner and runner.thread is not threading.current_thread():
             runner.thread.join()
+
+
+sessions = SharedLoop("myagent-sessions")
+# A run can finish while a tool adopted by execution services still needs its
+# event loop. Keep that lifecycle independent of the desktop/IM consumer.
+react = SharedLoop("myagent-react")
+
+
+def shared_runs():
+    return enabled("MYAGENT_SHARED_RUN_LOOPS")
+
+
+def submit_desktop(factory, name):
+    if shared_runs():
+        return sessions.submit(factory)
+    context = contextvars.copy_context()
+    result = Future()
+
+    def run():
+        if result.set_running_or_notify_cancel():
+            try:
+                result.set_result(asyncio.run(factory()))
+            except BaseException as exc:
+                result.set_exception(exc)
+
+    threading.Thread(target=context.run, args=(run,), name=name, daemon=True).start()
+    return result
+
+
+def shutdown_runs(*, wait=False):
+    sessions.shutdown(wait=wait)
+    react.shutdown(wait=wait)

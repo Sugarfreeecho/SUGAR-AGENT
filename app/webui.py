@@ -7529,9 +7529,9 @@ async def chat(
                         except Exception:
                             logger.warning("queued chat claim cleanup failed: session=%s", sid, exc_info=True)
 
-            def worker_main() -> None:
+            async def worker_main() -> None:
                 try:
-                    asyncio.run(consume_agent_stream())
+                    await consume_agent_stream()
                 finally:
                     worker_done.set()
                     if sid and start_token:
@@ -7539,11 +7539,8 @@ async def chat(
                     put_from_worker(None)
 
             try:
-                threading.Thread(
-                    target=worker_main,
-                    name=f"chat-stream-{sid or 'new'}",
-                    daemon=True,
-                ).start()
+                from agent_async_runtime import submit_desktop
+                submit_desktop(worker_main, f"chat-stream-{sid or 'new'}")
                 worker_started = True
                 try:
                     skip_worker_run_started = False
@@ -11822,10 +11819,9 @@ async def start_webui_lifecycle() -> None:
         # later step reuses that connection. Sending one 1-token request here
         # moves it off the user's first message. Failures are non-fatal.
         try:
-            from agent_harness import warm_llm_connections
+            from agent_harness import schedule_llm_rewarm
 
-            warmed = await asyncio.to_thread(warm_llm_connections)
-            logger.info("llm connection pre-warm done hosts=%s", warmed)
+            schedule_llm_rewarm()
         except Exception:
             logger.warning("llm connection warmup failed", exc_info=True)
 
@@ -11912,6 +11908,8 @@ async def stop_webui_lifecycle() -> None:
                 logger.exception("Lifecycle cleanup failed: %s", name)
                 errors.append(name + ": " + type(exc).__name__)
     finally:
+        from agent_async_runtime import shutdown_runs
+        shutdown_runs()
         shutdown_request_executor()
     if errors:
         raise RuntimeError("; ".join(errors))

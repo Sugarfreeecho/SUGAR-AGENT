@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import os
 import threading
 from collections import Counter, deque
@@ -55,7 +56,7 @@ def source_key(operation):
 
 class BoundedWorkPool:
     """Bound submitted work, not merely threads; cancellation retains running slots."""
-    def __init__(self, name, workers, pending=0, per_owner=None, on_complete=None):
+    def __init__(self, name, workers, pending=0, per_owner=None, on_complete=None, *, sessions=False):
         # workers <= 0: no total cap (thread pool uses its default size, queue is unbounded).
         # per_owner None/<= 0: no per-owner cap.
         self.name = name
@@ -63,6 +64,7 @@ class BoundedWorkPool:
         self.capacity = None if self.workers is None else self.workers + pending
         self.per_owner = per_owner if per_owner and per_owner > 0 else None
         self.on_complete = on_complete
+        self._sessions = sessions
         self._executor = None
         self._lock = threading.Lock()
         self._owners = Counter()
@@ -87,9 +89,13 @@ class BoundedWorkPool:
                 return None
             if self.per_owner is not None and self._owners[owner] >= self.per_owner:
                 return None
-            if self._executor is None:
-                self._executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix=self.name)
-            future = self._executor.submit(context.run, function, *args, **kwargs)
+            if self._sessions and inspect.iscoroutinefunction(function):
+                from agent_async_runtime import sessions
+                future = sessions.submit(lambda: function(*args, **kwargs))
+            else:
+                if self._executor is None:
+                    self._executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix=self.name)
+                future = self._executor.submit(context.run, function, *args, **kwargs)
             self._futures.add(future)
             self._future_owners[future] = owner
             self._owners[owner] += 1
@@ -172,7 +178,7 @@ class ControlResources:
         # 默认不限并发：每个来源（IM 插件 / 自动化）想同时跑多少会话就跑多少；
         # 仍可用 MYAGENT_CONTROL_RUN_WORKERS / MYAGENT_CONTROL_RUN_PER_SOURCE 显式设上限。
         self.runtime = BoundedWorkPool("control-run", budget_setting("CONTROL_RUN_WORKERS", 0), pending=0,
-                                     per_owner=budget_setting("CONTROL_RUN_PER_SOURCE", 0), on_complete=on_complete)
+                                     per_owner=budget_setting("CONTROL_RUN_PER_SOURCE", 0), on_complete=on_complete, sessions=True)
         self.per_task = setting("CONTROL_RUN_PER_TASK", 1)
         self.fair = FairSources()
 

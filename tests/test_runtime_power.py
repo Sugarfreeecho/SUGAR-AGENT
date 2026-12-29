@@ -157,3 +157,30 @@ def test_new_subscriber_during_old_cleanup_keeps_its_watchdog(monkeypatch):
             if broker.task is not None:
                 await broker.task
     asyncio.run(scenario())
+
+
+def test_shared_resume_keeps_each_subscribers_context():
+    import contextvars
+    actor = contextvars.ContextVar("resume_actor", default="none")
+    seen = []
+
+    async def exercise():
+        broker = runtime_power._RuntimeSuspensionBroker()
+        tokens = []
+
+        async def resume(_event):
+            await asyncio.sleep(0)
+            seen.append(actor.get())
+
+        try:
+            for key in ("desktop", "im"):
+                actor.set(key)
+                tokens.append(await broker.subscribe(runtime_power.RuntimeSuspensionMonitor(), resume))
+            actor.set("unrelated")
+            await broker._dispatch(runtime_power.RuntimeResume(20, 2, 18, 100, "system_sleep"))
+            assert seen == ["desktop", "im"]
+        finally:
+            for token in tokens:
+                await broker.unsubscribe(token)
+
+    asyncio.run(exercise())

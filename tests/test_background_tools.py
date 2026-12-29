@@ -426,6 +426,11 @@ def test_adopted_tool_survives_react_and_sender_loop_shutdown(monkeypatch, tmp_p
         state = asyncio.run(asyncio.wait_for(agent_loop._run_react_node_off_loop(
             {"session_id": "owner", "stream_events": []}, emit if stop else None), 5))
         assert state["source"].exists()
+        # Drain the shared generation while the adopted call is still running.
+        # Its loop must stay alive until the tool and file cleanup have settled.
+        from agent_async_runtime import react
+        react.shutdown()
+        assert not worker_loops[0].is_closed()
         asyncio.run(collect(state["_steer_job_ids"]["read"]))
         assert not state["source"].exists()
     finally:

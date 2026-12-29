@@ -46,9 +46,9 @@ _worker_tasks: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
 async def run_react_worker(main):
     """Return the foreground result without closing a detached tool's loop.
 
-    A task cannot migrate between asyncio loops. The worker owns its loop
-    until its last transferred call settles. Using the caller's default
-    executor here would block the caller's asyncio.run() during shutdown.
+    A task cannot migrate between asyncio loops. The worker retains its
+    own transferred calls until settlement, independently of other runs
+    sharing the loop and independently of the lifetime of its caller.
     """
     foreground = concurrent.futures.Future()
 
@@ -67,11 +67,11 @@ async def run_react_worker(main):
             foreground.set_result(result)
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    def worker():
+    async def worker():
         if not foreground.set_running_or_notify_cancel():
             return
         try:
-            result = asyncio.run(run())
+            result = await run()
         except BaseException as exc:
             if not foreground.done():
                 foreground.set_exception(exc)
@@ -81,8 +81,13 @@ async def run_react_worker(main):
             if not foreground.done():
                 foreground.set_result(result)
 
-    context = contextvars.copy_context()
-    threading.Thread(target=context.run, args=(worker,), name="react-worker", daemon=True).start()
+    from agent_async_runtime import react, shared_runs
+    if shared_runs():
+        react.submit(worker)
+    else:
+        context = contextvars.copy_context()
+        threading.Thread(target=context.run, args=(lambda: asyncio.run(worker()),),
+                         name="react-worker", daemon=True).start()
     return await asyncio.wrap_future(foreground)
 
 
