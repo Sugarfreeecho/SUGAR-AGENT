@@ -1,6 +1,8 @@
 """Tool costs should scale with output and new events, preserving live checks."""
 import io
 import os
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -57,3 +59,56 @@ def test_sniff_precedes_invalid_range(tmp_path, head, marker):
     path = tmp_path / "sample.txt"
     path.write_bytes(head)
     assert marker in agent_tools.read_file(str(path), start_line=5, end_line=1)
+
+
+def test_redaction_prefilter_preserves_images_order_and_unicode():
+    import agent_tools as tools
+    from attachments.content import redact_image_payloads
+    for text in ("normal without dots", "line.\n" * 512, "data:image/png;base64,AAAA",
+                 "CONFİG.BıN config.bin CoNfIg.BIN", "x/ſecret_loader.Py",
+                 "__pycache__//Secret_loader.cpython-310.PYC", r"__pycache__\secret_loader.cpython-310.pyc",
+                 "secret_loader.cpython-310.pyc data:image/jpeg;base64,AA== secret_loader.py"):
+        expected = redact_image_payloads(text)
+        for pattern in tools.SENSITIVE_TOOL_RESOURCE_PATTERNS:
+            expected = pattern.sub("***", expected)
+        assert tools.redact_sensitive_tool_text(text) == expected
+
+
+def test_glob_uses_checked_target_and_rechecks_changed_links(tmp_path, monkeypatch):
+    import agent_tools as tools
+    root = tmp_path.resolve()
+    safe = root / "safe.txt"
+    protected = root / "config.bin"
+    link = root / "public.alias"
+    safe.touch()
+    protected.touch()
+    try:
+        link.symlink_to(safe)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    real = Path.resolve
+    seen = []
+    def track(path, *a, **kw):
+        value = real(path, *a, **kw)
+        if path == link:
+            seen.append(value)
+        return value
+    monkeypatch.setattr(Path, "resolve", track)
+    monkeypatch.setenv("GLOB_USE_WINDOWS_INDEX", "0")
+    assert tools.glob("*.alias", path=str(root)) == str(safe)
+    link.unlink()
+    link.symlink_to(protected)
+    assert tools.glob("*.alias", path=str(root)) == "No matching files found"
+    assert seen == [safe, protected]
+
+
+def test_single_file_grep_checks_each_hit_once_without_rg_discovery(tmp_path, monkeypatch):
+    import agent_tools as tools
+    path = tmp_path / "matches.txt"
+    path.write_text("hit1\nhit2\nhit3\n", encoding="utf-8")
+    monkeypatch.setattr(tools, "_resolve_ripgrep_path", Mock(side_effect=AssertionError))
+    check = Mock(wraps=tools._visible_search_match)
+    monkeypatch.setattr(tools, "_visible_search_match", check)
+    result = tools.grep("hit", path=str(path), mode="fixed")
+    assert result == "\n".join(f"{path.resolve()}:{i}: hit{i}" for i in (1, 2, 3))
+    assert check.call_count == 3

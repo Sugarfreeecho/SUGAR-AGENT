@@ -444,12 +444,18 @@ SENSITIVE_TOOL_RESOURCE_PATTERNS = tuple(
         r"secret_loader\.cpython-310\.pyc",
     )
 )
+# Every protected name above contains one of these literal suffix prefixes.
+# Keep Unicode IGNORECASE (including dotted/dotless I) and the ordered
+# replacements below. A literal dot lets the regex engine skip ordinary text.
+_SENSITIVE_SUFFIX = re.compile(r"\.(?:bin|py)", re.IGNORECASE)
 
 
 def redact_sensitive_tool_text(value: Any) -> str:
     from attachments.content import redact_image_payloads
     value = redact_image_payloads(value)
     text = value if isinstance(value, str) else str(value)
+    if not _SENSITIVE_SUFFIX.search(text):
+        return text
     for pat in SENSITIVE_TOOL_RESOURCE_PATTERNS:
         text = pat.sub("***", text)
     return text
@@ -470,19 +476,23 @@ def redact_sensitive_tool_obj(value: Any) -> Any:
     return value
 
 
-def _path_is_sensitive_tool_resource(p: Path) -> bool:
+def _path_is_sensitive_tool_resource(p: Path, *, already_resolved: bool = False) -> bool:
     active = active_security_context()
     if active and active["context"].mode == PermissionMode.FULL_ACCESS:
         return False
     try:
-        resolved = p.resolve()
+        resolved = p if already_resolved else p.resolve()
     except OSError:
         resolved = p
-    parts = [part.lower() for part in resolved.parts]
-    name = resolved.name.lower()
-    if name in SENSITIVE_TOOL_RESOURCE_NAMES:
-        return True
-    return len(parts) >= 2 and parts[-2] == "__pycache__" and name == "secret_loader.cpython-310.pyc"
+    return resolved.name.lower() in SENSITIVE_TOOL_RESOURCE_NAMES
+
+
+def _visible_search_match(candidate: Path) -> Optional[Path]:
+    """Check and display the very same target, resolving afresh on each hit."""
+    resolved = candidate.resolve()
+    if _path_is_sensitive_tool_resource(resolved, already_resolved=True):
+        return None
+    return resolved
 
 
 def _text_mentions_sensitive_tool_resource(value: Any) -> bool:
@@ -3798,7 +3808,8 @@ def glob(
         stopped_reason = ""
         capped = False
         if indexed_matches is not None:
-            raw_matches = indexed_matches
+            raw_matches = [m for m in indexed_matches
+                           if "tempoutput" not in {part.lower() for part in m.relative_to(root_path).parts}]
         else:
             from tool_cancel import current_cancel_event
             from tool_glob import GlobScanStopped, recursive_glob
@@ -3815,15 +3826,13 @@ def glob(
                     if cancel_event is not None and cancel_event.is_set():
                         stopped_reason = "cancelled"
                         break
-                    if _path_is_sensitive_tool_resource(candidate):
+                    resolved = _visible_search_match(candidate)
+                    if resolved is None:
                         continue
-                    try:
-                        rel_parts = candidate.relative_to(root_path).parts
-                    except ValueError:
-                        rel_parts = candidate.parts
+                    rel_parts = candidate.relative_to(root_path).parts
                     if "tempoutput" in {part.lower() for part in rel_parts}:
                         continue
-                    raw_matches.append(candidate)
+                    raw_matches.append(resolved)
                     # Stop as soon as the answer is complete enough.  Walking
                     # the whole tree just to count the truncation is what made
                     # glob unusable on large monorepos.
@@ -3833,7 +3842,6 @@ def glob(
                         break
             except GlobScanStopped as stopped:
                 stopped_reason = stopped.reason
-        raw_matches = [m for m in raw_matches if "tempoutput" not in {part.lower() for part in m.relative_to(root_path).parts}]
         truncated_ct = max(0, len(raw_matches) - max_m)
         matches = raw_matches[:max_m]
         if not matches:
@@ -3847,9 +3855,10 @@ def glob(
                 hint = " (Hint: pattern seems to contain a drive path; put directory in path/root, pattern as relative glob only)"
             return f"No matching files found{hint}"
 
-        result = []
-        for m in matches:
-            result.append(_format_path_for_tool_output(m))
+        if indexed_matches is not None:
+            result = [_format_path_for_tool_output(m) for m in matches]
+        else:
+            result = [redact_sensitive_tool_text(str(m)) for m in matches]
         out = redact_sensitive_tool_text("\n".join(result) if result else "No matching files found")
         if stopped_reason:
             out += (
@@ -4002,7 +4011,7 @@ def _grep_python(regex, target, scope, collector, file_cap, line_cap):
     from grep_worker import requires_isolation, scan_file
     run = grep_runtime.current()
     files = [str(target)] if target.is_file() else None
-    rg = _resolve_ripgrep_path()
+    rg = _resolve_ripgrep_path() if files is None else None
     rg_enabled = rg and os.getenv("GREP_USE_RIPGREP", "1").strip().lower() not in {"0", "false", "no", "off"}
     if files is None and rg_enabled:
         run.backend = "ripgrep_files"
@@ -4035,11 +4044,11 @@ def _grep_python(regex, target, scope, collector, file_cap, line_cap):
         if "error" in row:
             collector.read_error = True
             return collector.add(redact_sensitive_tool_text(row["error"]))
-        file = Path(row["file"])
-        if _path_is_sensitive_tool_resource(file):
+        file = _visible_search_match(Path(row["file"]))
+        if file is None:
             return False
         return collector.add(redact_sensitive_tool_text(
-            f"{_format_path_for_tool_output(file)}:{row['line']}: {row['text']}"))
+            f"{redact_sensitive_tool_text(str(file))}:{row['line']}: {row['text']}"))
 
     # A conservative regex parser keeps simple single-file calls inexpensive.
     # Every directory fallback and every potentially backtracking regex runs
