@@ -1,0 +1,1008 @@
+{
+  "base": "669786117fa0109aa4225a4711cd2578b7081f87",
+  "tree": "dad4b14af021e73f8a5643aa6c533f22a8ebe9bb",
+  "runs": {
+    "patch_small": {
+      "sha256": "386d3500abc576c44352d81ffa9b3945f1cf365880cdb2960e40a7f20ebdb327",
+      "before": [
+        {
+          "parent_ms": 0.433,
+          "child_ms": 0.0,
+          "cpu_ms": 0.433,
+          "wall_ms": 0.471,
+          "rss_mib": 127.81
+        },
+        {
+          "parent_ms": 0.37,
+          "child_ms": 0.0,
+          "cpu_ms": 0.37,
+          "wall_ms": 0.414,
+          "rss_mib": 126.61
+        },
+        {
+          "parent_ms": 0.35,
+          "child_ms": 0.0,
+          "cpu_ms": 0.35,
+          "wall_ms": 0.387,
+          "rss_mib": 126.72
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 0.37,
+          "child_ms": 0.0,
+          "cpu_ms": 0.37,
+          "wall_ms": 0.416,
+          "rss_mib": 126.56
+        },
+        {
+          "parent_ms": 0.354,
+          "child_ms": 0.0,
+          "cpu_ms": 0.354,
+          "wall_ms": 0.4,
+          "rss_mib": 126.56
+        },
+        {
+          "parent_ms": 0.36,
+          "child_ms": 0.0,
+          "cpu_ms": 0.36,
+          "wall_ms": 0.402,
+          "rss_mib": 126.66
+        }
+      ]
+    },
+    "patch_fuzzy": {
+      "sha256": "a21c74e1f731e4b648718386a4de87c2339a3379173ffca22c94c5827fd839cd",
+      "before": [
+        {
+          "parent_ms": 37.001,
+          "child_ms": 0.0,
+          "cpu_ms": 37.001,
+          "wall_ms": 37.062,
+          "rss_mib": 130.95
+        },
+        {
+          "parent_ms": 36.422,
+          "child_ms": 0.0,
+          "cpu_ms": 36.422,
+          "wall_ms": 36.487,
+          "rss_mib": 128.47
+        },
+        {
+          "parent_ms": 36.413,
+          "child_ms": 0.0,
+          "cpu_ms": 36.413,
+          "wall_ms": 36.49,
+          "rss_mib": 129.77
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 2.69,
+          "child_ms": 0.0,
+          "cpu_ms": 2.69,
+          "wall_ms": 2.741,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 2.713,
+          "child_ms": 0.0,
+          "cpu_ms": 2.713,
+          "wall_ms": 2.755,
+          "rss_mib": 127.73
+        },
+        {
+          "parent_ms": 2.663,
+          "child_ms": 0.0,
+          "cpu_ms": 2.663,
+          "wall_ms": 2.714,
+          "rss_mib": 127.86
+        }
+      ]
+    },
+    "patch_many": {
+      "sha256": "9a1fd74c69785f8b8f8fa87d76e2f8a719cbe9e5a7f5f1bc41dde75111dcb282",
+      "before": [
+        {
+          "parent_ms": 2.103,
+          "child_ms": 0.0,
+          "cpu_ms": 2.103,
+          "wall_ms": 2.149,
+          "rss_mib": 129.67
+        },
+        {
+          "parent_ms": 2.036,
+          "child_ms": 0.0,
+          "cpu_ms": 2.036,
+          "wall_ms": 2.075,
+          "rss_mib": 128.47
+        },
+        {
+          "parent_ms": 2.135,
+          "child_ms": 0.0,
+          "cpu_ms": 2.135,
+          "wall_ms": 2.173,
+          "rss_mib": 128.48
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 1.609,
+          "child_ms": 0.0,
+          "cpu_ms": 1.609,
+          "wall_ms": 1.657,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 1.58,
+          "child_ms": 0.0,
+          "cpu_ms": 1.58,
+          "wall_ms": 1.62,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 1.69,
+          "child_ms": 0.0,
+          "cpu_ms": 1.69,
+          "wall_ms": 1.731,
+          "rss_mib": 127.86
+        }
+      ]
+    },
+    "grep_small": {
+      "sha256": "b9a62e19b845adb91492e6ac6f4eaac010ceded52fdc71635506327e4bbf3163",
+      "before": [
+        {
+          "parent_ms": 0.336,
+          "child_ms": 0.0,
+          "cpu_ms": 0.336,
+          "wall_ms": 0.386,
+          "rss_mib": 129.69
+        },
+        {
+          "parent_ms": 0.301,
+          "child_ms": 0.0,
+          "cpu_ms": 0.301,
+          "wall_ms": 0.351,
+          "rss_mib": 128.47
+        },
+        {
+          "parent_ms": 0.291,
+          "child_ms": 0.0,
+          "cpu_ms": 0.291,
+          "wall_ms": 0.342,
+          "rss_mib": 128.48
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 0.305,
+          "child_ms": 0.0,
+          "cpu_ms": 0.305,
+          "wall_ms": 0.357,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 0.276,
+          "child_ms": 0.0,
+          "cpu_ms": 0.276,
+          "wall_ms": 0.328,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 0.288,
+          "child_ms": 0.0,
+          "cpu_ms": 0.288,
+          "wall_ms": 0.34,
+          "rss_mib": 127.86
+        }
+      ]
+    },
+    "grep_large": {
+      "sha256": "090647f18a4e2d6e9dade8b8c5880bd6f924fe16c5378e8569bef4c4755ab6b0",
+      "before": [
+        {
+          "parent_ms": 3.229,
+          "child_ms": 20.731,
+          "cpu_ms": 23.96,
+          "wall_ms": 24.905,
+          "rss_mib": 129.77
+        },
+        {
+          "parent_ms": 3.394,
+          "child_ms": 20.505,
+          "cpu_ms": 23.899,
+          "wall_ms": 24.579,
+          "rss_mib": 128.56
+        },
+        {
+          "parent_ms": 3.419,
+          "child_ms": 20.241,
+          "cpu_ms": 23.66,
+          "wall_ms": 24.623,
+          "rss_mib": 128.58
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 4.317,
+          "child_ms": 0.0,
+          "cpu_ms": 4.317,
+          "wall_ms": 4.368,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 4.402,
+          "child_ms": 0.0,
+          "cpu_ms": 4.402,
+          "wall_ms": 4.453,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 4.22,
+          "child_ms": 0.0,
+          "cpu_ms": 4.22,
+          "wall_ms": 4.271,
+          "rss_mib": 127.86
+        }
+      ]
+    },
+    "read_exact": {
+      "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825",
+      "before": [
+        {
+          "parent_ms": 2.092,
+          "child_ms": 0.0,
+          "cpu_ms": 2.092,
+          "wall_ms": 2.129,
+          "rss_mib": 129.72
+        },
+        {
+          "parent_ms": 2.186,
+          "child_ms": 0.0,
+          "cpu_ms": 2.186,
+          "wall_ms": 2.228,
+          "rss_mib": 128.52
+        },
+        {
+          "parent_ms": 2.115,
+          "child_ms": 0.0,
+          "cpu_ms": 2.115,
+          "wall_ms": 2.142,
+          "rss_mib": 128.53
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 2.404,
+          "child_ms": 0.0,
+          "cpu_ms": 2.404,
+          "wall_ms": 2.446,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 2.547,
+          "child_ms": 0.0,
+          "cpu_ms": 2.547,
+          "wall_ms": 2.594,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 2.633,
+          "child_ms": 0.0,
+          "cpu_ms": 2.633,
+          "wall_ms": 2.68,
+          "rss_mib": 127.86
+        }
+      ]
+    },
+    "read_warm": {
+      "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825",
+      "before": [
+        {
+          "parent_ms": 0.261,
+          "child_ms": 0.0,
+          "cpu_ms": 0.261,
+          "wall_ms": 0.302,
+          "rss_mib": 129.72
+        },
+        {
+          "parent_ms": 0.219,
+          "child_ms": 0.0,
+          "cpu_ms": 0.219,
+          "wall_ms": 0.256,
+          "rss_mib": 128.52
+        },
+        {
+          "parent_ms": 0.234,
+          "child_ms": 0.0,
+          "cpu_ms": 0.234,
+          "wall_ms": 0.273,
+          "rss_mib": 128.53
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 0.244,
+          "child_ms": 0.0,
+          "cpu_ms": 0.244,
+          "wall_ms": 0.282,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 0.269,
+          "child_ms": 0.0,
+          "cpu_ms": 0.269,
+          "wall_ms": 0.308,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 0.248,
+          "child_ms": 0.0,
+          "cpu_ms": 0.248,
+          "wall_ms": 0.288,
+          "rss_mib": 127.86
+        }
+      ]
+    },
+    "read_prefix": {
+      "sha256": "cb49f302149c22ffa91f5003990c01003a0f57ea6b099d321b3a28f762789be4",
+      "before": [
+        {
+          "parent_ms": 2.31,
+          "child_ms": 0.0,
+          "cpu_ms": 2.31,
+          "wall_ms": 2.354,
+          "rss_mib": 129.72
+        },
+        {
+          "parent_ms": 2.485,
+          "child_ms": 0.0,
+          "cpu_ms": 2.485,
+          "wall_ms": 2.644,
+          "rss_mib": 128.52
+        },
+        {
+          "parent_ms": 2.473,
+          "child_ms": 0.0,
+          "cpu_ms": 2.473,
+          "wall_ms": 2.665,
+          "rss_mib": 128.53
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 0.272,
+          "child_ms": 0.0,
+          "cpu_ms": 0.272,
+          "wall_ms": 0.373,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 0.283,
+          "child_ms": 0.0,
+          "cpu_ms": 0.283,
+          "wall_ms": 0.318,
+          "rss_mib": 127.75
+        },
+        {
+          "parent_ms": 0.293,
+          "child_ms": 0.0,
+          "cpu_ms": 0.293,
+          "wall_ms": 0.389,
+          "rss_mib": 127.86
+        }
+      ]
+    },
+    "grep_regex": {
+      "sha256": "090647f18a4e2d6e9dade8b8c5880bd6f924fe16c5378e8569bef4c4755ab6b0",
+      "before": [
+        {
+          "parent_ms": 2.887,
+          "child_ms": 21.225,
+          "cpu_ms": 24.112,
+          "wall_ms": 24.834,
+          "rss_mib": 126.73
+        },
+        {
+          "parent_ms": 3.299,
+          "child_ms": 21.343,
+          "cpu_ms": 24.642,
+          "wall_ms": 25.577,
+          "rss_mib": 126.81
+        },
+        {
+          "parent_ms": 2.943,
+          "child_ms": 21.29,
+          "cpu_ms": 24.233,
+          "wall_ms": 25.012,
+          "rss_mib": 126.8
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 2.959,
+          "child_ms": 18.159,
+          "cpu_ms": 21.118,
+          "wall_ms": 22.013,
+          "rss_mib": 126.59
+        },
+        {
+          "parent_ms": 2.921,
+          "child_ms": 18.222,
+          "cpu_ms": 21.143,
+          "wall_ms": 21.957,
+          "rss_mib": 126.86
+        },
+        {
+          "parent_ms": 2.896,
+          "child_ms": 18.316,
+          "cpu_ms": 21.212,
+          "wall_ms": 22.039,
+          "rss_mib": 126.89
+        }
+      ]
+    },
+    "grep_directory": {
+      "sha256": "4b4d7ac22cee34f92cd16fbe4193b0eb106e185100ea38f72b0190e1affaf933",
+      "before": [
+        {
+          "parent_ms": 25.179,
+          "child_ms": 36.282,
+          "cpu_ms": 61.461,
+          "wall_ms": 60.538,
+          "rss_mib": 127.16
+        },
+        {
+          "parent_ms": 25.624,
+          "child_ms": 36.285,
+          "cpu_ms": 61.909,
+          "wall_ms": 61.186,
+          "rss_mib": 127.23
+        },
+        {
+          "parent_ms": 25.775,
+          "child_ms": 37.1,
+          "cpu_ms": 62.875,
+          "wall_ms": 61.843,
+          "rss_mib": 127.22
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 22.431,
+          "child_ms": 31.762,
+          "cpu_ms": 54.193,
+          "wall_ms": 32.128,
+          "rss_mib": 126.81
+        },
+        {
+          "parent_ms": 21.964,
+          "child_ms": 31.559,
+          "cpu_ms": 53.523,
+          "wall_ms": 30.769,
+          "rss_mib": 127.09
+        },
+        {
+          "parent_ms": 21.833,
+          "child_ms": 31.428,
+          "cpu_ms": 53.261,
+          "wall_ms": 30.981,
+          "rss_mib": 127.08
+        }
+      ]
+    },
+    "ls_short": {
+      "sha256": "e5e10573be721d60c5def05d52533e2f9da6ac4bb1abd91f92c0d8b914343d97",
+      "before": [
+        {
+          "parent_ms": 1.131,
+          "child_ms": 0.0,
+          "cpu_ms": 1.131,
+          "wall_ms": 1.169,
+          "rss_mib": 127.08
+        },
+        {
+          "parent_ms": 1.168,
+          "child_ms": 0.0,
+          "cpu_ms": 1.168,
+          "wall_ms": 1.21,
+          "rss_mib": 127.16
+        },
+        {
+          "parent_ms": 1.162,
+          "child_ms": 0.0,
+          "cpu_ms": 1.162,
+          "wall_ms": 1.2,
+          "rss_mib": 126.94
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 0.749,
+          "child_ms": 0.0,
+          "cpu_ms": 0.749,
+          "wall_ms": 0.788,
+          "rss_mib": 126.72
+        },
+        {
+          "parent_ms": 0.74,
+          "child_ms": 0.0,
+          "cpu_ms": 0.74,
+          "wall_ms": 0.777,
+          "rss_mib": 126.52
+        },
+        {
+          "parent_ms": 0.781,
+          "child_ms": 0.0,
+          "cpu_ms": 0.781,
+          "wall_ms": 0.819,
+          "rss_mib": 126.52
+        }
+      ]
+    },
+    "ls_full": {
+      "sha256": "01036cdc00e09e3dce95f79efb502294a6e1c86638a17ac088267a529809c967",
+      "before": [
+        {
+          "parent_ms": 25.012,
+          "child_ms": 0.0,
+          "cpu_ms": 25.012,
+          "wall_ms": 25.08,
+          "rss_mib": 127.62
+        },
+        {
+          "parent_ms": 24.688,
+          "child_ms": 0.0,
+          "cpu_ms": 24.688,
+          "wall_ms": 24.77,
+          "rss_mib": 127.7
+        },
+        {
+          "parent_ms": 24.674,
+          "child_ms": 0.0,
+          "cpu_ms": 24.674,
+          "wall_ms": 24.753,
+          "rss_mib": 127.47
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 17.989,
+          "child_ms": 0.0,
+          "cpu_ms": 17.989,
+          "wall_ms": 18.04,
+          "rss_mib": 128.12
+        },
+        {
+          "parent_ms": 19.482,
+          "child_ms": 0.0,
+          "cpu_ms": 19.482,
+          "wall_ms": 19.541,
+          "rss_mib": 127.92
+        },
+        {
+          "parent_ms": 20.062,
+          "child_ms": 0.0,
+          "cpu_ms": 20.062,
+          "wall_ms": 20.103,
+          "rss_mib": 127.92
+        }
+      ]
+    },
+    "glob_miss": {
+      "sha256": "c16e835eb857b3e213fe0451ede365bc6a8002e312bf732869f6ded1ad7f40e0",
+      "before": [
+        {
+          "parent_ms": 1.54,
+          "child_ms": 0.0,
+          "cpu_ms": 1.54,
+          "wall_ms": 1.582,
+          "rss_mib": 127.64
+        },
+        {
+          "parent_ms": 1.555,
+          "child_ms": 0.0,
+          "cpu_ms": 1.555,
+          "wall_ms": 1.602,
+          "rss_mib": 127.72
+        },
+        {
+          "parent_ms": 1.605,
+          "child_ms": 0.0,
+          "cpu_ms": 1.605,
+          "wall_ms": 1.649,
+          "rss_mib": 127.52
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 1.551,
+          "child_ms": 0.0,
+          "cpu_ms": 1.551,
+          "wall_ms": 1.588,
+          "rss_mib": 128.14
+        },
+        {
+          "parent_ms": 1.58,
+          "child_ms": 0.0,
+          "cpu_ms": 1.58,
+          "wall_ms": 1.621,
+          "rss_mib": 127.95
+        },
+        {
+          "parent_ms": 1.569,
+          "child_ms": 0.0,
+          "cpu_ms": 1.569,
+          "wall_ms": 1.613,
+          "rss_mib": 127.94
+        }
+      ]
+    },
+    "glob_hits": {
+      "sha256": "3109ca539fd8d6f2e4a647393c5286a61d44a1db0fdef8b77480e4487e179a6f",
+      "before": [
+        {
+          "parent_ms": 3.216,
+          "child_ms": 0.0,
+          "cpu_ms": 3.216,
+          "wall_ms": 3.257,
+          "rss_mib": 127.64
+        },
+        {
+          "parent_ms": 3.301,
+          "child_ms": 0.0,
+          "cpu_ms": 3.301,
+          "wall_ms": 3.347,
+          "rss_mib": 127.72
+        },
+        {
+          "parent_ms": 3.286,
+          "child_ms": 0.0,
+          "cpu_ms": 3.286,
+          "wall_ms": 3.341,
+          "rss_mib": 127.52
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 3.292,
+          "child_ms": 0.0,
+          "cpu_ms": 3.292,
+          "wall_ms": 3.341,
+          "rss_mib": 128.14
+        },
+        {
+          "parent_ms": 3.211,
+          "child_ms": 0.0,
+          "cpu_ms": 3.211,
+          "wall_ms": 3.257,
+          "rss_mib": 127.95
+        },
+        {
+          "parent_ms": 3.246,
+          "child_ms": 0.0,
+          "cpu_ms": 3.246,
+          "wall_ms": 3.285,
+          "rss_mib": 127.94
+        }
+      ]
+    },
+    "shell_short": {
+      "sha256": "193bd922a5e66a3c47937eedf8cebc3d2fe65fe3d8734bba347e5934e0d48095",
+      "before": [
+        {
+          "parent_ms": 2.689,
+          "child_ms": 1.248,
+          "cpu_ms": 3.937,
+          "wall_ms": 4.085,
+          "rss_mib": 127.25
+        },
+        {
+          "parent_ms": 2.616,
+          "child_ms": 1.274,
+          "cpu_ms": 3.89,
+          "wall_ms": 4.221,
+          "rss_mib": 127.22
+        },
+        {
+          "parent_ms": 2.769,
+          "child_ms": 1.221,
+          "cpu_ms": 3.99,
+          "wall_ms": 4.242,
+          "rss_mib": 127.17
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 2.409,
+          "child_ms": 1.168,
+          "cpu_ms": 3.577,
+          "wall_ms": 3.946,
+          "rss_mib": 127.16
+        },
+        {
+          "parent_ms": 2.467,
+          "child_ms": 1.402,
+          "cpu_ms": 3.869,
+          "wall_ms": 4.266,
+          "rss_mib": 127.25
+        },
+        {
+          "parent_ms": 2.347,
+          "child_ms": 1.161,
+          "cpu_ms": 3.508,
+          "wall_ms": 4.032,
+          "rss_mib": 127.14
+        }
+      ]
+    },
+    "shell_managed": {
+      "sha256": "a466fa26ba2a1ad394fad6762ceecfdf9c886ba53c1e41951d91123d508c79af",
+      "before": [
+        {
+          "parent_ms": 1.676,
+          "child_ms": 0.0,
+          "cpu_ms": 1.676,
+          "wall_ms": 1.707,
+          "rss_mib": 127.28
+        },
+        {
+          "parent_ms": 1.647,
+          "child_ms": 0.0,
+          "cpu_ms": 1.647,
+          "wall_ms": 1.68,
+          "rss_mib": 127.25
+        },
+        {
+          "parent_ms": 1.739,
+          "child_ms": 0.0,
+          "cpu_ms": 1.739,
+          "wall_ms": 1.769,
+          "rss_mib": 127.2
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 1.137,
+          "child_ms": 0.0,
+          "cpu_ms": 1.137,
+          "wall_ms": 1.17,
+          "rss_mib": 127.19
+        },
+        {
+          "parent_ms": 1.141,
+          "child_ms": 0.0,
+          "cpu_ms": 1.141,
+          "wall_ms": 1.175,
+          "rss_mib": 127.28
+        },
+        {
+          "parent_ms": 1.207,
+          "child_ms": 0.0,
+          "cpu_ms": 1.207,
+          "wall_ms": 1.246,
+          "rss_mib": 127.17
+        }
+      ]
+    },
+    "shell_output": {
+      "sha256": "3a965066e38befd68bda3e2bc497debb25350a44ce20a3cc89fdbc4bfc458898",
+      "before": [
+        {
+          "parent_ms": 3.774,
+          "child_ms": 2.454,
+          "cpu_ms": 6.228,
+          "wall_ms": 6.82,
+          "rss_mib": 130.28
+        },
+        {
+          "parent_ms": 3.832,
+          "child_ms": 2.453,
+          "cpu_ms": 6.285,
+          "wall_ms": 6.978,
+          "rss_mib": 130.3
+        },
+        {
+          "parent_ms": 3.775,
+          "child_ms": 2.448,
+          "cpu_ms": 6.223,
+          "wall_ms": 6.961,
+          "rss_mib": 130.27
+        }
+      ],
+      "after": [
+        {
+          "parent_ms": 3.332,
+          "child_ms": 2.398,
+          "cpu_ms": 5.73,
+          "wall_ms": 6.638,
+          "rss_mib": 128.03
+        },
+        {
+          "parent_ms": 3.444,
+          "child_ms": 2.484,
+          "cpu_ms": 5.928,
+          "wall_ms": 6.434,
+          "rss_mib": 128.11
+        },
+        {
+          "parent_ms": 3.394,
+          "child_ms": 2.399,
+          "cpu_ms": 5.793,
+          "wall_ms": 6.446,
+          "rss_mib": 128.09
+        }
+      ]
+    }
+  },
+  "after": "46abd644f8e98c5f95fe1776e6ee1ab4d79dac26",
+  "read_only": {
+    "before": [
+      {
+        "case": "read_exact",
+        "parent_ms": 2.111,
+        "child_ms": 0.0,
+        "cpu_ms": 2.111,
+        "wall_ms": 2.152,
+        "rss_mib": 128.03,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_warm",
+        "parent_ms": 0.223,
+        "child_ms": 0.0,
+        "cpu_ms": 0.223,
+        "wall_ms": 0.264,
+        "rss_mib": 128.06,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_prefix",
+        "parent_ms": 2.212,
+        "child_ms": 0.0,
+        "cpu_ms": 2.212,
+        "wall_ms": 2.253,
+        "rss_mib": 128.08,
+        "sha256": "cb49f302149c22ffa91f5003990c01003a0f57ea6b099d321b3a28f762789be4"
+      },
+      {
+        "case": "read_exact",
+        "parent_ms": 2.044,
+        "child_ms": 0.0,
+        "cpu_ms": 2.044,
+        "wall_ms": 2.084,
+        "rss_mib": 126.75,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_warm",
+        "parent_ms": 0.23,
+        "child_ms": 0.0,
+        "cpu_ms": 0.23,
+        "wall_ms": 0.272,
+        "rss_mib": 126.78,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_prefix",
+        "parent_ms": 2.14,
+        "child_ms": 0.0,
+        "cpu_ms": 2.14,
+        "wall_ms": 2.183,
+        "rss_mib": 126.8,
+        "sha256": "cb49f302149c22ffa91f5003990c01003a0f57ea6b099d321b3a28f762789be4"
+      },
+      {
+        "case": "read_exact",
+        "parent_ms": 2.126,
+        "child_ms": 0.0,
+        "cpu_ms": 2.126,
+        "wall_ms": 2.17,
+        "rss_mib": 126.78,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_warm",
+        "parent_ms": 0.236,
+        "child_ms": 0.0,
+        "cpu_ms": 0.236,
+        "wall_ms": 0.274,
+        "rss_mib": 126.81,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_prefix",
+        "parent_ms": 2.134,
+        "child_ms": 0.0,
+        "cpu_ms": 2.134,
+        "wall_ms": 2.177,
+        "rss_mib": 126.83,
+        "sha256": "cb49f302149c22ffa91f5003990c01003a0f57ea6b099d321b3a28f762789be4"
+      }
+    ],
+    "after": [
+      {
+        "case": "read_exact",
+        "parent_ms": 2.05,
+        "child_ms": 0.0,
+        "cpu_ms": 2.05,
+        "wall_ms": 2.09,
+        "rss_mib": 126.73,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_warm",
+        "parent_ms": 0.199,
+        "child_ms": 0.0,
+        "cpu_ms": 0.199,
+        "wall_ms": 0.24,
+        "rss_mib": 126.77,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_prefix",
+        "parent_ms": 0.22,
+        "child_ms": 0.0,
+        "cpu_ms": 0.22,
+        "wall_ms": 0.264,
+        "rss_mib": 126.78,
+        "sha256": "cb49f302149c22ffa91f5003990c01003a0f57ea6b099d321b3a28f762789be4"
+      },
+      {
+        "case": "read_exact",
+        "parent_ms": 2.118,
+        "child_ms": 0.0,
+        "cpu_ms": 2.118,
+        "wall_ms": 2.156,
+        "rss_mib": 126.78,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_warm",
+        "parent_ms": 0.212,
+        "child_ms": 0.0,
+        "cpu_ms": 0.212,
+        "wall_ms": 0.255,
+        "rss_mib": 126.81,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_prefix",
+        "parent_ms": 0.208,
+        "child_ms": 0.0,
+        "cpu_ms": 0.208,
+        "wall_ms": 0.248,
+        "rss_mib": 126.81,
+        "sha256": "cb49f302149c22ffa91f5003990c01003a0f57ea6b099d321b3a28f762789be4"
+      },
+      {
+        "case": "read_exact",
+        "parent_ms": 2.084,
+        "child_ms": 0.0,
+        "cpu_ms": 2.084,
+        "wall_ms": 2.117,
+        "rss_mib": 126.62,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_warm",
+        "parent_ms": 0.22,
+        "child_ms": 0.0,
+        "cpu_ms": 0.22,
+        "wall_ms": 0.268,
+        "rss_mib": 126.66,
+        "sha256": "e6b6e6cbd7f53c8b659e7e4194dbae36b3240d070bef89b29e397a33b9095825"
+      },
+      {
+        "case": "read_prefix",
+        "parent_ms": 0.214,
+        "child_ms": 0.0,
+        "cpu_ms": 0.214,
+        "wall_ms": 0.255,
+        "rss_mib": 126.66,
+        "sha256": "cb49f302149c22ffa91f5003990c01003a0f57ea6b099d321b3a28f762789be4"
+      }
+    ]
+  }
+}
