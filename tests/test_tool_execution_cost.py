@@ -1,7 +1,9 @@
 """Tool costs should scale with output and new events, preserving live checks."""
 import io
+import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -112,3 +114,28 @@ def test_single_file_grep_checks_each_hit_once_without_rg_discovery(tmp_path, mo
     result = tools.grep("hit", path=str(path), mode="fixed")
     assert result == "\n".join(f"{path.resolve()}:{i}: hit{i}" for i in (1, 2, 3))
     assert check.call_count == 3
+
+
+def test_plugin_signature_reads_one_revision_and_observes_next(tmp_path, monkeypatch):
+    import agent_extensions as extensions
+    from plugins.manager import PluginManager
+    from plugins import tiers
+    manager = PluginManager([tmp_path], tmp_path / "state.json")
+    catalog = SimpleNamespace(
+        plugins=tuple(SimpleNamespace(plugin_id=f"test-{i}", content_signature=str(i)) for i in range(12)),
+        globally_enabled=True, errors=())
+    monkeypatch.setattr(extensions, "load_plugins", lambda: catalog)
+    monkeypatch.setattr(extensions, "plugin_manager", lambda: manager)
+    manager.state.set_enabled("test-4", False)
+    read = Mock(wraps=manager.state.read)
+    monkeypatch.setattr(manager.state, "read", read)
+    assert not json.loads(extensions.plugin_registry_signature())["plugins"][4][2]
+    assert read.call_count == 1
+    manager.state.set_enabled("test-4", True)
+    assert json.loads(extensions.plugin_registry_signature())["plugins"][4][2]
+    assert read.call_count == 2
+    monkeypatch.setenv(tiers.env_var_name("test-4"), "off")
+    assert not json.loads(extensions.plugin_registry_signature())["plugins"][4][2]
+    manager.state.path.write_text("invalid")
+    with pytest.raises(ValueError):
+        extensions.plugin_registry_signature()

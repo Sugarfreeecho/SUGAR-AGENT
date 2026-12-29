@@ -857,11 +857,17 @@ async def dispatch_plugin_command(
 
 def plugin_registry_signature() -> str:
     loaded = load_plugins()
+    # This synchronous pass needs a consistent view. Recreate the reader on
+    # every signature check so the next call sees state and environment edits.
+    if loaded.plugins:
+        manager = plugin_manager()
+        factory = getattr(manager, "catalog_enablement_reader", None)
+        enabled = factory() if factory else manager.is_enabled
     rows = [
         (
             plugin.plugin_id,
             plugin.content_signature,
-            plugin_manager().is_enabled(plugin.plugin_id),
+            enabled(plugin.plugin_id),
         )
         for plugin in loaded.plugins
     ]
