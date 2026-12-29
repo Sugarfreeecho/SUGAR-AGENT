@@ -108,6 +108,7 @@ from llm import LLMRequestContext, LLMRequestPurpose, merge_streamed_tool_name
 from llm.types import response_status_code, safe_response_text
 from model_profiles import extract_context_window_from_error
 from tool_registry import (
+    REMOVED_TOOL_ERRORS,
     DuplicateToolError,
     ToolInvocationKind,
     ToolOutcome,
@@ -1046,7 +1047,7 @@ def _unknown_tool_result(
     tool_id: str,
 ) -> Dict[str, Any]:
     """Return a tool-protocol error without running Hooks or security review."""
-    message = f"Unknown or unavailable tool: {tool_name}"
+    message = REMOVED_TOOL_ERRORS.get(tool_name) or f"Unknown or unavailable tool: {tool_name}"
     return {
         "type": "tool",
         "tool_name": tool_name,
@@ -4950,7 +4951,7 @@ def _simplify_external_tool_names(
     source_names.update(source_name for source_name in (inherited_sources or {}).values()
                         if (descriptor := registry.resolve(source_name)) is not None
                         and descriptor.invocation_kind is ToolInvocationKind.UNAVAILABLE)
-    reserved = (registry.names() - source_names) | tool_search.BRIDGE_NAMES
+    reserved = (registry.names() - source_names) | tool_search.BRIDGE_NAMES | REMOVED_TOOL_ERRORS.keys()
     # Forks retain the exact names in their parent snapshot, with source IDs
     # carried separately so profile filtering and dispatch remain unambiguous.
     inherited_names = {}

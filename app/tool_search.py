@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from tool_registry import ToolInvocationKind, ToolRegistry
+from tool_registry import REMOVED_TOOL_ERRORS, ToolInvocationKind, ToolRegistry
 from config_paths import config_path
 
 logger = logging.getLogger(__name__)
@@ -215,6 +215,8 @@ class ToolDisclosure:
 
     def describe(self, arguments: Mapping[str, Any]) -> dict:
         name = arguments.get("name")
+        if isinstance(name, str) and name in REMOVED_TOOL_ERRORS:
+            raise ValueError(REMOVED_TOOL_ERRORS[name])
         if not isinstance(name, str) or name not in self.names:
             raise ValueError("Unknown or unavailable deferred tool; use tool_search to find enabled tools")
         return json.loads(json.dumps(self.catalog[name], ensure_ascii=False))
@@ -271,6 +273,8 @@ def resolve_call(registry: ToolRegistry, tool_call: Mapping[str, Any]) -> dict:
     if not isinstance(args, dict):
         raise ValueError("tool_call arguments must be an object")
     name = args.get("name")
+    if isinstance(name, str) and name in REMOVED_TOOL_ERRORS:
+        raise ValueError(REMOVED_TOOL_ERRORS[name])
     if not isinstance(name, str) or name in BRIDGE_NAMES or name not in disclosure.names:
         raise ValueError("Unknown or unavailable deferred tool; use tool_search to find enabled tools")
     arguments = args.get("arguments")

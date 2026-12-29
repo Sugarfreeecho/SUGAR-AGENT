@@ -332,16 +332,11 @@ def test_windows_index_glob_uses_indexed_filename_results(monkeypatch, tmp_path)
     assert "indexed.py" in result
 
 
-def test_regex_edit_uses_subn_result(tmp_path, monkeypatch):
-    path = tmp_path / "edit.txt"
-    path.write_text("x1 x2 x3", encoding="utf-8")
-    monkeypatch.setattr(agent_tools, "safe_work_path", lambda raw: Path(raw))
-    result = agent_tools.edit_file(
-        str(path), search=r"x\d", replace="y", use_regex=True, replace_all=True
-    )
-
-    assert "replaced 3 occurrence(s)" in result
-    assert path.read_text(encoding="utf-8") == "y y y"
+def test_removed_edit_cannot_be_invoked_or_advertised():
+    assert "edit_file" not in agent_tools.tools
+    assert not hasattr(agent_tools, "edit_file")
+    assert all(row["function"]["name"] != "edit_file" for row in agent_tools.OPENAI_TOOL_DEFINITIONS)
+    assert agent_tools.tools["apply_patch"] is agent_tools.apply_patch
 
 
 def test_ls_per_call_line_count_and_limit_override(tmp_path, monkeypatch):
@@ -392,17 +387,18 @@ def test_read_file_accepts_start_plus_line_count(tmp_path):
     assert result.endswith("2\n3\n")
 
 
-def test_edit_file_defaults_to_first_match_and_checks_expected_count(tmp_path, monkeypatch):
-    path = tmp_path / "safe-edit.txt"
+def test_legacy_edit_request_fails_without_rewriting_or_touching_the_file(tmp_path):
+    from agent_loop import _unknown_tool_result
+    from security.runtime import classify_tool
+
+    path = tmp_path / "edit.txt"
     path.write_text("old old", encoding="utf-8")
-    monkeypatch.setattr(agent_tools, "safe_work_path", lambda raw: Path(raw))
-
-    result = agent_tools.edit_file(
-        str(path), search="old", replace="new", expected_replacements=1
-    )
-
-    assert "replaced 1 occurrence(s)" in result
-    assert path.read_text(encoding="utf-8") == "new old"
+    args = {"path": str(path), "search": "old", "replace": "new"}
+    result = _unknown_tool_result("edit_file", args, "legacy")
+    assert result["tool_failed"] and "removed" in result["result"] and "apply_patch" in result["result"]
+    assert (result["tool_name"], result["tool_id"], result["tool_args"]) == ("edit_file", "legacy", args)
+    assert classify_tool("edit_file", args, tmp_path).action == "fs.write"
+    assert path.read_text(encoding="utf-8") == "old old"
 
 
 def test_task_schema_uses_action_discriminator():

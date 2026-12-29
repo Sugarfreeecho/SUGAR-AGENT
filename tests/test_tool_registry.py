@@ -383,11 +383,12 @@ def test_agent_catalog_marks_unknown_inherited_definition_unavailable(monkeypatc
         agent_loop.build_combined_tool_registry_for_session(
             "child",
             session_meta={
-                "fork_runtime_config": {"tools": [_definition("missing_parent_tool")]}
+                "fork_runtime_config": {"tools": [_definition("missing_parent_tool"), _definition("edit_file")]}
             },
         )
     )
 
+    assert registry.resolve("edit_file") is None
     descriptor = registry.require("missing_parent_tool")
     assert descriptor.invocation_kind is ToolInvocationKind.UNAVAILABLE
     assert descriptor.executable is False
@@ -609,3 +610,24 @@ def test_static_segments_rebuild_failure_keeps_stale_entry(monkeypatch):
 
     asyncio.run(driver())
     agent_loop._STATIC_SEGMENTS_PROCESS_CACHE.clear()
+
+
+def test_retired_tool_cannot_be_rebound_by_external_or_deferred_names():
+    import agent_loop
+    import tool_search
+
+    registry = ToolRegistry()
+    name = "plugin_demo__edit_file"
+    registry.register_definition(_definition(name), invocation_kind=ToolInvocationKind.PLUGIN, owner="demo")
+    agent_loop._simplify_external_tool_names(
+        registry, {name: {"local_name": "edit_file", "plugin_id": "demo"}}, {"edit_file": name},
+    )
+    assert registry.resolve("edit_file") is None
+    assert registry.descriptors()[0].execution_name == name
+    with pytest.raises(ToolRegistryError, match="apply_patch"):
+        registry.rename_tools({registry.descriptors()[0].name: "edit_file"})
+    registry.disclosure = tool_search.ToolDisclosure(registry, registry.names(), tool_search.ToolSearchConfig())
+    with pytest.raises(ValueError, match="apply_patch"):
+        registry.disclosure.describe({"name": "edit_file"})
+    with pytest.raises(ValueError, match="apply_patch"):
+        tool_search.resolve_call(registry, {"name": "tool_call", "args": {"name": "edit_file", "arguments": {}}})

@@ -2,7 +2,7 @@
 Agent 可调工具：实现函数 + OpenAI `tools` JSON Schema（`OPENAI_TOOL_DEFINITIONS`）。
 
 - `tools`：name -> 可调用对象（含 async，由 agent_loop 以 **kwargs 调用）
-- 路径默认根：`write_file`、`edit_file`、`delete_file`、`run_shell`（受限时）默认以 **`WORK_DIR`**（虚拟 `/` 映射工作区根）为基准。`apply_patch` 自身不限制目标必须位于工作区内：相对路径仍从 **`WORK_DIR`** 解析，但允许 `..` 越出工作区，也允许本机绝对路径；实际 Agent 调用仍统一经过中央权限策略。工作区外路径在受限模式下会弹出审批卡片，经用户授权对应目录后即可正常读写/删除（授权目录会记录到会话并可供后续操作复用）。`delete_file` 软删除至 **`WORK_DIR/.trash/`**，**禁止**对 `sessions`、`skills`、`.trash` 及其内部路径调用。read / ls / glob / grep 可按工具规则访问工作区外路径。
+- 路径默认根：`write_file`、`delete_file`、`run_shell`（受限时）默认以 **`WORK_DIR`**（虚拟 `/` 映射工作区根）为基准。`apply_patch` 自身不限制目标必须位于工作区内：相对路径仍从 **`WORK_DIR`** 解析，但允许 `..` 越出工作区，也允许本机绝对路径；实际 Agent 调用仍统一经过中央权限策略。工作区外路径在受限模式下会弹出审批卡片，经用户授权对应目录后即可正常读写/删除（授权目录会记录到会话并可供后续操作复用）。`delete_file` 软删除至 **`WORK_DIR/.trash/`**，**禁止**对 `sessions`、`skills`、`.trash` 及其内部路径调用。read / ls / glob / grep 可按工具规则访问工作区外路径。
 
 - 联网：`web_search`、`web_fetch`、`web_download` 均由启用的 `web-search-providers` 插件注入。
 """
@@ -12,7 +12,6 @@ import base64
 import codecs
 import difflib
 import fnmatch
-import hashlib
 import inspect
 import json
 import os
@@ -1005,7 +1004,7 @@ def _agent_self_protection_reason(command: str) -> Optional[str]:
         and _AGENT_RUNTIME_RESOURCE_RE.search(text)
     ):
         return (
-            "命令会删除受保护的 Agent运行时或启动文件。正确操作：修改源码请使用 edit_file/apply_patch，"
+            "命令会删除受保护的 Agent运行时或启动文件。正确操作：修改源码请使用 apply_patch，"
             "更新 Agent请使用平台托盘或 scripts/agentctl，不要删除运行中的 main.py、启动脚本或 Python 环境。"
         )
 
@@ -2199,31 +2198,6 @@ def _read_file_image_output(path: Path) -> Any:
         {"type": "text", "text": envelope},
         {"type": "image", "attachment": ref},
     ]
-
-
-def _fuzzy_find_replacement_segment(content: str, search: str) -> Tuple[Optional[str], Optional[str]]:
-    """
-    精确匹配失败时，按「逐行 strip 后相等」的连续行块做唯一匹配。
-    返回 (片段, None) 或 (None, 错误说明)。
-    """
-    if not search:
-        return None, "search string is empty"
-    search_norm = search.replace("\r\n", "\n")
-    stripped_needle_lines = [ln.strip() for ln in search_norm.split("\n")]
-    if not stripped_needle_lines or all(x == "" for x in stripped_needle_lines):
-        return None, "invalid search (empty lines only)"
-    k = len(stripped_needle_lines)
-    lines = content.splitlines(keepends=True)
-    candidates: List[str] = []
-    for i in range(len(lines) - k + 1):
-        window = lines[i : i + k]
-        if [ln.strip() for ln in window] == stripped_needle_lines:
-            candidates.append("".join(window))
-    if len(candidates) == 1:
-        return candidates[0], None
-    if len(candidates) > 1:
-        return None, f"ambiguous fuzzy match: {len(candidates)} line blocks match when ignoring leading/trailing spaces per line"
-    return None, "no fuzzy line-block match (try exact substring or use_regex)"
 
 
 class _RunShellProgressPublisher:
@@ -3429,86 +3403,6 @@ def ls(
         return t if t.strip() and t != "  (empty)" else "Directory is empty"
     except Exception as e:
         return f"Failed to list directory: {e}"
-
-
-def edit_file(
-    path: Optional[str] = None,
-    target_directory: Optional[str] = None,
-    file_path: Optional[str] = None,
-    search: Optional[str] = None,
-    replace: Optional[str] = None,
-    use_regex: bool = False,
-    old_string: Optional[str] = None,
-    new_string: Optional[str] = None,
-    replace_all: bool = False,
-    expected_replacements: Optional[int] = None,
-    expected_sha256: Optional[str] = None,
-) -> str:
-    """替换片段：`search`/`replace` 与 `old_string`/`new_string` 等价（前者优先）。目标文件：`path` 或 `target_directory` 或 `file_path`。"""
-    raw = _coalesce_str(path, target_directory, file_path)
-    if not raw:
-        return "Error: edit_file requires `path` (or alias `target_directory`, or legacy `file_path`)."
-    eff_search = search if search is not None else old_string
-    eff_replace = replace if replace is not None else new_string
-    if eff_search is None or eff_replace is None:
-        return (
-            "Error: edit_file requires `search` and `replace`, "
-            "or aliases `old_string` and `new_string` (same meaning)."
-        )
-    try:
-        path = safe_work_path(raw)
-        enforce_leaf("fs.write", path)
-        if _path_is_sensitive_tool_resource(path):
-            return _sensitive_tool_resource_error("edit")
-        if not path.is_file():
-            return f"Error: file {_format_path_for_tool_output(path)} does not exist"
-        with open(path, 'r', encoding='utf-8') as f:
-            content = f.read()
-        if expected_sha256:
-            actual_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            if actual_sha256.lower() != str(expected_sha256).strip().lower():
-                return (
-                    "Error: edit_file expected_sha256 mismatch; file changed since it was read "
-                    f"(actual {actual_sha256})."
-                )
-        if use_regex:
-            try:
-                new_content, n_rep = re.subn(
-                    eff_search,
-                    eff_replace,
-                    content,
-                    count=0 if replace_all else 1,
-                )
-            except re.error as e:
-                return f"Regex error: {e}"
-            if new_content == content:
-                return "No match found, file unchanged"
-        else:
-            if eff_search in content:
-                if replace_all:
-                    parts = content.split(eff_search)
-                    n_rep = len(parts) - 1
-                    new_content = eff_replace.join(parts)
-                else:
-                    n_rep = 1
-                    new_content = content.replace(eff_search, eff_replace, 1)
-            else:
-                segment, err = _fuzzy_find_replacement_segment(content, eff_search)
-                if err:
-                    return f"No match found, file unchanged. ({err})"
-                new_content = content.replace(segment, eff_replace, 1)
-                n_rep = 1
-            if new_content == content:
-                return "No match found, file unchanged"
-        if expected_replacements is not None and n_rep != int(expected_replacements):
-            return (
-                "Error: edit_file replacement count mismatch; "
-                f"expected {int(expected_replacements)}, got {n_rep}. File unchanged."
-            )
-        _atomic_write_text(path, new_content, encoding='utf-8')
-        return f"Successfully modified file {raw}, replaced {n_rep} occurrence(s)."
-    except Exception as e:
-        return f"Failed to edit file: {e}"
 
 
 def _parse_apply_patch(patch: str) -> List[Dict[str, Any]]:
@@ -5019,7 +4913,6 @@ tools = {
     "ls": ls,
     "list_dir": ls,
     "apply_patch": apply_patch,
-    "edit_file": edit_file,
     "delete_file": delete_file,
     "glob": glob,
     "grep": grep,

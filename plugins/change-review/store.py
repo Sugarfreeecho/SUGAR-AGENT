@@ -958,7 +958,7 @@ class FileChangeReviewStore:
     ) -> Optional[Capture]:
         """Persist declared paths and the execution process workspace baseline."""
         supported_file_tool = tool_name in {
-            "write_file", "edit_file", "apply_patch", "delete_file"
+            "write_file", "apply_patch", "delete_file"
         }
         # A temporary write keeps its path shadowed in the store (no review row
         # at all).  The resolved spec is still needed to register the path and

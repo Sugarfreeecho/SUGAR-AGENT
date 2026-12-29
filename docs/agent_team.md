@@ -20,7 +20,7 @@ AGENT_TEAM_MAX_TASKS=1000
 AGENT_TEAM_MAX_MESSAGES=2000
 AGENT_TEAM_MAX_PERMISSIONS=500
 AGENT_TEAM_MAX_MESSAGE_CHARS=32000
-AGENT_TEAM_SERIAL_WRITE_TOOLS=write_file,apply_patch,edit_file,delete_file,run_shell,web_download
+AGENT_TEAM_SERIAL_WRITE_TOOLS=write_file,apply_patch,delete_file,run_shell,web_download
 ```
 
 无效的数值限制会回退到安全默认值。

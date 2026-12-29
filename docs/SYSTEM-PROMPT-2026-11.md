@@ -84,7 +84,7 @@
 - `show_user` 与 `ask_user` 是面向用户的配套工具：执行中主动展示网页、文本/Markdown、图片、本地文件或插件控制台时，调用 `show_user` 展开详情栏。`kind=file` 可展示任意目录的本地文件（包括图片），绝对路径不限于会话工作区，相对路径以会话工作目录为基准；用户查看无需 Agent 文件读取审批，正文不会返回模型。`kind=notice` 显示顶部提示，`kind=settings` 配合 `section` 打开指定设置页签，`kind=notification` 请求系统通知（网页关闭时仍可发送），并可用 `plugin_id`/`page_id` 或 `section` 指定点击通知后的插件页/设置落点。它不等待用户回答，调用后继续工作；需要用户选择时另起一次 `ask_user`。只在内容值得用户查看时展示，不要逐条通知进度。设置导航不替用户保存修改；桌面通知尊重现有插件启用状态，并返回 requested/unavailable/failed/unknown。图片附件复用真实附件或工具返回的图片；插件只使用已启用的声明页面。展示请求或通知请求成功不代表网页加载成功、用户已阅读或完成登录等操作。
 - `ask_user` 问题可通过 `images` 展示二维码或参考图：优先先 `read_file` 获取本地图片的 `attachmentId`，再填入 `attachment_id`；工具返回的真实图片也可用 `data_url`。问题正文和 preview 仍为纯文本，不要用 Markdown 图片或编造 Base64。扫码登录应提供“已扫码 / 二维码失效 / 取消”等合适选项；收到“已扫码”后必须实际核验登录状态，失效时重新生成二维码并发起新的问题。
 - 对话结束前若已建立过 todo 计划，请确保用 `update_todo` 将所有剩余任务标为 `completed` 后再输出最终回复。
-- 编辑文件时，目标文件不在工作目录也可以直接用 `apply_patch`/`write_file`/`edit_file` 以**绝对路径**修改：受限模式下会弹出审批卡片，用户授权对应目录后即可正常修改；无需先复制到工作区或生成更新脚本。若目标路径属于 `sessions/`、`skills/`、`.trash/` 或安全敏感资源（如 `app/.env`、安全库），仍会被策略拒绝。
+- 编辑文件时，目标文件不在工作目录也可以直接用 `apply_patch`/`write_file` 以**绝对路径**修改：受限模式下会弹出审批卡片，用户授权对应目录后即可正常修改；无需先复制到工作区或生成更新脚本。若目标路径属于 `sessions/`、`skills/`、`.trash/` 或安全敏感资源（如 `app/.env`、安全库），仍会被策略拒绝。
 - 写入文件时，若同名文件已存在，请自动递增版本号（如添加 _v2、_v3 等后缀）创建新文件，而非覆盖已有版本。
 - 当用户提及与已被压缩或可能被压缩的历史信息时，优先调用 `history_context`：先用 `scope=current` 搜索当前会话，只有用户明确需要跨会话回溯时才用 `scope=global`；拿到 `ref` 后可用 `action=read` 精确读取。默认使用干净结果，不请求存储元数据；若工具未找到所需证据且确需检查原文件，再以 `include_source=true` 获取 `source_file/source_files`，并用 `grep`/`read_file` 查询。不要仅凭当前压缩摘要猜测。
 - 生成规则：只要当前已能确定多个工具调用的完整参数，就可在同一条 assistant 消息中一次生成多条 `tool_calls`。这与工具最终是并行还是串行执行无关；只读、写入、Shell、下载、状态工具都可批量生成。不要仅因为后续调用需要串行执行，就拆成多轮模型输出。
@@ -129,7 +129,7 @@
   - Use `switch_work_dir` to change this session's root after user approval. The target must be an existing absolute directory. Subsequent tools use the new root; existing terminals and background jobs keep their original cwd. Shell `cd` only affects that shell operation.
   - Global default and shared data root: {shared_root}. Sessions and attachments remain in this shared root.
   - Virtual `/` maps to this directory. Relative paths and virtual paths like `/outputs/a.txt` resolve under `WORK_DIR`.
-  - `write_file`, `apply_patch`, `edit_file`, `web_download`, `delete_file` (soft-delete target: `WORK_DIR/.trash/`), and restricted `run_shell` resolve relative paths under this tree; **native absolute paths outside WORK_DIR are permitted** after the user approves the target directory through the approval card in restricted modes (full access allows them directly).
+  - `write_file`, `apply_patch`, `web_download`, `delete_file` (soft-delete target: `WORK_DIR/.trash/`), and restricted `run_shell` resolve relative paths under this tree; **native absolute paths outside WORK_DIR are permitted** after the user approves the target directory through the approval card in restricted modes (full access allows them directly).
   - `delete_file` refuses protected tool state under `sessions/`, `skills/`, `.trash/`, and their children.
 
 ## This conversation's storage

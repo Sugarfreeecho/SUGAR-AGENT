@@ -54,8 +54,8 @@ def test_actor_scoped_directory_in_im_feedback_and_compaction(family, monkeypatc
                                              parent_actor={**actor, "sender": "alice"})
     nested = manager.create_subagent_session(child, "嵌套任务", "generalPurpose", 2, parent_actor=actor)
     monkeypatch.setattr(manager, "_load_ui_events_for_active_runtime", Mock(side_effect=AssertionError))
-    denied = _identity_tool_decision(parent, "edit_file", SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest"))
-    result = _blocked_tool_result("edit_file", {}, "call", denied.reason, session_id=parent,
+    denied = _identity_tool_decision(parent, "apply_patch", SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest"))
+    result = _blocked_tool_result("apply_patch", {}, "call", denied.reason, session_id=parent,
                                   identity_denial=denied.constraints["identity_denial"])
     hint = result["tool_detail_llm"]
     assert child in hint and "修复登录页面" in hint and "空闲 · resume" in hint

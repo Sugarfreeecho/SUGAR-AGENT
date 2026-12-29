@@ -124,7 +124,7 @@ def test_gc_and_branch_preserve_diff_and_undo_restore(review, tmp_path):
     store, workspace = review
     target = workspace / 'file.txt'
     target.write_text('original\n', encoding='utf-8')
-    row = capture(store, workspace, 'edit_file', {'path': 'file.txt'},
+    row = capture(store, workspace, 'write_file', {'path': 'file.txt'},
                   lambda: target.write_text('changed\n', encoding='utf-8'))[0]
     index = store._load()
     record = index['records'][row['snapshot_id']]
@@ -154,7 +154,7 @@ def test_outbox_keeps_older_revision_diff_until_ack(review):
     old_blob = event['changes'][0]['diff_blob']
     index['review_events']['delivery'] = event
     store._save(index)
-    capture(store, workspace, 'edit_file', {'path': 'file.txt'},
+    capture(store, workspace, 'write_file', {'path': 'file.txt'},
             lambda: target.write_text('second\n', encoding='utf-8'), call='second')
     store._gc_blobs(store._load())
     fresh = type(store)(store.session_dir)
@@ -209,11 +209,17 @@ def test_old_pending_does_not_expire_an_active_or_foreign_executor(review, monke
     assert started.capture_id in store._load()['pending']
 
 
-def test_abandoned_capture_recovery_is_durable_and_undoable(review, monkeypatch):
+@pytest.mark.parametrize('legacy_edit', [False, True])
+def test_abandoned_capture_recovery_is_durable_and_undoable(review, monkeypatch, legacy_edit):
     store, workspace = review
     target = workspace / 'file.txt'
     target.write_text('before\n', encoding='utf-8')
     started = pending_capture(store, workspace)
+    if legacy_edit:
+        # An interrupted pre-upgrade review must use its recorded paths.
+        index = store._load()
+        index['pending'][started.capture_id]['tool'] = 'edit_file'
+        store._save(index)
     target.write_text('after\n', encoding='utf-8')
     monkeypatch.setattr(_load_store(), '_owner_alive', lambda _: False)
     assert store.recover_pending(current_run_id='new', current_turn_id='next') == 1
@@ -237,7 +243,7 @@ def test_completed_tool_recovers_inside_an_active_run_and_keeps_earliest_origin(
     target.write_text('unrecorded\n', encoding='utf-8')
     # An already-committed later revision must not replace the older capture's
     # origin when a previously failed post-tool snapshot is finally recovered.
-    capture(store, workspace, 'edit_file', {'path': 'file.txt'},
+    capture(store, workspace, 'write_file', {'path': 'file.txt'},
             lambda: target.write_text('latest\n', encoding='utf-8'), run='turn', call='later')
     assert store.recover_pending(current_run_id='active', current_turn_id='turn',
                                  execution_active=lambda _: True) == 0
@@ -260,7 +266,7 @@ def test_runtime_retries_failed_post_capture_before_next_tool(review, monkeypatc
     state = {'session_id': 'session', '_runtime_v2_run_id': 'active', '_change_review_turn_id': 'turn'}
     target = workspace / 'file.txt'
     target.write_text('original\n', encoding='utf-8')
-    token = callbacks['before_native_file_tool'](state, 'edit_file', {'path': str(target)}, 'first')
+    token = callbacks['before_native_file_tool'](state, 'write_file', {'path': str(target)}, 'first')
     target.write_text('after\n', encoding='utf-8')
     original_finish = module.FileChangeReviewStore.finish_capture
     monkeypatch.setattr(module.FileChangeReviewStore, 'finish_capture',
@@ -331,12 +337,12 @@ def test_tiny_diff_avoids_extra_blob_and_large_revision_externalizes(review, mon
     record = store._load()['records'][row['snapshot_id']]
     assert record['diff'] == row['diff'] and not record.get('diff_blob')
     assert len(list(store.blob_dir.glob('*.gz'))) == 1, 'only the content snapshot needs a file/fsync'
-    large = capture(store, workspace, 'edit_file', {'path': 'tiny.txt'},
+    large = capture(store, workspace, 'write_file', {'path': 'tiny.txt'},
         lambda: target.write_text('x' * 2048 + '\n', encoding='utf-8'), call='large')[0]
     record = store._load()['records'][row['snapshot_id']]
     assert 'diff' not in record and record['diff_blob']
     assert store.public_record(record)['diff'] == large['diff']
-    small = capture(store, workspace, 'edit_file', {'path': 'tiny.txt'},
+    small = capture(store, workspace, 'write_file', {'path': 'tiny.txt'},
         lambda: target.write_text('last\n', encoding='utf-8'), call='small')[0]
     record = store._load()['records'][row['snapshot_id']]
     assert record['diff'] == small['diff'] and 'diff_blob' not in record
@@ -347,7 +353,7 @@ def test_missing_diff_fails_before_any_workspace_mutation(review, action):
     store, workspace = review
     target = workspace / 'file.txt'
     target.write_text('before\n', encoding='utf-8')
-    row = capture(store, workspace, 'edit_file', {'path': 'file.txt'},
+    row = capture(store, workspace, 'write_file', {'path': 'file.txt'},
                   lambda: target.write_text('after\n', encoding='utf-8'))[0]
     if action == 'restore':
         store.undo([row['snapshot_id']], 'first-undo')

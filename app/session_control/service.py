@@ -17,6 +17,7 @@ from .configuration import (ConfigRepository, apply_metadata, configure_reposito
 from .errors import ControlError
 from .policy import Principal, READ, check_session, workspace_key
 from .store import digest
+from tool_registry import REMOVED_TOOL_ERRORS
 from agent_local_timing import LocalOperationTrace, local_step
 
 log = logging.getLogger(__name__)
@@ -728,7 +729,7 @@ class SessionControlService:
         optional = {ref_key(b["tool_ref"]) for b in tools.get("bindings", []) if b.get("required") is False}
         for ref in tools.get("allow", []) + tools.get("deny", []):
             if ref_key(ref) not in present and ref_key(ref) not in optional:
-                raise ControlError("tool_not_found", "Unknown tool: " + ref["name"], status=409)
+                raise ControlError("tool_not_found", REMOVED_TOOL_ERRORS.get(ref["name"]) or "Unknown tool: " + ref["name"], status=409)
         bindings = tools.setdefault("bindings", [])
         bound = {ref_key(b["tool_ref"]) for b in bindings}
         for ref in tools.get("allow", []):
@@ -742,7 +743,7 @@ class SessionControlService:
             if d is None:
                 if binding.get("required") is False:
                     continue
-                raise ControlError("tool_not_found", "Unknown bound tool", status=409)
+                raise ControlError("tool_not_found", REMOVED_TOOL_ERRORS.get(binding["tool_ref"]["name"], "Unknown bound tool"), status=409)
             schema = d.openai_definition()["function"].get("parameters", {})
             fingerprint = digest(schema)
             if binding.get("schema_digest") not in {None, fingerprint}:
@@ -788,7 +789,7 @@ class SessionControlService:
                         raise ControlError("unsupported_constraint", "URL semantics are not declared for this tool")
                 if rule["kind"] == "path":
                     names = {"read_file": {"path", "file_path"}, "write_file": {"path", "file_path"},
-                             "edit_file": {"path", "file_path"}, "delete_file": {"path", "file_path"},
+                             "delete_file": {"path", "file_path"},
                              "ls": {"path"}, "glob": {"path", "root"}, "grep": {"path"},
                              "run_shell": {"workdir", "working_dir"}, "terminal_open": {"cwd", "workdir"}}
                     trusted = (d.invocation_kind.value == "host" and d.owner == "core.tools") or (d.invocation_kind.value == "host_service" and d.owner == "execution-tools" and d.execution_name == "terminal_open")

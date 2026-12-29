@@ -9,7 +9,6 @@ import threading
 _WRITE_TOOLS_DEFAULT = {
     "write_file",
     "apply_patch",
-    "edit_file",
     "delete_file",
     "run_shell",
     "web_download",

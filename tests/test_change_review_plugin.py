@@ -330,11 +330,11 @@ def test_same_round_same_file_is_cumulative(review):
     path = workspace / "same.txt"
     path.write_text("a\nb\n", encoding="utf-8")
     first = capture(
-        store, workspace, "edit_file", {"path": "same.txt"},
+        store, workspace, "write_file", {"path": "same.txt"},
         lambda: path.write_text("a\nc\n", encoding="utf-8"), call="call-1",
     )[0]
     second = capture(
-        store, workspace, "edit_file", {"path": "same.txt"},
+        store, workspace, "write_file", {"path": "same.txt"},
         lambda: path.write_text("a\nc\nd\n", encoding="utf-8"), call="call-2",
     )[0]
     assert second["snapshot_id"] == first["snapshot_id"]
@@ -349,7 +349,7 @@ def test_noop_has_no_change_but_failed_tool_reports_actual_partial_write(review)
     store, workspace = review
     path = workspace / "unchanged.txt"
     path.write_text("same", encoding="utf-8")
-    assert capture(store, workspace, "edit_file", {"path": "unchanged.txt"}, lambda: None) == []
+    assert capture(store, workspace, "write_file", {"path": "unchanged.txt"}, lambda: None) == []
     assert capture(store, workspace, "apply_patch", {"patch": "invalid"}, lambda: None) == []
 
     started = store.begin_capture(
@@ -369,11 +369,11 @@ def test_same_round_return_to_baseline_is_not_undoable(review):
     path = workspace / "baseline.txt"
     path.write_text("before\n", encoding="utf-8")
     first = capture(
-        store, workspace, "edit_file", {"path": "baseline.txt"},
+        store, workspace, "write_file", {"path": "baseline.txt"},
         lambda: path.write_text("after\n", encoding="utf-8"),
     )[0]
     second = capture(
-        store, workspace, "edit_file", {"path": "baseline.txt"},
+        store, workspace, "write_file", {"path": "baseline.txt"},
         lambda: path.write_text("before\n", encoding="utf-8"), call="call-2",
     )[0]
     assert second["effective"] is False
@@ -893,7 +893,7 @@ def test_same_round_text_return_to_baseline_ignores_newline_only_rewrite(review)
     second = capture(
         store,
         workspace,
-        "edit_file",
+        "write_file",
         {"path": "roundtrip.py"},
         lambda: path.write_bytes(b"before\n"),
         run="newline-roundtrip",
@@ -949,7 +949,7 @@ def test_prepared_undo_can_roll_back_when_event_commit_fails(review):
     store, workspace = review
     path = workspace / "rollback.txt"; path.write_text("before", encoding="utf-8")
     change = capture(
-        store, workspace, "edit_file", {"path": "rollback.txt"},
+        store, workspace, "write_file", {"path": "rollback.txt"},
         lambda: path.write_text("after", encoding="utf-8"),
     )[0]
     store.undo([change["snapshot_id"]], "undo-rollback")
@@ -1041,7 +1041,7 @@ def test_undo_api_persists_ui_event_and_notifies_child_and_parent(review, tmp_pa
     store, workspace = review
     path = workspace / "api.txt"; path.write_text("before", encoding="utf-8")
     change = capture(
-        store, workspace, "edit_file", {"path": "api.txt"},
+        store, workspace, "write_file", {"path": "api.txt"},
         lambda: path.write_text("after", encoding="utf-8"),
     )[0]
 
@@ -1235,7 +1235,7 @@ def test_prepared_restore_can_roll_back_when_event_commit_fails(review):
     path = workspace / "rollback-restore.txt"
     path.write_text("before\n", encoding="utf-8")
     change = capture(
-        store, workspace, "edit_file", {"path": "rollback-restore.txt"},
+        store, workspace, "write_file", {"path": "rollback-restore.txt"},
         lambda: path.write_text("after\n", encoding="utf-8"),
     )[0]
     store.undo([change["snapshot_id"]], "undo-rb")
@@ -1287,7 +1287,7 @@ def test_restore_api_reapplies_and_persists_ui_event(review, tmp_path, monkeypat
     store, workspace = review
     path = workspace / "api-restore.txt"; path.write_text("before\n", encoding="utf-8")
     change = capture(
-        store, workspace, "edit_file", {"path": "api-restore.txt"},
+        store, workspace, "write_file", {"path": "api-restore.txt"},
         lambda: path.write_text("after\n", encoding="utf-8"),
     )[0]
     store.undo([change["snapshot_id"]], "api-undo-pre")
@@ -1432,7 +1432,7 @@ def test_temporary_graduation_keeps_preexisting_origin(review):
         lambda: agent_tools.write_file("graduate2.txt", content="temp\n", temporary=True),
     ) == []
     rows = capture(
-        store, workspace, "edit_file", {"path": "graduate2.txt"},
+        store, workspace, "write_file", {"path": "graduate2.txt"},
         lambda: path.write_text("base\nkept\n", encoding="utf-8"), call="call-2",
     )
     assert len(rows) == 1
@@ -1466,7 +1466,7 @@ def test_workspace_sweep_is_off_by_default(tmp_path, monkeypatch):
     # Declared file tools still work and stay byte-accurate.
     with agent_tools.tool_work_dir_override(workspace):
         rows = capture(
-            store, workspace, "edit_file", {"path": "tracked.txt"},
+            store, workspace, "write_file", {"path": "tracked.txt"},
             lambda: tracked.write_text("one\nchanged\n", encoding="utf-8"),
             run="shell-run", call="declared",
         )

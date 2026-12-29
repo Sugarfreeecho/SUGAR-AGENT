@@ -2187,7 +2187,6 @@ async def _execute_subagent_run(
             tool_name = str(ev.get("tool_name") or ev.get("name") or "")
             if tool_name in {
                 "write_file",
-                "edit_file",
                 "apply_patch",
                 "delete_file",
                 "web_download",

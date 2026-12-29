@@ -94,7 +94,7 @@ def initialize(host_module):
         observe_workspace=False,
     ):
         if tool_name not in {
-            "write_file", "edit_file", "apply_patch", "delete_file", "run_shell"
+            "write_file", "apply_patch", "delete_file", "run_shell"
         } and not observe_workspace:
             return None
         session_id = str((state or {}).get("session_id") or "")
@@ -155,7 +155,7 @@ def initialize(host_module):
         log_timing(state, store, 'before', started, tool=tool_name)
         # Per-capture membership, not a mutable per-run boolean: an external
         # observer may complete concurrently with a native file operation.
-        if capture is not None and not observe_workspace and tool_name in {'write_file', 'edit_file', 'apply_patch', 'delete_file'} and state.get('_change_review_batch_active'):
+        if capture is not None and not observe_workspace and tool_name in {'write_file', 'apply_patch', 'delete_file'} and state.get('_change_review_batch_active'):
             state.setdefault('_change_review_deferred_captures', {})[capture.capture_id] = True
         if capture is None and not (tool_name == 'write_file' and (tool_args or {}).get('temporary')):
             # No scan/declared path was possible. Keep this distinct from a

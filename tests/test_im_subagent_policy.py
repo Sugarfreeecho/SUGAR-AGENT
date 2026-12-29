@@ -43,7 +43,7 @@ def test_im_main_session_allows_readonly_task_and_sugar_plugin_tools_but_blocks_
             assert _identity_tool_decision("s-im-main", ok_tool, allow) is allow, ok_tool
 
         # 主会话拦截：写工具与非小Sugar写 MCP 工具，并明确引导改用后台 generalPurpose 子代理
-        for write_tool in ("write_file", "edit_file", "run_shell", other_write):
+        for write_tool in ("write_file", "apply_patch", "edit_file", "run_shell", other_write):
             denied = _identity_tool_decision("s-im-main", write_tool, allow)
             assert denied.outcome is DecisionOutcome.DENY, write_tool
             assert denied.rule_id == "im.main_session.delegate_to_subagent"

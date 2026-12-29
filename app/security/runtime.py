@@ -777,6 +777,7 @@ def classify_tool(
     effect = "read"
     if name in {"read_file", "ls", "list_dir", "glob", "grep"}:
         action = "fs.read"
+    # Old audit records still describe writes even after the executor was removed.
     elif name in {"write_file", "edit_file", "apply_patch"}:
         action, effect = "fs.write", "workspace_write"
     elif name == "delete_file":

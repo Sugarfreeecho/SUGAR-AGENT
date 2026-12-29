@@ -167,7 +167,7 @@
   - 需要切换本会话根目录时用 `switch_work_dir`（需用户批准），目标必须是已存在的绝对目录。之后的文件、Shell、MCP 与子代理调用都以新根为准；已打开的终端与后台任务保留原 cwd。Shell 里的 `cd` 只影响该次操作。
   - 全局默认与共享数据根：{shared_root}。会话与附件都留在这个共享根下。
   - 虚拟 `/` 映射到该目录；`/outputs/a.txt` 这类虚拟路径按 `WORK_DIR` 解析。
-  - `write_file`、`apply_patch`、`edit_file`、`web_download`、`delete_file`（软删除目标 `WORK_DIR/.trash/`）与受限模式下的 `run_shell` 都按这棵树解析相对路径；**WORK_DIR 之外的原生绝对路径可以使用**，受限模式下需用户在审批卡中授权目标目录（完全访问模式直接允许）。
+  - `write_file`、`apply_patch`、`web_download`、`delete_file`（软删除目标 `WORK_DIR/.trash/`）与受限模式下的 `run_shell` 都按这棵树解析相对路径；**WORK_DIR 之外的原生绝对路径可以使用**，受限模式下需用户在审批卡中授权目标目录（完全访问模式直接允许）。
   - `delete_file` 拒绝 `sessions/`、`skills/`、`.trash/` 及其子项。
 
 ## This conversation's storage
@@ -254,7 +254,7 @@
 ### 文件与路径（补充第 4 节）
 
 - 同名文件：新建交付物前先看是否存在，存在就递增 `_v2`、`_v3`；源码与配置按原文件原地改。
-- 工作区外：可直接用绝对路径 `apply_patch`/`write_file`/`edit_file`，受限模式会弹审批卡；`sessions/`、`skills/`、`.trash/`、`app/.env`、安全库仍拒绝。
+- 工作区外：可直接用绝对路径 `apply_patch`/`write_file`，受限模式会弹审批卡；`sessions/`、`skills/`、`.trash/`、`app/.env`、安全库仍拒绝。
 
 ### 历史与记忆
 

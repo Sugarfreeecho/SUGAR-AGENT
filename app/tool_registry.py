@@ -13,6 +13,13 @@ from types import MappingProxyType
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 
+# An old transcript must never be rebound to a plugin's short name.
+REMOVED_TOOL_ERRORS = MappingProxyType({
+    "edit_file": "edit_file has been removed. Read the current file with read_file, "
+                 "then use apply_patch with a fresh context diff. No edits were made.",
+})
+
+
 class ToolRegistryError(ValueError):
     """Base error for invalid or conflicting registrations."""
 
@@ -167,6 +174,9 @@ class ToolRegistry:
     def register(self, descriptor: ToolDescriptor) -> ToolDescriptor:
         if not isinstance(descriptor, ToolDescriptor):
             raise TypeError("descriptor must be a ToolDescriptor")
+        for name in (descriptor.name, descriptor.execution_name):
+            if name in REMOVED_TOOL_ERRORS:
+                raise ToolRegistryError(REMOVED_TOOL_ERRORS[name])
         existing = self._descriptors.get(descriptor.name)
         if existing is not None:
             raise DuplicateToolError(
@@ -219,6 +229,8 @@ class ToolRegistry:
         renamed: dict[str, ToolDescriptor] = {}
         for descriptor in self._descriptors.values():
             name = names.get(descriptor.name, descriptor.name)
+            if name in REMOVED_TOOL_ERRORS:
+                raise ToolRegistryError(REMOVED_TOOL_ERRORS[name])
             if name in renamed:
                 raise DuplicateToolError(f"Duplicate model tool name: {name!r}")
             if name != descriptor.name:
