@@ -239,7 +239,12 @@ def test_glob_filters_tempoutput_before_match_cap(tmp_path, monkeypatch):
     assert "more paths omitted" not in result
 
 
-def test_windows_index_glob_prunes_node_modules_and_falls_back_when_polluted(tmp_path, monkeypatch):
+def test_windows_index_glob_prunes_node_modules_and_falls_back_when_polluted(
+    tmp_path, monkeypatch, windows_search_index,
+):
+    from unittest.mock import Mock
+    import tool_glob
+
     (tmp_path / "src").mkdir()
     real = tmp_path / "src" / "real.py"
     real.write_text("", encoding="utf-8")
@@ -250,20 +255,23 @@ def test_windows_index_glob_prunes_node_modules_and_falls_back_when_polluted(tmp
     dep2.write_text("", encoding="utf-8")
 
     monkeypatch.setenv("GLOB_USE_WINDOWS_INDEX", "1")
-    monkeypatch.setattr(agent_tools.platform, "system", lambda: "Windows")
     monkeypatch.setenv("GLOB_MAX_MATCHES", "10")
-    monkeypatch.setattr(agent_tools, "_query_windows_search_index", lambda **_kw: [dep1, real])
+    windows_search_index.return_value = [dep1, real]
+    scan = Mock(wraps=tool_glob.recursive_glob)
+    monkeypatch.setattr(tool_glob, "recursive_glob", scan)
 
     res = agent_tools.glob("**/*.py", path=str(tmp_path))
-    assert "real.py" in res
-    assert "dep1.py" not in res
+    windows_search_index.assert_called_once()
+    scan.assert_not_called()
+    assert res == str(real.resolve())
 
     # If Windows Search TOP(max+1) was polluted by node_modules, fall back to filesystem.
     monkeypatch.setenv("GLOB_MAX_MATCHES", "1")
-    monkeypatch.setattr(agent_tools, "_query_windows_search_index", lambda **_kw: [dep1, dep2])
+    windows_search_index.return_value = [dep1, dep2]
     res_polluted = agent_tools.glob("**/*.py", path=str(tmp_path))
-    assert "real.py" in res_polluted
-    assert "dep1.py" not in res_polluted
+    assert windows_search_index.call_count == 2
+    scan.assert_called_once()
+    assert res_polluted == str(real.resolve())
 
 
 def test_read_tool_timeout_hot_reloads_and_handles_invalid_env(monkeypatch):

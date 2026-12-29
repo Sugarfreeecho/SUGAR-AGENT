@@ -19,6 +19,20 @@ if os.getenv("MYAGENT_TEST_DESKTOP_NOTIFY", "").strip() != "1":
 os.environ.setdefault("RUNTIME_V2_SNAPSHOT_INLINE_GRACE_MS", "50")
 
 
+@pytest.fixture
+def windows_search_index(monkeypatch):
+    """Select Windows Search only in agent_tools, keeping path_kernel on the native filesystem."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import agent_tools
+
+    query = Mock(return_value=[])
+    monkeypatch.setattr(agent_tools, "platform", SimpleNamespace(system=lambda: "Windows"))
+    monkeypatch.setattr(agent_tools, "_query_windows_search_index", query)
+    return query
+
+
 @pytest.fixture(autouse=True)
 def isolated_runtime_lifecycle(monkeypatch, tmp_path):
     app_dir = str(Path(__file__).resolve().parents[1] / "app")

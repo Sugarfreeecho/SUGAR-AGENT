@@ -3,6 +3,7 @@ import io
 import re
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -283,53 +284,46 @@ def test_ripgrep_unavailable_still_falls_back_to_python(monkeypatch, tmp_path):
     assert "sample.txt:1" in result
 
 
-def test_windows_index_glob_defaults_on_and_falls_back_on_empty_index(monkeypatch, tmp_path):
+def test_windows_index_glob_defaults_on_and_falls_back_on_empty_index(monkeypatch, tmp_path, windows_search_index):
     expected = tmp_path / "module.py"
     expected.write_text("", encoding="utf-8")
     monkeypatch.delenv("GLOB_USE_WINDOWS_INDEX", raising=False)
-    monkeypatch.setattr(agent_tools.platform, "system", lambda: "Windows")
-    monkeypatch.setattr(agent_tools, "_query_windows_search_index", lambda **_kwargs: [])
 
     result = agent_tools.glob("**/*.py", path=str(tmp_path))
 
-    assert "module.py" in result
+    windows_search_index.assert_called_once_with(
+        root=tmp_path.resolve(), filename_like="%.py", recursive=True,
+        max_results=agent_tools._glob_max_matches() + 1,
+    )
+    assert result == str(expected.resolve())
 
 
-def test_windows_index_glob_can_be_disabled(monkeypatch, tmp_path):
+def test_windows_index_glob_can_be_disabled(monkeypatch, tmp_path, windows_search_index):
     expected = tmp_path / "module.py"
     expected.write_text("", encoding="utf-8")
     monkeypatch.setenv("GLOB_USE_WINDOWS_INDEX", "0")
-    monkeypatch.setattr(agent_tools.platform, "system", lambda: "Windows")
-    monkeypatch.setattr(
-        agent_tools,
-        "_query_windows_search_index",
-        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("Windows index must stay disabled")),
-    )
 
     result = agent_tools.glob("**/*.py", path=str(tmp_path))
 
-    assert "module.py" in result
+    windows_search_index.assert_not_called()
+    assert result == str(expected.resolve())
 
 
-def test_windows_index_glob_uses_indexed_filename_results(monkeypatch, tmp_path):
+def test_windows_index_glob_uses_indexed_filename_results(monkeypatch, tmp_path, windows_search_index):
+    import tool_glob
+
     indexed = tmp_path / "indexed.py"
     indexed.write_text("", encoding="utf-8")
     monkeypatch.setenv("GLOB_USE_WINDOWS_INDEX", "1")
-    monkeypatch.setattr(agent_tools.platform, "system", lambda: "Windows")
-    monkeypatch.setattr(
-        agent_tools,
-        "_query_windows_search_index",
-        lambda **_kwargs: [indexed],
-    )
-    monkeypatch.setattr(
-        agent_tools.Path,
-        "glob",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("filesystem glob should not run")),
-    )
+    windows_search_index.return_value = [indexed]
+    scan = Mock(wraps=tool_glob.recursive_glob)
+    monkeypatch.setattr(tool_glob, "recursive_glob", scan)
 
     result = agent_tools.glob("**/*.py", path=str(tmp_path))
 
-    assert "indexed.py" in result
+    windows_search_index.assert_called_once()
+    scan.assert_not_called()
+    assert result == str(indexed.resolve())
 
 
 def test_removed_edit_cannot_be_invoked_or_advertised():
@@ -504,12 +498,27 @@ def test_search_and_listing_schemas_expose_fast_defaults():
 
 
 def test_tool_schemas_require_canonical_write_fields_without_forcing_strict_provider_mode():
+    from llm.transport import _responses_request_body
+
     schemas = {
         row["function"]["name"]: row["function"]["parameters"]
         for row in agent_tools.OPENAI_TOOL_DEFINITIONS
     }
 
-    assert all("additionalProperties" not in schema for schema in schemas.values())
+    # The schedule host validates closed argument sets locally. This does not opt
+    # the provider into strict mode or make optional fields required.
+    assert {name: schema["additionalProperties"] for name, schema in schemas.items()
+            if "additionalProperties" in schema} == {
+        "scheduled_tasks": False, "manage_scheduled_task": False,
+    }
+    assert schemas["scheduled_tasks"]["required"] == ["action"]
+    assert schemas["manage_scheduled_task"]["required"] == ["action"]
+    assert all("strict" not in row["function"] for row in agent_tools.OPENAI_TOOL_DEFINITIONS)
+    body, _ = _responses_request_body(
+        {"model": "test", "tools": agent_tools.OPENAI_TOOL_DEFINITIONS}, stream=False,
+    )
+    assert all("strict" not in tool for tool in body["tools"])
+    assert {tool["name"]: tool["parameters"] for tool in body["tools"]} == schemas
     assert schemas["write_file"]["required"] == ["contents"]
     assert "edit_file" not in schemas
     assert schemas["apply_patch"]["required"] == ["patch"]
