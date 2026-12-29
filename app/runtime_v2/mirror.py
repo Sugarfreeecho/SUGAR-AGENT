@@ -8,7 +8,7 @@ from agent_local_timing import local_timed, mark_local
 from .blob_store import BlobStore
 from .event_log import RuntimeEventLogBusyError, SessionEventLog
 from .event_schema import RuntimeEvent
-from .projector import RuntimeProjector
+from .projector import RuntimeProjector, TERMINAL_RUN_TYPES
 from .snapshot_store import SnapshotStore
 from .subagent_store import RuntimeSubagentStore
 
@@ -190,7 +190,10 @@ class RuntimeMirror:
             else:
                 snapshot = self.projector.project_incremental(snapshot, event)
             self.snapshots.stamp_event_log(session_id, snapshot, self.event_log.event_path(session_id))
-            self.snapshots.write_checkpointed(session_id, snapshot)
+            self.snapshots.write_checkpointed(
+                session_id, snapshot,
+                settled=event.type in TERMINAL_RUN_TYPES and not snapshot.get("active_runs"),
+            )
         except Exception as exc:
             logger.debug("Runtime V2 mirror incremental snapshot failed for session %s: %s", session_id, exc)
             self._refresh_snapshot(session_id)

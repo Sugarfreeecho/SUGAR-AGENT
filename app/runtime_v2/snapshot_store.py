@@ -9,9 +9,10 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional
 from agent_local_timing import local_timed, local_step
 
 from .event_log import (RuntimeEventLogBusyError, RuntimeEventLogCorruptionError,
@@ -22,10 +23,20 @@ from .versions import EVENT_SCHEMA_VERSION, PROJECTOR_VERSION
 logger = logging.getLogger(__name__)
 
 
+class _Publication(NamedTuple):
+    signature: tuple[bool, int, int, int, int]
+    snapshot: Dict[str, Any]
+    persisted: bool
+
+
 class SnapshotStore:
     """Rebuildable snapshot cache for faster refresh/debug reads."""
 
-    _memory_cache: Dict[str, tuple[tuple[bool, int, int], Dict[str, Any]]] = {}
+    # Serialized bytes are a proxy for retention, not an RSS limit. Walking
+    # every Python object on each incremental publication defeats copy-on-write.
+    _CACHE_FILE_BYTES = 64 * 1024 * 1024
+    _CACHE_ENTRIES = 64
+    _memory_cache: OrderedDict[str, _Publication] = OrderedDict()
     _memory_cache_lock = threading.Lock()
     _load_locks: Dict[str, threading.RLock] = {}
     _checkpoint_condition = threading.Condition(threading.Lock())
@@ -50,6 +61,34 @@ class SnapshotStore:
     def read(self, session_id: str) -> Dict[str, Any]:
         return copy.deepcopy(self._read_published(session_id))
 
+    @classmethod
+    def _publish_locked(cls, key: str, entry: _Publication, *, settled: bool = False) -> bool:
+        """Trim persisted entries and signal pressure at a run boundary."""
+        cache = cls._memory_cache
+        cache[key] = entry
+        cache.move_to_end(key)
+        if not entry.persisted:
+            if not settled:
+                return False  # Ordinary append stays O(1).
+            # Only ask for a checkpoint of the session that just settled.
+            return (len(cache) > cls._CACHE_ENTRIES
+                    or sum(item.signature[2] for item in cache.values()) > cls._CACHE_FILE_BYTES)
+        # A dirty entry can be many events ahead of disk even with no queued
+        # checkpoint. Only a successful write of that exact object unpins it.
+        # Count only reclaimable bytes here. Pinned work must not disable the
+        # read cache and force repeated JSON parsing on every other session.
+        if entry.signature[2] > cls._CACHE_FILE_BYTES:
+            # One outlier must not evict every other session before itself.
+            del cache[key]
+            return False
+        clean = [k for k, item in cache.items() if item.persisted]
+        size = sum(cache[k].signature[2] for k in clean)
+        for index, old_key in enumerate(clean):
+            if size <= cls._CACHE_FILE_BYTES and len(clean) - index <= cls._CACHE_ENTRIES:
+                break
+            size -= cache.pop(old_key).signature[2]
+        return False
+
     def _read_published(self, session_id: str) -> Dict[str, Any]:
         """Return the immutable, process-published snapshot object.
 
@@ -69,31 +108,40 @@ class SnapshotStore:
 
     def _load_published(self, session_id: str) -> Dict[str, Any]:
         path = self.path(session_id)
-        signature = self._file_signature(path)
         key = self._cache_key(path)
-        with self._memory_cache_lock:
-            cached = self._memory_cache.get(key)
-            if cached and cached[0] == signature:
-                return cached[1]
-        if not path.exists():
-            return {}
-        try:
-            with path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except Exception:
-            return {}
-        if not isinstance(data, dict):
-            return {}
-        with self._memory_cache_lock:
-            current = self._memory_cache.get(key)
-            if current and self._snapshot_seq(current[1]) >= self._snapshot_seq(data):
-                # A deferred checkpoint may have advanced the in-memory
-                # projection beyond the latest disk checkpoint.
-                self._memory_cache[key] = (signature, current[1])
-                data = current[1]
-            else:
-                self._memory_cache[key] = (signature, data)
-        return data
+        while True:
+            signature = self._file_signature(path)
+            with self._memory_cache_lock:
+                cached = self._memory_cache.get(key)
+                if cached and cached.signature == signature:
+                    self._memory_cache.move_to_end(key)
+                    return cached.snapshot
+            if not signature[0]:
+                return {}
+            try:
+                with path.open("r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except Exception:
+                return {}
+            if not isinstance(data, dict):
+                return {}
+            # A slow read can outlive both an atomic replace and eviction of
+            # the newer publication. Retry if the file changed under us.
+            after = self._file_signature(path)
+            with self._checkpoint_condition, self._memory_cache_lock:
+                if key in self._checkpoint_cancelled:
+                    return {}
+                current = self._memory_cache.get(key)
+                if current and current is not cached:
+                    return current.snapshot
+                if after != signature:
+                    continue
+                if (current and not current.persisted
+                        and self._snapshot_seq(current.snapshot) >= self._snapshot_seq(data)):
+                    self._publish_locked(key, current._replace(signature=signature))
+                    return current.snapshot
+                self._publish_locked(key, _Publication(signature, data, True))
+                return data
 
     def read_for_update(self, session_id: str) -> Dict[str, Any]:
         """Return the published cache object for projector copy-on-write use."""
@@ -102,22 +150,42 @@ class SnapshotStore:
         key = self._cache_key(path)
         with self._memory_cache_lock:
             cached = self._memory_cache.get(key)
-            if cached and cached[0] == signature:
-                return cached[1]
-        self._read_published(session_id)
+            if cached and cached.signature == signature:
+                self._memory_cache.move_to_end(key)
+                return cached.snapshot
+        loaded = self._read_published(session_id)
         with self._memory_cache_lock:
             cached = self._memory_cache.get(key)
-            return cached[1] if cached else {}
+            return cached.snapshot if cached else loaded
 
     def write(self, session_id: str, snapshot: Dict[str, Any]) -> None:
         path = self.path(session_id)
         key = self._cache_key(path)
         self._discard_pending_checkpoint(key, at_or_before_seq=self._snapshot_seq(snapshot))
+        with self._memory_cache_lock:
+            prior = self._memory_cache.get(key)
         with self._disk_lock_for(key):
             with self._cross_process_checkpoint_lock(path, timeout_seconds=None):
+                if self._checkpoint_is_cancelled(key):
+                    return
                 self._write_file(path, snapshot)
-        with self._memory_cache_lock:
-            self._memory_cache[key] = (self._file_signature(path), snapshot)
+                self._publish_written(key, path, snapshot, prior=prior)
+
+    def _publish_written(self, key, path, snapshot, *, prior=None) -> None:
+        """Keep the disk lock through publication. An explicit repair can
+        rewind its prior generation, never a concurrent deferred append.
+        """
+        signature = self._file_signature(path)
+        with self._checkpoint_condition, self._memory_cache_lock:
+            if key in self._checkpoint_cancelled:
+                return
+            current = self._memory_cache.get(key)
+            if (current and not current.persisted and current is not prior
+                    and current.snapshot is not snapshot
+                    and self._snapshot_seq(current.snapshot) >= self._snapshot_seq(snapshot)):
+                self._publish_locked(key, current._replace(signature=signature))
+            else:
+                self._publish_locked(key, _Publication(signature, snapshot, signature[0]))
 
     def _write_file(self, path: Path, snapshot: Dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,39 +229,37 @@ class SnapshotStore:
                 pass
 
     @local_timed("snapshot_publish")
-    def write_checkpointed(self, session_id: str, snapshot: Dict[str, Any]) -> bool:
+    def write_checkpointed(self, session_id: str, snapshot: Dict[str, Any], *, settled: bool = False) -> bool:
         """Publish in memory and schedule rebuildable disk checkpoints.
 
         ``events.jsonl`` remains the durable fact source. On restart, at most
         ``RUNTIME_V2_SNAPSHOT_CHECKPOINT_EVENTS - 1`` events are incrementally
         replayed into the rebuildable snapshot cache. Disk serialization and
-        ``fsync`` run on a per-session daemon worker so they cannot suspend the
+        ``fsync`` run on bounded background workers so they cannot suspend the
         ReAct hot path.
         """
         with local_step("snapshot_publish_path", min_ms=5):
             path = self.path(session_id)
             key = self._cache_key(path)
-        with local_step("snapshot_cancel_guard", min_ms=5):
-            with self._checkpoint_condition:
-                if key in self._checkpoint_cancelled:
-                    return False
         with local_step("snapshot_file_signature", min_ms=5):
             signature = self._file_signature(path)
         with local_step("snapshot_memory_publish", min_ms=5):
-            with self._memory_cache_lock:
-                self._memory_cache[key] = (signature, snapshot)
+            with self._checkpoint_condition, self._memory_cache_lock:
+                if key in self._checkpoint_cancelled:
+                    return False
+                pressure = self._publish_locked(key, _Publication(signature, snapshot, False), settled=settled)
+                checkpoint_in_flight = key in self._checkpoint_active or key in self._checkpoint_pending
         interval = max(1, int(os.getenv("RUNTIME_V2_SNAPSHOT_CHECKPOINT_EVENTS", "32")))
         last_seq = max(0, int(snapshot.get("last_seq") or 0))
         async_enabled = str(
             os.getenv("RUNTIME_V2_ASYNC_SNAPSHOT_CHECKPOINTS", "true")
         ).strip().lower() not in {"0", "false", "no", "off"}
         with local_step("snapshot_due_check", min_ms=5):
-            with self._checkpoint_condition:
-                checkpoint_in_flight = key in self._checkpoint_active or key in self._checkpoint_pending
             checkpoint_due = (
-                (not path.exists() and not checkpoint_in_flight)
+                (not signature[0] and not checkpoint_in_flight)
                 or last_seq <= 1
                 or last_seq % interval == 0
+                or pressure
             )
         if checkpoint_due and async_enabled:
             with local_step("snapshot_schedule", min_ms=5):
@@ -316,6 +382,9 @@ class SnapshotStore:
                     exc_info=True,
                 )
             finally:
+                # An idle worker otherwise pins its last snapshot and resolver
+                # indefinitely, even after eviction or session deletion.
+                del item, store, snapshot
                 with cls._checkpoint_condition:
                     cls._checkpoint_active.discard(key)
                     cls._checkpoint_condition.notify_all()
@@ -357,26 +426,18 @@ class SnapshotStore:
                 candidate_seq = self._snapshot_seq(snapshot)
                 if not self._candidate_matches_event_log(path, snapshot):
                     with self._memory_cache_lock:
-                        self._memory_cache.pop(key, None)
+                        current = self._memory_cache.get(key)
+                        if current and current.snapshot is snapshot:
+                            self._memory_cache.pop(key, None)
                     return
                 if disk_seq > candidate_seq:
                     with self._memory_cache_lock:
                         current = self._memory_cache.get(key)
-                        if not current or self._snapshot_seq(current[1]) < disk_seq:
+                        if not current or self._snapshot_seq(current.snapshot) < disk_seq:
                             self._memory_cache.pop(key, None)
                     return
                 self._write_file(path, snapshot)
-        if self._checkpoint_is_cancelled(key):
-            with self._memory_cache_lock:
-                self._memory_cache.pop(key, None)
-            return
-        signature = self._file_signature(path)
-        with self._memory_cache_lock:
-            current = self._memory_cache.get(key)
-            if current and self._snapshot_seq(current[1]) >= self._snapshot_seq(snapshot):
-                self._memory_cache[key] = (signature, current[1])
-            else:
-                self._memory_cache[key] = (signature, snapshot)
+                self._publish_written(key, path, snapshot)
 
     def cancel_checkpoint(self, session_id: str, timeout_seconds: float = 0.5) -> bool:
         """Cancel queued work and wait briefly for an active file handle to close."""
@@ -394,6 +455,13 @@ class SnapshotStore:
                     quiesced = False
                     break
                 self._checkpoint_condition.wait(timeout=remaining)
+        # A synchronous repair may already be writing under the same disk
+        # lock. Drain it within the original deadline, outside the condition.
+        if quiesced:
+            lock = self._disk_lock_for(key)
+            quiesced = lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+            if quiesced:
+                lock.release()
         with self._memory_cache_lock:
             self._memory_cache.pop(key, None)
         return quiesced
@@ -480,6 +548,9 @@ class SnapshotStore:
             current = event_path.stat()
         except OSError:
             return SnapshotStore._snapshot_seq(snapshot) == 0
+        identity = candidate_signature.get("identity")
+        if identity and identity != [int(current.st_dev), int(current.st_ino)]:
+            return False
         candidate_size = int(candidate_signature.get("size") or -1)
         candidate_mtime = int(candidate_signature.get("mtime_ns") or -1)
         if int(current.st_size) < candidate_size:
@@ -618,6 +689,8 @@ class SnapshotStore:
         snapshot = self._read_published(session_id)
         if self._signature_matches(snapshot, event_log.event_path(session_id)):
             return snapshot
+        if self._checkpoint_is_cancelled(self._cache_key(self.path(session_id))):
+            return {}
         with event_log.session_transaction(session_id):
             snapshot = self._read_published(session_id)
             if self._signature_matches(snapshot, event_log.event_path(session_id)):
@@ -653,8 +726,10 @@ class SnapshotStore:
             stat = event_path.stat()
         except OSError:
             return int(snapshot.get("last_seq") or 0) == 0
+        identity = signature.get("identity")
         return (
-            int(signature.get("size") or -1) == int(stat.st_size)
+            (not identity or identity == [int(stat.st_dev), int(stat.st_ino)])
+            and int(signature.get("size") or -1) == int(stat.st_size)
             and int(signature.get("mtime_ns") or -1) == int(stat.st_mtime_ns)
         )
 
@@ -678,12 +753,12 @@ class SnapshotStore:
         return safe
 
     @staticmethod
-    def _file_signature(path: Path) -> tuple[bool, int, int]:
+    def _file_signature(path: Path) -> tuple[bool, int, int, int, int]:
         try:
             stat = path.stat()
-            return True, int(stat.st_mtime_ns), int(stat.st_size)
+            return True, int(stat.st_mtime_ns), int(stat.st_size), int(stat.st_dev), int(stat.st_ino)
         except OSError:
-            return False, 0, 0
+            return False, 0, 0, 0, 0
 
     @staticmethod
     def _cache_key(path: Path) -> str:
