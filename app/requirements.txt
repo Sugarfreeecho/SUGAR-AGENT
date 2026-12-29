@@ -5,6 +5,7 @@ ddgs==9.0
 defusedxml
 fastapi==0.136.1
 httptools==0.6.1
+greenlet>=3.1,<4
 httpx
 ijson>=3.3,<4
 jsonschema>=4.23,<5

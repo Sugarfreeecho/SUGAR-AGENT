@@ -41,6 +41,7 @@ import httpx
 from openai import OpenAI
 import threading
 import model_profiles
+import agent_async_http
 from agent_local_timing import local_timed
 import cpu_pressure
 from llm import (
@@ -578,8 +579,8 @@ def warm_llm_connections(timeout: float = 20.0, include_fallbacks: bool = False)
             continue
         seen_hosts.add(host)
         try:
-            executor_http_client.post(
-                base_url.rstrip("/") + "/chat/completions",
+            agent_async_http.warm(
+                executor_http_client, base_url.rstrip("/") + "/chat/completions",
                 headers={"Authorization": "Bearer " + api_key,
                          "Content-Type": "application/json"},
                 json={"model": str(candidate.get("model") or ""),
@@ -595,38 +596,44 @@ def warm_llm_connections(timeout: float = 20.0, include_fallbacks: bool = False)
     return warmed
 
 
-def _pool_idle_connection_count() -> int:
-    try:
-        return len(executor_http_client._transport._pool._connections)
-    except Exception:
-        return -1
-
-
-# Monotonic timestamp of the last request that exercised the pooled LLM
-# connection, used to decide whether a message-time warm-up is needed.
 _last_llm_connection_use: Optional[float] = None
+_rewarm_lock = threading.Lock()
+
+
+def _llm_pool_recent(idle_seconds: float) -> bool:
+    last = _last_llm_connection_use
+    if last is None or time.monotonic() - last >= idle_seconds:
+        return False
+    if agent_async_http.available():
+        # The async pool belongs to its I/O thread. Inspecting the idle sync
+        # pool here would trigger another billable probe on every message.
+        return True
+    try:
+        return bool(executor_http_client._transport._pool._connections)
+    except Exception:
+        return True
 
 
 def warm_llm_connections_if_stale(idle_seconds: float = 240.0, timeout: float = 20.0) -> bool:
-    """Warm the pooled LLM connection only when it has probably been evicted.
+    return not _llm_pool_recent(idle_seconds) and bool(warm_llm_connections(timeout=timeout))
 
-    The pool drops idle connections after ``keepalive_expiry`` (300 s). Startup
-    warming therefore goes stale for a user who leaves the window open longer than
-    that; measured, a 310 s idle gap costs a fresh 371 ms connect. Pre-warming at
-    the moment a message arrives covers exactly that case, and the check keeps it
-    free the rest of the time: if a connection was used recently there is nothing
-    to do.
 
-    Returns True when a warm-up actually ran.
-    """
-    global _last_llm_connection_use
-    if _pool_idle_connection_count() == 0:
-        pass  # nothing pooled: definitely worth warming
-    elif _last_llm_connection_use is not None and (
-        time.monotonic() - _last_llm_connection_use
-    ) < idle_seconds:
-        return False
-    return bool(warm_llm_connections(timeout=timeout))
+def schedule_llm_rewarm() -> None:
+    """Coalesce cold-start probes across concurrent turns and UI startup."""
+    if _llm_pool_recent(240.0) or not _rewarm_lock.acquire(blocking=False):
+        return
+
+    def run():
+        try:
+            warm_llm_connections_if_stale()
+        finally:
+            _rewarm_lock.release()
+
+    try:
+        threading.Thread(target=run, name="llm-conn-rewarm", daemon=True).start()
+    except BaseException:
+        _rewarm_lock.release()
+        raise
 
 
 def _note_llm_connection_use() -> None:
@@ -1258,18 +1265,12 @@ class RequestResponseLogger(httpx.Client):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.interactions = []
-        # Two hazards shape this design:
-        #   * hedged calls issue concurrent requests, so a shared slot would
-        #     cross-contaminate them;
-        #   * httpx can drive the actual send on a pool thread while the trace was
-        #     armed on the caller's thread (measured: arming on the caller, the
-        #     real `send` inside a worker thread).
-        # So the armed context is thread-local (concurrency-safe) and every trace
-        # event also publishes the newest snapshot. A reader prefers its own
-        # thread's context and otherwise takes the published one, which is the
-        # request that actually ran.
-        self._trace_local = threading.local()
-        self._trace_pending: Optional[Dict[str, Any]] = None
+        # Only the built-in JSON client can be mirrored by AsyncClient.
+        # Custom transports, auth, hooks and mounts retain their own send path.
+        self._model_http_options = (
+            dict(kwargs) if not args and kwargs.keys() <= {"timeout", "limits", "trust_env"} else None
+        )
+        self._trace_context = ContextVar("http_transport_trace", default=None)
         self._last_trace: Optional[Dict[str, Any]] = None
 
     def build_request(self, *args, **kwargs):
@@ -1278,23 +1279,18 @@ class RequestResponseLogger(httpx.Client):
             return super().build_request(*args, **kwargs)
 
     def start_transport_trace(self) -> None:
-        """Arm a trace for the next request issued from this thread.
-
-        Deliberately thread-local only. A shared slot would let concurrent
-        (hedged) requests overwrite each other, which is a worse failure than a
-        missing metric.
-        """
+        """Arm this context only. First-token attempts can share an OS thread."""
         from agent_request_timing import current_request_trace
 
-        self._trace_local.current = {
+        self._trace_context.set({
             "started_at": time.perf_counter(),
             "events": [],
             "metrics": {},
             "local_request_trace": current_request_trace(),
-        }
+        })
 
     def _armed_context(self) -> Optional[Dict[str, Any]]:
-        current = getattr(self._trace_local, "current", None)
+        current = self._trace_context.get()
         return current if isinstance(current, dict) else None
 
     @staticmethod
@@ -1309,27 +1305,19 @@ class RequestResponseLogger(httpx.Client):
         }
 
     def snapshot_transport_trace(self) -> Dict[str, Any]:
-        """This thread's in-flight trace when it has one, else the published one.
-
-        The local slot is authoritative when populated: concurrent requests each
-        own theirs. It is empty for the thread that armed the trace but delegated
-        the send to a pool thread, and there the published snapshot is the
-        request that actually ran.
-        """
+        """Prefer this attempt, then the published trace of this request."""
+        group = agent_async_http.current()
         local = self._snapshot_of(self._armed_context())
         if local.get("metrics"):
             return local
-        published = self._snapshot_of(self._last_trace)
+        published = self._snapshot_of(group.last_trace if group else self._last_trace)
         if published.get("metrics"):
             return published
         return local or published
 
     def finish_transport_trace(self) -> Dict[str, Any]:
         snapshot = self.snapshot_transport_trace()
-        try:
-            del self._trace_local.current
-        except AttributeError:
-            pass
+        self._trace_context.set(None)
         return snapshot
 
     @staticmethod
@@ -1359,6 +1347,11 @@ class RequestResponseLogger(httpx.Client):
     def send(self, request, *args, **kwargs):
         from agent_request_timing import mark_send_path
         mark_send_path("http_client_send_called")
+        group = agent_async_http.current()
+        delegate = super().send
+        if group is not None:
+            from functools import partial
+            delegate = partial(agent_async_http.send, self)
         # Bind the armed context to this request so the callbacks keep writing
         # into it regardless of which thread drives the request, and so
         # concurrent requests cannot share one slot.
@@ -1385,13 +1378,21 @@ class RequestResponseLogger(httpx.Client):
                     threading.get_ident(), self._trace_miss_count, request.url,
                 )
             request.extensions = extensions
-            return super().send(request, *args, **kwargs)
+            response = delegate(request, *args, **kwargs)
+            _note_llm_connection_use()
+            return response
 
         extensions["_myagent_trace_context"] = current
         started_at = float(current.get("started_at") or time.perf_counter())
         metrics = current.setdefault("metrics", {})
         metrics["request_bytes"] = self._request_body_bytes(request)
-        self._last_trace = self._snapshot_of(current)
+
+        def publish():
+            if group is not None:
+                group.last_trace = self._snapshot_of(current)
+            else:
+                self._last_trace = self._snapshot_of(current)
+        publish()
 
         def _trace(event_name: str, info: Dict[str, Any]) -> None:
             # httpcore trace names are intentionally retained verbatim so
@@ -1437,14 +1438,14 @@ class RequestResponseLogger(httpx.Client):
                     metrics["server_wait_ms"] = max(0, at_ms - wait_started)
             # Publish continuously: a reader that arrives before the request
             # finishes still sees this request's numbers instead of zero.
-            self._last_trace = self._snapshot_of(current)
+            publish()
 
         extensions["trace"] = _trace
         request.extensions = extensions
 
         _send_started = time.perf_counter()
         mark_send_path("http_transport_delegate_entered")
-        response = super().send(request, *args, **kwargs)
+        response = delegate(request, *args, **kwargs)
         _note_llm_connection_use()
         # Wall time of the whole delegate call: request write + server + the
         # response-header round trip. Subtracting ``server_wait_ms`` leaves the
@@ -1455,7 +1456,7 @@ class RequestResponseLogger(httpx.Client):
         except (TypeError, ValueError):
             response_length = 0
         metrics["response_content_length"] = max(0, response_length)
-        self._last_trace = self._snapshot_of(current)
+        publish()
         return response
 
     def request(self, method, url, **kwargs):
@@ -2058,7 +2059,7 @@ class _FallbackCompletions:
                             adopt(item)
                         return result
                     except Exception as exc:
-                        egress = check_local_egress(exc, item)
+                        egress = agent_async_http.blocking(check_local_egress, exc, item)
                         if egress.offline_error is not None:
                             raise egress.offline_error from exc
                         if egress.host_dns_failure and retry_index < retry_attempts:
@@ -2089,7 +2090,7 @@ class _FallbackCompletions:
                                 _redact_runtime_log_text(exc),
                             )
                             if retry_backoff > 0:
-                                time.sleep(retry_backoff)
+                                agent_async_http.sleep(retry_backoff)
                             continue
                         if (
                             request_has_media
@@ -2135,7 +2136,7 @@ class _FallbackCompletions:
                     # 内层重试循环已判定本机离线并包装；此处必须放行，
                     # 不能把“暂停回退”信号当作普通候选失败继续切换。
                     raise
-                egress = check_local_egress(exc, item)
+                egress = agent_async_http.blocking(check_local_egress, exc, item)
                 if egress.offline_error is not None:
                     logger.info(
                         "本机出网不可用，暂停模型回退: model=%s reason=%s",
@@ -2909,7 +2910,7 @@ class ExecutorLLMClient:
                 }
                 return result
             except Exception as exc:
-                egress = check_local_egress(exc, item)
+                egress = agent_async_http.blocking(check_local_egress, exc, item)
                 if egress.offline_error is not None:
                     raise egress.offline_error from exc
                 last_error = exc
@@ -3136,7 +3137,8 @@ class ExecutorLLMClient:
                         self._last_successful_candidate_key = circuit_key
                     # 会话绑定跟随实际服务者（右下角选择器同步）；仅在
                     # fallback 接管（非第一候选）或绑定漂移时真正写盘。
-                    self._maybe_adopt_fallback_profile(item)
+                    if self._bound_session_id:
+                        agent_async_http.blocking(self._maybe_adopt_fallback_profile, item)
                     return
                 except Exception as exc:
                     # Once visible output exists, switching providers would splice two
@@ -3147,7 +3149,7 @@ class ExecutorLLMClient:
                         # The preview is visible, but no answer was committed.
                         # Close it before another attempt and discard its reasoning.
                         yield TransportEvent("reasoning_reset")
-                    egress = check_local_egress(exc, item)
+                    egress = agent_async_http.blocking(check_local_egress, exc, item)
                     if egress.offline_error is not None:
                         raise egress.offline_error from exc
                     if egress.host_dns_failure and retry_index < retry_attempts:
@@ -3178,7 +3180,7 @@ class ExecutorLLMClient:
                             _redact_runtime_log_text(exc),
                         )
                         if retry_backoff > 0:
-                            time.sleep(retry_backoff)
+                            agent_async_http.sleep(retry_backoff)
                         continue
                     if (
                         request_has_media

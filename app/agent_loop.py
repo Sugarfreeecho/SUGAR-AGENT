@@ -9570,7 +9570,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     _run_early_tool_call(idx, tc, cancel_event=early_cancel_event)
                 )
 
-            from agent_request_executor import run_request_worker
+            from agent_request_executor import run_model_request
             from agent_request_timing import new_request_trace, request_timing_scope
             local_request_trace = None
             stream_error: Optional[BaseException] = None
@@ -9613,6 +9613,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     reasoning_effort=EXECUTOR_REASONING_EFFORT,
                     request_context=transport_request_context,
                     should_abort=stream_abort_event.is_set,
+                    cancel_via_task=True,
                     transport_observer=executor_http_client,
                     emit_deltas=bool(llm_runtime_policy.get("emit_deltas", True)),
                     on_stream_activity=stream_activity.touch,
@@ -9657,8 +9658,16 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     _stream_fallback_adopted,
                 )
                 stream_task = asyncio.create_task(
-                    run_request_worker(_run_stream_worker_logged, trace=local_request_trace)
+                    run_model_request(iter_client, _run_stream_worker_logged, trace=local_request_trace)
                 )
+                def _report_dispatch_error(task, _queue=sync_q, _done=stream_worker_done_event):
+                    # Initialization can fail before the worker owns the queue.
+                    if not task.cancelled() and task.exception() is not None and not _done.is_set():
+                        _done.set()
+                        _queue.put(("err", task.exception()))
+                        _queue.put(None)
+
+                stream_task.add_done_callback(_report_dispatch_error)
                 stream_loop = asyncio.get_running_loop()
                 steer_control = _steer_control_from_state(state)
                 steer_signal = (
@@ -10365,7 +10374,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     try:
                         api_resp = await _await_steerable(
                             state,
-                            run_request_worker(_run_completion_worker_logged, trace=local_request_trace),
+                            run_model_request(iter_client, _run_completion_worker_logged, trace=local_request_trace),
                             emit,
                             "llm_request",
                         )
@@ -12754,15 +12763,8 @@ async def astream_events(
     # below instead of delaying it, and only when the pool has actually gone
     # cold (no-op otherwise).
     try:
-        import threading as _threading
-
-        from agent_harness import warm_llm_connections_if_stale
-
-        _threading.Thread(
-            target=warm_llm_connections_if_stale,
-            name="llm-conn-rewarm",
-            daemon=True,
-        ).start()
+        from agent_harness import schedule_llm_rewarm
+        schedule_llm_rewarm()
     except Exception:
         logger.debug("message-time connection re-warm skipped", exc_info=True)
 

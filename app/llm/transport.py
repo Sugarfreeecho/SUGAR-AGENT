@@ -740,6 +740,8 @@ class OpenAIResponsesTransport:
         # drains or closes it. The exclusive lane belongs to that stream, not
         # to either thread. A thread-owned RLock leaks on this handoff.
         self._websocket_lock = threading.Lock()
+        # Reserve the automatic WS lane before a blocking worker is submitted.
+        self._websocket_dispatch = threading.Lock()
         # close() may be called by a consumer while the generator is paused.
         # Protect socket operations separately and never hold this across yield.
         self._websocket_io = threading.RLock()
@@ -764,6 +766,11 @@ class OpenAIResponsesTransport:
 
     def _websocket_enabled(self, body: Optional[Dict[str, Any]] = None) -> bool:
         if self.websocket_mode == "disabled" or not self._official_openai_endpoint():
+            return False
+        from agent_async_http import current
+        if current() is not None:
+            # The auto lane is occupied. Use the same body and state plan over
+            # HTTP before sending anything. Explicit WS uses blocking workers.
             return False
         if body and body.get("extra_body"):
             # ``extra_body`` is an SDK HTTP escape hatch, not a Responses

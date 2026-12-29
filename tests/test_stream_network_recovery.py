@@ -159,6 +159,10 @@ def _run_http_scenario(scratch: Path, mode: str) -> None:
 
     async def collect():
         async for event in agent.astream_events("Finish the task.", session_id=sid):
+            # V2 sends a sequence receipt without a top-level UI type.
+            if "type" not in event:
+                assert event.get("skip_ui") and event["runtime_event"]["type"] == "user_turn_committed"
+                continue
             events.append(event)
 
     async def scenario():

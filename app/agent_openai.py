@@ -41,6 +41,7 @@ from llm import TransportEvent, merge_streamed_tool_name
 from llm.types import HttpStreamTransportError, response_status_code, safe_response_text
 from json_encoding import encode_plain_json, _orjson as _wire_orjson
 import log_safety
+import agent_async_http
 
 logger = logging.getLogger(__name__)
 
@@ -2158,22 +2159,16 @@ class _LogicalRequestBudget:
             return self._physical_started >= OPENAI_TOTAL_REQUEST_BUDGET
 
 
-_RECOVERY_BUDGET_LOCAL = threading.local()
+_RECOVERY_BUDGET = contextvars.ContextVar("llm_recovery_budget", default=None)
 
 
 def _bind_recovery_budget(budget: Optional[_LogicalRequestBudget]) -> None:
-    if budget is None:
-        try:
-            del _RECOVERY_BUDGET_LOCAL.current
-        except AttributeError:
-            pass
-        return
-    _RECOVERY_BUDGET_LOCAL.current = budget
+    _RECOVERY_BUDGET.set(budget)
 
 
 def _claim_additional_recovery_request() -> bool:
     """Claim a nested physical request, such as a fallback model candidate."""
-    budget = getattr(_RECOVERY_BUDGET_LOCAL, "current", None)
+    budget = _RECOVERY_BUDGET.get()
     return True if budget is None else bool(budget.claim())
 
 
@@ -2474,9 +2469,10 @@ def run_chat_completion_stream_worker(
     request_timeout: Optional[float] = None,
     request_context: Optional[Any] = None,
     on_stream_activity: Optional[Callable[[], None]] = None,
+    cancel_via_task: bool = False,
 ) -> None:
     """
-    在后台线程中跑 chat.completions(stream=True)。
+    在模型工作线程或异步网络循环中跑 chat.completions(stream=True)。
     经 sync_q 投递：("reasoning", str)、("content", str)、("turn", AssistantTurn)；
     失败时 ("err", Exception)；最后一定放入 None。
     """
@@ -2589,7 +2585,8 @@ def run_chat_completion_stream_worker(
             active_streams_lock = threading.Lock()
             in_flight_roles: set[str] = set()
             race_cancelled = threading.Event()
-            race_results: "Queue[Tuple[str, str, Any]]" = Queue()
+            group = agent_async_http.current()
+            race_results = agent_async_http.RaceQueue() if group else Queue()
 
             def open_until_first_token(
                 request_role: str,
@@ -2724,9 +2721,19 @@ def run_chat_completion_stream_worker(
                     path.mark("thread_scheduled")
 
                 def run_first_token_request():
+                    if group and transport_observer is not None:
+                        # The parent context may already have an armed trace.
+                        # Each attempt must own its mutable metric buffers.
+                        try:
+                            transport_observer.start_transport_trace()
+                        except Exception:
+                            logger.debug("Unable to arm attempt trace", exc_info=True)
                     with send_path_scope(request_role, path=path):
                         open_until_first_token(request_role)
 
+                if group:
+                    group.spawn(run_first_token_request)
+                    return True
                 threading.Thread(
                     target=contextvars.copy_context().run,
                     args=(run_first_token_request,),
@@ -2787,10 +2794,17 @@ def run_chat_completion_stream_worker(
                                     hedges_used,
                                     first_token_hedge_limit,
                                 )
+                        # The main async caller cancels its task on abort.
+                        # Wake only for a result, hedge or deadline. Standalone
+                        # callers with an external abort flag still need polling.
                         wait_timeout = 0.05
+                        if group and (cancel_via_task or should_abort is None):
+                            wait_timeout = max(0.001, logical_deadline_at - time.monotonic())
                         if (
                             hedges_used < first_token_hedge_limit
                             and OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC > 0
+                            and len(in_flight_roles) < OPENAI_MAX_INFLIGHT_REQUESTS
+                            and not request_budget.exhausted
                         ):
                             next_hedge_at = (
                                 OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC
@@ -2849,6 +2863,8 @@ def run_chat_completion_stream_worker(
                 if winner_outcome != "complete":
                     stream, stream_iter, prefetched_stream_chunks = winner_payload
                 race_cancelled.set()
+                if group:
+                    group.cancel_losers()
                 with active_streams_lock:
                     losing_streams = [
                         candidate_stream
@@ -2867,6 +2883,8 @@ def run_chat_completion_stream_worker(
                 break
             except Exception as e:
                 race_cancelled.set()
+                if group:
+                    group.cancel_losers()
                 with active_streams_lock:
                     streams_to_close = list(active_streams.values())
                 for pending_stream in streams_to_close:
@@ -2910,7 +2928,7 @@ def run_chat_completion_stream_worker(
                     _redact_runtime_log_text(e),
                 )
                 put_stream_timing("retry_sleep", attempt=attempt + 1, delay_ms=int(delay * 1000), error=type(e).__name__)
-                time.sleep(delay)
+                agent_async_http.sleep(delay)
                 attempt += 1
         if complete_response is not None:
             sync_q.put(("complete_response", complete_response))
