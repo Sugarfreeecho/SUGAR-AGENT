@@ -529,15 +529,13 @@ def test_subagent_prompt_and_file_attachment_share_image_modality_routing(tmp_pa
         assert not any(message["role"] == "system" for message in text_params)
 
 
-def test_task_tool_description_stays_short_and_defers_media_routing_to_skill():
+def test_task_tool_description_stays_short_and_defers_media_routing_to_skill(monkeypatch, tmp_path):
     """The task description is deliberately terse; media routing lives in the skill reference."""
-    from pathlib import Path
-
-    from agent_tools import OPENAI_TOOL_DEFINITIONS
+    import agent_tools
 
     task_tool = next(
         item
-        for item in OPENAI_TOOL_DEFINITIONS
+        for item in agent_tools.OPENAI_TOOL_DEFINITIONS
         if item.get("function", {}).get("name") == "task"
     )["function"]
 
@@ -547,11 +545,20 @@ def test_task_tool_description_stays_short_and_defers_media_routing_to_skill():
     assert "sugar-agent-manual" in task_tool["description"]
     assert "references/03-tools.md" in task_tool["description"]
 
-    # The routing rules moved into the skill reference and must still be there.
-    skill = (
-        Path(__file__).resolve().parents[1]
-        / "workspace/skills/sugar-agent-manual/references/03-tools.md"
-    ).read_text(encoding="utf-8")
+    # Follow the same discovery, activation and file-read path as a fresh install.
+    skills = ROOT / "workspace" / "skills"
+    manual = skills / "sugar-agent-manual"
+    monkeypatch.setattr(agent_tools, "SKILLS_DIR", skills)
+    monkeypatch.setattr(agent_tools, "SKILL_STATE_PATH", tmp_path / "skill_states.json")
+    agent_tools.invalidate_skills_cache()
+    try:
+        assert "<name>sugar-agent-manual</name>" in agent_tools.get_skills_catalog()
+        entry = agent_tools.tools["activate_skill"](skill_name="sugar-agent-manual")
+        assert f"Skill root directory: {manual}" in entry
+        assert "references/03-tools.md" in entry
+        skill = agent_tools.tools["read_file"](path=str(manual / "references" / "03-tools.md"))
+    finally:
+        agent_tools.invalidate_skills_cache()
     for phrase in (
         "file_attachments",
         "read_file",
@@ -559,6 +566,10 @@ def test_task_tool_description_stays_short_and_defers_media_routing_to_skill():
         "best-of-n-runner",
         "worktree",
         "readonly=true",
+        'action="steer"',
+        'action="resume"',
+        'action="collect"',
+        "自动通知",
     ):
         assert phrase in skill, phrase
 

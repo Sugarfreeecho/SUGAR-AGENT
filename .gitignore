@@ -33,6 +33,15 @@ design-previews/
 # Local runtime/workspace data
 TempOutput/
 workspace/
+# The default skill library also supplies the desktop packaging allowlist.
+# Keep only the built-in tool manual in source control, never user skills or sessions.
+!/workspace/
+/workspace/**
+!/workspace/skills/
+!/workspace/skills/sugar-agent-manual/
+!/workspace/skills/sugar-agent-manual/SKILL.md
+!/workspace/skills/sugar-agent-manual/references/
+!/workspace/skills/sugar-agent-manual/references/03-tools.md
 .myagent/
 .sugaragent/
 .config/

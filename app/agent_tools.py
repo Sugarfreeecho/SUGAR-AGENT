@@ -4772,20 +4772,19 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _openai_function_schema(
         "run_shell",
-        "Run a shell command with this host's executor (see `## Environment`), cwd=WORK_DIR unless "
-        "workdir is set; timeout <=600000 ms. Use run_in_background=true for long jobs (read with "
-        "job_output). Outside-workspace paths, network and destructive commands go through approval; "
-        "Agent lifecycle processes are protected. Write complex scripts with write_file(temporary=true) "
-        "and run the returned path. Each process is under a memory cap (default 25% of physical RAM, "
-        "2048-32768 MB); raise it with memory_limit_mb if a command legitimately needs more. Syntax, "
-        "quoting and terminal details: sugar-agent-manual -> references/03-tools.md.",
+        "Run a shell command using the host executor (see `## Environment`). Default workdir is "
+        "WORK_DIR, timeout <=600000 ms. For long jobs use run_in_background=true, then job_output. "
+        "Outside-workspace paths, network and destructive commands go through approval. Agent lifecycle "
+        "processes are protected. For complex scripts use write_file(temporary=true) and run the returned "
+        "path. For Windows jobs, memory_limit_mb sets the per-process cap (default 25% of physical RAM, "
+        "2048-32768 MB). See sugar-agent-manual -> references/03-tools.md for syntax, quoting and terminals.",
         {
             "command": {"type": "string", "description": "Complete shell command line."},
             "workdir": {"type": "string", "description": "Directory under workspace (relative to workspace root, or absolute). Omit for workspace root. '.' means workspace root."},
             "timeout_ms": {"type": "integer", "description": "Foreground wait in milliseconds (default 30000, maximum 600000). With execution-tools enabled, a still-running authorized command is promoted to a background job.", "default": 30000, "minimum": 1, "maximum": 600000},
             "login": {"type": "boolean", "description": "Use a login shell when the selected executor supports it.", "default": True},
             "run_in_background": {"type": "boolean", "description": "Start an owned background job and return its id immediately.", "default": False},
-            "memory_limit_mb": {"type": "integer", "description": "Per-process committed-memory cap in MB for this call. Omit to use RUN_SHELL_PROCESS_MEMORY_MB (default: 25% of physical RAM, clamped to 2048-32768). 0 means no cap for this call.", "minimum": 0, "maximum": 1048576},
+            "memory_limit_mb": {"type": "integer", "description": "Windows Job Object committed-memory cap in MB per process. Omit to use RUN_SHELL_PROCESS_MEMORY_MB (default 25% of physical RAM, clamped to 2048-32768). 0 means no cap for this call.", "minimum": 0, "maximum": 1048576},
         },
         ["command"],
     ),
