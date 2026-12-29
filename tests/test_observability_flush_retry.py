@@ -95,3 +95,30 @@ def test_cancelled_callback_cannot_take_new_configuration_timer(tmp_path,monkeyp
     assert obs._flush_timers['s'] is new_timer
     obs.flush()
     assert json.loads(obs._path('s').read_text(encoding='utf8'))['runs'][0]['run_id']=='new'
+
+
+def test_concurrent_heartbeats_share_timer_and_forcing_one_keeps_others(tmp_path, monkeypatch):
+    import runtime_observability as obs
+    obs.configure(tmp_path)
+    monkeypatch.setattr(obs, "_FLUSH_DELAY_SEC", .1)
+    complete = threading.Event()
+    write = obs._write
+
+    def track(sid, data):
+        write(sid, data)
+        if sid == "49":
+            complete.set()
+
+    with obs._lock:
+        for i in range(50):
+            obs.start_run(str(i), "running")
+            obs.record_usage(str(i), "running", {"tokens": i + 1})
+        monkeypatch.setattr(obs, "_write", track)
+        assert len(set(obs._flush_timers.values())) == 1
+        obs.flush("0")
+        assert len(obs._flush_timers) == 49
+    assert complete.wait(3)
+    with obs._lock:
+        assert not obs._flush_timers and not obs._flush_deadlines
+        for i in range(50):
+            assert json.loads(obs._path(str(i)).read_text())["runs"][0]["usage"]["tokens"] == i + 1

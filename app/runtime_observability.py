@@ -34,6 +34,7 @@ _cache: Dict[str, dict] = {}
 _versions: Dict[str, int] = {}
 _configuration_epoch = 0
 _flush_timers: Dict[str, threading.Timer] = {}
+_flush_deadlines: Dict[str, float] = {}
 _flush_failures: set[str] = set()
 _active_runs: set[tuple[str, str]] = set()
 _FLUSH_DELAY_SEC = max(
@@ -88,6 +89,7 @@ def configure(
         for timer in _flush_timers.values():
             timer.cancel()
         _flush_timers.clear()
+        _flush_deadlines.clear()
         _flush_failures.clear()
         _cache.clear()
         _versions.clear()
@@ -148,7 +150,8 @@ def _write(session_id: str, data: dict) -> None:
 
 def _flush_locked(session_id: str) -> None:
     timer = _flush_timers.pop(session_id, None)
-    if timer is not None and timer is not threading.current_thread():
+    _flush_deadlines.pop(session_id, None)
+    if timer is not None and not _flush_timers and timer is not threading.current_thread():
         timer.cancel()
     data = _cache.get(session_id)
     if data is not None:
@@ -182,10 +185,34 @@ def _flush_timer_fired(session_id: str) -> None:
                 _arm_flush_timer_locked(session_id)
 
 
+def _flush_pending() -> None:
+    # Heartbeats for all active runs arrive together. Writes already serialize
+    # under _lock. Use one sleeper and release the lock between individual files.
+    timer = threading.current_thread()
+    while True:
+        with _lock:
+            if not _flush_timers:
+                return
+            sid = next(iter(_flush_timers))  # fixed delay, insertion order
+            if _flush_timers[sid] is not timer:
+                return  # cancelled or reconfigured
+            delay = _flush_deadlines[sid] - time.monotonic()
+            if delay <= 0:
+                _flush_timer_fired(sid)
+                continue
+        if timer.finished.wait(delay):
+            return
+
+
 def _arm_flush_timer_locked(sid: str) -> None:
     if sid in _flush_timers:
         return
-    timer = threading.Timer(_FLUSH_DELAY_SEC, _flush_timer_fired, args=(sid,))
+    _flush_deadlines[sid] = time.monotonic() + _FLUSH_DELAY_SEC
+    if _flush_timers:
+        _flush_timers[sid] = next(iter(_flush_timers.values()))
+        return
+    timer = threading.Timer(_FLUSH_DELAY_SEC, _flush_pending)
+    timer.name = "runtime-diagnostic-flush"
     timer.daemon = True
     _flush_timers[sid] = timer
     try:
