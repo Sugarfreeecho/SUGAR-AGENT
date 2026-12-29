@@ -10980,6 +10980,18 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 )
                 await run_fact_commit(_persist_state_with_model_append, state, interim_msg)
 
+            # IM opening acknowledgements need the completed assistant-step
+            # boundary, not the early tool's execution preview. Keep streaming
+            # tool execution fully concurrent; this emits only a lightweight
+            # notification after the text and assistant message are committed.
+            if tool_calls_list and not invalid_interactive_batch and _normalize_run_source(state.get("_run_source")) == "im":
+                await _push_stream_event(state, {
+                    "type": "llm_tool_step_committed",
+                    "react_iter": int(iter_count),
+                    "has_text": bool((response_text or "").strip()),
+                    "ephemeral": True,
+                }, emit=emit)
+
             # Checkpoint every completed tool before another tool is awaited.
             # Otherwise a steer between tool calls cannot distinguish a finished
             # result from an unfinished call during rollback.
