@@ -56,7 +56,7 @@ def read_range(path: Path, start: int, end: int, *, width: int = 1000):
         return read_open_range(stream, signature(stream), path, start, end, width=width)
 
 
-def read_open_range(stream, stamp, path: Path, start: int, end: int, *, width: int):
+def read_open_range(stream, stamp, path: Path, start: int, end: int, *, width: int, include_total=True):
     """Use the same source and pre-read signature as the header check."""
     key = (str(path), width)
     selected = []
@@ -76,22 +76,24 @@ def read_open_range(stream, stamp, path: Path, start: int, end: int, *, width: i
         total = None
         checkpoints = [(1, 0)]
         number = 0
-    while not cached or number < min(end, total):
-        # A short warm range near a checkpoint needs only a small prefix.
-        size = 1024 if cached and end - number <= 128 else _BLOCK_CHARS
+    # A prefix-only read may stop mid-line. Such a cursor is never a
+    # checkpoint and its count must not enter the complete index.
+    build_index = not cached and include_total
+    limit = min(end, total) if cached else end
+    while build_index or number < limit:
+        size = 1024 if not build_index and end - number <= 128 else _BLOCK_CHARS
         block = stream.read(size)
         if not block:
+            total = number if total is None else total
             break
         number = _select_block(stream, block, number, start, end, width, selected,
-                               count_to_eof=not cached)
-        if not cached and len(block) == _BLOCK_CHARS:
+                               count_to_eof=build_index)
+        if build_index and len(block) == _BLOCK_CHARS:
             checkpoints.append((number + 1, stream.tell()))
-    if total is None:
-        total = number
     final = signature(stream)
     same_source = (stamp is not None and stamp == final
                    and stat_signature(path.stat()) == stamp[:5])
-    if not cached and same_source:
+    if build_index and same_source:
         with _lock:
             _cache[key] = (stamp, total, checkpoints)
             _cache.move_to_end(key)

@@ -2915,6 +2915,7 @@ def read_file(
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
     line_count: Optional[int] = None,
+    include_total: bool = True,
 ) -> Union[str, List[Dict[str, Any]]]:
     """
     按行读取文本文件，或直接查看图片文件（PNG/JPEG/WebP/GIF/BMP）。
@@ -2989,13 +2990,16 @@ def read_file(
             requested_end = max(0, int(end_line))
             if requested_end < s:
                 return f"(invalid range: end_line {requested_end} < start_line {s})\n"
-            cache_key = str(path.resolve())
             stream.seek(0)
             n, selected, stable = read_open_range(
-                stream, stamp, path, s, requested_end, width=_READ_FILE_VIRTUAL_LINE_CHARS)
+                stream, stamp, path, s, requested_end, width=_READ_FILE_VIRTUAL_LINE_CHARS,
+                include_total=include_total is not False)
     except Exception as e:
         return f"Failed to read file: {e}"
+    if n is None:
+        return redact_sensitive_tool_text(f"[lines {s}-{requested_end}]\n" + "".join(selected))
     if stable and stamp is not None and stamp[:5] == stat_signature(st):
+        cache_key = str(path)
         with _read_file_line_count_cache_lock:
             if len(_read_file_line_count_cache) >= 512:
                 _read_file_line_count_cache.pop(next(iter(_read_file_line_count_cache)), None)
@@ -3006,7 +3010,8 @@ def read_file(
         return f"(file has {n} lines; start_line {s} is past end of file)\n"
     e = min(n, requested_end)
     body = "".join(selected)
-    return redact_sensitive_tool_text(f"[lines {s}-{e} of {n}]\n" + body)
+    total = "" if include_total is False else f" of {n}"
+    return redact_sensitive_tool_text(f"[lines {s}-{e}{total}]\n" + body)
 
 
 def write_file(
@@ -4635,6 +4640,11 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "type": "integer",
                 "description": "First line to read (1-based, inclusive). Required.",
                 "default": 1,
+            },
+            "include_total": {
+                "type": "boolean",
+                "description": "Set false for a quick text range without counting every line. Default true.",
+                "default": True,
             },
             "line_count": {
                 "type": "integer",
