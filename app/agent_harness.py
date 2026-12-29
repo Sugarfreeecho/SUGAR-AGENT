@@ -8312,13 +8312,13 @@ class SessionManager:
             )
         else:
             if self._runtime_v2_primary():
-                from runtime_v2 import RuntimeModelProjection, RuntimeUiProjection, SnapshotStore
+                from runtime_v2 import RuntimeModelProjection, RuntimeUiProjection
 
                 resolver = self._resolve_session_path
-                llm_history = RuntimeModelProjection(
+                bootstrap = RuntimeModelProjection(
                     self.repository.sessions_dir,
                     path_resolver=resolver,
-                ).read_message_dicts(session_id)
+                ).read_run_bootstrap(session_id)
                 ui_events = RuntimeUiProjection(
                     self.repository.sessions_dir,
                     path_resolver=resolver,
@@ -8327,15 +8327,8 @@ class SessionManager:
                     _message_to_dict(message)
                     for message in rebuild_core_messages_from_ui_events(ui_events)
                 ]
-                snapshot = SnapshotStore(
-                    self.repository.sessions_dir,
-                    path_resolver=resolver,
-                ).read(session_id)
-                context = snapshot.get("context") if isinstance(snapshot, dict) else {}
-                summary = context.get("summary") if isinstance(context, dict) else {}
-                key_context = str(summary.get("summary") or "") if isinstance(summary, dict) else ""
                 metadata = self._load_metadata(session_id)
-                return session_id, dialogue, [], llm_history, key_context, metadata
+                return session_id, dialogue, [], bootstrap["messages"], bootstrap["context_summary"], metadata
             work_messages = self._load_work_messages(session_id)
             llm_history = self._load_llm_history(session_id)
             dialogue = self.dialogue_dicts_from_ui_events_file(session_id)

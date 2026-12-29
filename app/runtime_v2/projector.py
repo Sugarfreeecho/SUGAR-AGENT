@@ -169,56 +169,63 @@ class RuntimeProjector:
         on every event.
         """
         out = dict(snapshot)
-        for key in (
-            "messages",
-            "raw_model_messages",
-            "visible_messages",
-            "model_messages",
-            "active_runs",
-            "history_ops",
-            "legacy_observations",
-            "operation_ids",
-        ):
+        # High-frequency accounting and lifecycle facts never append to
+        # either message stream. Keep their cost independent of history size.
+        message_change = (
+            event.type.startswith(("message_", "model_"))
+            or event.type in {"user_turn_committed", "assistant_final_committed"}
+            or event.type in _FULL_MESSAGE_REPROJECTION_TYPES
+        )
+        for key in ("messages", "raw_model_messages", "visible_messages", "model_messages"):
+            value = snapshot.get(key)
+            if not isinstance(value, list):
+                out[key] = []
+            elif message_change:
+                out[key] = list(value)
+        for key in ("history_ops", "legacy_observations", "operation_ids"):
             value = snapshot.get(key)
             out[key] = list(value) if isinstance(value, list) else []
         out["context"] = dict(snapshot.get("context") or {})
-        out["runs"] = {
-            key: dict(value) if isinstance(value, dict) else value
-            for key, value in dict(snapshot.get("runs") or {}).items()
-        }
-        out["subagents"] = {
-            key: dict(value) if isinstance(value, dict) else value
-            for key, value in dict(snapshot.get("subagents") or {}).items()
-        }
-        out["plugins"] = {
-            key: dict(value) if isinstance(value, dict) else value
-            for key, value in dict(snapshot.get("plugins") or {}).items()
-        }
-        if event.type.startswith("extension_"):
-            out["extensions"] = copy.deepcopy(snapshot.get("extensions") or {})
-            out["extension_events"] = copy.deepcopy(
-                snapshot.get("extension_events") or []
-            )
-        out["interactions"] = {
-            key: copy.deepcopy(value) if isinstance(value, dict) else value
-            for key, value in dict(snapshot.get("interactions") or {}).items()
-        }
-        out["approvals"] = {
-            key: copy.deepcopy(value) if isinstance(value, dict) else value
-            for key, value in dict(snapshot.get("approvals") or {}).items()
-        }
+        # Only these handlers mutate existing rows. A run start can also
+        # supersede other live runs, so retain the full row copy for it.
+        if event.type in TERMINAL_RUN_TYPES or event.type in {
+            "run_started", "run_heartbeat", "runtime_resumed",
+            "user_turn_committed", "assistant_final_committed",
+        }:
+            out["runs"] = {
+                key: dict(value) if isinstance(value, dict) else value
+                for key, value in (snapshot.get("runs") or {}).items()
+            }
+        if event.type.startswith("subagent_"):
+            out["subagents"] = {
+                key: dict(value) if isinstance(value, dict) else value
+                for key, value in (snapshot.get("subagents") or {}).items()
+            }
+        if event.type in PLUGIN_EVENT_TYPES:
+            out["plugins"] = {
+                key: dict(value) if isinstance(value, dict) else value
+                for key, value in (snapshot.get("plugins") or {}).items()
+            }
+        if event.type == "extension_state_changed":
+            # The handler replaces one namespace row. Extension events build
+            # a fresh recent list and never modify the namespace collection.
+            owner = str((event.payload or {}).get("plugin_id") or "").strip()
+            out["extensions"] = dict(snapshot.get("extensions") or {})
+            if owner in out["extensions"]:
+                out["extensions"][owner] = dict(out["extensions"][owner])
+        # Interaction handlers build a new row and replace the pending list.
+        # Resolved questions/approvals can contain large nested tool payloads.
+        if event.type.startswith("interaction_"):
+            out["interactions"] = dict(snapshot.get("interactions") or {})
+        if event.type.startswith("approval_"):
+            out["approvals"] = dict(snapshot.get("approvals") or {})
+        if event.type in HOOK_EVENT_TYPES:
+            out["hooks"] = copy.deepcopy(snapshot.get("hooks") or {})
         identity = str((event.payload or {}).get("execution_id") or "")
         if identity:
             out["executions"] = dict(snapshot.get("executions") or {})
             if identity in out["executions"]:
                 out["executions"][identity] = dict(out["executions"][identity])
-        out["pending_interactions"] = [
-            copy.deepcopy(value) for value in list(snapshot.get("pending_interactions") or [])
-        ]
-        out["pending_approvals"] = [
-            copy.deepcopy(value) for value in list(snapshot.get("pending_approvals") or [])
-        ]
-        out["hooks"] = copy.deepcopy(snapshot.get("hooks") or {})
         if event.type == "message_assistant_delta" and out["messages"]:
             latest = dict(out["messages"][-1])
             latest["payload"] = dict(latest.get("payload") or {})

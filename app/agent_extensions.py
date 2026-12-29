@@ -443,7 +443,8 @@ async def invoke_plugin_tool(
 
             root = session_manager.repository.sessions_dir
             resolver = getattr(session_manager, "_resolve_session_path", None)
-            snapshot = SnapshotStore(root, path_resolver=resolver).read_consistent(
+            # The JSON round trip below isolates just this plugin's state.
+            snapshot = SnapshotStore(root, path_resolver=resolver).read_consistent_view(
                 str(session_id),
                 SessionEventLog(root, path_resolver=resolver),
                 RuntimeProjector(),

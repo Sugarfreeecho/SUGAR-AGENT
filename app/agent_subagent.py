@@ -208,31 +208,16 @@ def _runtime_v2_primary() -> bool:
         return True
 
 
-def _load_runtime_v2_context_summary(session_id: str) -> str:
-    from runtime_v2 import SnapshotStore
-
-    snapshot = SnapshotStore(
-        session_manager.sessions_dir,
-        path_resolver=getattr(session_manager, "_resolve_session_path", None),
-    ).read_consistent(session_id)
-    context = snapshot.get("context") if isinstance(snapshot, dict) else {}
-    summary = context.get("summary") if isinstance(context, dict) else {}
-    if isinstance(summary, dict):
-        return str(summary.get("summary") or "")
-    return ""
-
-
 def _load_subagent_run_histories(child_id: str) -> tuple[List[Any], List[Any], str]:
     if _runtime_v2_primary():
         from runtime_v2 import RuntimeModelProjection
 
-        llm_dicts = RuntimeModelProjection(
+        bootstrap = RuntimeModelProjection(
             session_manager.sessions_dir,
             path_resolver=getattr(session_manager, "_resolve_session_path", None),
-        ).read_message_dicts(child_id)
-        prev_llm = [_dict_to_message(m) for m in llm_dicts if isinstance(m, dict)]
-        key_context = _load_runtime_v2_context_summary(child_id)
-        return [], prev_llm, key_context
+        ).read_run_bootstrap(child_id)
+        prev_llm = [_dict_to_message(m) for m in bootstrap["messages"] if isinstance(m, dict)]
+        return [], prev_llm, bootstrap["context_summary"]
 
     _, _, work_dicts, llm_dicts, key_context, _meta = session_manager.get_or_create_session(child_id)
     return (
