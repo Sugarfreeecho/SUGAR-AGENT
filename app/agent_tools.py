@@ -12,6 +12,7 @@ import base64
 import codecs
 import difflib
 import fnmatch
+import heapq
 import inspect
 import json
 import os
@@ -19,6 +20,7 @@ from datetime import datetime
 import platform
 import re
 import signal
+import stat
 import shlex
 import shutil
 import subprocess
@@ -162,7 +164,7 @@ _skills_scan_lock = threading.RLock()
 SKILL_STATE_PATH = config_path(PROJECT_ROOT, "skill_states.json")
 _DEFAULT_SKILL_STATE_PATH = SKILL_STATE_PATH
 _LEGACY_SKILL_STATE_PATH = PROJECT_ROOT / "skill_states.json"
-_read_file_line_count_cache: Dict[str, Tuple[int, int, int]] = {}
+_read_file_line_count_cache: Dict[str, Tuple[tuple, int]] = {}
 _read_file_line_count_cache_lock = threading.RLock()
 
 
@@ -3003,7 +3005,7 @@ def read_file(
         with _read_file_line_count_cache_lock:
             if len(_read_file_line_count_cache) >= 512:
                 _read_file_line_count_cache.pop(next(iter(_read_file_line_count_cache)), None)
-            _read_file_line_count_cache[cache_key] = (int(st.st_mtime_ns), int(st.st_size), n)
+            _read_file_line_count_cache[cache_key] = (stamp, n)
     if n == 0:
         return "(empty file)\n"
     if s > n:
@@ -3052,12 +3054,14 @@ def write_file(
 
 def _line_count_file(p: Path) -> str:
     """文件内换行数（按 \\n 计）；目录/不可读/非文件返回 em dash。"""
-    if not p.is_file():
-        return "—"
+    from file_read_signature import signature, stat_signature
+
     try:
         st = p.stat()
     except OSError:
-        return "?"
+        return "—"
+    if not stat.S_ISREG(st.st_mode):
+        return "—"
     if st.st_size == 0:
         return "0"
     limit = _ls_line_count_max_bytes()
@@ -3066,20 +3070,26 @@ def _line_count_file(p: Path) -> str:
     cache_key = str(p.resolve())
     with _read_file_line_count_cache_lock:
         cached = _read_file_line_count_cache.get(cache_key)
-    if cached and cached[:2] == (int(st.st_mtime_ns), int(st.st_size)):
-        return str(cached[2])
+    # A same-size replacement can keep its mtime. Windows additionally
+    # needs the open handle's ChangeTime to establish the generation.
+    if cached and os.name != "nt" and cached[0] == stat_signature(st):
+        return str(cached[1])
     try:
-        n = 0
+        from tool_text_range import read_open_range
+
         with open(p, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                body = line[:-1] if line.endswith("\n") else line
-                n += max(1, (len(body) + _READ_FILE_VIRTUAL_LINE_CHARS - 1) // _READ_FILE_VIRTUAL_LINE_CHARS)
-    except (OSError, PermissionError, ValueError):
+            stamp = signature(f)
+            if stamp is not None and cached and cached[0] == stamp:
+                return str(cached[1])
+            n, _, stable = read_open_range(f, stamp, Path(cache_key), 1, 0,
+                                           width=_READ_FILE_VIRTUAL_LINE_CHARS)
+    except (OSError, ValueError):
         return "?"
-    with _read_file_line_count_cache_lock:
-        if len(_read_file_line_count_cache) >= 512:
-            _read_file_line_count_cache.pop(next(iter(_read_file_line_count_cache)), None)
-        _read_file_line_count_cache[cache_key] = (int(st.st_mtime_ns), int(st.st_size), n)
+    if stable:
+        with _read_file_line_count_cache_lock:
+            if len(_read_file_line_count_cache) >= 512:
+                _read_file_line_count_cache.pop(next(iter(_read_file_line_count_cache)), None)
+            _read_file_line_count_cache[cache_key] = (stamp, n)
     return str(n)
 
 
@@ -3332,7 +3342,7 @@ _LS_ARCHIVE_SUFFIXES = (
 )
 
 
-def _ls_is_archive(path: Path) -> bool:
+def _ls_is_archive(path: Union[Path, os.DirEntry]) -> bool:
     """Return whether an ls entry is an archive whose contents are not inspected."""
     return path.name.lower().endswith(_LS_ARCHIVE_SUFFIXES)
 
@@ -3349,30 +3359,42 @@ def format_directory_listing(
     """
     if not path.is_dir():
         return f"Error: not a directory: {path}"
+    count = 0
+
+    def counted(iterator):
+        nonlocal count
+        for item in iterator:
+            count += 1
+            yield item
+
     try:
-        all_entries = sorted(path.iterdir(), key=lambda p: p.name)
+        with os.scandir(path) as iterator:
+            if max_entries is None:
+                entries = sorted(iterator, key=lambda item: item.name)
+            else:
+                # Count even omitted entries. Keep the exact lexicographic
+                # prefix before applying the original visibility filters.
+                entries = heapq.nsmallest(max_entries, counted(iterator), key=lambda item: item.name)
     except OSError as e:
         return f"Failed to list directory: {e}"
-    omitted = 0
-    if max_entries is not None and len(all_entries) > max_entries:
-        omitted = len(all_entries) - max_entries
-        entries = all_entries[:max_entries]
-    else:
-        entries = all_entries
+    omitted = count - len(entries) if max_entries is not None else 0
     if not entries:
         return "  (empty)"
     rows: List[tuple] = []
     w = 0
     want_lines = _ls_include_line_counts() if include_line_counts is None else bool(include_line_counts)
     for entry in entries:
-        if _path_is_sensitive_tool_resource(entry):
+        if _path_is_sensitive_tool_resource(entry.path):
             continue
-        display_name = entry.name + ("/" if entry.is_dir() else "")
-        if entry.is_dir():
+        display_name = entry.name
+        try:
+            is_dir = entry.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            display_name += "/"
             size_s, line_s = "—", "—"
         elif _ls_is_archive(entry):
-            # An archive is an opaque container for ls: neither its compressed
-            # byte size nor a meaningless text line count belongs in the listing.
             size_s, line_s = "—", "—"
         else:
             try:
@@ -3380,8 +3402,11 @@ def format_directory_listing(
             except OSError:
                 size_s, line_s = "?", "?"
             else:
-                size_s = _human_file_size(sz)
-                line_s = _line_count_file(entry) if want_lines and _ls_is_text_file(entry) else "—"
+                size_s, line_s = _human_file_size(sz), "—"
+                if want_lines:
+                    file = Path(entry.path)
+                    if _ls_is_text_file(file):
+                        line_s = _line_count_file(file)
         rows.append((display_name, size_s, line_s))
         w = max(w, len(display_name))
     out_lines = [f"{name:<{w}}  {size:>10}  lines: {ln:>8}" for name, size, ln in rows]

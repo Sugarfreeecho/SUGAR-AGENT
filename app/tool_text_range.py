@@ -78,16 +78,19 @@ def read_open_range(stream, stamp, path: Path, start: int, end: int, *, width: i
         number = 0
     # A prefix-only read may stop mid-line. Such a cursor is never a
     # checkpoint and its count must not enter the complete index.
-    build_index = not cached and include_total
+    count_to_eof = not cached and include_total
+    # ls requests only the count (end=0). Reuse an existing total, but
+    # never evict a reader's sparse offsets just to render a directory.
+    build_index = count_to_eof and end > 0
     limit = min(end, total) if cached else end
-    while build_index or number < limit:
-        size = 1024 if not build_index and end - number <= 128 else _BLOCK_CHARS
+    while count_to_eof or number < limit:
+        size = 1024 if not count_to_eof and end - number <= 128 else _BLOCK_CHARS
         block = stream.read(size)
         if not block:
             total = number if total is None else total
             break
         number = _select_block(stream, block, number, start, end, width, selected,
-                               count_to_eof=build_index)
+                               count_to_eof=count_to_eof)
         if build_index and len(block) == _BLOCK_CHARS:
             checkpoints.append((number + 1, stream.tell()))
     final = signature(stream)
