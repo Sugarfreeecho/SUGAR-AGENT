@@ -309,7 +309,7 @@ def _records(stream, separator):
 
 
 def run_process(args, *, popen, subprocess_module, stdio, consume, backend,
-                input_text=None, separator="\n"):
+                input_text=None, separator="\n", input_writer=None, downstream_done=None):
     """Drain stderr concurrently; retain at most 8 KiB while counting all bytes.
 
     stdout remains streaming so the caller can stop immediately at its cap.
@@ -341,6 +341,9 @@ def run_process(args, *, popen, subprocess_module, stdio, consume, backend,
 
     def watch_cancel():
         while not finished.wait(.025):
+            if downstream_done is not None and downstream_done.is_set():
+                kill()
+                return
             if run.cancel.is_set():
                 run.request_stop("cancelled")
                 kill()
@@ -363,12 +366,20 @@ def run_process(args, *, popen, subprocess_module, stdio, consume, backend,
         except (OSError, ValueError):
             pass
 
+    input_errors = []
+
     def write_input():
         try:
-            process.stdin.write(input_text)
-            process.stdin.close()
-        except (OSError, ValueError):
+            with process.stdin as stream:
+                stream.write(input_text)
+                if input_writer is not None:
+                    stream.flush()
+                    input_writer(stream, finished)
+        except BrokenPipeError:
+            # Worker may finish early at its own result limit.
             pass
+        except Exception as exc:
+            input_errors.append(exc)
 
     try:
         kwargs = dict(stdio)
@@ -383,7 +394,13 @@ def run_process(args, *, popen, subprocess_module, stdio, consume, backend,
         timer = threading.Timer(max(0, run.deadline - time.perf_counter()), timeout)
         timer.daemon = True
         timer.start()
-        for target in (drain, watch_cancel, *([write_input] if input_text is not None else [])):
+        targets = [drain, watch_cancel]
+        if input_text is not None:
+            # The producer must see the same authorization, deadline and
+            # cancellation context as the consumer, even on its I/O thread.
+            context = contextvars.copy_context()
+            targets.append(lambda: context.run(write_input))
+        for target in targets:
             thread = threading.Thread(target=target, daemon=True, name="grep-io")
             threads.append(thread)
             thread.start()
@@ -439,3 +456,8 @@ def run_process(args, *, popen, subprocess_module, stdio, consume, backend,
         run.rows.append(row)
         if "result" in locals():
             result.stderr = b"".join(stderr_parts).decode("utf-8", errors="replace")
+            if input_writer is not None and (input_errors or threads[-1].is_alive()):
+                # A producer exception must not masquerade as an empty search.
+                result.returncode = 2
+                result.stopped = False
+                result.stderr = "candidate enumeration incomplete"

@@ -382,3 +382,86 @@ def test_concurrent_calls_keep_identity_separate(tmp_path, caplog):
     rows = [json.loads(r.message.split("grep_timing ", 1)[1]) for r in caplog.records if "grep_timing " in r.message]
     assert {(r["session_id"], r["tool_call_id"]) for r in rows} == {
         (f"session-{i}", f"call-{i}") for i in range(4)}
+
+
+def test_large_literal_keeps_explicit_file_semantics_and_no_spawn(tmp_path, monkeypatch):
+    path = tmp_path / "utf.txt"
+    # Split a match across the 64 KiB read boundary, with another after a
+    # universal newline and an invalid byte. U+2028 is not a line break.
+    path.write_bytes(b"x\n" * 32767 + b"neEDle\r\nmiss\r" + "a\u2028".encode() + b"ne\xffedle\x00  ")
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected spawn"))
+    assert search(path, mode="fixed") == (
+        f"{path}:32768: neEDle\n{path}:32770: a\u2028needle\x00")
+    assert "output truncated" in search(path, max_results=1)
+    assert search(path, "missing", mode="fixed") == "No matches found"
+    path.write_bytes(b"data" * 30000)
+    monkeypatch.setenv("GREP_FILE_MAX_BYTES", "100000")
+    assert "skipped 1 large files" in search(path, mode="fixed")
+
+
+def test_literal_checkpoints_and_incomplete_batches_fail_closed():
+    import io
+    from grep_worker import candidate_paths
+
+    iterator = candidate_paths(io.StringIO('["a", "b"]\n'))
+    assert next(iterator) == "a" and next(iterator) == "b"
+    with pytest.raises(RuntimeError, match="incomplete"):
+        next(iterator)
+    assert list(candidate_paths(io.StringIO('["x"]\nnull\n'))) == ["x"]
+
+
+def test_literal_run_can_stop_between_blocks(tmp_path):
+    from grep_worker import scan_file
+
+    path = tmp_path / "large"
+    path.write_bytes(b"x\n" * 90000)
+    run = grep_runtime.SearchRun()
+    checks = []
+
+    def check():
+        checks.append(True)
+        if len(checks) == 3:
+            run.request_stop("cancelled")
+        run.check()
+
+    with pytest.raises(grep_runtime.SearchStopped):
+        scan_file(path, re.compile("absent"), 300000, 100, pytest.fail, check,
+                  skip_binary=False, literal=True)
+    assert len(checks) == 3
+
+
+def test_candidate_batches_respect_filters_and_context(corpus, monkeypatch):
+    import contextvars
+    trace = contextvars.ContextVar("grep-test")
+    trace.set("same request")
+    original = agent_tools._path_is_sensitive_tool_resource
+    checked = []
+
+    def check(path, **kw):
+        if isinstance(path, str):
+            checked.append((path, trace.get(None), grep_runtime.current()))
+        return original(path, **kw)
+
+    monkeypatch.setattr(agent_tools, "_path_is_sensitive_tool_resource", check)
+    for i in range(136):
+        (corpus / f"sample {i}.txt").write_text("row\r\n" if i else "hit\r", encoding="utf-8")
+    (corpus / "config.bin").write_text("hit")
+    run = grep_runtime.SearchRun()
+    with grep_runtime.bind(run):
+        result = search(corpus, "(?<=h)it$")
+    assert result == f"{corpus}/sample 0.txt:1: hit"
+    assert run.candidate_count == len(checked) == 139
+    assert all(context == "same request" and bound is run for _, context, bound in checked)
+    assert {row["backend"] for row in run.rows} >= {"ripgrep_files", "python_worker"}
+
+
+def test_candidate_error_cannot_look_like_empty_success(corpus, monkeypatch):
+    original = grep_runtime.run_process
+
+    def fail(*args, **kw):
+        if kw["backend"] == "ripgrep_files":
+            return grep_runtime.ProcessResult(2, "enumeration failed", False)
+        return original(*args, **kw)
+
+    monkeypatch.setattr(grep_runtime, "run_process", fail)
+    assert search(corpus, "(?<=needle) marker").startswith("Error: ripgrep candidate enumeration incomplete")

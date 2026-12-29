@@ -475,10 +475,17 @@ def redact_sensitive_tool_obj(value: Any) -> Any:
     return value
 
 
-def _path_is_sensitive_tool_resource(p: Path, *, already_resolved: bool = False) -> bool:
+def _path_is_sensitive_tool_resource(p: Union[str, Path], *, already_resolved: bool = False) -> bool:
     active = active_security_context()
     if active and active["context"].mode == PermissionMode.FULL_ACCESS:
         return False
+    if isinstance(p, str):
+        # rg supplies absolute candidate paths. Resolve every component as
+        # for Path.resolve(), without constructing Path objects for misses.
+        try:
+            return os.path.basename(os.path.realpath(p, strict=True)).lower() in SENSITIVE_TOOL_RESOURCE_NAMES
+        except OSError:
+            p = Path(p)
     try:
         resolved = p if already_resolved else p.resolve()
     except OSError:
@@ -3961,33 +3968,51 @@ def _grep_scope_args(**kwargs):
     return args
 
 
-def _grep_python(regex, target, scope, collector, file_cap, line_cap):
+def _grep_python(regex, target, scope, collector, file_cap, line_cap, *, literal=False):
     from grep_worker import requires_isolation, scan_file
     run = grep_runtime.current()
     files = [str(target)] if target.is_file() else None
     rg = _resolve_ripgrep_path() if files is None else None
     rg_enabled = rg and os.getenv("GREP_USE_RIPGREP", "1").strip().lower() not in {"0", "false", "no", "off"}
-    if files is None and rg_enabled:
-        run.backend = "ripgrep_files"
-        files = []
+    stream_files = files is None and bool(rg_enabled)
+    enumeration_errors = []
+
+    def send_candidates(stream, finished):
+        # A bounded batch and the worker's stdin pipe provide backpressure.
+        # Check protected resources in the calling security context before
+        # handing paths to the isolated regex process.
+        batch = []
+        run.candidate_count = 0
+
+        def flush():
+            if batch:
+                stream.write(json.dumps(batch, ensure_ascii=True) + "\n")
+                stream.flush()
+                batch.clear()
+
         def collect(raw):
-            file = Path(raw)
-            if not _path_is_sensitive_tool_resource(file):
-                files.append(str(file))
+            if finished.is_set():
+                return True
+            if not _path_is_sensitive_tool_resource(raw):
+                batch.append(raw)
+                run.candidate_count += 1
+                if len(batch) >= 64:
+                    flush()
             return False
-        try:
-            outcome = grep_runtime.run_process(
-                [rg, "--files", "--null", "--max-filesize", str(file_cap),
-                 *_grep_scope_args(**scope), "--", str(target)],
-                popen=subprocess.Popen, subprocess_module=subprocess,
-                stdio=_run_cli_subprocess_stdio_kwargs("rg"), consume=collect,
-                backend="ripgrep_files", separator="\0")
-            run.check()
-        except OSError:
-            return "Error: ripgrep candidate enumeration failed; search incomplete."
-        if outcome.returncode not in (0, 1):
-            return "Error: ripgrep candidate enumeration incomplete: " + redact_sensitive_tool_text(outcome.stderr[:1000])
-    elif files is None and not scope["include_ignored"]:
+
+        outcome = grep_runtime.run_process(
+            [rg, "--files", "--null", "--max-filesize", str(file_cap),
+             *_grep_scope_args(**scope), "--", str(target)],
+            popen=subprocess.Popen, subprocess_module=subprocess,
+            stdio=_run_cli_subprocess_stdio_kwargs("rg"), consume=collect,
+            backend="ripgrep_files", separator="\0", downstream_done=finished)
+        if outcome.returncode not in (0, 1) and not finished.is_set():
+            enumeration_errors.append(redact_sensitive_tool_text(outcome.stderr[:1000]))
+            return
+        flush()
+        stream.write("null\n")  # Distinguish completion from a broken producer pipe.
+
+    if files is None and not stream_files and not scope["include_ignored"]:
         return ("Error: ripgrep is required to preserve directory ignore rules. "
                 "Use an explicit file, restore ripgrep, or explicitly set include_ignored=true.")
 
@@ -4008,16 +4033,18 @@ def _grep_python(regex, target, scope, collector, file_cap, line_cap):
     # Every directory fallback and every potentially backtracking regex runs
     # in a killable process, never in an uninterruptible executor thread.
     run.candidate_count = len(files) if files is not None else None
-    if (target.is_file() and target.stat().st_size <= 64 * 1024
+    size = target.stat().st_size if files is not None else None
+    block_literal = literal and size is not None and 65536 < size <= 2 * 1024 * 1024
+    if (size is not None and (size <= 65536 or block_literal)
             and len(regex.pattern) <= 128 and not requires_isolation(regex.pattern)):
         run.backend = "python_file"
         collector.skipped += scan_file(target, regex, file_cap, line_cap, consume_match, run.check,
-                                      skip_binary=False, decode_errors="ignore")
+                                      skip_binary=False, decode_errors="ignore", literal=block_literal)
         run.check()
         return collector.finish()
     run.backend = "python_worker"
     request = dict(pattern=regex.pattern, flags=regex.flags, target=str(target), files=files,
-                   file_cap=file_cap, line_cap=line_cap, max_results=collector.limit,
+                   stream_files=stream_files, file_cap=file_cap, line_cap=line_cap, max_results=collector.limit,
                    excluded_dirs=list(grep_runtime.EXCLUDED_DIRS), skip_binary=target.is_dir(),
                    decode_errors="ignore" if target.is_file() else "replace", **scope)
     active = active_security_context()
@@ -4026,12 +4053,15 @@ def _grep_python(regex, target, scope, collector, file_cap, line_cap):
     def consume(raw):
         return consume_match(json.loads(raw))
     outcome = grep_runtime.run_process(
-        [sys.executable, "-I", str(Path(__file__).with_name("grep_worker.py"))],
+        [sys.executable, "-I", "-S", str(Path(__file__).with_name("grep_worker.py"))],
         popen=subprocess.Popen, subprocess_module=subprocess,
         stdio=_run_cli_subprocess_stdio_kwargs("grep-worker"),
         input_text=json.dumps(request, ensure_ascii=True) + "\n",
+        input_writer=send_candidates if stream_files else None,
         consume=consume, backend="python_worker")
     run.check()
+    if enumeration_errors:
+        return collector.finish("Error: ripgrep candidate enumeration incomplete: " + enumeration_errors[0])
     if outcome.returncode != 0 and not outcome.stopped:
         return collector.finish("Error: Python grep search incomplete: " + redact_sensitive_tool_text(outcome.stderr[:1000]))
     return collector.finish()
@@ -4083,7 +4113,9 @@ def grep(
                 return "No matches found"
         else:
             return f"Error: {raw_path} is neither file nor directory"
-        return _grep_python(regex, target, scope, collector, file_cap, line_cap)
+        literal = bool(pattern) and "\n" not in pattern and "\r" not in pattern and (
+            selected_mode == "fixed" or pattern.isalnum())
+        return _grep_python(regex, target, scope, collector, file_cap, line_cap, literal=literal)
     except grep_runtime.SearchStopped:
         error = run.error(run.backend)
         return collector.finish(error) if collector else error

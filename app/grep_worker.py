@@ -1,13 +1,11 @@
 """Minimal, killable Python-regex worker. No agent/runtime imports at startup."""
 from __future__ import annotations
 
-import fnmatch
 import io
 import json
 import os
 import re
 import sys
-from pathlib import Path
 
 
 def requires_isolation(pattern):
@@ -34,31 +32,81 @@ def requires_isolation(pattern):
     return not safe(sre_parse.parse(pattern))
 
 
-def scan_file(path, regex, file_cap, line_cap, emit, check=lambda: None,
-              *, skip_binary=True, decode_errors="replace"):
-    check()
-    try:
-        if path.stat().st_size > file_cap:
-            return 1
-        with path.open("rb") as raw:
-            if skip_binary and b"\0" in raw.read(8192):
-                return 0
-            raw.seek(0)
-            with io.TextIOWrapper(raw, encoding="utf-8", errors=decode_errors) as text:
-                for number, line in enumerate(text, 1):
+def _literal_matches(text, regex, check):
+    """Skip whole blocks without allocating a Python object per nonmatching line.
+
+    Only for nonempty literal patterns without line breaks. TextIOWrapper
+    preserves the explicit-file UTF-8 and universal newline conventions.
+    """
+    first = 1
+    while True:
+        check()
+        block = text.read(65536)
+        if not block:
+            return
+        if not block.endswith("\n"):
+            block += text.readline()
+        if regex.search(block):
+            # str.splitlines would incorrectly treat e.g. U+2028 as a newline.
+            for index, line in enumerate(block.split("\n")):
+                if not index % 256:
                     check()
-                    if regex.search(line):
-                        line = line.rstrip()
-                        if len(line) > line_cap:
-                            line = line[:line_cap] + f"... [truncated, {len(line)} chars total]"
-                        if emit({"file": str(path), "line": number, "text": line}):
+                if regex.search(line):
+                    yield first + index, line
+        first += block.count("\n")
+
+
+def scan_file(path, regex, file_cap, line_cap, emit, check=None,
+              *, skip_binary=True, decode_errors="replace", literal=False):
+    if check:
+        check()
+    try:
+        if os.stat(path).st_size > file_cap:
+            return 1
+        with open(path, "rb") as raw:
+            if skip_binary:
+                head = raw.read(8192)
+                if b"\0" in head:
+                    return 0
+                # A complete one-line file has already been read for the
+                # binary check. Preserve Python's newline-sensitive anchors.
+                if len(head) < 8192 and not raw.peek(1):
+                    if not head:
+                        return 0
+                    decoded = head.decode("utf-8", errors=decode_errors).replace("\r\n", "\n").replace("\r", "\n")
+                    if "\n" not in decoded[:-1]:
+                        if regex.search(decoded):
+                            report(path, 1, decoded, line_cap, emit)
+                        return 0
+                raw.seek(0)
+            with io.TextIOWrapper(raw, encoding="utf-8", errors=decode_errors) as text:
+                if literal:
+                    for number, line in _literal_matches(text, regex, check):
+                        if report(path, number, line, line_cap, emit):
+                            return 0
+                else:
+                    search = regex.search
+                    for number, line in enumerate(text, 1):
+                        if check:
+                            check()
+                        if search(line) and report(path, number, line, line_cap, emit):
                             return 0
     except OSError as exc:
         emit({"error": f"Error reading {path}: {exc}"})
     return 0
 
 
+def report(path, number, line, line_cap, emit):
+    line = line.rstrip()
+    if len(line) > line_cap:
+        line = line[:line_cap] + f"... [truncated, {len(line)} chars total]"
+    return emit({"file": str(path), "line": number, "text": line})
+
+
 def walk_files(request):
+    import fnmatch
+    from pathlib import Path
+
     target = Path(request["target"])
     excluded = set(request["excluded_dirs"])
     for root, dirs, files in os.walk(target, followlinks=False):
@@ -81,6 +129,15 @@ def walk_files(request):
             return
 
 
+def candidate_paths(stream):
+    for raw in stream:
+        batch = json.loads(raw)
+        if batch is None:
+            return
+        yield from batch
+    raise RuntimeError("candidate enumeration incomplete")
+
+
 def main():
     request = json.loads(sys.stdin.readline())
     regex = re.compile(request["pattern"], request["flags"])
@@ -93,7 +150,10 @@ def main():
         count += 1
         return count >= request["max_results"]
 
-    paths = map(Path, request["files"]) if request["files"] is not None else walk_files(request)
+    if request.get("stream_files"):
+        paths = candidate_paths(sys.stdin)
+    else:
+        paths = request["files"] if request["files"] is not None else walk_files(request)
     for path in paths:
         skipped += scan_file(path, regex, request["file_cap"], request["line_cap"], emit,
                              skip_binary=request["skip_binary"], decode_errors=request["decode_errors"])
