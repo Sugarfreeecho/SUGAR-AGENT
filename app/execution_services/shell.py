@@ -60,7 +60,7 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
         raise
     cleanup_paths.clear()
     began = time.monotonic()
-    async def report(status, result, snapshot):
+    async def report(status, result, snapshot, decoded=None):
         sink = _run_shell_state_sink.get()
         if sink is None:
             return
@@ -68,7 +68,8 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
             "process_state": "stopped" if snapshot["done"] else "running",
             "exit_code": snapshot["job"]["exit_code"], "job_id": identifier,
             "duration_ms": int((time.monotonic() - began) * 1000),
-            **{name: redact_sensitive_tool_text(_decode_cli_subprocess_bytes(snapshot[name]))
+            **{name: redact_sensitive_tool_text(
+                decoded[name] if decoded is not None else _decode_cli_subprocess_bytes(snapshot[name]))
                for name in ("stdout", "stderr")}}
         outcome = sink(payload)
         if inspect.isawaitable(outcome):
@@ -85,12 +86,13 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
             return text
         await report("running", "", snapshot)
         while True:
-            snapshot = await service.call(service.foreground_snapshot, identifier)
+            progress = bool(sink) and publisher.wants_progress
+            snapshot = await service.call(service.foreground_snapshot, identifier, poll_only=not progress)
             if snapshot["visible"]:
                 # A steer promoted this process. Only the service monitor owns
                 # its remaining lifetime, output and completion notification.
                 return f'started background job {identifier}\nCollect with job_output(job_id="{identifier}").'
-            if sink:
+            if progress:
                 for name in emitted:
                     raw = snapshot[name]
                     previous = emitted[name]
@@ -143,11 +145,14 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
         raise
     finally:
         await publisher.close()
+    # Decode the terminal snapshot once. The state sink needs the original
+    # decoded streams, not the binary preview used for the model.
+    decoded = {name: _decode_cli_subprocess_bytes(snapshot[name]) for name in ("stdout", "stderr")}
     parts = []
     for name in ("stdout", "stderr"):
         raw = snapshot[name]
         text = _truncate_output(_summarize_shell_stream_if_binary_like(
-            _decode_cli_subprocess_bytes(raw), raw, name))
+            decoded[name], raw, name))
         if text.strip():
             if snapshot["truncated"][name]:
                 text = "[output truncated; earlier bytes unavailable]\n" + text
@@ -156,18 +161,15 @@ async def execute_prepared(prepared, cwd, spawn_kw, command, timeout, background
     if job["status"] == "failed":
         parts.append("Error executing command: " + job["detail"])
     parts.append(f"Exit code: {job['exit_code']}")
-    hint = _run_cli_stderr_hints(command, _decode_cli_subprocess_bytes(snapshot["stderr"]), job["exit_code"] or 0)
+    hint = _run_cli_stderr_hints(command, decoded["stderr"], job["exit_code"] or 0)
     if hint:
         parts.append(hint)
     memory_hint = _run_shell_memory_limit_hint(
-        _decode_cli_subprocess_bytes(snapshot["stdout"]) + "\n"
-        + _decode_cli_subprocess_bytes(snapshot["stderr"]),
-        job["exit_code"] or 0,
-        spec.get("memory_limit_mb"),
-    )
+        decoded["stdout"] + "\n" + decoded["stderr"], job["exit_code"], resolved_limit_mb,
+    ) if job["exit_code"] and resolved_limit_mb else ""
     if memory_hint:
         parts.append(memory_hint)
     result = redact_sensitive_tool_text("\n".join(parts))
-    await report("completed" if job["exit_code"] == 0 else "failed", result, snapshot)
+    await report("completed" if job["exit_code"] == 0 else "failed", result, snapshot, decoded)
     await service.call(service.release_foreground, identifier)
     return result

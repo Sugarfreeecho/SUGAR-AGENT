@@ -1159,6 +1159,9 @@ def _decode_cli_subprocess_bytes(data: bytes) -> str:
     return "".join(out)
 
 
+_SHELL_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def _summarize_shell_stream_if_binary_like(decoded: str, raw: bytes, label: str) -> str:
     """
     若 stdout/stderr 明显为二进制或解码后大量替换符/控制字符，折叠为短说明 + hex 预览，避免淹没上下文。
@@ -1187,7 +1190,7 @@ def _summarize_shell_stream_if_binary_like(decoded: str, raw: bytes, label: str)
 
     sample = decoded[: min(12288, len(decoded))]
     repl = sample.count("\ufffd")
-    bad_ctrl = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\r\n\t")
+    bad_ctrl = len(_SHELL_CONTROL_CHARS.findall(sample))
     denom = max(len(sample), 1)
     sus = (repl + bad_ctrl) / denom
     if sus < 0.12:
@@ -2235,6 +2238,11 @@ class _RunShellProgressPublisher:
         # chunks. Retain raw bytes independently, including with no live sink.
         self.output_bytes = {"stdout": bytearray(), "stderr": bytearray()}
 
+    @property
+    def wants_progress(self) -> bool:
+        # Still consume one more piece at the exact limit to emit the marker.
+        return self._sink is not None and not self._truncation_emitted
+
     async def push(self, stream_name: str, text: str) -> None:
         if self._sink is None or not text:
             return
@@ -2331,19 +2339,24 @@ async def _read_run_shell_pipe(
 ) -> bytes:
     if pipe is None:
         return b""
-    chunks: List[bytes] = []
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    raw = publisher.output_bytes[stream_name]
+    decoder = codecs.getincrementaldecoder("utf-8")("replace") if publisher.wants_progress else None
     while True:
         chunk = await pipe.read(4096)
         if not chunk:
             break
-        chunks.append(chunk)
-        publisher.output_bytes[stream_name].extend(chunk)
-        await publisher.push(stream_name, decoder.decode(chunk, final=False))
-    tail = decoder.decode(b"", final=True)
-    if tail:
-        await publisher.push(stream_name, tail)
-    return b"".join(chunks)
+        raw.extend(chunk)
+        if decoder is not None and publisher.wants_progress:
+            await publisher.push(stream_name, decoder.decode(chunk, final=False))
+    if decoder is not None and publisher.wants_progress:
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            await publisher.push(stream_name, tail)
+    # Freeze only after EOF. Cancellation still leaves the partial bytes in
+    # the publisher, while the final result and state sink share one buffer.
+    result = bytes(raw)
+    publisher.output_bytes[stream_name] = result
+    return result
 
 
 async def _communicate_run_shell_process(
@@ -2436,7 +2449,7 @@ async def run_shell(
     active = active_security_context()
     shell_started = time.monotonic()
 
-    async def report_state(status, result, process, publisher=None):
+    async def report_state(status, result, process, publisher=None, decoded=None):
         sink = _run_shell_state_sink.get()
         if sink is None:
             return
@@ -2448,6 +2461,7 @@ async def run_shell(
         if publisher is not None:
             for channel in ("stdout", "stderr"):
                 payload[channel] = redact_sensitive_tool_text(
+                    decoded[channel] if decoded is not None else
                     _decode_cli_subprocess_bytes(bytes(publisher.output_bytes[channel])))
         output = sink(payload)
         if inspect.isawaitable(output):
@@ -2697,8 +2711,9 @@ async def run_shell(
                 raise
 
             # 4. 解码、二进制状输出摘要、截断
-            out_text = _decode_cli_subprocess_bytes(stdout or b"")
-            err_text = _decode_cli_subprocess_bytes(stderr or b"")
+            decoded = {"stdout": _decode_cli_subprocess_bytes(stdout or b""),
+                       "stderr": _decode_cli_subprocess_bytes(stderr or b"")}
+            out_text, err_text = decoded["stdout"], decoded["stderr"]
             out_text = _summarize_shell_stream_if_binary_like(out_text, stdout or b"", "stdout")
             err_text = _summarize_shell_stream_if_binary_like(err_text, stderr or b"", "stderr")
             out_text = _truncate_output(out_text)
@@ -2717,12 +2732,12 @@ async def run_shell(
                 parts.append(hint)
             memory_hint = _run_shell_memory_limit_hint(
                 f"{out_text}\n{err_text}", int(rc), shell_memory_limit_mb
-            )
+            ) if rc and shell_memory_limit_mb else ""
             if memory_hint:
                 parts.append(memory_hint)
 
             result = redact_sensitive_tool_text("\n".join(parts) if parts else "(no output)")
-            await report_state("completed" if rc == 0 else "failed", result, process, progress_publisher)
+            await report_state("completed" if rc == 0 else "failed", result, process, progress_publisher, decoded)
             return result
 
         except Exception as e:

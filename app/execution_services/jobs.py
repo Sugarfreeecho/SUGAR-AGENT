@@ -726,8 +726,12 @@ class ExecutionService:
         finally:
             job.startup_done.set()
 
-    async def foreground_snapshot(self, job_id, *, promote=False):
+    async def foreground_snapshot(self, job_id, *, promote=False, poll_only=False):
         job = self.jobs[job_id]
+        # Only the polling caller opts out of running bytes. Final, promoted
+        # and explicitly requested snapshots always retain both channels.
+        if poll_only and not promote and not job.done.is_set():
+            return {"done": False, "visible": job.visible}
         if promote and not job.visible:
             key = (job.owner, job.id)
             async with self._log_locks.setdefault(key, asyncio.Lock()):
