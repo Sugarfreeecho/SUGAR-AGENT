@@ -8,7 +8,7 @@ import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .config import SourceLike, load_hook_sources
 from .executor import CommandHookExecutor
@@ -152,6 +152,8 @@ class HookManager:
         self,
         event: str,
         payload: Optional[Mapping[str, Any]] = None,
+        *,
+        prepare_payload: Optional[Callable[[], Awaitable[Mapping[str, Any]]]] = None,
     ) -> HookDispatchResult:
         """Run matching hooks and return their aggregate, structured decision."""
 
@@ -177,7 +179,7 @@ class HookManager:
         token = _ACTIVE_DISPATCHES.set(active | {active_key})
         try:
             async with self._event_lock(event):
-                return await self._dispatch_locked(event, payload or {}, started)
+                return await self._dispatch_locked(event, payload or {}, started, prepare_payload)
         finally:
             _ACTIVE_DISPATCHES.reset(token)
 
@@ -186,7 +188,13 @@ class HookManager:
         event: str,
         payload: Mapping[str, Any],
         started: float,
+        prepare_payload: Optional[Callable[[], Awaitable[Mapping[str, Any]]]] = None,
     ) -> HookDispatchResult:
+        # Decide under the event lock, against the very definitions used for
+        # execution. A queued call can see hooks registered while it waited.
+        definitions = self.hooks_for(event)
+        if definitions and prepare_payload is not None:
+            payload = await prepare_payload()
         current_payload: Dict[str, Any] = dict(payload)
         hook_authorizer = current_payload.pop("_hook_authorizer", None)
         current_payload["event"] = event
@@ -208,7 +216,6 @@ class HookManager:
         contexts: List[str] = []
         messages: List[str] = []
         seen: set = set()
-        definitions = self.hooks_for(event)
         for definition in definitions:
             unique_key = (definition.source_id, definition.plugin_id, definition.execution_id)
             if unique_key in seen:

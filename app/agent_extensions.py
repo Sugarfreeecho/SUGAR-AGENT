@@ -19,7 +19,7 @@ import weakref
 from ui_metadata_cache import MetadataCache
 from agent_local_timing import local_timed, local_step, mark_local
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 
 from myagent_plugin_sdk import parse_deferred_result, strip_deferred_result
 
@@ -1573,12 +1573,14 @@ async def dispatch_hook(
     session_manager: Any = None,
     session_id: str = "",
     run_id: str = "",
+    prepare_payload: Optional[Callable[[], Awaitable[Mapping[str, Any]]]] = None,
 ) -> HookDispatchResult:
     _t0 = time.perf_counter()
     manager, _t_loaded, _t_defs, _t_manager = await _prepare_hook_dispatch_async()
     event_hooks = tuple(manager.hooks_for(event) or ()) if manager.enabled else ()
     audit_enabled = bool(manager.enabled and event_hooks)
-    if session_manager is not None and audit_enabled:
+
+    async def start_audit():
         await asyncio.to_thread(
             _audit_hook_started,
             session_manager,
@@ -1586,9 +1588,24 @@ async def dispatch_hook(
             str(run_id or ""),
             event,
         )
+
+    if session_manager is not None and audit_enabled:
+        await start_audit()
     try:
         with local_step("hook_execute"):
-            result = await manager.dispatch(event, payload or {})
+            if prepare_payload is None:
+                result = await manager.dispatch(event, payload or {})
+            else:
+                async def prepare_for_execution():
+                    nonlocal audit_enabled
+                    # A definition may have been registered while queued
+                    # for the event lock. Audit it before authorization.
+                    if session_manager is not None and not audit_enabled:
+                        await start_audit()
+                        audit_enabled = True
+                    return await prepare_payload()
+
+                result = await manager.dispatch(event, payload or {}, prepare_payload=prepare_for_execution)
     except Exception as exc:
         if session_manager is not None and audit_enabled:
             await asyncio.to_thread(

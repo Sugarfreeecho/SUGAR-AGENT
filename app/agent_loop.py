@@ -779,36 +779,43 @@ async def _dispatch_state_hook(
         data.setdefault("run_source", run_source)
     data.setdefault("app_root", str(PROJECT_ROOT))
     data.setdefault("shared_root", str(WORK_DIR))
-    with local_step("hook_session_metadata"):
-        try:
-            hook_meta = session_manager._load_metadata(data["session_id"]) or {}
-        except Exception:
-            hook_meta = {}
-    # 含用户指定的会话工作目录：默认目录/子代理 worktree 的行为与以前完全一致，
-    # 只有"自定义目录的根会话"才会多出 workspace_root（这正是需要的）。
-    with local_step("hook_workspace_prepare"):
-        hook_workspace = session_work_root_raw(hook_meta)
-        data.setdefault("project_root", str(session_work_root(hook_meta)))
-        if hook_workspace:
-            data.setdefault("workspace_root", hook_workspace)
-            data.setdefault("worktree_isolated", bool(hook_meta.get("git_worktree_managed")))
-        security_workspace = Path(hook_workspace or WORK_DIR).resolve()
-    data["_hook_authorizer"] = lambda definition, call_payload: _authorize_hook_before_execute(
-        definition,
-        dict(call_payload or {}),
-        state,
-        emit,
-        security_workspace,
-    )
-    with local_step("hook_workspace_before"):
-        hook_workspace_before = (
-            await asyncio.to_thread(capture_workspace_state, hook_workspace)
-            if hook_workspace
-            else None
+    hook_workspace = hook_workspace_before = None
+
+    async def prepare_payload():
+        nonlocal hook_workspace, hook_workspace_before
+        with local_step("hook_session_metadata"):
+            try:
+                hook_meta = session_manager._load_metadata(data["session_id"]) or {}
+            except Exception:
+                hook_meta = {}
+        # 含用户指定的会话工作目录：默认目录/子代理 worktree 的行为与以前完全一致，
+        # 只有"自定义目录的根会话"才会多出 workspace_root（这正是需要的）。
+        with local_step("hook_workspace_prepare"):
+            hook_workspace = session_work_root_raw(hook_meta)
+            data.setdefault("project_root", str(session_work_root(hook_meta)))
+            if hook_workspace:
+                data.setdefault("workspace_root", hook_workspace)
+                data.setdefault("worktree_isolated", bool(hook_meta.get("git_worktree_managed")))
+            security_workspace = Path(hook_workspace or WORK_DIR).resolve()
+        data["_hook_authorizer"] = lambda definition, call_payload: _authorize_hook_before_execute(
+            definition,
+            dict(call_payload or {}),
+            state,
+            emit,
+            security_workspace,
         )
+        with local_step("hook_workspace_before"):
+            hook_workspace_before = (
+                await asyncio.to_thread(capture_workspace_state, hook_workspace)
+                if hook_workspace
+                else None
+            )
+        return data
+
     result = await dispatch_hook(
         event,
         data,
+        prepare_payload=prepare_payload,
         session_manager=session_manager,
         session_id=str(state.get("session_id") or ""),
         run_id=str(state.get("_runtime_v2_run_id") or ""),
@@ -9396,10 +9403,17 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     return None
                 if not raw_args:
                     return None
+                # A JSON object cannot be complete in the middle of a value.
+                # Keep the decoder as the authority for all possible endings.
+                if (isinstance(raw_args, str) and raw_args.startswith("{")
+                        and not raw_args.endswith(("}", " ", "\r", "\n", "\t"))):
+                    return None
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
                 except Exception:
                     return None
+                if isinstance(raw_args, str):
+                    row["_closed_arguments"] = raw_args
                 return {"name": name, "args": args if isinstance(args, dict) else {}, "id": tid, "index": int(idx)}
 
             def _background_eligible(tool_call: Dict[str, Any]) -> bool:
@@ -9517,25 +9531,35 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                         payload_dict.get("name_delta"),
                     )
                 if payload_dict.get("arguments_delta"):
+                    row.pop("_closed_arguments", None)
                     row["arguments"] = row.get("arguments", "") + str(payload_dict.get("arguments_delta") or "")
                 if idx in early_tool_tasks:
                     return
                 tc = _early_tool_call_from_acc(idx)
                 # Bridges wait for the complete assistant turn. This also
                 # preserves interactive-batch validation before side effects.
-                if tc and tc.get("name") in tool_search.BRIDGE_NAMES:
+                if not tc or tc.get("name") in tool_search.BRIDGE_NAMES:
                     return
                 # A deferred control call can change the workspace/history.
                 # Later streamed tools must wait behind it and resolve paths
                 # only after its approval and execution complete.
                 for preceding_index in range(idx):
-                    preceding = _early_tool_call_from_acc(preceding_index)
-                    if not preceding or not _can_execute_closed_stream_tool(
-                        str(preceding.get("name") or ""),
-                        tool_registry.resolve(str(preceding.get("name") or "")),
+                    # Only reuse proof that the identical, immutable text
+                    # parsed. Always recheck names, barriers and descriptors.
+                    previous = early_tool_acc.get(preceding_index)
+                    if (previous and previous.get("id") and previous.get("arguments")
+                            and previous.get("_closed_arguments") is previous["arguments"]):
+                        previous_name = previous["name"].strip()
+                    else:
+                        preceding = _early_tool_call_from_acc(preceding_index)
+                        if not preceding:
+                            return
+                        previous_name = str(preceding.get("name") or "")
+                    if not previous_name or not _can_execute_closed_stream_tool(
+                        previous_name, tool_registry.resolve(previous_name)
                     ):
                         return
-                if not tc or not _can_execute_closed_stream_tool(
+                if not _can_execute_closed_stream_tool(
                     str(tc.get("name") or ""),
                     tool_registry.resolve(str(tc.get("name") or "")),
                 ):

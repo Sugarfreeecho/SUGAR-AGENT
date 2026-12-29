@@ -442,6 +442,7 @@ def classify_tool(
     workspace: Path,
     *,
     session_id: str = "",
+    _defer_fs_dirs: bool = False,
 ) -> CapabilityRequest:
     name = str(tool_name or "").strip()
     args = dict(arguments or {})
@@ -800,6 +801,13 @@ def classify_tool(
         metadata: dict[str, Any] = {"tool": name, "paths": paths}
         if name == "delete_file":
             metadata["soft_delete"] = True
+        if _defer_fs_dirs:
+            # The immediate policy pass reads the current grants, scratch
+            # owner and file identities. Standalone classification still
+            # computes its own preview of the required directories below.
+            return CapabilityRequest.create(
+                action=action, resource=resource, effect=effect, arguments=args, metadata=metadata,
+            )
         try:
             from session_authorized_dirs import get_authorized_dirs_for_session
             _sess = str(session_id or "").strip() or None
@@ -1027,8 +1035,33 @@ def authorize_request(
     request: CapabilityRequest,
     workspace: Path,
 ) -> tuple[SecurityDecision, PermissionContext]:
-    context = permission_context_for_mode(session_permission_mode(session_id))
+    decision, context, _ = _authorize_request_details(
+        session_id=session_id, request=request, workspace=workspace,
+    )
+    return decision, context
+
+
+def _authorize_request_details(
+    *,
+    session_id: str,
+    request: CapabilityRequest,
+    workspace: Path,
+    deferred_dirs: bool = False,
+) -> tuple[SecurityDecision, PermissionContext, CapabilityRequest]:
+    """Return the exact request reviewed in this pass, never a reusable grant."""
     store = security_store()
+    with store.authorization_scope():
+        return _evaluate_request(store, session_id, request, workspace, deferred_dirs)
+
+
+def _evaluate_request(
+    store: SecurityStore,
+    session_id: str,
+    request: CapabilityRequest,
+    workspace: Path,
+    deferred_dirs: bool,
+) -> tuple[SecurityDecision, PermissionContext, CapabilityRequest]:
+    context = permission_context_for_mode(session_permission_mode(session_id))
     try:
         from session_authorized_dirs import get_authorized_dirs_for_session
         authorized_dirs = get_authorized_dirs_for_session(session_id, workspace)
@@ -1057,7 +1090,10 @@ def authorize_request(
                 new_meta_fs["required_dirs"] = req_fs
                 request = CapabilityRequest(action=request.action, resource=request.resource, effect=request.effect, principal=request.principal, args_digest=request.args_digest, metadata=new_meta_fs)
         except Exception:
-            pass
+            if deferred_dirs:
+                # There is no earlier preview to fall back to. Stop before
+                # approval or execution if the directory check failed.
+                raise
     if request.action == "process.exec":
         has_required = "required_dirs" in request.metadata
         needs_recompute = (not has_required) or request.metadata.get("external_workspace")
@@ -1182,7 +1218,7 @@ def authorize_request(
         outcome=decision.outcome.value,
         payload={**_audit_resource(request), "rule": decision.rule_id},
     )
-    return decision, context
+    return decision, context, request
 
 
 def authorize_tool(
@@ -1192,10 +1228,19 @@ def authorize_tool(
     arguments: dict[str, Any],
     workspace: Path,
 ) -> tuple[CapabilityRequest, SecurityDecision, PermissionContext]:
-    request = classify_tool(tool_name, arguments, workspace, session_id=session_id)
-    decision, context = authorize_request(
-        session_id=session_id, request=request, workspace=workspace
+    # A preview and a real authorization are independent. Within one
+    # authorization the policy pass already resolves every filesystem path.
+    defer_dirs = bool(session_id) and tool_name in {
+        "read_file", "ls", "list_dir", "glob", "grep", "write_file", "apply_patch", "delete_file",
+    }
+    request = classify_tool(
+        tool_name, arguments, workspace, session_id=session_id, _defer_fs_dirs=defer_dirs,
     )
+    decision, context, checked = _authorize_request_details(
+        session_id=session_id, request=request, workspace=workspace, deferred_dirs=defer_dirs,
+    )
+    if defer_dirs and checked.metadata.get("required_dirs"):
+        request = checked
     # 身份档位只做"降级"：正常策略已经拒绝的保持原判，避免掩盖真实原因。
     if decision.outcome is not DecisionOutcome.DENY:
         downgraded = _identity_tool_decision(

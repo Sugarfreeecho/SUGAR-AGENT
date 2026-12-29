@@ -125,7 +125,8 @@ class SessionEventLog:
     def session_dir(self, session_id: str) -> Path:
         safe_id = self._validate_session_id(session_id)
         if self._path_resolver is not None:
-            return Path(self._path_resolver(safe_id))
+            directory = self._path_resolver(safe_id)
+            return directory if isinstance(directory, Path) else Path(directory)
         return self.root / safe_id
 
     def event_path(self, session_id: str) -> Path:
@@ -881,6 +882,17 @@ class SessionEventLog:
         loop indefinitely when an online caller supplies a timeout. Maintenance,
         migration, and repair callers remain unbounded by default.
         """
+        # Include the process-lock lookup and file-lock path in the same
+        # guarded, owner-local scope. The resolver rechecks the index and
+        # directory identities after any wait. Aliased roots never cache.
+        owner = getattr(self._path_resolver, "__self__", None)
+        scope = getattr(owner, "_session_path_resolution_scope", None)
+        with scope() if callable(scope) else nullcontext():
+            with self._locked_transaction(session_id, timeout_seconds):
+                yield
+
+    @contextmanager
+    def _locked_transaction(self, session_id: str, timeout_seconds: Optional[float]):
         safe_id = self._validate_session_id(session_id)
         with local_step("transaction_lock_lookup", min_ms=5):
             lock = self._lock_for(safe_id)
@@ -937,13 +949,10 @@ class SessionEventLog:
                         safe_id, thread_lock_ms, file_open_and_lock_ms,
                     )
                 try:
-                    owner = getattr(self._path_resolver, "__self__", None)
-                    scope = getattr(owner, "_session_path_resolution_scope", None)
                     lease = [True]
                     token = _owned_transactions.set({**owned, identity: (owner_id, lease)})
                     try:
-                        with scope() if callable(scope) else nullcontext():
-                            yield
+                        yield
                     finally:
                         lease[0] = False
                         _owned_transactions.reset(token)

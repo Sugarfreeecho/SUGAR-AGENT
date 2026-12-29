@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -85,6 +86,7 @@ class SecurityStore:
             _migrate_legacy_security_dir(self.path.parent)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._authorization = threading.local()
         self._init()
 
     def _connect(self) -> sqlite3.Connection:
@@ -93,6 +95,36 @@ class SecurityStore:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    @contextmanager
+    def authorization_scope(self):
+        """One synchronous decision, with fresh autocommit statements.
+
+        No connection survives this call. Grant consumption and settings
+        writes retain their own connections and transaction boundaries.
+        Nested decisions get a separate connection, as do other threads.
+        """
+        previous = getattr(self._authorization, "current", None)
+        identity = self.path.stat()
+        # On filesystems without stable IDs keep the independent opens.
+        connection = closing(self._connect()) if identity.st_ino else nullcontext()
+        with connection as db:
+            self._authorization.current = (identity, db) if db is not None else None
+            try:
+                yield
+            finally:
+                self._authorization.current = previous
+
+    def _decision_db(self) -> sqlite3.Connection:
+        current = getattr(self._authorization, "current", None)
+        if current is None:
+            return self._connect()
+        identity, db = current
+        if not os.path.samestat(identity, self.path.stat()) or db.in_transaction:
+            # Never continue a decision against a replaced database or an
+            # unexpected transaction snapshot.
+            raise RuntimeError("Security database changed during authorization")
+        return db
 
     def _init(self) -> None:
         with self._lock, self._connect() as db:
@@ -214,7 +246,7 @@ class SecurityStore:
                 )
 
     def policy_version(self) -> int:
-        with self._connect() as db:
+        with self._decision_db() as db:
             row = db.execute(
                 "SELECT value FROM security_meta WHERE key='policy_version'"
             ).fetchone()
@@ -337,7 +369,7 @@ class SecurityStore:
     ) -> list[dict[str, Any]]:
         """Rules that apply to the given session/workspace right now."""
         now = time.time()
-        with self._connect() as db:
+        with self._decision_db() as db:
             rows = db.execute(
                 """
                 SELECT * FROM permission_rules
@@ -401,7 +433,7 @@ class SecurityStore:
         payload: dict[str, Any] | None = None,
     ) -> None:
         safe_payload = _redact(payload or {})
-        with self._lock, self._connect() as db:
+        with self._lock, self._decision_db() as db:
             db.execute(
                 """
                 INSERT INTO audit_events(created_at, session_id, event_type, request_digest, outcome, payload_json)
@@ -455,7 +487,7 @@ class SecurityStore:
 
     def get_global_permission_mode(self) -> str:
         """The single permission mode shared by every session."""
-        with self._connect() as db:
+        with self._decision_db() as db:
             row = db.execute(
                 "SELECT value FROM security_settings WHERE key='permission_mode'"
             ).fetchone()

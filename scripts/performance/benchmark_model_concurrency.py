@@ -1,4 +1,4 @@
-"""Loopback HTTP/1.1 capacity test. No credentials, external routes or real tools."""
+"""Loopback HTTP/1.1 capacity test. Optional temporary local reads, no external routes."""
 from __future__ import annotations
 
 import argparse
@@ -28,6 +28,27 @@ class Endpoint:
         self.active = Activity()
         self.connections = set()
         self.hold = None
+        self.reads = {}
+        self.responses = Counter()
+
+    def read_frames(self, session):
+        calls = self.reads[session]
+        deltas = [({"content": session}, None)]
+        for index, (key, (path, _expected)) in enumerate(calls.items()):
+            args = json.dumps(dict(path=str(path), start_line=2, line_count=2))
+            # Fragment the argument stream to exercise durable draft updates.
+            for part in range(0, len(args), 32):
+                call = {"index": index, "function": {"arguments": args[part:part + 32]}}
+                if not part:
+                    call.update(type="function", id=key)
+                    call["function"]["name"] = "read_file"
+                deltas.append(({"tool_calls": [call]}, None))
+        deltas.append(({}, "tool_calls"))
+        chunks = [{"object": "chat.completion.chunk", "id": session + "-tools",
+                   "created": 1, "model": "fixture", "choices": [
+                       {"index": 0, "delta": delta, "finish_reason": finish}]}
+                  for delta, finish in deltas]
+        return [b"data: " + json.dumps(row).encode() + b"\n\n" for row in chunks] + [b"data: [DONE]\n\n"]
 
     async def handle(self, reader, writer):
         self.connections.add(writer)
@@ -41,7 +62,27 @@ class Endpoint:
                 if json.loads(body)["stream"] is not True:
                     raise ValueError("expected a streamed response")
                 sid = re.search(rb"req-[0-9]+", body)[0].decode()
-                parts = fixture_frames(self.protocol, sid)
+                if self.reads:
+                    self.responses[sid] += 1
+                    if self.responses[sid] == 2:
+                        replies = [row for row in json.loads(body)["messages"] if row["role"] == "tool"]
+                        if len(replies) != len(self.reads[sid]) or {
+                            row["tool_call_id"] for row in replies} != set(self.reads[sid]):
+                            raise AssertionError("missing or duplicate model tool result")
+                        for row in replies:
+                            expected = self.reads[sid][row["tool_call_id"]][1]
+                            if expected.strip() not in str(row["content"]):
+                                raise AssertionError(str(row)[:200])
+                        final = b"".join(fixture_frames(self.protocol, sid))
+                        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                                     + str(len(final)).encode() + b"\r\n\r\n" + final)
+                        await writer.drain()
+                        continue
+                    if self.responses[sid] != 1:
+                        raise AssertionError("unexpected model retry")
+                    parts = self.read_frames(sid)
+                else:
+                    parts = fixture_frames(self.protocol, sid)
                 first, last = parts[0], b"".join(parts[1:])
                 active, streaming = self.active, False
                 active.enter()
@@ -54,7 +95,7 @@ class Endpoint:
                     streaming = True
                     if self.hold is not None:
                         await self.hold.wait()
-                        await asyncio.sleep(int(sid[4:]) * .1)
+                        await asyncio.sleep(int(sid[4:]) * (.17 if self.reads else .1))
                     await asyncio.sleep(self.delay / 2)
                     writer.write(last)
                     await writer.drain()
@@ -194,6 +235,22 @@ async def pipeline(endpoint, candidate, args):
             raise AssertionError((text, final))
 
     n = args.sessions
+    calls = getattr(args, "reads", 0)
+    if calls:
+        import execution_metrics
+        from runtime_v2.execution_journal import ExecutionJournal
+        from runtime_v2.recovery_checkpoint import RecoveryCheckpoint
+        journal = ExecutionJournal(manager.sessions_dir, manager._resolve_session_path)
+        for index in range(n):
+            text = f"req-{index}"
+            folder = work / text
+            folder.mkdir()
+            endpoint.reads[text] = {}
+            for j in range(calls):
+                path = folder / f"in-{j}.txt"
+                line = f"value {index}-{j} 资料"
+                path.write_text(f"ignored\n{line}\nlast\n", encoding="utf-8")
+                endpoint.reads[text][f"read-{index}-{j}"] = (path, f"[lines 2-3 of 3]\n{line}\nlast\n")
     cpu = time.process_time()
     endpoint.active = Activity()
     endpoint.delay = .02
@@ -245,7 +302,7 @@ async def pipeline(endpoint, candidate, args):
 
         async def admit(index):
             text = f"req-{index}"
-            sid, *_ = await asyncio.to_thread(manager.get_or_create_session, work_dir=str(work))
+            sid, *_ = await asyncio.to_thread(manager.get_or_create_session, work_dir=str(work / text if calls else work))
             if args.entry == "desktop" or (args.entry == "mixed" and index % 2 == 0):
                 fut = asyncio.create_task(desktop(sid, text))
             else:
@@ -279,7 +336,20 @@ async def pipeline(endpoint, candidate, args):
                     op = store.get_operation(operations[sid])
                     if op["status"] != "succeeded" or op["delivery"] != "committed" or op["result"]["content"] != text + " ok":
                         raise AssertionError((sid, op["status"], op["result"], op["error"]))
+                if calls:
+                    await asyncio.to_thread(execution_metrics.flush, sid)
+                    if (not await asyncio.to_thread(ops.snapshots.wait_for_checkpoint, sid)
+                            or not await asyncio.to_thread(RecoveryCheckpoint.wait, journal, sid)):
+                        raise AssertionError("checkpoint timeout")
                 rows = await asyncio.to_thread(ops.event_log.read_all, sid)
+                if calls:
+                    results = [r.payload for r in rows if r.type == "tool_finished"]
+                    if len(results) != calls or endpoint.responses[text] != 2:
+                        raise AssertionError((text, results, endpoint.errors))
+                    observed = {r["tool_call_id"]: (r["tool"], r["result"]) for r in results}
+                    expected = {key: ("read_file", value) for key, (_, value) in endpoint.reads[text].items()}
+                    if observed != expected:
+                        raise AssertionError((text, observed, expected))
                 finals = [r.payload.get("content") for r in rows if r.type == "assistant_final_committed"]
                 if finals != [text + " ok"]:
                     raise AssertionError((sid, finals))
@@ -306,11 +376,15 @@ async def pipeline(endpoint, candidate, args):
             await task
             stop_probes.set()
             await asyncio.gather(*probes)
+            elapsed_cpu = time.process_time() - cpu
             print(json.dumps(dict(entry=args.entry, n=n, persisted=len(runs), im=len(operations),
+                                  completed_tools=calls*n, requests=sum(endpoint.responses.values()) or n,
+                                  peak_rss_mib=round(guard.peak / 2**20, 2),
+                                  cpu_ms_per_tool=round(elapsed_cpu * 1000 / (calls*n), 3) if calls else None,
                                   simultaneous_first_deltas=received(), worker_max_lag_ms=loop_lag,
                                   **endpoint.active.report(n), **guard.memory(), peak_timers=peak_timers, held_threads=thread_groups, max_lag_ms=round(lag * 1000, 1),
                                   wall_s=round(time.monotonic() - start, 3),
-                                  cpu_s=round(time.process_time() - cpu, 3))), flush=True)
+                                  cpu_s=round(elapsed_cpu, 5))), flush=True)
         finally:
             stop_probes.set()
             endpoint.hold.set()
@@ -407,8 +481,12 @@ def main():
     parser.add_argument("--buffer", action="store_true")
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--entry", choices=("model", "desktop", "im", "mixed"), default="model")
+    parser.add_argument("--reads", type=int, choices=(0, 1, 4, 8), default=0,
+                        help="Local read_file calls per full loopback chat turn")
     parser.add_argument("--full", action="store_true")
     args = parser.parse_args()
+    if args.reads and (not args.full or args.protocol != "chat" or args.sessions * args.reads > 50):
+        parser.error("use --full --protocol chat with up to 50 total fixture reads per process")
     if args.full and (args.entry == "model" or args.ladder or args.buffer or args.history_turns):
         parser.error("--full needs desktop, im or mixed entry, one size and streaming")
     if args.repeats > 1 and (args.full or args.ladder):
