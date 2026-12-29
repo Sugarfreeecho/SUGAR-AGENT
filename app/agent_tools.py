@@ -3459,9 +3459,59 @@ def _parse_apply_patch(patch: str) -> List[Dict[str, Any]]:
     return operations
 
 
+def _whitespace_hunk(source: str, cursor: int, at_line_start: bool, old_lines: List[str], raw_path: str):
+    """KMP over stripped lines. Count overlaps, retaining only the first match."""
+    # Prior hunks may have removed a newline or created one mid-line. Only
+    # the first line boundary of the untouched suffix depends on their output.
+    if not at_line_start:
+        newline = source.find("\n", cursor)
+        cursor = newline + 1 if newline >= 0 else len(source) + 1
+    needle = [line.strip() for line in old_lines]
+    failure = [0] * len(needle)
+    length = 0
+    for i in range(1, len(needle)):
+        while length and needle[length] != needle[i]:
+            length = failure[length - 1]
+        if needle[length] == needle[i]:
+            length += 1
+        failure[i] = length
+
+    lines = source[cursor:].split("\n") if cursor <= len(source) else []
+    length = count = 0
+    first = -1
+    for i, line in enumerate(lines):
+        token = line.strip()
+        while length and needle[length] != token:
+            length = failure[length - 1]
+        if needle[length] == token:
+            length += 1
+        if length == len(needle):
+            if not count:
+                first = i + 1 - length
+            count += 1
+            length = failure[length - 1]
+    if not count:
+        raise ValueError(
+            f"{raw_path}: hunk context did not match exactly or by whitespace; file may have changed"
+        )
+    if count > 1:
+        raise ValueError(
+            f"{raw_path}: hunk context is ambiguous ({count} whitespace-insensitive matches); "
+            "include more surrounding lines"
+        )
+    from itertools import islice
+    start = cursor + sum(map(len, islice(lines, first))) + first
+    matched = lines[first:first + len(needle)]
+    return start, start + sum(map(len, matched)) + len(matched) - 1, matched
+
+
 def _apply_update_hunks(content: str, body: List[str], raw_path: str) -> str:
     """Apply exact, ordered line hunks and reject stale or ambiguous context."""
-    result = content.replace("\r\n", "\n").replace("\r", "\n")
+    source = content.replace("\r\n", "\n").replace("\r", "\n")
+    # Each next search begins just after the replacement. Search only the
+    # untouched source suffix and copy each output span once.
+    parts = []
+    at_line_start = True
     i = 0
     cursor = 0
     hunk_count = 0
@@ -3500,41 +3550,12 @@ def _apply_update_hunks(content: str, body: List[str], raw_path: str) -> str:
         fuzzy_source_lines: Optional[List[str]] = None
         if not old_lines:
             raise ValueError(f"{raw_path}: update hunks must include context or removed lines")
-        found = result.find(old, cursor)
+        found = source.find(old, cursor)
         if found < 0:
-            # Fall back to one unique line block while ignoring indentation and
-            # trailing whitespace. This handles harmless formatter drift without
-            # weakening stale-context protection for changed text.
-            source_lines = result.split("\n")
-            offsets: List[int] = []
-            offset = 0
-            for source_line in source_lines:
-                offsets.append(offset)
-                offset += len(source_line) + 1
-            needle = [line.strip() for line in old_lines]
-            candidates: List[Tuple[int, int]] = []
-            for line_index in range(0, len(source_lines) - len(needle) + 1):
-                start = offsets[line_index]
-                if start < cursor:
-                    continue
-                window = source_lines[line_index : line_index + len(needle)]
-                if [line.strip() for line in window] == needle:
-                    end = offsets[line_index + len(needle) - 1] + len(window[-1])
-                    candidates.append((start, end))
-            if not candidates:
-                raise ValueError(
-                    f"{raw_path}: hunk context did not match exactly or by whitespace; file may have changed"
-                )
-            if len(candidates) > 1:
-                raise ValueError(
-                    f"{raw_path}: hunk context is ambiguous ({len(candidates)} whitespace-insensitive matches); "
-                    "include more surrounding lines"
-                )
-            found, found_end = candidates[0]
-            matched_line_index = offsets.index(found)
-            fuzzy_source_lines = source_lines[matched_line_index : matched_line_index + len(needle)]
+            found, found_end, fuzzy_source_lines = _whitespace_hunk(
+                source, cursor, at_line_start, old_lines, raw_path)
         else:
-            if result.find(old, found + 1) >= 0:
+            if source.find(old, found + 1) >= 0:
                 raise ValueError(f"{raw_path}: hunk context is ambiguous; include more surrounding lines")
             found_end = found + len(old)
         if fuzzy_source_lines is not None:
@@ -3551,12 +3572,31 @@ def _apply_update_hunks(content: str, body: List[str], raw_path: str) -> str:
                 else:
                     rebuilt.append(hunk_line[1:])
             new = "\n".join(rebuilt)
-        result = result[:found] + new + result[found_end:]
-        cursor = found + len(new)
+        if found > cursor:
+            parts.append(source[cursor:found])
+            at_line_start = source[found - 1] == "\n"
+        if new:
+            parts.append(new)
+            at_line_start = new.endswith("\n")
+        cursor = found_end
         hunk_count += 1
     if not hunk_count:
         raise ValueError(f"{raw_path}: update section contains no hunks")
-    return result
+    parts.append(source[cursor:])
+    return "".join(parts)
+
+
+def _patch_source(path: Path):
+    """Keep exact line endings for rollback and detect replacement during a read."""
+    from file_read_signature import stat_signature
+
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        data = stream.read()
+        after = os.fstat(stream.fileno())
+    if stat_signature(before) != stat_signature(after) or len(data) != after.st_size:
+        raise ValueError(f"{path}: file changed while reading")
+    return stat_signature(after), data
 
 
 def apply_patch(patch: str) -> str:
@@ -3569,6 +3609,7 @@ def apply_patch(patch: str) -> str:
     try:
         operations = _parse_apply_patch(patch)
         planned: Dict[Path, Optional[str]] = {}
+        snapshots = {}
         ordered_paths: List[Path] = []
         line_changes: Dict[Path, Tuple[int, int]] = {}
         for operation in operations:
@@ -3583,7 +3624,8 @@ def apply_patch(patch: str) -> str:
             kind = operation["kind"]
             body = operation["body"]
             if kind == "add":
-                if path.exists():
+                snapshots[path] = None
+                if os.path.lexists(path):
                     raise ValueError(f"{raw_path}: cannot add because the path already exists")
                 if any(not line.startswith("+") for line in body if line != ""):
                     raise ValueError(f"{raw_path}: added file lines must start with '+'")
@@ -3600,7 +3642,8 @@ def apply_patch(patch: str) -> str:
                 reason = _delete_path_prohibited_reason(path)
                 if reason:
                     raise ValueError(reason.removeprefix("Error: "))
-                current = path.read_text(encoding="utf-8")
+                snapshots[path] = _patch_source(path)
+                current = snapshots[path][1].decode("utf-8")
                 planned[path] = None
                 line_changes[path] = (0, len(current.splitlines()))
             else:
@@ -3608,31 +3651,48 @@ def apply_patch(patch: str) -> str:
                     raise ValueError(
                         f"{raw_path}: file does not exist (resolved to {path}; relative paths use WORK_DIR)"
                     )
-                current = path.read_text(encoding="utf-8")
+                snapshots[path] = _patch_source(path)
+                current = snapshots[path][1].decode("utf-8")
                 planned[path] = _apply_update_hunks(current, body, raw_path)
                 line_changes[path] = (
                     sum(1 for line in body if line.startswith("+")),
                     sum(1 for line in body if line.startswith("-")),
                 )
 
-        snapshots: Dict[Path, Optional[str]] = {
-            path: (path.read_text(encoding="utf-8") if path.is_file() else None)
-            for path in planned
-        }
+        applied = []
         try:
             for path, new_content in planned.items():
+                original = snapshots[path]
+                # The second read guards against stale plans, including same-size
+                # edits with a restored timestamp. Never rebase a diff implicitly.
+                if path.is_symlink() or (os.path.lexists(path) if original is None else _patch_source(path) != original):
+                    raise ValueError(f"{path}: file changed since patch planning")
                 if new_content is None:
                     path.unlink()
                 else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
                     _atomic_write_text(path, new_content, encoding="utf-8")
-        except Exception:
-            for path, original in snapshots.items():
-                if original is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    _atomic_write_text(path, original, encoding="utf-8")
+                applied.append(path)
+        except Exception as error:
+            # Only undo our own completed writes. Continue restoring other
+            # paths even when one of them has already been edited again.
+            conflicts = []
+            for path in reversed(applied):
+                original, expected = snapshots[path], planned[path]
+                try:
+                    if expected is None:
+                        changed = os.path.lexists(path)
+                    else:
+                        changed = path.is_symlink() or path.read_bytes() != expected.encode("utf-8")
+                    if changed:
+                        conflicts.append(str(path))
+                    elif original is None:
+                        path.unlink()
+                    else:
+                        _atomic_write_text(path, original[1].decode("utf-8"), encoding="utf-8")
+                except OSError:
+                    conflicts.append(str(path))
+            if conflicts:
+                raise ValueError(f"{error}; rollback incomplete: {', '.join(conflicts)}") from error
             raise
         details: List[str] = []
         total_added = 0
