@@ -736,7 +736,13 @@ class OpenAIResponsesTransport:
             or self.configured_state_mode is ResponsesStateMode.STATELESS
         )
         self.websocket_mode = _responses_websocket_mode(websocket_mode)
-        self._websocket_lock = threading.RLock()
+        # The first-token worker opens the generator and the request worker
+        # drains or closes it. The exclusive lane belongs to that stream, not
+        # to either thread. A thread-owned RLock leaks on this handoff.
+        self._websocket_lock = threading.Lock()
+        # close() may be called by a consumer while the generator is paused.
+        # Protect socket operations separately and never hold this across yield.
+        self._websocket_io = threading.RLock()
         self._websocket_connection: Any = None
         identity = json.dumps(
             {
@@ -807,7 +813,7 @@ class OpenAIResponsesTransport:
                 pass
 
     def _discard_websocket(self) -> None:
-        with self._websocket_lock:
+        with self._websocket_io:
             self._discard_websocket_locked()
 
     def close(self) -> None:
@@ -841,30 +847,29 @@ class OpenAIResponsesTransport:
         return wire
 
     def _websocket_stream(self, body: Dict[str, Any]) -> Iterator[Any]:
-        terminal = False
         with self._websocket_lock:
             try:
-                connection = self._ensure_websocket_locked()
-                create = getattr(getattr(connection, "response", None), "create", None)
-                if not callable(create):
-                    raise RuntimeError("OpenAI Responses WebSocket has no response.create resource")
-                create(**self._websocket_request_body(body))
+                with self._websocket_io:
+                    connection = self._ensure_websocket_locked()
+                    create = getattr(getattr(connection, "response", None), "create", None)
+                    if not callable(create):
+                        raise RuntimeError("OpenAI Responses WebSocket has no response.create resource")
+                    create(**self._websocket_request_body(body))
                 while True:
-                    event = connection.recv()
+                    with self._websocket_io:
+                        if self._websocket_connection is not connection:
+                            raise RuntimeError("Responses WebSocket closed during stream")
+                        event = connection.recv()
                     event_type = str(_get(event, "type", default="") or "")
                     terminal = event_type in self._WEBSOCKET_TERMINAL_EVENTS
                     yield event
                     if terminal:
                         return
             except BaseException:
-                self._discard_websocket_locked()
+                # Includes GeneratorExit on cancellation. A losing consumer
+                # must never leave unread frames for the next request.
+                self._discard_websocket()
                 raise
-            finally:
-                # A cancelled/losing consumer leaves unread events on the
-                # default lane.  Drop that socket instead of corrupting the
-                # next logical response with stale frames.
-                if not terminal:
-                    self._discard_websocket_locked()
 
     def _effective_state_mode(self, request: Dict[str, Any]) -> ResponsesStateMode:
         request_context = LLMRequestContext.from_value(request.get("request_context"))
@@ -941,17 +946,18 @@ class OpenAIResponsesTransport:
 
         if self._websocket_enabled(body):
             try:
-                for event in self._events(
-                    self._websocket_stream(body),
-                    fallback_model=str(request.get("model") or ""),
-                    issuer=self.issuer,
-                    state_mode=mode.value,
-                    stateful_supported=(mode is ResponsesStateMode.STATEFUL),
-                    request_plan=plan,
-                    wire_transport="websocket",
-                ):
-                    visible_output = visible_output or event.is_first_token
-                    yield event
+                with _managed_stream(self._websocket_stream(body)) as frames:
+                    for event in self._events(
+                        frames,
+                        fallback_model=str(request.get("model") or ""),
+                        issuer=self.issuer,
+                        state_mode=mode.value,
+                        stateful_supported=(mode is ResponsesStateMode.STATEFUL),
+                        request_plan=plan,
+                        wire_transport="websocket",
+                    ):
+                        visible_output = visible_output or event.is_first_token
+                        yield event
                 responses_capability_cache.update(
                     self.issuer,
                     responses=True,
@@ -968,7 +974,8 @@ class OpenAIResponsesTransport:
             except Exception as websocket_exc:
                 if visible_output:
                     raise
-                self._discard_websocket()
+                # The stream discarded its own socket before releasing the
+                # lane. A different request may already own a new socket.
                 if self._websocket_definitively_unsupported(websocket_exc):
                     responses_capability_cache.update(self.issuer, websocket=False)
                     websocket_fallback_reason = "websocket_unsupported"

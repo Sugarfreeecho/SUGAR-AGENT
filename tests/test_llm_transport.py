@@ -1192,6 +1192,145 @@ def test_official_responses_websocket_reuses_connection_and_reports_transport():
     assert responses_capability_cache.get(transport.issuer).websocket is True
 
 
+@pytest.fixture
+def websocket_worker_session(monkeypatch):
+    import threading
+    import agent_openai
+
+    monkeypatch.setattr(agent_openai, "OPENAI_FIRST_TOKEN_HEDGE_MAX_RETRIES", 0)
+    monkeypatch.setattr(agent_openai, "OPENAI_MAX_RETRIES", 1)
+    readers, connections = [], []
+
+    class Connection:
+        def __init__(self):
+            self.response = self
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+        def create(self, **body):
+            self.events = iter([
+                {"type": "response.output_text.delta", "delta": "one"},
+                {"type": "response.output_text.delta", "delta": " two"},
+                {"type": "response.completed", "response": {
+                    "id": "resp_fixture", "model": "fixture", "status": "completed", "output": [],
+                }},
+            ])
+
+        def recv(self):
+            readers.append(threading.get_ident())
+            return next(self.events)
+
+    def connect(**kwargs):
+        connections.append(Connection())
+        return SimpleNamespace(enter=lambda: connections[-1])
+
+    transport = OpenAIResponsesTransport(
+        SimpleNamespace(responses=SimpleNamespace(connect=connect)),
+        base_url="https://api.openai.com/v1", model="fixture", websocket_mode="enabled",
+    )
+    return transport, connections, readers
+
+
+def test_responses_websocket_first_token_handoff_and_reuse(websocket_worker_session):
+    import threading
+    import agent_openai
+    from agent_messages import UserMessage
+
+    transport, connections, readers = websocket_worker_session
+    client = SimpleNamespace(_myagent_transport_enabled=True, _myagent_input_modalities=["text"],
+                             stream_completion=transport.stream_completion)
+    for _ in range(2):
+        queue = Queue()
+        agent_openai.run_chat_completion_stream_worker(
+            queue, client, "fixture", [UserMessage(content="hello")], temperature=0, max_tokens=32)
+        rows = list(iter(queue.get_nowait, None))
+        assert not [row for row in rows if row[0] == "err"]
+        assert [row[1].content for row in rows if row[0] == "turn"] == ["one two"]
+        assert readers[-3] != readers[-2] == threading.get_ident()
+        # Fail quickly instead of blocking the second request on a leaked lock.
+        assert transport._websocket_lock.acquire(timeout=0.1)
+        transport._websocket_lock.release()
+    assert len(connections) == 1
+
+
+@pytest.mark.parametrize("stop", ["cancel", "close", "error"])
+def test_websocket_releases_interrupted_stream_before_reuse(websocket_worker_session, stop):
+    from concurrent.futures import ThreadPoolExecutor
+
+    transport, connections, _ = websocket_worker_session
+    stream = transport.stream_completion(model="fixture", messages=[])
+    assert next(stream).text == "one"
+    with ThreadPoolExecutor(1) as pool:
+        if stop == "cancel":
+            pool.submit(stream.close).result(timeout=2)
+        elif stop == "close":
+            future = pool.submit(transport.close)
+            try:
+                future.result(timeout=2)
+                with pytest.raises(RuntimeError, match="closed during stream"):
+                    next(stream)
+            finally:
+                stream.close()
+        else:
+            connections[0].events = iter([{"type": "error", "error": {"message": "interrupted"}}])
+            with pytest.raises(RuntimeError, match="interrupted") as caught:
+                next(stream)
+            assert caught.value  # Keep the traceback alive through the next request.
+    assert connections[0].closed
+    assert transport._websocket_lock.acquire(timeout=0.1)
+    transport._websocket_lock.release()
+    events = list(transport.stream_completion(model="fixture", messages=[]))
+    assert "".join(row.text for row in events if row.kind == "content_delta") == "one two"
+    assert len(connections) == 2
+
+
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_websocket_competing_stream_gets_only_its_own_frames(websocket_worker_session, cancel_first):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    transport, connections, _ = websocket_worker_session
+    waiting = threading.Event()
+    lock = transport._websocket_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                waiting.set()
+                assert lock.acquire(timeout=3)
+
+        def __exit__(self, *_):
+            lock.release()
+
+    transport._websocket_lock = ObservedLock()
+    first = transport.stream_completion(model="fixture", messages=[])
+    assert next(first).text == "one"
+    connections[0].events = iter([
+        {"type": "response.output_text.delta", "delta": " first-only"},
+        {"type": "response.completed", "response": {
+            "id": "resp_first", "model": "fixture", "status": "completed", "output": [],
+        }},
+    ])
+
+    def text(events):
+        return "".join(row.text for row in events if row.kind == "content_delta")
+
+    with ThreadPoolExecutor(1) as pool:
+        second = pool.submit(text, transport.stream_completion(model="fixture", messages=[]))
+        try:
+            assert waiting.wait(2)
+            assert not second.done()
+            if not cancel_first:
+                assert text(first) == " first-only"
+        finally:
+            first.close()
+        assert second.result(timeout=2) == "one two"
+    assert connections[0].closed is cancel_first
+    assert len(connections) == (2 if cancel_first else 1)
+
+
 def test_custom_responses_endpoint_never_probes_websocket_even_when_enabled():
     http_calls = []
 
