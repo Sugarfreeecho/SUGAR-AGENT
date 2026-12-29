@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+from unittest.mock import Mock
 
 import pytest
 
@@ -19,7 +20,7 @@ def child_runtime(tmp_path, monkeypatch):
     import runtime_v2
     import session_event_bus
     from agent_harness import SessionManager
-    from runtime_v2 import RuntimeMirror, SessionEventLog, SnapshotStore
+    from runtime_v2 import RuntimeMirror, SnapshotStore
 
     root = tmp_path / "sessions"
     published, parent_events = [], []
@@ -117,6 +118,40 @@ def done(state):
     return state
 
 
+def assert_child_delivery(published, parent, count, terminal="run_finished"):
+    """Lifecycle events stay on the child bus. Each committed result also reaches the parent once."""
+    assert [e["type"] for e in published] == [
+        "run_started", *(["tool_call"] * count), "final", terminal,
+    ]
+    run_id = published[0]["run_id"]
+    assert run_id and all(e["run_id"] == run_id for e in published)
+    assert published[0]["ephemeral"] and published[-1]["ephemeral"]
+    if terminal == "run_finished":
+        assert published[-2]["content"] == "done"
+    tools = published[1:-2]
+    assert [(e["tool_call_id"], e["result"]) for e in tools] == [
+        (f"call-{i}", f"ok-{i}") for i in range(count)
+    ]
+    forwarded = [e for e in parent if e["type"] == "tool_call"]
+    assert forwarded == [dict(e, agent_id="child", _subagent_forward=True) for e in tools]
+    assert not any(e["type"] in {"run_started", "final", "run_finished", "run_failed", "run_interrupted"}
+                   for e in parent)
+    finishes = [e for e in parent if e["type"] == "subagent_finish"]
+    assert [(e["agent_id"], e["ok"]) for e in finishes] == [("child", terminal == "run_finished")]
+    assert all("_runtime_v2_committed" not in e for e in [*published, *parent])
+
+
+def assert_durable_tool_rows(manager, count):
+    from runtime_v2 import RuntimeUiProjection, SessionEventLog
+
+    facts = SessionEventLog(manager.sessions_dir).read_all("child")
+    assert sum(e.type == "execution_recorded" for e in facts) == count
+    history = RuntimeUiProjection(manager.sessions_dir).read_ui_events("child")
+    assert [e["tool_call_id"] for e in history if e["type"] == "tool_call"] == [
+        f"call-{i}" for i in range(count)
+    ]
+
+
 def test_resumed_child_runs_have_distinct_request_traces_and_terminal_metrics(child_runtime):
     from agent_request_timing import new_request_trace
     child, manager, metrics, published, parent, execute = child_runtime
@@ -150,7 +185,8 @@ def test_single_result_uses_combined_commit_once_off_the_child_loop(child_runtim
 
     def commit(*args, **kwargs):
         threads.append(threading.get_ident())
-        assert not published
+        assert [e["type"] for e in published] == ["run_started"]
+        assert not any(e["type"] == "tool_call" for e in parent)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(manager, "commit_execution_ui_event", commit)
@@ -163,42 +199,44 @@ def test_single_result_uses_combined_commit_once_off_the_child_loop(child_runtim
         return done(state)
 
     asyncio.run(execute(react))
-    assert len(published) == 1
-    assert "_runtime_v2_committed" not in published[0]
-    assert all("_runtime_v2_committed" not in e for e in parent)
+    assert_child_delivery(published, parent, 1)
+    assert_durable_tool_rows(manager, 1)
 
 
 def test_batch_waits_for_all_durable_rows_before_any_publication(child_runtime, monkeypatch):
     child, manager, metrics, published, parent, execute = child_runtime
     entered, release = threading.Event(), threading.Event()
-    calls = []
-    original = manager.commit_execution_ui_events
-
-    def commit(*args, **kwargs):
-        calls.append(args)
-        entered.set()
-        assert release.wait(5)
-        return original(*args, **kwargs)
-
+    commit = Mock(wraps=manager.commit_execution_ui_events)
     monkeypatch.setattr(manager, "commit_execution_ui_events", commit)
+    original = manager.append_ui_event
+
+    def append(sid, event, **kwargs):
+        # Hold back the last UI row after the first three writes succeeded.
+        if event.get("tool_call_id") == "call-3":
+            entered.set()
+            assert release.wait(5)
+        return original(sid, event, **kwargs)
+
+    monkeypatch.setattr(manager, "append_ui_event", append)
 
     async def react(state, emit):
         task = asyncio.create_task(emit.tool_batch(tool_rows()))
         try:
             assert await asyncio.to_thread(entered.wait, 3)
-            assert not published and not any(e["type"] == "tool_call" for e in parent)
+            assert [e["tool_call_id"] for e in manager.ui if e["type"] == "tool_call"] == [
+                "call-0", "call-1", "call-2",
+            ]
+            assert [e["type"] for e in published] == ["run_started"]
+            assert not any(e["type"] == "tool_call" for e in parent)
         finally:
             release.set()
         await task
         return done(state)
 
     asyncio.run(execute(react))
-    assert len(calls) == 1
-    assert [e["tool_call_id"] for e in published] == [f"call-{i}" for i in range(4)]
-    assert all("_runtime_v2_committed" not in e for e in [*published, *parent])
-    from runtime_v2 import SessionEventLog
-    facts = SessionEventLog(manager.sessions_dir).read_all("child")
-    assert sum(e.type == "execution_recorded" for e in facts) == 4
+    commit.assert_called_once()
+    assert_child_delivery(published, parent, 4)
+    assert_durable_tool_rows(manager, 4)
 
 
 def test_partial_ui_failure_does_not_publish_the_batch_as_success(child_runtime, monkeypatch):
@@ -217,9 +255,10 @@ def test_partial_ui_failure_does_not_publish_the_batch_as_success(child_runtime,
         return done(state)
 
     asyncio.run(execute(react))
-    assert not published
+    assert_child_delivery(published, parent, 0, "run_failed")
+    assert published[-1]["error"] == "UI failed"
     assert metrics._load("child")["runs"][-1]["status"] == "failed"
-    assert not any(e["type"] == "subagent_finish" and e.get("ok") for e in parent)
+    assert any(e["type"] == "subagent_finish" and e["error"] == "UI failed" for e in parent)
 
 
 def test_cancelled_batch_sets_worker_cancel_guard_and_releases_registry(child_runtime, monkeypatch):
@@ -258,7 +297,9 @@ def test_cancelled_batch_sets_worker_cancel_guard_and_releases_registry(child_ru
             release.set()
 
     asyncio.run(asyncio.wait_for(run(), 8))
-    assert not published and not child.subagent_registry.is_running("child")
+    assert_child_delivery(published, parent, 0, "run_interrupted")
+    assert not child.subagent_registry.is_running("child")
+    assert not any(e["type"] == "tool_call" for e in manager.ui)
     assert metrics._load("child")["runs"][-1]["status"] == "interrupted"
 
 
@@ -275,7 +316,10 @@ def test_legacy_and_permissive_modes_keep_individual_delivery(child_runtime, mon
         return done(state)
 
     asyncio.run(execute(react))
-    assert len(published) == 4
+    assert_child_delivery(published, parent, 4)
+    assert [e["tool_call_id"] for e in manager.ui if e["type"] == "tool_call"] == [
+        f"call-{i}" for i in range(4)
+    ]
 
 
 def test_status_and_delta_delivery_do_not_rewrite_shared_heartbeat_metadata(child_runtime, monkeypatch):

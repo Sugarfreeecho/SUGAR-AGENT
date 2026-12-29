@@ -1,6 +1,6 @@
 import asyncio
 
-from tests.test_subagent_performance_paths import child_runtime,done,tool_rows
+from tests.test_subagent_performance_paths import assert_child_delivery, child_runtime, done, tool_rows
 
 
 def test_result_delivery_uses_registered_shared_heartbeat_without_metadata_barrier(child_runtime,monkeypatch):
@@ -16,7 +16,8 @@ def test_result_delivery_uses_registered_shared_heartbeat_without_metadata_barri
         rid=state['_runtime_v2_run_id']
         assert ('child',rid) in metrics._heartbeat_controls
         await emit.tool_batch(tool_rows())
-        assert len(published)==4
+        assert [e["type"] for e in published] == ["run_started", *(["tool_call"] * 4)]
+        assert all(e["run_id"] == rid for e in published)
         before=obs.snapshot('child')['runs'][-1]['heartbeat_at']
         metrics.heartbeat_run('child',rid,'working')
         observed=obs.snapshot('child')['runs'][-1]
@@ -25,6 +26,7 @@ def test_result_delivery_uses_registered_shared_heartbeat_without_metadata_barri
 
     result=asyncio.run(execute(react))
     assert 'done' in result
+    assert_child_delivery(published, parent, 4)
     run=obs.snapshot('child')['runs'][-1]
     assert run['status']=='finished' and run['finished_at']
     assert ('child',run['run_id']) not in metrics._heartbeat_controls
