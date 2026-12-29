@@ -436,6 +436,7 @@ def test_control_stop_session_uses_registered_interrupt_callback(tmp_path):
 
     calls = []
     svc = SessionControlService.__new__(SessionControlService)
+    svc._pending_steers = {}
     svc.manager = SimpleNamespace(request_interrupt=lambda sid, reason="": calls.append(("req", sid, reason)))
     svc.store = SimpleNamespace(operations=lambda **_kwargs: [])
 

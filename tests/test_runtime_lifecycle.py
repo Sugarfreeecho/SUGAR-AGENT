@@ -355,7 +355,10 @@ def test_restart_approval_card_spec_and_only_accepts_once(lifecycle, monkeypatch
     assert spec["allow_session_available"] is False and spec["allow_always_available"] is False
 
     sid = "11111111-1111-1111-1111-111111111111"
-    interactions = HumanInteractionService(tmp_path / "interactions")
+    # A root alone still uses the global session resolver. Keep the fixed
+    # restart-card ID local to this test, including across repeated runs.
+    root = tmp_path / "interactions"
+    interactions = HumanInteractionService(root, path_resolver=lambda key: root / key)
     interactions.create_approval(sid, approval_id="restart-card", metadata={
         **spec, "tool": "request_restart", "security_request_digest": decision.request_digest})
     with pytest.raises(HumanInteractionValidationError):
