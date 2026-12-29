@@ -2081,19 +2081,14 @@ def _atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> Non
 
 
 def _read_file_range_max_bytes() -> int:
-    """按行号读取时使用 readlines() 整文件载入；超过此字节则拒绝，避免超大文件占满内存。"""
+    """分块读取仍需统计全文件行数，限制首次扫描的文件大小。"""
     return max(512 * 1024, int(os.getenv("READ_FILE_RANGE_MAX_BYTES", str(16 * 1024 * 1024))))
 
 
-def _read_file_sniff_unreadable_text(path: Path) -> Optional[str]:
+def _read_file_sniff_unreadable_text(head: bytes) -> Optional[str]:
     """
     在全文读取前检查：明显二进制 / 常见非文本格式。返回人类可读错误串；可读文本返回 None。
     """
-    try:
-        with open(path, "rb") as f:
-            head = f.read(8192)
-    except OSError as e:
-        return f"Failed to read file: {e}"
     # 先识别常见格式（其头部可能含 \\x00，如 JPEG APP0）
     if len(head) >= 3 and head[:3] == b"\xff\xd8\xff":
         return "File appears to be JPEG image content, but its extension is not an image extension; rename or copy it to a .jpg file and read it again to view it."
@@ -2974,30 +2969,42 @@ def read_file(
             )
         return _read_file_image_output(path)
 
-    if st.st_size > _read_file_range_max_bytes():
-        lim = _read_file_range_max_bytes()
+    lim = _read_file_range_max_bytes()
+
+    def too_large(size: int) -> str:
         return (
-            f"Error: file too large ({_human_file_size(st.st_size)}) for line-range read "
+            f"Error: file too large ({_human_file_size(size)}) for line-range read "
             f"(range-reader safety limit READ_FILE_RANGE_MAX_BYTES={lim}). "
             f"Path: {_format_path_for_tool_output(path)}"
         )
 
-    bad = _read_file_sniff_unreadable_text(path)
-    if bad:
-        return bad
+    if st.st_size > lim:
+        return too_large(st.st_size)
 
-    s = max(1, int(start_line))
-    requested_end = max(0, int(end_line))
-    if requested_end < s:
-        return f"(invalid range: end_line {requested_end} < start_line {s})\n"
-    cache_key = str(path.resolve())
     try:
-        from tool_text_range import read_range
+        from file_read_signature import signature, stat_signature
+        from tool_text_range import read_open_range
 
-        n, selected, stable = read_range(path, s, requested_end, width=_READ_FILE_VIRTUAL_LINE_CHARS)
+        # Validate the bytes from the same descriptor as the range read. The
+        # larger buffer keeps the 8 KiB sniff available for the rewind.
+        with path.open("r", encoding="utf-8", errors="replace", buffering=16384) as stream:
+            stamp = signature(stream)
+            if stamp is not None and stamp[2] > lim:
+                return too_large(stamp[2])
+            bad = _read_file_sniff_unreadable_text(stream.buffer.read(8192))
+            if bad:
+                return bad
+            s = max(1, int(start_line))
+            requested_end = max(0, int(end_line))
+            if requested_end < s:
+                return f"(invalid range: end_line {requested_end} < start_line {s})\n"
+            cache_key = str(path.resolve())
+            stream.seek(0)
+            n, selected, stable = read_open_range(
+                stream, stamp, path, s, requested_end, width=_READ_FILE_VIRTUAL_LINE_CHARS)
     except Exception as e:
         return f"Failed to read file: {e}"
-    if stable:
+    if stable and stamp is not None and stamp[:5] == stat_signature(st):
         with _read_file_line_count_cache_lock:
             if len(_read_file_line_count_cache) >= 512:
                 _read_file_line_count_cache.pop(next(iter(_read_file_line_count_cache)), None)
