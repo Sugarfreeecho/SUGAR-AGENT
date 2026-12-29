@@ -6556,6 +6556,15 @@ class SessionManager:
             return projection.read_ui_events(session_id)
         return self._load_ui_events(session_id)
 
+    def session_title_user_prefix(self, session_id: str) -> Optional[str]:
+        if not self._runtime_v2_primary():
+            return None
+        from runtime_v2.ui_projection import RuntimeUiProjection
+
+        return RuntimeUiProjection(
+            self.repository.sessions_dir, path_resolver=self._resolve_session_path,
+        ).read_title_user_prefix(session_id)
+
     def get_ui_events_page(
         self,
         session_id: str,

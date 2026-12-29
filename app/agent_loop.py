@@ -12486,6 +12486,7 @@ def _ensure_session_title_workers_started() -> None:
             ).start()
 
 
+@_runtime_session_path_scope()
 def schedule_session_title_generation(state: State) -> bool:
     """Queue title generation once the session has stable title inputs."""
     session_id = str(state.get("session_id") or "").strip()
@@ -12493,15 +12494,28 @@ def schedule_session_title_generation(state: State) -> bool:
         return False
     if _session_workflow_is_active_for_title(session_id):
         return False
-    first_user, final_response = _session_title_inputs(state)
-    if not first_user:
-        return False
     try:
         metadata = session_manager._load_metadata(session_id)
     except Exception as exc:
         logger.warning("读取会话标题状态失败: session=%s error=%s", session_id, exc)
         return False
-    if not _session_title_needs_generation(str(metadata.get("name") or ""), first_user):
+    name = str(metadata.get("name") or "").strip()
+    if not _session_title_needs_generation(name, ""):
+        # An ordinary name may still be the initial user-text placeholder.
+        # Compaction and steering mean the current dialogue cannot prove this.
+        if len(name) > SESSION_TITLE_MAX_CHARS:
+            return False
+        prefix_reader = getattr(session_manager, "session_title_user_prefix", None)
+        if callable(prefix_reader):
+            try:
+                prefix = prefix_reader(session_id)
+            except Exception:
+                logger.debug("Title prefix unavailable for session=%s", session_id, exc_info=True)
+                prefix = None
+            if prefix and not prefix.startswith(name):
+                return False
+    first_user, final_response = _session_title_inputs(state)
+    if not first_user or not _session_title_needs_generation(name, first_user):
         return False
 
     with _TITLE_GENERATION_LOCK:

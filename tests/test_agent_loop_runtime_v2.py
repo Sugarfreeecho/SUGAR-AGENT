@@ -1275,6 +1275,9 @@ def test_title_worker_uses_title_generator_for_new_session(monkeypatch):
         return "model title", {"prompt_tokens": 3, "completion_tokens": 2}
 
     monkeypatch.setattr(agent_loop, "session_manager", _SessionManager())
+    # A bundled workflow captures its host on first activation. Do not leave
+    # this minimal fake registered for subsequent streaming tests.
+    monkeypatch.setattr(agent_loop, "_session_workflow_is_active_for_title", lambda _sid: False)
     monkeypatch.setattr(agent_loop, "load_prompt_template", lambda name: "Q:{first_user}\nA:{final_response}")
     monkeypatch.setattr(agent_loop, "_generate_session_title_with_diagnostics", fake_generate_title)
     monkeypatch.setattr(agent_loop, "_persist_session_messages_with_model_replace", lambda *args, **kwargs: None)
@@ -1465,6 +1468,7 @@ def test_title_worker_uses_user_text_when_all_models_fail(monkeypatch):
             names.append((session_id, title))
 
     monkeypatch.setattr(agent_loop, "session_manager", _SessionManager())
+    monkeypatch.setattr(agent_loop, "_session_workflow_is_active_for_title", lambda _sid: False)
     monkeypatch.setattr(
         agent_loop,
         "_generate_session_title_with_diagnostics",

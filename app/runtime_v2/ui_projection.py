@@ -20,6 +20,11 @@ from .mirror import RuntimeMirror
 
 logger = logging.getLogger(__name__)
 
+_UI_HISTORY_EDITS = frozenset({
+    "runtime_snapshot_compacted", "legacy_truncate_observed", "visible_range_changed",
+    "message_deleted", "message_rewritten",
+})
+
 
 class RuntimeUiProjection:
     """Project Runtime V2 events into the legacy UI event shape.
@@ -29,13 +34,14 @@ class RuntimeUiProjection:
     """
 
     _cache_lock = threading.Lock()
-    _events_cache: Dict[str, tuple[tuple[bool, int, int], List[dict]]] = {}
+    _events_cache: Dict[str, tuple[tuple[int, int, int, int], List[dict]]] = {}
     _events_cache_order: List[str] = []
     _events_cache_max = 64
     _recent_page_cache: Dict[tuple[str, tuple[bool, int, int], int, int], dict] = {}
     _recent_page_cache_order: List[tuple[str, tuple[bool, int, int], int, int]] = []
     _index_locks: Dict[str, threading.RLock] = {}
     _index_cache: Dict[str, dict] = {}
+    _title_prefixes: Dict[Path, tuple[dict, str]] = {}
     _index_cache_sizes: Dict[str, int] = {}
     _events_cache_sizes: Dict[str, int] = {}
     _recent_page_cache_sizes: Dict[tuple, int] = {}
@@ -407,6 +413,89 @@ class RuntimeUiProjection:
 
     def read_ui_events_fast(self, session_id: str) -> List[dict]:
         return self._projected_ui_events_cached(session_id)
+
+    @staticmethod
+    def _title_user_prefix(rows: Iterable[dict]) -> Optional[str]:
+        # Only an ordinary user/human row is stable across future appends.
+        # An earlier steer alone may be superseded by the first ordinary user.
+        for row in rows:
+            if str(row.get("type") or "").strip() not in {"user", "human"}:
+                continue
+            if row.get("content_ref"):
+                return None  # A blob may change independently of the log.
+            text = str(row.get("content") or "").strip()
+            if text:
+                return text[:100]
+        return ""
+
+    @classmethod
+    def _remember_title_prefix(cls, path: Path, source: dict, prefix: Optional[str]) -> None:
+        if not prefix or source["offset"] != source["size"]:
+            return
+        with cls._cache_lock:
+            cls._title_prefixes.pop(path, None)
+            cls._title_prefixes[path] = (source, prefix)
+            if len(cls._title_prefixes) > 256:
+                cls._title_prefixes.pop(next(iter(cls._title_prefixes)))
+
+    def read_title_user_prefix(self, session_id: str) -> Optional[str]:
+        """Prove a title mismatch without hydrating or copying the UI history.
+
+        Reuse the same append boundary as the UI index. On a cold log stream
+        just once. Edits require the normal ordered projection, which seeds
+        the next check. Missing or incomplete evidence always falls back.
+        """
+        path = self.event_log.event_path(session_id)
+        with self._cache_lock:
+            cached = self._title_prefixes.get(path)
+        if not cached:
+            # Session summaries may already have validated a persisted index
+            # after restart. Read one exact row, never the lossy turn preview.
+            index_path = self._ui_index_path(session_id)
+            index_key = str(index_path.resolve())
+            with self._cache_lock:
+                index = self._index_cache.get(index_key)
+            if index and index.get("row_locations") and index.get("source"):
+                first = UiRowStore(index_path.parent).read(index["row_files"], index["row_locations"][:1])
+                text = self._title_user_prefix(first)
+                if text:
+                    cached = (index["source"], text)
+        stat = path.stat()
+        offset = 0
+        prefix = ""
+        if cached and source_matches(path, cached[0]):
+            source, prefix = cached
+            offset = source["offset"]
+            if offset == stat.st_size:
+                self._remember_title_prefix(path, source, prefix)
+                return prefix
+        metadata = {}
+        for event in self.event_log.iter_from_offset(
+            session_id, offset, end_offset=stat.st_size, read_metadata=metadata,
+        ):
+            if event.type in _UI_HISTORY_EDITS:
+                # Reuse the projection's exact truncate, rewrite and replay
+                # semantics. Subsequent ordinary turns can advance from here.
+                prefix = self._title_user_prefix(self.read_ui_events(session_id))
+                break
+            if not prefix:
+                ui = self.event_to_ui(event)
+                if ui:
+                    prefix = self._title_user_prefix((ui,))
+                    if prefix is None:
+                        return None
+        else:
+            if metadata.get("byte_offset") != stat.st_size:
+                return None
+        if not prefix:
+            return None
+        boundary = source_boundary(path, stat.st_size)
+        if (metadata.get("identity") != boundary["identity"]
+                or file_identity(stat) != boundary["identity"]
+                or stat.st_mtime_ns != boundary["mtime_ns"] or stat.st_size != boundary["size"]):
+            return None
+        self._remember_title_prefix(path, boundary, prefix)
+        return prefix
 
     def _has_ui_projectable_events(self, session_id: str) -> bool:
         for event in self.event_log.iter_events(session_id):
@@ -920,7 +1009,9 @@ class RuntimeUiProjection:
             boundary = source_boundary(self.event_log.event_path(session_id), read_metadata["byte_offset"])
             if read_metadata.get("identity") != boundary["identity"]:
                 raise ValueError("event source changed during UI projection")
-            source = seal_source(self.event_log.event_path(session_id), boundary)
+            event_path = self.event_log.event_path(session_id)
+            source = seal_source(event_path, boundary)
+            self._remember_title_prefix(event_path, source, self._title_user_prefix(projected))
             if timings is not None:
                 timings["source_validation_ms"] = round((time.perf_counter() - started) * 1000, 3)
             store = UiRowStore(path.parent)
@@ -971,14 +1062,7 @@ class RuntimeUiProjection:
             # A changed file with no higher sequence is a rewrite/repair, not an
             # append-only extension. Rebuild rather than trusting stale offsets.
             return None
-        semantic_ops = {
-            "runtime_snapshot_compacted",
-            "legacy_truncate_observed",
-            "visible_range_changed",
-            "message_deleted",
-            "message_rewritten",
-        }
-        if any(event.type in semantic_ops for event in events):
+        if any(event.type in _UI_HISTORY_EDITS for event in events):
             if data.get("row_locations") is not None:
                 return self._reproject_ui_tail(session_id, data, signature, events, read_metadata)
             return None
@@ -1175,7 +1259,9 @@ class RuntimeUiProjection:
 
     def invalidate_cache(self, session_id: str) -> None:
         key = self._cache_key(session_id)
+        event_path = self.event_log.event_path(session_id)
         with self._cache_lock:
+            self._title_prefixes.pop(event_path, None)
             index_key = str(self._ui_index_path(session_id).resolve())
             self._index_cache.pop(index_key, None)
             self._index_cache_sizes.pop(index_key, None)
@@ -1200,7 +1286,13 @@ class RuntimeUiProjection:
 
     def _projected_ui_events_cached(self, session_id: str) -> List[dict]:
         key = self._cache_key(session_id)
-        signature = self._event_log_signature(session_id)
+        # Atomic repairs can preserve both length and timestamp. Match the
+        # identity check used by the index before returning full title inputs.
+        try:
+            stat = self.event_log.event_path(session_id).stat()
+            signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except FileNotFoundError:
+            signature = (0, 0, 0, 0)
         with self._cache_lock:
             cached = self._events_cache.get(key)
         if cached and cached[0] == signature:

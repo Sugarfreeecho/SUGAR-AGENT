@@ -48,6 +48,9 @@ def test_final_can_cross_an_async_handoff_during_post_final_work(
                   if continuation else agent.astream_events('question', session_id=sid, run_id='run'))
         try:
             async for event in stream:
+                if event.get('skip_ui'):
+                    assert event['runtime_event']['type'] == 'user_turn_committed'
+                    continue
                 seen.append(event['type'])
                 if event['type'] == 'final':
                     # Observer/wire code can require more than one scheduling hop.
