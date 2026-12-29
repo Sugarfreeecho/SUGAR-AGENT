@@ -33,6 +33,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
@@ -4390,8 +4391,8 @@ class SessionManager:
         self._ui_events_cache_max = 128
         self._ui_user_turns_cache: Dict[str, Tuple[Tuple[bool, int, int], List[dict]]] = {}
         self._subagent_index_cache_lock = threading.RLock()
-        self._subagent_index_cache: Dict[str, str] = {}
-        self._subagent_index_cache_signature: Optional[Tuple[bool, int, int]] = None
+        self._subagent_index_cache = MappingProxyType({})
+        self._subagent_index_cache_signature: Optional[tuple] = None
         self._known_root_session_ids: set[str] = set()
         self._auto_archive_check_lock = threading.Lock()
         self._auto_archive_last_check = 0.0
@@ -4822,25 +4823,25 @@ class SessionManager:
         return self.sessions_dir / SUBAGENT_INDEX_FILE
 
     def _load_subagent_index(self) -> Dict[str, str]:
-        path = self._subagent_index_file()
+        # Registration and deletion edit a private copy before publishing.
+        return self._subagent_index_snapshot().copy()
+
+    def _subagent_index_snapshot(self) -> MappingProxyType:
+        """A single parent lookup during event writes must not copy every child."""
         lock = getattr(self, "_subagent_index_cache_lock", None)
         if lock is None:
             lock = threading.RLock()
             self._subagent_index_cache_lock = lock
         with lock:
-            try:
-                stat = path.stat()
-                signature = (True, int(stat.st_mtime_ns), int(stat.st_size))
-            except OSError:
-                signature = (False, 0, 0)
+            signature = self._session_subagent_index_identity()
             cached_signature = getattr(self, "_subagent_index_cache_signature", None)
             if cached_signature == signature:
-                return dict(getattr(self, "_subagent_index_cache", {}) or {})
+                return self._subagent_index_cache
             if not signature[0]:
                 out: Dict[str, str] = {}
             else:
                 try:
-                    with open(path, "r", encoding="utf-8") as f:
+                    with open(self._subagent_index_file(), "r", encoding="utf-8") as f:
                         data = json.load(f)
                     if not isinstance(data, dict):
                         data = {}
@@ -4856,9 +4857,9 @@ class SessionManager:
                         out[ck] = pv
                 except Exception:
                     out = {}
-            self._subagent_index_cache = dict(out)
+            self._subagent_index_cache = MappingProxyType(out)
             self._subagent_index_cache_signature = signature
-            return dict(out)
+            return self._subagent_index_cache
 
     def _save_subagent_index(self, idx: Dict[str, str]) -> None:
         path = self._subagent_index_file()
@@ -4871,10 +4872,17 @@ class SessionManager:
             tmp = path.with_suffix(path.suffix + ".tmp")
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(idx, f, indent=2, ensure_ascii=False)
+                f.flush()
+                written = os.fstat(f.fileno())
             os.replace(tmp, path)
-            stat = path.stat()
-            self._subagent_index_cache = dict(idx)
-            self._subagent_index_cache_signature = (True, int(stat.st_mtime_ns), int(stat.st_size))
+            self._subagent_index_cache = MappingProxyType(dict(idx))
+            current = self._session_subagent_index_identity()
+            # A second manager may already have replaced this file. Never
+            # associate its revision (or a missing file) with our snapshot.
+            self._subagent_index_cache_signature = (
+                current if current[0] and written.st_ino and current[1:3] == (written.st_dev, written.st_ino)
+                else None
+            )
             scope_var = getattr(self, "_session_path_scope", None)
             scope = scope_var.get() if scope_var is not None else None
             if scope is not None and scope["active"]:
@@ -5048,7 +5056,7 @@ class SessionManager:
     def _session_subagent_index_identity(self) -> tuple:
         try:
             info = self._subagent_index_file().stat()
-            return (True, int(info.st_dev), int(info.st_ino), int(info.st_mtime_ns), int(info.st_size))
+            return (True, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
         except OSError:
             return (False,)
 
@@ -5070,13 +5078,20 @@ class SessionManager:
         if sid in seen:
             raise ValueError("Cyclic subagent parent index")
         seen.add(sid)
-        root = self.sessions_dir.resolve()
-        flat = (root / sid).resolve()
+        # Resolve the entire candidate, including its leaf, on every miss.
+        # If that walk confirmed the exact absolute POSIX name, it already
+        # resolved the parent. Keep the separate root check for aliases.
+        candidate = self.sessions_dir / sid
+        if os.name == "posix" and candidate.is_absolute() and candidate.resolve() == candidate:
+            root, flat = self.sessions_dir, candidate
+        else:
+            root = self.sessions_dir.resolve()
+            flat = (root / sid).resolve()
         try:
             flat.relative_to(root)
         except ValueError as e:
             raise ValueError("Invalid session_id") from e
-        idx = self._load_subagent_index()
+        idx = self._subagent_index_snapshot()
         # Subagent 目录优先于同名顶层 ghost 目录（误写顶层 sessions/{child_id}/ 时仍走嵌套路径）
         if parent_hint:
             try:

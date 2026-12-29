@@ -139,3 +139,97 @@ def test_plugin_signature_reads_one_revision_and_observes_next(tmp_path, monkeyp
     manager.state.path.write_text("invalid")
     with pytest.raises(ValueError):
         extensions.plugin_registry_signature()
+
+
+def test_parent_lookup_uses_immutable_generation_and_detects_atomic_replacement(tmp_path):
+    from agent_harness import SessionManager
+    manager = SessionManager(tmp_path / "sessions", tmp_path / "index.json")
+    a, b, child = (manager.get_or_create_session()[0] for _ in range(3))
+    source = {child: a}
+    manager._save_subagent_index(source)
+    source.clear()
+    manager._load_subagent_index().clear()
+    view = manager._subagent_index_snapshot()
+    with pytest.raises(TypeError):
+        view[child] = b
+    path = manager._subagent_index_file()
+    stamp = path.stat()
+    with manager._session_path_resolution_scope():
+        assert manager._resolve_session_path(child).parent.parent.name == a
+        assert manager._subagent_index_snapshot() is view
+        tmp = path.with_suffix(".new")
+        tmp.write_text(path.read_text().replace(a, b))
+        os.utime(tmp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        os.replace(tmp, path)
+        assert manager._resolve_session_path(child).parent.parent.name == b
+        assert view[child] == a
+
+
+def test_journal_uses_newest_matching_draft_without_copying_history(tmp_path, monkeypatch):
+    from runtime_v2.execution_journal import ExecutionJournal
+    journal = ExecutionJournal(tmp_path)
+    base = dict(tool_call_id="same", run_id="r", attempt_id="2", kind="tool")
+    class Values:
+        def __reversed__(self):
+            return reversed(dict.values(records))
+
+        def __iter__(self):
+            raise AssertionError("unnecessary full history traversal")
+
+    class Records(dict):
+        def values(self):
+            return Values()
+
+    records = Records({key: dict(base, execution_id=key) for key in ("first", "last")})
+    records["other"] = dict(base, execution_id="other", run_id="other")
+    state = dict(records=records, group="g", turn="t", _reasoning_by_phase={})
+    monkeypatch.setattr(journal, "_state", lambda sid: state)
+    monkeypatch.setattr(journal, "_append", lambda *args: SimpleNamespace(seq=1))
+    assert journal.anchor("s", "same", "r")["execution_id"] == "last"
+    event = dict(type="tool_pending", tool="read_file", run_id="r", stream_seq=2, tool_call_id="same")
+    assert journal.record("s", event)["execution_id"] == "last"
+
+
+def test_index_cache_does_not_publish_under_a_competing_writer_revision(tmp_path, monkeypatch):
+    from agent_harness import SessionManager
+    import uuid
+
+    manager = SessionManager(tmp_path / "sessions", tmp_path / "index.json")
+    child, a, b = (str(uuid.uuid4()) for _ in range(3))
+    path = manager._subagent_index_file()
+    path.parent.mkdir(exist_ok=True)
+    replacement = path.with_suffix(".next")
+    replacement.write_text(json.dumps({child: b}))
+    replace = os.replace
+
+    def swap(src, dest):
+        replace(src, dest)
+        if dest == path:
+            replace(replacement, dest)
+
+    monkeypatch.setattr(os, "replace", swap)
+    manager._save_subagent_index({child: a})
+    assert manager._load_subagent_index() == {child: b}
+
+
+def test_session_path_alias_and_escaping_leaf(tmp_path):
+    from agent_harness import SessionManager
+    import uuid
+
+    real = tmp_path / "actual"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        alias.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+    manager = SessionManager(alias, alias / "index.json")
+    sid = str(uuid.uuid4())
+    (real / sid).mkdir()
+    assert manager._resolve_session_path(sid) == (real / sid).resolve()
+    escape = str(uuid.uuid4())
+    (real / escape).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="Invalid session_id"):
+        manager._resolve_session_path(escape)

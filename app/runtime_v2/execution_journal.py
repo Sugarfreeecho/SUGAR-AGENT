@@ -451,8 +451,10 @@ class ExecutionJournal:
                 event["cleanup_scope"] = "none"
                 RecoveryCheckpoint.schedule(self, session_id, state, force=True)
                 return event
+            # Under the journal lock these searches only read the ordered
+            # dict. Reverse its view directly, even for a one-row tail hit.
             if kind == "llm_reasoning_end":
-                match = next((row for row in reversed(list(state["records"].values()))
+                match = next((row for row in reversed(state["records"].values())
                     if row.get("kind") == "reasoning" and row.get("run_id") == run
                     and row.get("react_iter") == event.get("react_iter")
                     and (event.get("stream_seq") is None or row.get("stream_seq") == event.get("stream_seq"))), {})
@@ -463,12 +465,12 @@ class ExecutionJournal:
             category = "tool" if is_tool else "reasoning" if "reasoning" in kind else "response"
             row = state["records"].get(str(event.get("execution_id") or ""))
             if is_tool and tool_id:
-                row = row or next((r for r in reversed(list(state["records"].values()))
+                row = row or next((r for r in reversed(state["records"].values())
                             if r.get("tool_call_id") == tool_id and r.get("run_id") == run
                             and r.get("attempt_id") == attempt), None)
             if row is None and is_tool and kind != "tool_call_delta":
                 index = event.get("tool_call_index")
-                row = next((r for r in reversed(list(state["records"].values()))
+                row = next((r for r in reversed(state["records"].values())
                             if r.get("kind") == "tool" and r.get("run_id") == run
                             and r.get("attempt_id") == attempt
                             and r.get("react_iter") == event.get("react_iter")
@@ -544,7 +546,7 @@ class ExecutionJournal:
             else:
                 # Final events often omit stream_seq. Upgrade the matching live
                 # attempt instead of creating a second reasoning/response row.
-                match = next((r for r in reversed(list(state["records"].values()))
+                match = next((r for r in reversed(state["records"].values())
                               if r.get("kind") == category and r.get("run_id") == run
                               and r.get("react_iter") == event.get("react_iter")
                               and (event.get("stream_seq") is None or r.get("stream_seq") == event.get("stream_seq"))), None)
@@ -618,7 +620,7 @@ class ExecutionJournal:
         """Return durable ownership for a separately persisted human request."""
         with self._session_lock(session_id):
             rows = self._state(session_id)["records"].values()
-            row = next((r for r in reversed(list(rows)) if r.get("tool_call_id") == tool_call_id
+            row = next((r for r in reversed(rows) if r.get("tool_call_id") == tool_call_id
                         and (not run_id or r.get("run_id") == run_id)), {})
             return {key: row[key] for key in ("execution_id", "process_group_id", "turn_id") if key in row}
 

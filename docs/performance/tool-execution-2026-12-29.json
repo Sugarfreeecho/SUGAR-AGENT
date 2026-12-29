@@ -1,0 +1,1789 @@
+{
+  "baseline": "c8dab0cb + working tree immediately before tool changes",
+  "runs": 3,
+  "order": [
+    "before,after",
+    "after,before",
+    "before,after"
+  ],
+  "benchmark_sha256": "9793de6ef0fb79cf1e4630b30c8f06ec2b94a72ab41779dbe920f319ecfa279c",
+  "files": {
+    "app/agent_tools.py": {
+      "before": "a596a5da99351bb0597a4f43c2dbea903cde92eba4b40e891ced332d1c85ae7b",
+      "after": "43d3cad4fbff4981f97617631f4b447d982e53f3cfca70308dd3e0536a6805e8"
+    },
+    "app/tool_text_range.py": {
+      "before": "8ac84385ad466a4fd96ea7c78de98c0aa7f9c4ef8043edef496ec0045ba5ddef",
+      "after": "22f03e8935fd196e764fc74be5666e6a133014da13536454c88f0d29b9cf4066"
+    },
+    "app/agent_harness.py": {
+      "before": "09045934a700388ae3e9f6546d6ea636526d0b9b8ed9e0f86914ac2b27b6e547",
+      "after": "1322d6cf028bb6bd9763d4a5e4215f76de16b16404a7657fa74ed65ea12cfb76"
+    },
+    "app/agent_extensions.py": {
+      "before": "211892d51378de781234163493f7dfa6760587b5c16382fa8e7a403814985f64",
+      "after": "b7ca872f5cb3bbafb7eb39335b8ae31f1ad14531f854ce3d9ad9ba4e23ac2636"
+    },
+    "app/runtime_v2/execution_journal.py": {
+      "before": "7163fbd7195e3951b38f554263ca9e5556996d96d848850b86baeef382485040",
+      "after": "fd234725eb7a21a95ebd1c9a44bcf1a8d6ad8f3bcd6b1b0d2a2ffe0d9f4c76f7"
+    }
+  },
+  "measurements": [
+    {
+      "command": "desktop",
+      "case": "desktop",
+      "sessions": 1,
+      "calls": 6,
+      "sha256": "564b60416e549c88abb5c71238162ff409c2a675de360519cfc651aa041519bf",
+      "before": {
+        "cpu_ms": [
+          255.837,
+          252.067,
+          253.331
+        ],
+        "cpu_per_call_ms": [
+          42.6395,
+          42.0112,
+          42.2218
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          232.443,
+          228.731,
+          231.686
+        ],
+        "peak_rss_mib": [
+          151.83,
+          151.25,
+          151.06
+        ],
+        "peak_threads": [
+          22,
+          22,
+          21
+        ],
+        "rss_over_base_mib": [
+          5.766,
+          5.672,
+          5.562
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          147.905,
+          135.634,
+          145.331
+        ],
+        "cpu_per_call_ms": [
+          24.6508,
+          22.6057,
+          24.2218
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          129.846,
+          118.67,
+          128.018
+        ],
+        "peak_rss_mib": [
+          151.23,
+          147.73,
+          147.98
+        ],
+        "peak_threads": [
+          22,
+          23,
+          22
+        ],
+        "rss_over_base_mib": [
+          5.562,
+          2.297,
+          2.344
+        ]
+      }
+    },
+    {
+      "command": "short",
+      "case": "short",
+      "sessions": 1,
+      "calls": 8,
+      "sha256": "4735f5979d30f68f1bdc2bc0ff1d177638631c308a6fb9ec16c768e4d212afbb",
+      "before": {
+        "cpu_ms": [
+          155.751,
+          153.667,
+          153.964
+        ],
+        "cpu_per_call_ms": [
+          19.4689,
+          19.2084,
+          19.2455
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          134.584,
+          132.926,
+          133.537
+        ],
+        "peak_rss_mib": [
+          146.34,
+          146.3,
+          146.09
+        ],
+        "peak_threads": [
+          21,
+          21,
+          21
+        ],
+        "rss_over_base_mib": [
+          0.625,
+          0.797,
+          0.672
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          148.44,
+          146.93,
+          150.588
+        ],
+        "cpu_per_call_ms": [
+          18.555,
+          18.3663,
+          18.8235
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          129.557,
+          129.002,
+          131.355
+        ],
+        "peak_rss_mib": [
+          146.12,
+          146.05,
+          146.06
+        ],
+        "peak_threads": [
+          20,
+          20,
+          20
+        ],
+        "rss_over_base_mib": [
+          0.609,
+          0.547,
+          0.641
+        ]
+      }
+    },
+    {
+      "command": "local",
+      "case": "read_file",
+      "sessions": 1,
+      "calls": 4,
+      "sha256": "192adc034eb04663c880faf9453a759460a0e876b8dc9cfa7cac10bcfeacadce",
+      "before": {
+        "cpu_ms": [
+          100.586,
+          99.299,
+          101.534
+        ],
+        "cpu_per_call_ms": [
+          25.1465,
+          24.8248,
+          25.3835
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          100.109,
+          98.994,
+          100.96
+        ],
+        "peak_rss_mib": [
+          126.92,
+          125.83,
+          125.84
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          1.594,
+          1.609,
+          1.594
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          10.903,
+          10.916,
+          10.901
+        ],
+        "cpu_per_call_ms": [
+          2.7257,
+          2.729,
+          2.7253
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          10.984,
+          10.995,
+          10.975
+        ],
+        "peak_rss_mib": [
+          125.7,
+          125.59,
+          125.67
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          1.438,
+          1.438,
+          1.453
+        ]
+      }
+    },
+    {
+      "command": "local",
+      "case": "read_warm",
+      "sessions": 1,
+      "calls": 32,
+      "sha256": "97bea4fb4d51117a44fa5c49695d4b0cd983197a17bd880602448cd3fa353df9",
+      "before": {
+        "cpu_ms": [
+          14.552,
+          14.329,
+          14.442
+        ],
+        "cpu_per_call_ms": [
+          0.4548,
+          0.4478,
+          0.4513
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          14.807,
+          14.576,
+          14.677
+        ],
+        "peak_rss_mib": [
+          126.95,
+          125.86,
+          125.88
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          1.625,
+          1.641,
+          1.625
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          13.644,
+          14.278,
+          13.793
+        ],
+        "cpu_per_call_ms": [
+          0.4264,
+          0.4462,
+          0.431
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          13.888,
+          14.514,
+          14.027
+        ],
+        "peak_rss_mib": [
+          125.73,
+          125.62,
+          125.72
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          1.469,
+          1.469,
+          1.5
+        ]
+      }
+    },
+    {
+      "command": "local",
+      "case": "grep",
+      "sessions": 1,
+      "calls": 6,
+      "sha256": "8fd8167435413af5a78db7e6914a555372d601429098646d480411191a21a008",
+      "before": {
+        "cpu_ms": [
+          113.452,
+          120.557,
+          120.397
+        ],
+        "cpu_per_call_ms": [
+          18.9087,
+          20.0928,
+          20.0662
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          113.622,
+          120.686,
+          120.531
+        ],
+        "peak_rss_mib": [
+          127.09,
+          126.0,
+          126.02
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          1.766,
+          1.781,
+          1.766
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          82.698,
+          82.112,
+          79.991
+        ],
+        "cpu_per_call_ms": [
+          13.783,
+          13.6853,
+          13.3318
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          82.839,
+          82.225,
+          80.204
+        ],
+        "peak_rss_mib": [
+          125.78,
+          125.67,
+          125.77
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          1.516,
+          1.516,
+          1.547
+        ]
+      }
+    },
+    {
+      "command": "local",
+      "case": "glob",
+      "sessions": 1,
+      "calls": 8,
+      "sha256": "2f763e2b34afde9613e5f9b08248b3608dc6e4bab810c83f68a6b7d49d04b026",
+      "before": {
+        "cpu_ms": [
+          90.106,
+          92.846,
+          94.598
+        ],
+        "cpu_per_call_ms": [
+          11.2633,
+          11.6057,
+          11.8248
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          90.227,
+          93.022,
+          94.814
+        ],
+        "peak_rss_mib": [
+          127.3,
+          126.22,
+          126.23
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          1.969,
+          2.0,
+          1.984
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          79.404,
+          77.772,
+          77.549
+        ],
+        "cpu_per_call_ms": [
+          9.9255,
+          9.7215,
+          9.6936
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          79.512,
+          77.824,
+          77.594
+        ],
+        "peak_rss_mib": [
+          125.94,
+          125.83,
+          125.92
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          1.672,
+          1.672,
+          1.703
+        ]
+      }
+    },
+    {
+      "command": "local",
+      "case": "run_shell",
+      "sessions": 1,
+      "calls": 1,
+      "sha256": "728ccb564d952ee5a97b3236176092982455b9402b3e49b9deb169f2f3d6abeb",
+      "before": {
+        "cpu_ms": [
+          14.302,
+          18.883,
+          17.958
+        ],
+        "cpu_per_call_ms": [
+          14.302,
+          18.883,
+          17.958
+        ],
+        "child_cpu_ms": [
+          2.468,
+          3.089,
+          2.866
+        ],
+        "wall_ms": [
+          17.009,
+          21.895,
+          21.219
+        ],
+        "peak_rss_mib": [
+          127.67,
+          126.66,
+          126.67
+        ],
+        "peak_threads": [
+          4,
+          5,
+          5
+        ],
+        "rss_over_base_mib": [
+          2.344,
+          2.438,
+          2.422
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          22.463,
+          20.789,
+          23.507
+        ],
+        "cpu_per_call_ms": [
+          22.463,
+          20.789,
+          23.507
+        ],
+        "child_cpu_ms": [
+          3.639,
+          3.297,
+          3.558
+        ],
+        "wall_ms": [
+          26.307,
+          24.694,
+          26.727
+        ],
+        "peak_rss_mib": [
+          126.47,
+          126.34,
+          126.45
+        ],
+        "peak_threads": [
+          5,
+          5,
+          5
+        ],
+        "rss_over_base_mib": [
+          2.203,
+          2.188,
+          2.234
+        ]
+      }
+    },
+    {
+      "command": "ladder",
+      "case": "ladder",
+      "sessions": 1,
+      "calls": 3,
+      "sha256": "dcec6762116ef330c84f2836b5feded15636fc54b7e31e33b0873400d8f5fed8",
+      "before": {
+        "cpu_ms": [
+          2.417,
+          2.38,
+          2.383
+        ],
+        "cpu_per_call_ms": [
+          0.8057,
+          0.7933,
+          0.7943
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          2.522,
+          2.492,
+          2.484
+        ],
+        "peak_rss_mib": [
+          124.28,
+          124.09,
+          124.14
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          0.031,
+          0.016,
+          0.016
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          1.284,
+          1.288,
+          1.791
+        ],
+        "cpu_per_call_ms": [
+          0.428,
+          0.4293,
+          0.597
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          1.393,
+          1.388,
+          1.89
+        ],
+        "peak_rss_mib": [
+          124.5,
+          124.19,
+          124.23
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          0.109,
+          0.078,
+          0.094
+        ]
+      }
+    },
+    {
+      "command": "ladder",
+      "case": "ladder",
+      "sessions": 4,
+      "calls": 12,
+      "sha256": "8e81f7fe7c2e7efd990ff3530c1a6d36b227111a81319211ef7bcef0b63618bf",
+      "before": {
+        "cpu_ms": [
+          44.021,
+          44.044,
+          44.036
+        ],
+        "cpu_per_call_ms": [
+          3.6684,
+          3.6703,
+          3.6697
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          30.345,
+          30.343,
+          30.22
+        ],
+        "peak_rss_mib": [
+          124.59,
+          124.42,
+          124.45
+        ],
+        "peak_threads": [
+          10,
+          10,
+          10
+        ],
+        "rss_over_base_mib": [
+          0.344,
+          0.344,
+          0.328
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          27.892,
+          27.269,
+          26.723
+        ],
+        "cpu_per_call_ms": [
+          2.3243,
+          2.2724,
+          2.2269
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          18.489,
+          18.295,
+          18.589
+        ],
+        "peak_rss_mib": [
+          124.8,
+          124.52,
+          124.55
+        ],
+        "peak_threads": [
+          10,
+          10,
+          10
+        ],
+        "rss_over_base_mib": [
+          0.406,
+          0.406,
+          0.406
+        ]
+      }
+    },
+    {
+      "command": "ladder",
+      "case": "ladder",
+      "sessions": 16,
+      "calls": 48,
+      "sha256": "dfd53a5eb562466c9f9463740f71bfdfde13bd45a06ed1ea74c00bc666af62e5",
+      "before": {
+        "cpu_ms": [
+          128.493,
+          127.37,
+          127.895
+        ],
+        "cpu_per_call_ms": [
+          2.6769,
+          2.6535,
+          2.6645
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          87.205,
+          87.153,
+          86.949
+        ],
+        "peak_rss_mib": [
+          125.12,
+          124.84,
+          124.89
+        ],
+        "peak_threads": [
+          15,
+          14,
+          14
+        ],
+        "rss_over_base_mib": [
+          0.875,
+          0.766,
+          0.766
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          85.912,
+          87.63,
+          84.472
+        ],
+        "cpu_per_call_ms": [
+          1.7898,
+          1.8256,
+          1.7598
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          56.04,
+          56.937,
+          54.723
+        ],
+        "peak_rss_mib": [
+          125.12,
+          124.86,
+          124.91
+        ],
+        "peak_threads": [
+          14,
+          13,
+          13
+        ],
+        "rss_over_base_mib": [
+          0.734,
+          0.75,
+          0.766
+        ]
+      }
+    },
+    {
+      "command": "ladder",
+      "case": "ladder",
+      "sessions": 50,
+      "calls": 150,
+      "sha256": "4159d679178713cbfdc5b17ac045179b817f98e93a30f340ed6188f823dadd9b",
+      "before": {
+        "cpu_ms": [
+          345.202,
+          338.749,
+          336.642
+        ],
+        "cpu_per_call_ms": [
+          2.3013,
+          2.2583,
+          2.2443
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          232.732,
+          228.232,
+          229.093
+        ],
+        "peak_rss_mib": [
+          125.88,
+          125.59,
+          125.7
+        ],
+        "peak_threads": [
+          18,
+          16,
+          18
+        ],
+        "rss_over_base_mib": [
+          1.625,
+          1.516,
+          1.578
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          199.276,
+          199.753,
+          200.884
+        ],
+        "cpu_per_call_ms": [
+          1.3285,
+          1.3317,
+          1.3392
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          132.024,
+          132.137,
+          133.89
+        ],
+        "peak_rss_mib": [
+          125.88,
+          125.5,
+          125.45
+        ],
+        "peak_threads": [
+          18,
+          17,
+          15
+        ],
+        "rss_over_base_mib": [
+          1.484,
+          1.391,
+          1.312
+        ]
+      }
+    },
+    {
+      "command": "journal",
+      "case": "journal-0-0",
+      "sessions": 1,
+      "calls": 24,
+      "sha256": "7d728cb6c017c8c62475cfbf9fb04e7e1b6f946baeae04fa364998dbba6b03d2",
+      "before": {
+        "cpu_ms": [
+          50.668,
+          51.305,
+          50.465
+        ],
+        "cpu_per_call_ms": [
+          2.1112,
+          2.1377,
+          2.1027
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          50.642,
+          51.19,
+          50.44
+        ],
+        "peak_rss_mib": [
+          98.55,
+          98.45,
+          98.34
+        ],
+        "peak_threads": [
+          5,
+          5,
+          5
+        ],
+        "rss_over_base_mib": [
+          0.562,
+          0.578,
+          0.5
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          46.748,
+          46.839,
+          46.404
+        ],
+        "cpu_per_call_ms": [
+          1.9478,
+          1.9516,
+          1.9335
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          46.788,
+          46.793,
+          46.438
+        ],
+        "peak_rss_mib": [
+          98.64,
+          98.66,
+          98.72
+        ],
+        "peak_threads": [
+          5,
+          5,
+          5
+        ],
+        "rss_over_base_mib": [
+          0.578,
+          0.578,
+          0.578
+        ]
+      }
+    },
+    {
+      "command": "journal",
+      "case": "journal-4096-0",
+      "sessions": 1,
+      "calls": 24,
+      "sha256": "7d728cb6c017c8c62475cfbf9fb04e7e1b6f946baeae04fa364998dbba6b03d2",
+      "before": {
+        "cpu_ms": [
+          53.987,
+          53.59,
+          54.378
+        ],
+        "cpu_per_call_ms": [
+          2.2495,
+          2.2329,
+          2.2658
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          54.038,
+          53.606,
+          54.313
+        ],
+        "peak_rss_mib": [
+          107.45,
+          107.0,
+          107.61
+        ],
+        "peak_threads": [
+          5,
+          5,
+          5
+        ],
+        "rss_over_base_mib": [
+          9.469,
+          9.125,
+          9.766
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          47.793,
+          49.096,
+          48.887
+        ],
+        "cpu_per_call_ms": [
+          1.9914,
+          2.0457,
+          2.037
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          47.829,
+          49.116,
+          48.926
+        ],
+        "peak_rss_mib": [
+          106.92,
+          107.56,
+          107.59
+        ],
+        "peak_threads": [
+          5,
+          5,
+          5
+        ],
+        "rss_over_base_mib": [
+          8.859,
+          9.484,
+          9.453
+        ]
+      }
+    },
+    {
+      "command": "journal",
+      "case": "journal-4096-2048",
+      "sessions": 1,
+      "calls": 24,
+      "sha256": "7d728cb6c017c8c62475cfbf9fb04e7e1b6f946baeae04fa364998dbba6b03d2",
+      "before": {
+        "cpu_ms": [
+          55.583,
+          56.066,
+          56.64
+        ],
+        "cpu_per_call_ms": [
+          2.316,
+          2.3361,
+          2.36
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          55.573,
+          56.097,
+          56.657
+        ],
+        "peak_rss_mib": [
+          112.39,
+          112.36,
+          112.55
+        ],
+        "peak_threads": [
+          5,
+          5,
+          5
+        ],
+        "rss_over_base_mib": [
+          14.406,
+          14.484,
+          14.703
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          48.801,
+          48.823,
+          49.693
+        ],
+        "cpu_per_call_ms": [
+          2.0334,
+          2.0343,
+          2.0705
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          48.804,
+          48.786,
+          49.712
+        ],
+        "peak_rss_mib": [
+          112.36,
+          112.45,
+          112.5
+        ],
+        "peak_threads": [
+          5,
+          5,
+          5
+        ],
+        "rss_over_base_mib": [
+          14.297,
+          14.375,
+          14.359
+        ]
+      }
+    },
+    {
+      "command": "lookup",
+      "case": "registry",
+      "sessions": 1,
+      "calls": 16,
+      "sha256": "6354efc56e8af9157048b7743217b8245115d0b70e30a53819e15542b205d4e0",
+      "before": {
+        "cpu_ms": [
+          40.981,
+          41.116,
+          40.923
+        ],
+        "cpu_per_call_ms": [
+          2.5613,
+          2.5697,
+          2.5577
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          41.092,
+          41.191,
+          41.021
+        ],
+        "peak_rss_mib": [
+          101.92,
+          102.12,
+          101.97
+        ],
+        "peak_threads": [
+          1,
+          1,
+          1
+        ],
+        "rss_over_base_mib": [
+          0.0,
+          0.031,
+          0.016
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          2.426,
+          2.522,
+          2.398
+        ],
+        "cpu_per_call_ms": [
+          0.1516,
+          0.1576,
+          0.1499
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          2.469,
+          2.565,
+          2.431
+        ],
+        "peak_rss_mib": [
+          101.89,
+          102.14,
+          102.12
+        ],
+        "peak_threads": [
+          1,
+          1,
+          1
+        ],
+        "rss_over_base_mib": [
+          0.031,
+          0.031,
+          0.031
+        ]
+      }
+    },
+    {
+      "command": "lookup",
+      "case": "redact",
+      "sessions": 1,
+      "calls": 32,
+      "sha256": "f1b373144cf7a761fde155b9fb31729c2f91a104788093d6f55585840175d6de",
+      "before": {
+        "cpu_ms": [
+          43.818,
+          44.187,
+          43.858
+        ],
+        "cpu_per_call_ms": [
+          1.3693,
+          1.3808,
+          1.3706
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          43.962,
+          44.296,
+          43.941
+        ],
+        "peak_rss_mib": [
+          101.97,
+          102.19,
+          102.02
+        ],
+        "peak_threads": [
+          1,
+          1,
+          1
+        ],
+        "rss_over_base_mib": [
+          0.047,
+          0.094,
+          0.062
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          4.238,
+          4.311,
+          4.555
+        ],
+        "cpu_per_call_ms": [
+          0.1324,
+          0.1347,
+          0.1423
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          4.276,
+          4.352,
+          4.597
+        ],
+        "peak_rss_mib": [
+          101.94,
+          102.19,
+          102.19
+        ],
+        "peak_threads": [
+          1,
+          1,
+          1
+        ],
+        "rss_over_base_mib": [
+          0.078,
+          0.078,
+          0.094
+        ]
+      }
+    },
+    {
+      "command": "lookup",
+      "case": "resolve-0",
+      "sessions": 1,
+      "calls": 400,
+      "sha256": "a60977afcea505382fed4a5a70dfa81d96bfdc4fcf2906bcf334f52b38af2ece",
+      "before": {
+        "cpu_ms": [
+          23.349,
+          32.098,
+          32.807
+        ],
+        "cpu_per_call_ms": [
+          0.0584,
+          0.0802,
+          0.082
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          23.41,
+          32.182,
+          32.911
+        ],
+        "peak_rss_mib": [
+          110.5,
+          110.66,
+          110.5
+        ],
+        "peak_threads": [
+          3,
+          3,
+          3
+        ],
+        "rss_over_base_mib": [
+          8.578,
+          8.562,
+          8.547
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          13.929,
+          25.362,
+          25.063
+        ],
+        "cpu_per_call_ms": [
+          0.0348,
+          0.0634,
+          0.0627
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          13.987,
+          25.492,
+          25.168
+        ],
+        "peak_rss_mib": [
+          110.58,
+          110.5,
+          110.66
+        ],
+        "peak_threads": [
+          3,
+          3,
+          3
+        ],
+        "rss_over_base_mib": [
+          8.719,
+          8.391,
+          8.562
+        ]
+      }
+    },
+    {
+      "command": "lookup",
+      "case": "alloc-0",
+      "before": {
+        "lookup_peak_bytes": [
+          2908,
+          2908,
+          2908
+        ]
+      },
+      "after": {
+        "lookup_peak_bytes": [
+          2565,
+          2565,
+          2565
+        ]
+      }
+    },
+    {
+      "command": "lookup",
+      "case": "resolve-2048",
+      "sessions": 1,
+      "calls": 400,
+      "sha256": "a60977afcea505382fed4a5a70dfa81d96bfdc4fcf2906bcf334f52b38af2ece",
+      "before": {
+        "cpu_ms": [
+          37.808,
+          38.185,
+          37.309
+        ],
+        "cpu_per_call_ms": [
+          0.0945,
+          0.0955,
+          0.0933
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          37.915,
+          38.348,
+          38.451
+        ],
+        "peak_rss_mib": [
+          110.61,
+          110.75,
+          110.61
+        ],
+        "peak_threads": [
+          3,
+          3,
+          3
+        ],
+        "rss_over_base_mib": [
+          8.688,
+          8.656,
+          8.656
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          25.689,
+          25.335,
+          25.184
+        ],
+        "cpu_per_call_ms": [
+          0.0642,
+          0.0633,
+          0.063
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          25.808,
+          25.394,
+          25.274
+        ],
+        "peak_rss_mib": [
+          110.78,
+          110.61,
+          110.75
+        ],
+        "peak_threads": [
+          3,
+          3,
+          3
+        ],
+        "rss_over_base_mib": [
+          8.922,
+          8.5,
+          8.656
+        ]
+      }
+    },
+    {
+      "command": "lookup",
+      "case": "alloc-2048",
+      "before": {
+        "lookup_peak_bytes": [
+          75947,
+          75947,
+          75947
+        ]
+      },
+      "after": {
+        "lookup_peak_bytes": [
+          2565,
+          2565,
+          2565
+        ]
+      }
+    },
+    {
+      "command": "lookup",
+      "case": "resolve-8192",
+      "sessions": 1,
+      "calls": 400,
+      "sha256": "a60977afcea505382fed4a5a70dfa81d96bfdc4fcf2906bcf334f52b38af2ece",
+      "before": {
+        "cpu_ms": [
+          36.843,
+          38.228,
+          35.552
+        ],
+        "cpu_per_call_ms": [
+          0.0921,
+          0.0956,
+          0.0889
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          36.947,
+          38.347,
+          35.628
+        ],
+        "peak_rss_mib": [
+          111.38,
+          111.5,
+          111.36
+        ],
+        "peak_threads": [
+          3,
+          3,
+          3
+        ],
+        "rss_over_base_mib": [
+          9.453,
+          9.406,
+          9.406
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          18.474,
+          18.14,
+          18.347
+        ],
+        "cpu_per_call_ms": [
+          0.0462,
+          0.0454,
+          0.0459
+        ],
+        "child_cpu_ms": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "wall_ms": [
+          18.551,
+          18.213,
+          18.435
+        ],
+        "peak_rss_mib": [
+          111.53,
+          111.36,
+          111.5
+        ],
+        "peak_threads": [
+          3,
+          3,
+          3
+        ],
+        "rss_over_base_mib": [
+          9.672,
+          9.25,
+          9.406
+        ]
+      }
+    },
+    {
+      "command": "lookup",
+      "case": "alloc-8192",
+      "before": {
+        "lookup_peak_bytes": [
+          297131,
+          297131,
+          297131
+        ]
+      },
+      "after": {
+        "lookup_peak_bytes": [
+          2565,
+          2565,
+          2565
+        ]
+      }
+    },
+    {
+      "command": "shell",
+      "case": "shell-first",
+      "sessions": 1,
+      "calls": 1,
+      "sha256": "728ccb564d952ee5a97b3236176092982455b9402b3e49b9deb169f2f3d6abeb",
+      "before": {
+        "cpu_ms": [
+          7.55,
+          7.85,
+          7.501
+        ],
+        "cpu_per_call_ms": [
+          7.55,
+          7.85,
+          7.501
+        ],
+        "child_cpu_ms": [
+          1.631,
+          1.602,
+          1.498
+        ],
+        "wall_ms": [
+          9.608,
+          9.866,
+          9.506
+        ],
+        "peak_rss_mib": [
+          125.67,
+          124.47,
+          124.62
+        ],
+        "peak_threads": [
+          3,
+          3,
+          3
+        ],
+        "rss_over_base_mib": [
+          0.484,
+          2.969,
+          0.484
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          7.578,
+          7.526,
+          7.495
+        ],
+        "cpu_per_call_ms": [
+          7.578,
+          7.526,
+          7.495
+        ],
+        "child_cpu_ms": [
+          1.499,
+          1.465,
+          1.53
+        ],
+        "wall_ms": [
+          9.432,
+          9.412,
+          9.376
+        ],
+        "peak_rss_mib": [
+          124.53,
+          124.61,
+          124.36
+        ],
+        "peak_threads": [
+          3,
+          3,
+          3
+        ],
+        "rss_over_base_mib": [
+          0.469,
+          0.469,
+          0.438
+        ]
+      }
+    },
+    {
+      "command": "shell",
+      "case": "shell-warm",
+      "sessions": 1,
+      "calls": 3,
+      "sha256": "cd5b6b0efbbf45a3230f42ac45d9c04db095478edc59b822f11e42d77c583af3",
+      "before": {
+        "cpu_ms": [
+          18.203,
+          17.55,
+          15.934
+        ],
+        "cpu_per_call_ms": [
+          6.0677,
+          5.85,
+          5.3113
+        ],
+        "child_cpu_ms": [
+          8.033,
+          7.061,
+          6.938
+        ],
+        "wall_ms": [
+          27.455,
+          25.153,
+          23.681
+        ],
+        "peak_rss_mib": [
+          125.77,
+          124.53,
+          124.69
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          0.578,
+          3.031,
+          0.547
+        ]
+      },
+      "after": {
+        "cpu_ms": [
+          17.431,
+          16.495,
+          17.03
+        ],
+        "cpu_per_call_ms": [
+          5.8103,
+          5.4983,
+          5.6767
+        ],
+        "child_cpu_ms": [
+          7.181,
+          7.145,
+          7.079
+        ],
+        "wall_ms": [
+          24.986,
+          23.969,
+          24.394
+        ],
+        "peak_rss_mib": [
+          124.58,
+          124.67,
+          124.41
+        ],
+        "peak_threads": [
+          4,
+          4,
+          4
+        ],
+        "rss_over_base_mib": [
+          0.516,
+          0.531,
+          0.484
+        ]
+      }
+    }
+  ]
+}
