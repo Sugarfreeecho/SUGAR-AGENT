@@ -364,7 +364,8 @@ def test_import_sessions_batch_reports_per_item_results(monkeypatch, tmp_path):
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     monkeypatch.setattr(webui, "session_manager", _FakeSessionManager(sessions_dir))
-    client = TestClient(webui.fastapi_app)
+    client = TestClient(webui.fastapi_app, follow_redirects=False)
+    assert client.post("/api/setup/skip").status_code == 200
     try:
         response = client.post(
             "/api/sessions/import",
@@ -401,7 +402,8 @@ def test_import_sessions_batch_rejects_empty_and_oversized_lists(monkeypatch, tm
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     monkeypatch.setattr(webui, "session_manager", _FakeSessionManager(sessions_dir))
-    client = TestClient(webui.fastapi_app)
+    client = TestClient(webui.fastapi_app, follow_redirects=False)
+    assert client.post("/api/setup/skip").status_code == 200
 
     empty = client.post("/api/sessions/import", json={"sources": ["  ", ""], "kind": "zip"})
     assert empty.status_code == 400
@@ -421,7 +423,8 @@ def test_import_session_endpoints_answer_over_asgi(monkeypatch, tmp_path):
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     monkeypatch.setattr(webui, "session_manager", _FakeSessionManager(sessions_dir))
-    client = TestClient(webui.fastapi_app)
+    client = TestClient(webui.fastapi_app, follow_redirects=False)
+    assert client.post("/api/setup/skip").status_code == 200
 
     missing = client.post("/api/sessions/import", json={"source": str(tmp_path / "nope.zip"), "kind": "zip"})
     assert missing.status_code == 400
@@ -445,7 +448,8 @@ def test_import_session_endpoint_imports_export_zip_over_asgi(monkeypatch, tmp_p
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     monkeypatch.setattr(webui, "session_manager", _FakeSessionManager(sessions_dir))
-    client = TestClient(webui.fastapi_app)
+    client = TestClient(webui.fastapi_app, follow_redirects=False)
+    assert client.post("/api/setup/skip").status_code == 200
     try:
         response = client.post("/api/sessions/import", json={"source": str(archive_path), "kind": "zip"})
 
@@ -467,7 +471,8 @@ def test_import_session_upload_endpoint_accepts_multipart_over_asgi(monkeypatch,
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     monkeypatch.setattr(webui, "session_manager", _FakeSessionManager(sessions_dir))
-    client = TestClient(webui.fastapi_app)
+    client = TestClient(webui.fastapi_app, follow_redirects=False)
+    assert client.post("/api/setup/skip").status_code == 200
 
     response = client.post(
         "/api/sessions/import-upload",

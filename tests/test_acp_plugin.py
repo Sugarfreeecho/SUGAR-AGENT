@@ -22,6 +22,7 @@ def host_module():
 
 def test_inbound_mcp_routes_enforce_origin_session_and_owner(monkeypatch, tmp_path):
     import plugins.host
+    from agent_harness import SessionManager
     from acp_bridge import mcp
     import acp_bridge.connections as connections
     from session_control.api import register_control
@@ -43,7 +44,8 @@ def test_inbound_mcp_routes_enforce_origin_session_and_owner(monkeypatch, tmp_pa
     monkeypatch.setattr(mcp, "unmount", unmount)
     path = tmp_path / "one"
     path.mkdir()
-    manager = SimpleNamespace(_resolve_session_path=lambda sid: tmp_path / sid,
+    manager = SimpleNamespace(_normalize_session_id=SessionManager._normalize_session_id,
+                              _resolve_session_path=lambda sid: tmp_path / sid,
                               get_session_summary=lambda sid: {"id": sid} if (tmp_path / sid).is_dir() else None,
                               _load_metadata=lambda sid: {"id": sid, "work_dir": str(tmp_path)})
     app = FastAPI()
