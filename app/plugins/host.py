@@ -130,6 +130,11 @@ def _trusted_host_root(plugin: PluginDefinition) -> Path:
     try:
         root.relative_to(bundled)
     except ValueError as exc:
+        # On macOS a local release can pin the precise formerly bundled tree.
+        # Do not derive host authority from the plugin's own manifest.
+        from mac_profile import migrated_host
+        if migrated_host(plugin.plugin_id, plugin.root):
+            return root
         raise PluginSecurityError(
             f"Plugin {plugin.plugin_id!r} requested trusted_host outside the bundled root"
         ) from exc

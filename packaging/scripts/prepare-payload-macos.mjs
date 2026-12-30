@@ -649,7 +649,18 @@ async function main() {
 
   const pythonVersion = pythonProbe(payloadPython, 'import platform;print(platform.python_version())')
   const stats = inventory(OUTPUT)
+  // Optional local release policy. Never copy plugin code or state into the
+  // payload from a previous installation. Only validated digests may enter it.
+  const policy = process.env.SUGARAGENT_MAC_PREVIOUS_HOST_PINS
+  const pins = policy ? JSON.parse(fs.readFileSync(policy, 'utf8')) : {}
+  if (!pins || Array.isArray(pins) || typeof pins !== 'object' ||
+      Object.entries(pins).some(([id, digest]) => !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) ||
+        typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest) ||
+        fs.existsSync(path.join(OUTPUT, 'plugins', id)))) {
+    throw new Error('Invalid or conflicting previous host plugin pins')
+  }
   const manifest = {
+    ...(policy ? { previousHostPins: pins } : {}),
     schemaVersion: 1,
     product: PACKAGE_JSON.productName || 'SugarAgent',
     persistentLayout: 2,

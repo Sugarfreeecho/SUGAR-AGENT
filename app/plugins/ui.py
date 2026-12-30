@@ -58,7 +58,9 @@ def _trusted_panel_renderer(plugin: PluginDefinition, raw: Any, *, setup: bool =
     try:
         plugin.root.resolve().relative_to(_BUNDLED_ROOT.resolve())
     except (OSError, RuntimeError, ValueError):
-        return None
+        from mac_profile import migrated_host
+        if not migrated_host(plugin.plugin_id, plugin.root):
+            return None
     result: Dict[str, str] = {}
     for key, suffixes in (("module", {".js", ".mjs"}), ("style", {".css"})):
         value = str(raw.get(key) or "").strip().replace("\\", "/")

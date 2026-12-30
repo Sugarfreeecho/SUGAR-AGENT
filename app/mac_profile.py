@@ -40,6 +40,7 @@ def protected_paths():
     return (
         *(DATA / name for name in ("app", ".config", ".sugaragent", ".myagent",
                                     ".env", "config.bin", "python-site", "python-overlay", LAYOUT)),
+        *(DATA / "plugins" / name for name in host_pins(CODE)),
         *(USER / name for name in (MARKER, ".migration-pending", ".migration-completed", ".profile-lock")),
         *backups,
         CODE.parents[3] / ("." + CODE.parents[2].name + ".releases"),
@@ -87,6 +88,65 @@ def identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def host_pins(runtime):
+    """Optional, build-time pins in the signed program. No user-configured trust list."""
+    path = runtime / "runtime-manifest.json"
+    if not path.is_file():
+        return {}
+    pins = json.loads(path.read_bytes()).get("previousHostPins", {})
+    if not isinstance(pins, dict) or any(
+            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", key)
+            or not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+            for key, value in pins.items()):
+        raise ValueError("invalid Mac host code pins")
+    return pins
+
+
+@lru_cache(maxsize=4096)
+def _host_file_sha(path, stamp):
+    return sha(path)
+
+
+def host_digest(root, *, readonly):
+    """Bind every code, asset and dependency byte. Reject aliases and writable copies."""
+    if root.resolve(strict=True) != root or not root.is_dir():
+        raise ValueError("redirected host extension")
+    def fail(error):
+        raise error
+    digest = hashlib.sha256()
+    for directory, folders, names in os.walk(root, onerror=fail, followlinks=False):
+        folders.sort()
+        for name in ([""] if directory == str(root) else []) + sorted(folders + names):
+            path = Path(directory) / name
+            info = path.lstat()
+            mode = info.st_mode
+            if (info.st_uid != os.getuid() or mode & (0o6022 if not readonly else 0o6222)
+                    or not (stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and info.st_nlink == 1))):
+                raise ValueError("unsafe host extension member")
+            stamp = (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+            content = _host_file_sha(path, stamp) if stat.S_ISREG(mode) else None
+            digest.update(json.dumps([str(path.relative_to(root)), mode & ~0o222, content]).encode() + b"\n")
+    return digest.hexdigest()
+
+
+def migrated_host(plugin_id, directory):
+    """Only the exact previously bundled version approved for this signed release."""
+    if not PACKAGED or not plugin_id or Path(directory) != DATA / "plugins" / plugin_id:
+        return False
+    try:
+        pin = host_pins(CODE).get(plugin_id)
+        if not pin or not _previous() or (CODE / "plugins" / plugin_id).exists():
+            return False
+        receipt = USER / ".migration-completed"
+        private(receipt, file=True)
+        record = json.loads(receipt.read_bytes())
+        if (record["profileId"] != identity(DATA) or record.get("previousHostPins", {}).get(plugin_id) != pin):
+            return False
+        return host_digest(Path(directory), readonly=True) == pin
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return False
+
+
 def compatibility(runtime):
     if any(os.path.lexists(runtime / name) for name in LEGACY_MUTABLE):
         raise ValueError("程序包内含可变数据，请先核对旧版迁移状态")
@@ -102,6 +162,11 @@ def check_compatibility(root, info, runtime):
     # an incompatible native library. Never reinstall a dependency here.
     before = info["compatibility"]
     after = compatibility(runtime)
+    if info.get("previousHostPins"):
+        allowed = host_pins(runtime)
+        for name, pin in info["previousHostPins"].items():
+            if allowed.get(name) != pin or host_digest(root / "plugins" / name, readonly=True) != pin:
+                raise ValueError("升级包缺少旧版宿主插件校验信息或插件已变更")
     if any(before[k] != after[k] for k in ("arch", "abi")):
         raise ValueError("目标架构或 Python ABI 变化，请先独立验证用户依赖")
     if before["node"] != after["node"] and any(

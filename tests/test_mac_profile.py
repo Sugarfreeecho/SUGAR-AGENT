@@ -242,3 +242,49 @@ def test_index_moves_only_paths_on_verified_copy(roots):
     assert db.execute("SELECT * FROM docs").fetchall() == [(17, str(root / relative), old)]
     assert db.execute("SELECT path,ctime FROM files").fetchall() == [(str(root / relative), 0)]
     db.close()
+
+
+def test_previous_host_needs_pin_receipt_and_unchanged_code(roots, monkeypatch):
+    import mac_migrate as migration
+    import shutil
+    from types import SimpleNamespace
+    from plugins import host
+    user, root, code = roots
+    legacy = user.parent / "Old.app/Contents/Resources/runtime"
+    src, dst = legacy / "plugins/local", root / "plugins/local"
+    (src / ".myagent-plugin").mkdir(parents=True)
+    (code / "plugins").mkdir()
+    manifest = {"id": "local", "capabilities": {"trusted_host": {"entry": "host.py"}}}
+    (src / ".myagent-plugin/plugin.json").write_text(json.dumps(manifest))
+    (src / "host.py").write_text("pass")
+    (src / "helper.py").write_text("pass")
+    shutil.copytree(src, dst)
+    pins = {"local": profile.host_digest(src, readonly=False)}
+    release = code / "runtime-manifest.json"
+    release.write_text(json.dumps({"previousHostPins": pins}))
+    monkeypatch.setattr(profile, "PACKAGED", True)
+    monkeypatch.setattr(profile, "USER", user)
+    monkeypatch.setattr(profile, "DATA", root)
+    monkeypatch.setattr(profile, "_previous", lambda: [str(legacy)])
+    monkeypatch.setattr(host, "_BUNDLED_ROOT", code / "plugins")
+    plugin = SimpleNamespace(plugin_id="local", source_format="native", root=dst)
+    assert not host.is_bundled_trusted_host_plugin(plugin)
+    assert migration.freeze_previous_hosts(legacy, root, code) == pins
+    assert not host.is_bundled_trusted_host_plugin(plugin)
+    migration.store(user / ".migration-completed", {"profileId": profile.identity(root), "previousHostPins": pins})
+    assert host.is_bundled_trusted_host_plugin(plugin)
+    release.write_text("{}")
+    assert not host.is_bundled_trusted_host_plugin(plugin)
+    with pytest.raises(ValueError):
+        profile.check_compatibility(root, dict(profile.validate(root), previousHostPins=pins), code)
+    release.write_text(json.dumps({"previousHostPins": pins}))
+    (dst / "helper.py").chmod(0o600)
+    assert not host.is_bundled_trusted_host_plugin(plugin)
+    (dst / "helper.py").write_text("fail")
+    (dst / "helper.py").chmod(0o400)
+    assert not host.is_bundled_trusted_host_plugin(plugin)
+    for directory in (dst, dst / ".myagent-plugin"):
+        directory.chmod(0o700)
+    (dst / "alias").symlink_to("host.py")
+    with pytest.raises(ValueError):
+        profile.host_digest(dst, readonly=False)

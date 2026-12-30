@@ -483,6 +483,28 @@ def relocate_search_indexes(stage, source, destination):
             conn.close()
 
 
+def freeze_previous_hosts(legacy, stage, runtime):
+    """Carry forward prior host code only on an explicit, exact, release-signed match."""
+    approved = {}
+    for name, pin in profile.host_pins(runtime).items():
+        src, dst = legacy / "plugins" / name, stage / "plugins" / name
+        if not src.exists():
+            continue
+        if (plugin_id(src) != name or profile.host_digest(src, readonly=False) != pin
+                or profile.host_digest(dst, readonly=False) != pin):
+            raise ValueError("旧版宿主插件与签名的代码摘要不匹配")
+        declaration = json.loads((src / ".myagent-plugin/plugin.json").read_bytes())
+        if not declaration.get("capabilities", {}).get("trusted_host", {}).get("entry"):
+            raise ValueError("不是原有宿主插件")
+        for directory, _, files in os.walk(dst, topdown=False):
+            for path in [*(Path(directory) / f for f in files), Path(directory)]:
+                path.chmod(stat.S_IMODE(path.lstat().st_mode) & ~0o222)
+        if profile.host_digest(dst, readonly=True) != pin:
+            raise ValueError("迁移后的宿主插件摘要不匹配")
+        approved[name] = pin
+    return approved
+
+
 def migrate(backup, stage, source, runtime, user, full):
     old = backup / "legacy"
     saved = backup / "desktop-profile" / profile.NAME
@@ -566,7 +588,11 @@ def migrate(backup, stage, source, runtime, user, full):
                 if not (stage / name).is_file():
                     raise ValueError(f"未知凭据类型: {name}")
                 (stage / name).chmod(0o600)
-    profile.prepare(stage, previous=previous, runtime=runtime)
+    layout = profile.prepare(stage, previous=previous, runtime=runtime)
+    if old.exists() and info.get("persistentLayout") != 2:
+        pins = freeze_previous_hosts(old, stage, runtime)
+        if pins:
+            store(stage / profile.LAYOUT, dict(layout, previousHostPins=pins))
     safe_tree(stage, legacy=source, candidate=runtime)
     check_user_layers(stage, runtime, info, target)
     profile.validate(stage)
@@ -651,6 +677,7 @@ class Import:
         stage = self.saved / "staged"
         previous, restored = migrate(backup, stage, original, runtime, self.user, full)
         record = dict(format=2, nonce=self.nonce, app=str(self.app),
+                      previousHostPins=profile.validate(stage).get("previousHostPins", {}),
                       sourceId=profile.identity(self.app), source=roots["legacy"], roots=roots,
                       target=sha(runtime / "runtime-manifest.json"),
                       oldProfile=profile.identity(self.live), profileId=profile.identity(stage),
