@@ -1,5 +1,6 @@
 """macOS release tests. Deliberately no real processes, signals or sockets outside the fixture."""
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +14,7 @@ from tests.test_upgrade_mac import SCRIPT, SITE, RUNTIME, write
 
 ARTIFACT = os.environ.get("SUGARAGENT_TEST_MAC_ZIP")
 LEGACY = os.environ.get("SUGARAGENT_TEST_LEGACY_MAC_ZIP")
+EXTERNAL = os.environ.get("SUGARAGENT_TEST_PREVIOUS_EXTERNAL_MAC_ZIP")
 pytestmark = pytest.mark.skipif(sys.platform != "darwin" or not ARTIFACT, reason="requires a local test ZIP")
 
 
@@ -273,3 +275,65 @@ def test_signed_payload_upgrade(tmp_path, mode):
         app.read_legacy_data()
         assert (live / "app/.env").read_bytes() == expected[runtime / "app/.env"][0]
         app.verify()
+
+
+@pytest.mark.skipif(not EXTERNAL, reason="requires an earlier external-layout ZIP")
+def test_external_builds_preserve_index_permissions_and_idempotency(tmp_path):
+    """Exercise two different signed builds. No server or real task is started."""
+    app = Installation(tmp_path)
+    subprocess.run(["ditto", "-x", "-k", EXTERNAL, app.root], check=True)
+    app.check()
+    manifest = app.runtime / "runtime-manifest.json"
+    first = manifest.read_bytes()
+
+    def state(step):
+        app.verify()
+        result = subprocess.check_output([app.python, "-IB", "-c", """
+import sys, os, json
+sys.path.insert(0, sys.argv[1])
+import mac_profile as profile
+profile.activate()
+from runtime_v2.event_log import SessionEventLog
+from security.store import SecurityStore, security_state_dir
+from session_control.store import ControlStore
+from history_global_index import _build, search, indexed_paths
+from pathlib import Path
+work = Path(os.environ['WORK_DIR'])
+root = work / 'sessions'
+events = SessionEventLog(root)
+path = events.event_path('probe')
+security = SecurityStore()
+control = ControlStore(security_state_dir().parent / 'session-control/control.sqlite3')
+create = sys.argv[2] == 'seed'
+if create:
+    security.add_permission_rule(source='user', behavior='deny', action='write', pattern='offline-fixture')
+    events.append('probe','user_turn_committed',{'content':'offline query sentinel'})
+    _build(root, path, lambda e:(str(e['seq']), e['payload']['content']))
+    control.put('cursor', 'fixture', {'last': 7})
+permissions = [r for r in security.list_permission_rules() if r['pattern']=='offline-fixture']
+assert len(permissions)==1 and permissions[0]['behavior']=='deny'
+assert control.get('cursor','fixture')['last']==7
+entry, replay = control.admit('local-fixture','test-key','session.send', {'session_id':'probe'})
+assert replay == (not create)
+assert str(path) in indexed_paths(root)
+assert search(root, ['sentinel'], limit=10, allowed_paths=[path])[0][3]=='1'
+assert len(events.read_all('probe')) == 1
+print(json.dumps([entry['id'], permissions[0]['id'], path.stat().st_ino]))
+""", app.runtime / "app", step], text=True, cwd=app.data, env=app.env)
+        app.verify()
+        return json.loads(result.strip().splitlines()[-1])
+
+    def inventory():
+        return {p:(p.stat().st_ino, p.stat().st_mode, p.stat().st_mtime_ns, sha256(p.read_bytes()).digest())
+                for p in app.home.rglob("*") if p.is_file()}
+
+    original = state("seed")
+    before = inventory()
+    app.run()
+    assert before == inventory() and not app.backups.exists()
+    assert first != manifest.read_bytes()
+    assert state("replay") == original
+    before = inventory()
+    app.run("--rollback")
+    assert before == inventory() and first == manifest.read_bytes()
+    assert state("replay") == original
