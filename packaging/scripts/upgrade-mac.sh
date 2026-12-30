@@ -28,6 +28,7 @@ APP="${SUGARAGENT_APP_PATH:-/Applications/SugarAgent.app}"
 BACKUP_ROOT="${SUGARAGENT_UPGRADE_BACKUP_ROOT:-$HOME/Library/Application Support/SugarAgent-upgrade-backup}"
 LAUNCH=1
 FULL_COPY=0
+REQUIRE_SEALED=0
 ZIP=""
 STAGING=""
 SWITCHING=0
@@ -41,6 +42,7 @@ usage() {
 
   --no-launch        升级完成后不启动 SugarAgent
   --full-copy        不请求文件系统克隆，备份与还原均执行普通复制
+  --require-sealed   回填后再次严格验签，签名失效则保留旧安装并退出
   --app PATH         目标 app 路径（默认 /Applications/SugarAgent.app）
   --backup-root DIR  备份根目录（默认 ~/Library/Application Support/SugarAgent-upgrade-backup）
 
@@ -98,6 +100,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --no-launch) LAUNCH=0 ;;
     --full-copy) FULL_COPY=1 ;;
+    --require-sealed) REQUIRE_SEALED=1 ;;
     --app)
       [ $# -ge 2 ] || die "--app 需要路径参数"
       APP="$2"
@@ -657,6 +660,14 @@ if [ "$has_old_app" = 1 ]; then
   stop_running_app || die "无法安全停止旧版本，未执行替换"
   backup_user_data "$OLD_R"
   restore_user_data "$NEW_R"
+  # The distributed artifact must always pass the pristine check above.
+  # Never sign user plugins or dependencies on behalf of the distributor.
+  if ! codesign --verify --deep --strict "$NEW_APP"; then
+    if [ "$REQUIRE_SEALED" = 1 ]; then
+      die "回填后签名校验失败，未切换旧安装。备份保留在：$BACKUP"
+    fi
+    warn "回填用户文件后不再满足严格签名校验。未重签，备份保留在：$BACKUP"
+  fi
   remaining="$(app_pids)"
   [ -z "$remaining" ] || die "备份期间应用重新启动，已取消替换"
 fi

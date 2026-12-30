@@ -8,6 +8,7 @@
  *   node scripts/build-mac.mjs --arch arm64        # 只出 Apple Silicon
  *   node scripts/build-mac.mjs --arch both         # arm64 + x64 各一份
  *   node scripts/build-mac.mjs --skip-payload      # 复用现有 build/payload
+ *   node scripts/build-mac.mjs --electron-zip /path/to/electron.zip --zip-only
  *
  * 为什么不用 electron-builder 的 dmg 目标：没证书时 electron-builder 会完全跳过签名，
  * 而 Apple Silicon 上未签名的 .app 会被系统判定为“已损坏”。这里先打目录、用
@@ -18,6 +19,7 @@
  */
 
 import fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -64,7 +66,7 @@ function assertHost() {
   if (!fs.existsSync(path.join(PACKAGING, 'node_modules', 'electron-builder', 'cli.js'))) {
     throw new Error('缺少 electron-builder：先在 packaging/ 执行 npm install')
   }
-  for (const tool of ['codesign', 'hdiutil', 'ditto']) {
+  for (const tool of ['codesign', 'ditto', ...(flag('--zip-only') ? [] : ['hdiutil'])]) {
     if (capture('which', [tool]).status !== 0) throw new Error(`缺少系统命令：${tool}`)
   }
 }
@@ -85,10 +87,21 @@ function icons() {
 }
 
 function packDir(arch) {
+  const local = []
+  if (flag('--electron-zip')) {
+    const zip = path.resolve(value('--electron-zip') || '')
+    const name = `electron-v${PACKAGE_JSON.devDependencies.electron}-darwin-${arch}.zip`
+    const checks = JSON.parse(fs.readFileSync(path.join(PACKAGING, 'node_modules/electron/checksums.json'), 'utf8'))
+    if (!fs.lstatSync(zip).isFile() || path.extname(zip) !== '.zip' ||
+        createHash('sha256').update(fs.readFileSync(zip)).digest('hex') !== checks[name]) {
+      throw new Error(`本地 Electron 包与 ${name} 校验值不符`)
+    }
+    local.push(`--config.electronDist=${zip}`)
+  }
   run(process.execPath, [
     path.join(PACKAGING, 'node_modules', 'electron-builder', 'cli.js'),
     '--config', 'electron-builder.config.cjs',
-    '--mac', '--dir', `--${arch}`, '--publish', 'never',
+    '--mac', '--dir', `--${arch}`, '--publish', 'never', ...local,
   ], {
     cwd: PACKAGING,
     env: { ...process.env, CSC_IDENTITY_AUTO_DISCOVERY: 'false', SUGARAGENT_BUILD_OUTPUT: DIST },
@@ -134,7 +147,7 @@ function build(arch) {
   }
 
   signApp(appPath)
-  return [makeDmg(appPath, arch), makeZip(appPath, arch)]
+  return [...(flag('--zip-only') ? [] : [makeDmg(appPath, arch)]), makeZip(appPath, arch)]
 }
 
 function main() {
@@ -142,6 +155,7 @@ function main() {
   const requested = value('--arch') || process.arch
   const arches = requested === 'both' ? ['arm64', 'x64'] : [requested]
   for (const arch of arches) if (!['arm64', 'x64'].includes(arch)) throw new Error(`不支持的架构：${arch}`)
+  if (flag('--electron-zip') && arches.length > 1) throw new Error('--electron-zip 只支持单一架构')
   if (flag('--skip-payload') && arches.length > 1) {
     throw new Error('--skip-payload 只能配合单一架构使用：载荷里的 Python / Node 是区分架构的')
   }
