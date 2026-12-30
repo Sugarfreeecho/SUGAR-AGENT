@@ -267,6 +267,11 @@ class _PersistentPluginWorker:
         except ImportError:  # pragma: no cover - 独立运行的插件 SDK 场景
             host_site = ""
         existing_pythonpath = str(env.get("PYTHONPATH") or "")
+        from mac_profile import PACKAGED
+        if PACKAGED:
+            # Do not put user packages ahead of the worker's stdlib and SDK.
+            env["AGENT_HOST_SITE_DIR"] = host_site
+            host_site = ""
         env["PYTHONPATH"] = os.pathsep.join(
             part for part in (app_dir, host_site, existing_pythonpath) if part
         )

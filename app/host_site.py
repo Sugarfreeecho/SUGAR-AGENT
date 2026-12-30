@@ -49,6 +49,15 @@ def ensure_host_site_on_path(
     """把机主依赖目录追加进 ``sys.path``（同时处理目录内的 ``.pth``）。"""
 
     directory = host_site_dir(root)
+    if __package__:
+        from .mac_profile import DATA, PACKAGED
+    else:
+        from mac_profile import DATA, PACKAGED
+    # Preserve the old order: distribution, extras previously in the
+    # application interpreter, then the owner's explicitly installed site.
+    overlay = DATA / "python-overlay"
+    if PACKAGED and overlay.is_dir() and str(overlay) not in sys.path:
+        sys.path.append(str(overlay))
     if create:
         try:
             directory.mkdir(parents=True, exist_ok=True)

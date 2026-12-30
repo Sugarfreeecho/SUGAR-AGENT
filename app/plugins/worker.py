@@ -20,6 +20,10 @@ from typing import Any, Mapping
 
 from myagent_plugin_sdk import PLUGIN_API_VERSION, Plugin
 
+if sys.platform == "darwin" and Path(__file__).resolve().parents[2].parts[-3:] == ("Contents", "Resources", "runtime"):
+    from host_site import ensure_host_site_on_path
+    ensure_host_site_on_path(create=False)
+
 
 def _load_module(root: Path, entrypoint: Path) -> ModuleType:
     if str(root) not in sys.path:

@@ -193,7 +193,7 @@ def sandbox_protected_paths(sessions_dir: Path) -> list[str]:
         from mac_profile import PACKAGED, DATA
         if PACKAGED:
             candidates.extend(DATA / name for name in (
-                "app", ".config", ".sugaragent", ".myagent", "config.bin", "python-site"))
+                "app", ".config", ".sugaragent", ".myagent", "config.bin", "python-site", "python-overlay"))
         candidates.extend(
             home / rel
             for rel in (

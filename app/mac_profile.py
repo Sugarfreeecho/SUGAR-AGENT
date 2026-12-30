@@ -18,7 +18,7 @@ NAME = "runtime-data-v1"  # preserve existing absolute workspace and python-site
 MARKER = ".sugaragent-profile"
 LAYOUT = ".layout.json"
 DATA = USER / NAME if PACKAGED else CODE
-DIRECTORIES = ("workspace", "python-site", "plugins", ".config", "app", "logs")
+DIRECTORIES = ("workspace", "python-site", "python-overlay", "plugins", ".config", "app", "logs")
 VERSION = b"v2\n"
 
 
@@ -164,7 +164,8 @@ def paths(root, code, previous, environ):
         candidate = remap(raw if raw.is_absolute() else (base or root) / raw,
                           root=root, previous=[code, *previous])
         actual = candidate.resolve()
-        if actual != candidate or any(actual.is_relative_to(p) for p in (code.parents[2], *map(Path, previous))):
+        forbidden = [code.parents[2], *(p for p in map(Path, previous) if p != root.parent)]
+        if actual != candidate or any(actual.is_relative_to(p) for p in forbidden):
             raise ValueError(f"unsafe or redirected {name}")
         if not actual.is_relative_to(root) and not actual.exists() and name not in {
                 "SKILLS_DIR", "PLUGINS_STATE_PATH", "MCP_SERVERS_PATH", "HOOKS_CONFIG_PATH", "HOOKS_PATH"}:

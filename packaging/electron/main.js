@@ -540,7 +540,8 @@ const CONFIG_PROBE = [
 
 /** 用应用自身的判定逻辑判断是否已完成模型配置。 */
 function isConfigured() {
-  const result = spawnSync(PYTHON_EXE, ['-c', CONFIG_PROBE, path.dirname(APP_ENTRY)], {
+  const result = spawnSync(PYTHON_EXE, [...(process.platform === 'darwin' ? ['-I', '-B'] : []),
+    '-c', CONFIG_PROBE, path.dirname(APP_ENTRY)], {
     cwd: resolveLayout().cwd,
     env: backendEnv(),
     encoding: 'utf8',

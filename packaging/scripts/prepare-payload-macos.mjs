@@ -606,6 +606,7 @@ async function main() {
   const { sitePackages } = copyPythonBase(exe, info, pythonDestination)
   const payloadPython = path.join(pythonDestination, 'bin', 'python3')
   installDependencies(payloadPython, sitePackages)
+  fs.copyFileSync(path.join(HERE, 'mac-sitecustomize.py'), path.join(sitePackages, '../sitecustomize.py'))
   const rg = ensureRipgrep(pythonDestination, sitePackages)
 
   log('· 拷贝技能模板（白名单）——')
