@@ -62,9 +62,10 @@ const SKIP_BROWSER = flags.has('--skip-browser')
 
 const APP_EXCLUDE_NAMES = new Set(['__pycache__', '.pytest_cache', '.mypy_cache', 'logs'])
 const APP_EXCLUDE_REL = new Set(['.env', '.env.local', '.env.production', '.requirements.installed',
-  'config.bin', 'model_profiles.json', 'mcp_servers.json', 'hooks.json', 'tool_search.json'])
+  'config.bin', 'model_profiles.json', 'mcp_servers.json', 'hooks.json', 'tool_search.json',
+  'skill_states.json', 'mcp_tools_state.json'])
 const PLUGIN_EXCLUDE_NAMES = new Set(['__pycache__', '.pytest_cache', 'node_modules', '.venv', 'venv',
-  '.myagent-runtime', '.env', '.state', 'state.json', 'state.db', 'state.sqlite', 'state.sqlite3'])
+  '.myagent-runtime', '.env', '.state', 'state.json', 'credentials.json', 'state.db', 'state.sqlite', 'state.sqlite3'])
 
 function log(message) {
   process.stdout.write(`${message}\n`)

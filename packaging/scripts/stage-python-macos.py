@@ -122,7 +122,9 @@ def inventory(site):
         files += 1
         mode = file.lstat().st_mode
         whole.update(json.dumps([rel, mode, checksum], ensure_ascii=True).encode() + b"\n")
-        locked = mode if file.is_symlink() else mode & ~0o7222
+        # ditto recreates a link with the invoking process's umask. Bind its
+        # type and exact target, and bind all permission bits on regular files.
+        locked = stat.S_IFLNK if file.is_symlink() else mode & ~0o7222
         sealed.update(json.dumps([rel, locked, checksum], ensure_ascii=True).encode() + b"\n")
     return dict(files=files, sha256=whole.hexdigest(), sealedSha256=sealed.hexdigest(), records=records,
                 abi=sys.implementation.cache_tag, machine=platform.machine())

@@ -23,6 +23,27 @@ DIRECTORIES = ("workspace", "python-site", "python-overlay", "plugins", ".config
 VERSION = b"v2\n"
 
 
+@lru_cache(maxsize=1)
+def protected_paths():
+    if not PACKAGED:
+        return ()
+    # Keep credentials, recovery data, layout metadata and executable sites
+    # out of normal tool access even with a broader directory grant.
+    backups = [USER.parent / "SugarAgent-upgrade-backup"]
+    completed = USER / ".migration-completed"
+    if os.path.lexists(completed):
+        private(completed, file=True)
+        backups.append(Path(json.loads(completed.read_bytes())["backup"]))
+    return (
+        *(DATA / name for name in ("app", ".config", ".sugaragent", ".myagent",
+                                    "config.bin", "python-site", "python-overlay", LAYOUT)),
+        *(USER / name for name in (MARKER, ".migration-pending", ".migration-completed", ".profile-lock")),
+        *backups,
+        CODE.parents[3] / ("." + CODE.parents[2].name + ".releases"),
+        *USER.glob(".profile-generation-*"),
+    )
+
+
 def sha(path):
     h = hashlib.sha256()
     with path.open("rb") as source:
@@ -54,7 +75,6 @@ def inventory(root):
     return h.hexdigest()
 
 
-
 def identity(path):
     if not os.path.lexists(path):
         return None
@@ -62,6 +82,29 @@ def identity(path):
     if not stat.S_ISDIR(info.st_mode) or path.resolve() != path:
         raise ValueError(f"invalid directory identity: {path}")
     return [info.st_dev, info.st_ino]
+
+
+def compatibility(runtime):
+    path = runtime / "runtime-manifest.json"
+    release = json.loads(path.read_bytes()) if path.exists() else {}
+    layer = release.get("pythonLayer") or {}
+    return dict(arch=release.get("arch"), abi=layer.get("abi"),
+                node=(release.get("browser") or {}).get("node"))
+
+
+def check_compatibility(root, info, runtime):
+    # Fail before either an upgrade or a direct-replacement launch can load
+    # an incompatible native library. Never reinstall a dependency here.
+    before = info["compatibility"]
+    after = compatibility(runtime)
+    if any(before[k] != after[k] for k in ("arch", "abi")):
+        raise ValueError("目标架构或 Python ABI 变化，请先独立验证用户依赖")
+    if before["node"] != after["node"] and any(
+            file.is_file() for file in (root / "plugins").rglob("*.node")):
+        raise ValueError("Node 版本变化，请先独立验证原生插件")
+    for plugin in (root / "plugins").iterdir():
+        if plugin.is_dir() and (runtime / "plugins" / plugin.name).exists():
+            raise ValueError(f"用户插件与新版本重名: {plugin.name}")
 
 
 def check_replacement(app, candidate, user=USER):
@@ -78,7 +121,7 @@ def check_replacement(app, candidate, user=USER):
         private(marker, file=True)
         if marker.read_bytes() != VERSION:
             raise ValueError("旧持久目录尚未迁移")
-        validate(root)
+        check_compatibility(root, validate(root), candidate)
     elif os.path.lexists(receipt) or os.path.lexists(user / "workspace"):
         raise ValueError("存在未确认的旧用户数据")
     if not app.exists():
@@ -96,6 +139,23 @@ def check_replacement(app, candidate, user=USER):
         raise ValueError("旧版用户数据尚未迁移，请先单独运行 migrate-mac.sh")
     private(receipt, file=True)
     record = json.loads(receipt.read_bytes())
+    backup = Path(record["backup"])
+    private(backup)
+    private(backup / "backup-manifest.json", file=True)
+    saved = json.loads((backup / "backup-manifest.json").read_bytes())
+    if (saved["transaction"] != record["nonce"] or saved["roots"] != record["roots"]
+            or saved["stagedSha256"] != record["profile"] or saved["roots"]["legacy"] != record["source"]):
+        raise ValueError("迁移备份记录与当前代次不符")
+    for label, digest in saved["roots"].items():
+        path = backup / label
+        if (label not in {"legacy", "desktop-profile/" + NAME, "fallback-workspace", "external/plugins",
+                          "external/security", "external/session-control", "external/browser-use"}
+                or not path.is_relative_to(backup) or path.resolve(strict=True) != path
+                or inventory(path) != digest):
+            raise ValueError("独立备份已变化，请先核对")
+    if ("fallback-workspace" in record["roots"]
+            and inventory(user / "workspace") != record["roots"]["fallback-workspace"]):
+        raise ValueError("旧外置工作区已变化")
     if (record["app"] != str(app) or record["sourceId"] != identity(app)
             or record["profileId"] != identity(root)
             or record["target"] != sha(candidate / "runtime-manifest.json")
@@ -145,14 +205,15 @@ def locked(user):
         os.close(fd)
 
 
-def prepare(root, *, previous=()):
+def prepare(root, *, previous=(), runtime=None):
     for name in DIRECTORIES:
         directory = root / name
         directory.mkdir(mode=0o700, exist_ok=True)
         if directory.is_symlink() or directory.stat().st_uid != os.getuid():
             raise ValueError(f"redirected data root: {directory}")
         directory.chmod(0o700)
-    record = dict(version=2, previous=sorted(set(map(str, previous))))
+    record = dict(version=2, previous=sorted(set(map(str, previous))),
+                  compatibility=compatibility(runtime or CODE))
     publish(root / LAYOUT, json.dumps(record).encode())
     return record
 
@@ -163,8 +224,17 @@ def validate(root):
         private(root / name)
     private(root / LAYOUT, file=True)
     data = json.loads((root / LAYOUT).read_bytes())
-    if data["version"] != 2 or not isinstance(data["previous"], list):
+    if (data["version"] != 2 or not isinstance(data["previous"], list)
+            or not isinstance(data.get("compatibility"), dict)):
         raise ValueError("unknown desktop data layout")
+    for raw in data["previous"]:
+        location = Path(raw)
+        if location == USER:
+            continue  # The early read-only fallback used USER/workspace.
+        if (not location.is_absolute() or ".." in location.parts or
+                location.parts[-3:] != ("Contents", "Resources", "runtime")
+                or location.parents[2].suffix != ".app"):
+            raise ValueError("invalid legacy application path")
     for name in ("app/.env", "app/config.bin", "config.bin"):
         if os.path.lexists(root / name):
             private(root / name, file=True)
@@ -190,6 +260,7 @@ def initialize(user=USER):
             stage.rename(root)
             sync_dir(user)
         info = validate(root)
+        check_compatibility(root, info, CODE)
         if not flag.exists():
             # Resume an interrupted first install only with an intact v2 layout.
             if info["previous"]:
@@ -216,10 +287,28 @@ def remap(path, *, root=DATA, previous=None):
         if not path.is_relative_to(base):
             continue
         rel = path.relative_to(base)
-        if rel.parts[:2] == (".config", "python-site"):
+        if base == USER and rel.parts[:1] != ("workspace",):
+            continue
+        if rel.parts[:2] in ((".config", "python-site"), (".sugaragent", "python-site")):
             return root / "python-site" / Path(*rel.parts[2:])
         if rel.parts[:1] in [(d,) for d in (*DIRECTORIES, ".sugaragent", ".myagent", "tools", "outputs")]:
             return root / rel
+    return path
+
+
+def workspace_reference(path):
+    """Only translate old workspace descendants, never a broader set of grants."""
+    path = Path(path)
+    if not PACKAGED or not path.is_absolute():
+        return path
+    path = Path(os.path.abspath(path))
+    for old in map(Path, _previous()):
+        base = old / "workspace"
+        if path.is_relative_to(base):
+            target = DATA / "workspace" / path.relative_to(base)
+            if target.resolve() != target:
+                raise ValueError("redirected workspace reference")
+            return target
     return path
 
 
@@ -242,9 +331,14 @@ def paths(root, code, previous, environ):
         candidate = remap(raw if raw.is_absolute() else (base or root) / raw,
                           root=root, previous=[code, *previous])
         actual = candidate.resolve()
-        forbidden = [code.parents[2], *(p for p in map(Path, previous) if p != root.parent)]
+        forbidden = [code.parents[2], *(p.parents[2] for p in map(Path, previous) if p != root.parent)]
         if actual != candidate or any(actual.is_relative_to(p) for p in forbidden):
             raise ValueError(f"unsafe or redirected {name}")
+        if actual == root or root.is_relative_to(actual):
+            raise ValueError(f"{name} contains the private profile")
+        if name in ("WORK_DIR", "SKILLS_DIR") and any(actual.is_relative_to(root / folder)
+                for folder in ("app", "plugins", "python-site", "python-overlay", ".config", ".sugaragent", ".myagent")):
+            raise ValueError(f"{name} overlaps private state")
         if not actual.is_relative_to(root) and not actual.exists() and name not in {
                 "SKILLS_DIR", "PLUGINS_STATE_PATH", "MCP_SERVERS_PATH", "HOOKS_CONFIG_PATH", "HOOKS_PATH"}:
             raise ValueError(f"missing external {name}")
@@ -257,7 +351,7 @@ def paths(root, code, previous, environ):
                   AGENT_HOST_SITE_DIR=resolve("AGENT_HOST_SITE_DIR", root / "python-site"))
     for key in ("MCP_SERVERS_PATH", "PLUGINS_STATE_PATH", "MYAGENT_SECURITY_HOME",
                 "MYAGENT_SESSION_CONTROL_HOME", "HOOKS_PATH", "HOOKS_CONFIG_PATH",
-                "PLUGIN_STORAGE_DIR", "MYAGENT_PLUGIN_STORAGE_DIR"):
+                "PLUGIN_STORAGE_DIR", "MYAGENT_PLUGIN_STORAGE_DIR", "XDG_STATE_HOME"):
         if values.get(key):
             result[key] = resolve(key, "", base=work if key.startswith("HOOK") or "STORAGE" in key else root)
     return result

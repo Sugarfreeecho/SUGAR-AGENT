@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import zipfile
 
 import pytest
 from tests.test_upgrade_mac import SCRIPT, SITE, RUNTIME, write
@@ -100,6 +101,31 @@ def test_signed_first_install(tmp_path):
     instance.check()
     assert (instance.user / ".sugaragent-profile").read_bytes() == b"v2\n"
     assert instance.data.stat().st_mode & 0o777 == 0o700
+    # Exercise a real pip without network or a simulated installer.
+    wheel = instance.root / "probe_local-1.0-py3-none-any.whl"
+    metadata = "probe_local-1.0.dist-info/"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("probe_local.py", "number = 91\n")
+        archive.writestr(metadata + "METADATA", "Metadata-Version: 2.1\nName: probe-local\nVersion: 1.0\n")
+        archive.writestr(metadata + "WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        archive.writestr(metadata + "RECORD", "".join(name + ",,\n" for name in
+                         [*archive.namelist(), metadata + "RECORD"]))
+    subprocess.run([instance.python, "-m", "pip", "install", "--no-index", "--no-deps", wheel],
+                   cwd=instance.home, check=True, env=instance.env)
+    installed = instance.data / "python-site/probe_local.py"
+    subprocess.run([instance.python, "-c",
+                    "import sys,probe_local; assert probe_local.__file__==sys.argv[1] and probe_local.number==91",
+                    installed], cwd=instance.home, check=True, env=instance.env)
+    subprocess.run([instance.python, "-IBS", "-c", """
+from pathlib import Path
+import json, runpy, sys
+runtime = Path(sys.argv[1])
+expected = json.loads((runtime / 'runtime-manifest.json').read_bytes())['pythonLayer']
+found = runpy.run_path(sys.argv[2])['inventory'](runtime / sys.argv[3])
+for key in ('sealedSha256', 'records', 'machine', 'abi', 'files'):
+    assert found[key] == expected[key], key
+""", instance.runtime, SCRIPT.with_name("stage-python-macos.py"), SITE], check=True, env=instance.env)
+    instance.verify()
 
 
 @pytest.mark.skipif(not LEGACY, reason="requires a previous release ZIP")

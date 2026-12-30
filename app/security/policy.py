@@ -140,9 +140,8 @@ def sensitive_path(path: Path) -> bool:
 
 
 def security_control_path(path: Path) -> bool:
-    from mac_profile import DATA, PACKAGED
-    if PACKAGED and (any(is_within(path, DATA / folder) for folder in (
-            "app", ".config", ".sugaragent", ".myagent", "python-site", "python-overlay")) or path == DATA / "config.bin"):
+    from mac_profile import protected_paths
+    if any(is_within(path, item) for item in protected_paths()):
         return True
     controller_root = Path(__file__).resolve().parent
     app_root = controller_root.parent

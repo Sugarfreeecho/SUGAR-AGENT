@@ -54,7 +54,11 @@ def _get_persisted_authorized_dirs(session_id: str, workspace: Path | None = Non
         if isinstance(meta, dict):
             raw_list = meta.get("authorized_dirs")
             if isinstance(raw_list, list) and raw_list:
-                out = dedupe_paths([ws, *(str(item or "").strip() for item in raw_list if str(item or "").strip())])
+                paths = [str(item or "").strip() for item in raw_list if str(item or "").strip()]
+                from mac_profile import PACKAGED, workspace_reference
+                if PACKAGED:
+                    paths = [str(workspace_reference(p)) for p in paths if Path(p).is_absolute()]
+                out = dedupe_paths([ws, *paths])
                 if out:
                     return out
     except Exception:

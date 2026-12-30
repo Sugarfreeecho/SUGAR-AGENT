@@ -70,3 +70,42 @@ def test_user_dir_redirect_blocked(roots):
     link.symlink_to(user)
     with pytest.raises(ValueError):
         profile.initialize(link)
+
+
+def test_session_paths_cannot_expand_a_saved_grant(roots, monkeypatch):
+    _, root, code = roots
+    monkeypatch.setattr(profile, "PACKAGED", True)
+    monkeypatch.setattr(profile, "DATA", root)
+    monkeypatch.setattr(profile, "_previous", lambda: [str(code)])
+    old = code / "workspace/project"
+    assert profile.workspace_reference(old) == root / "workspace/project"
+    assert profile.workspace_reference(code / "app") == code / "app"
+    assert profile.workspace_reference(code / "workspace-other") == code / "workspace-other"
+    assert profile.workspace_reference(root.parent / "external") == root.parent / "external"
+    (root / "workspace/project").symlink_to(root / "app")
+    with pytest.raises(ValueError, match="redirected"):
+        profile.workspace_reference(old)
+
+
+@pytest.mark.parametrize("work", [".", "..", "python-site", ".config", "app", "plugins"])
+def test_workspace_must_not_expose_the_private_profile(roots, work):
+    _, root, code = roots
+    with pytest.raises(ValueError):
+        profile.paths(root, code, [], {"WORK_DIR": work})
+
+
+def test_direct_replacement_checks_abi_and_keeps_original(roots):
+    user, root, code = roots
+    data = root / "python-site/keep"
+    data.write_text("keep")
+    (code / "runtime-manifest.json").write_text('{"pythonLayer":{"abi":"different"}}')
+    with pytest.raises(ValueError, match="ABI"):
+        profile.initialize(user)
+    assert data.read_text() == "keep"
+
+
+def test_invalid_previous_cannot_redirect_external_directories(roots):
+    user, root, code = roots
+    profile.prepare(root, previous=[user.parent], runtime=code)
+    with pytest.raises(ValueError, match="legacy"):
+        profile.initialize(user)

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 if __name__ == "__main__":
@@ -35,6 +36,9 @@ def restore(app, record, root, manual):
             or (current == old and os.path.lexists(previous))
             or (current == new and os.path.lexists(retained))):
         raise ValueError("安装代次不匹配，全部版本均保留")
+    if record["layout"] == "external" and old:
+        previous_app = app if current == old else previous
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", previous_app], check=True)
     pending, latest = root / "pending", root / "latest"
     if manual:
         record.update(manual=True, owner=os.getppid())
@@ -53,6 +57,8 @@ def restore(app, record, root, manual):
 
 
 def main():
+    if sys.platform != "darwin":
+        raise RuntimeError("仅支持 macOS")
     action, target, candidate, nonce = sys.argv[1:]
     app = Path(target)
     if (not app.is_absolute() or app.resolve() != app or app.suffix != ".app"
@@ -74,13 +80,13 @@ def main():
                 raise ValueError("invalid generation id")
             # Repeat the read-only gate after shutdown. A legacy process may
             # have written new data after the standalone migration.
-            profile.check_replacement(app, Path(candidate) / RUNTIME)
+            layout = profile.check_replacement(app, Path(candidate) / RUNTIME)
             generation = root / nonce
             generation.mkdir(mode=0o700)
             if os.path.lexists(latest):
                 profile.private(latest, file=True)
                 profile.publish(generation / "prior", latest.read_bytes())
-            save(pending, dict(app=target, nonce=nonce, owner=os.getppid(),
+            save(pending, dict(app=target, nonce=nonce, owner=os.getppid(), layout=layout,
                                old=profile.identity(app), new=profile.identity(Path(candidate))))
             return
         if action == "abort" and not os.path.lexists(pending):

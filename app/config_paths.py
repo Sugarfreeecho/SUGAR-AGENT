@@ -63,7 +63,7 @@ def config_path(root: Path | str, *parts: str) -> Path:
 
 def resolve_legacy_config_path(path: Path, root: Path | str) -> Path:
     """Keep saved attachment/Markdown paths working after the rename."""
-    root = Path(root).resolve()
+    root = data_root(root).resolve()
     path = remap(path).resolve()
     try:
         relative = path.relative_to(root / LEGACY_CONFIG_DIR_NAME)

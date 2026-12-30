@@ -221,7 +221,7 @@ def session_work_dir_override(metadata: Optional[dict] = None) -> str:
     raw = str(metadata.get("work_dir") or "").strip()
     try:
         path = Path(raw).expanduser()
-        return str(mac_profile.remap(Path(os.path.abspath(str(path))))) if raw and path.is_absolute() else ""
+        return str(mac_profile.workspace_reference(Path(os.path.abspath(str(path))))) if raw and path.is_absolute() else ""
     except (OSError, ValueError):
         return ""
 
@@ -243,7 +243,7 @@ def session_work_root_raw(metadata: Optional[dict] = None, *, metadata_loader=No
             continue
         if not path.is_absolute():
             continue
-        return str(mac_profile.remap(path))
+        return str(mac_profile.workspace_reference(path))
     # Older child sessions did not persist the inherited root. Resolve their
     # parent chain without rewriting metadata or silently choosing another project.
     parent = str(meta.get("parent_session_id") or "").strip() if meta.get("is_subagent") else ""

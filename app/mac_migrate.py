@@ -212,8 +212,9 @@ def plugin_state(old, code, stage, old_info, full):
     identities = {plugin_id(x) for x in bundled.iterdir() if x.is_dir()}
     users = stage / "plugins"
     users.mkdir(mode=0o700, exist_ok=True)
+    restored = set()
     if not old.exists():
-        return
+        return restored
     for source in old.iterdir():
         if source.name in {"__pycache__", ".DS_Store"}:
             continue
@@ -239,8 +240,9 @@ def plugin_state(old, code, stage, old_info, full):
         # manifest, executable or registration is promoted to bundled trust.
         dest = stage / "workspace/.config/plugins" / identifier / "data"
         for entry in source.iterdir():
-            if (entry.name not in {"state", ".state", "state.json", "data", ".data", "storage"}
-                    and not re.fullmatch(r"state\.(db|sqlite|sqlite3)(-wal|-journal|-shm)?", entry.name)):
+            if (entry.name not in {"state", ".state", "state.json", "data", ".data", "storage",
+                                   "settings.json", "preferences.json", "credentials.json", ".env"}
+                    and not re.fullmatch(r".+\.(db|sqlite|sqlite3)(-wal|-journal|-shm)?", entry.name)):
                 continue
             if os.path.lexists(new / entry.name):
                 raise ValueError(f"新版插件自带同名状态: {identifier}/{entry.name}")
@@ -251,6 +253,10 @@ def plugin_state(old, code, stage, old_info, full):
                 raise ValueError("redirected plugin data")
             dest.mkdir(parents=True, mode=0o700, exist_ok=True)
             restore_state(entry, dest if entry.name == "data" and entry.is_dir() else dest / entry.name)
+            if entry.name in (".env", "credentials.json"):
+                (dest / entry.name).chmod(0o600)
+            restored.add(identifier)
+    return restored
 
 
 def merge_site(old, new, output, old_info):
@@ -260,11 +266,20 @@ def merge_site(old, new, output, old_info):
     if not new.is_dir():
         raise ValueError("Python ABI 目录变化")
     current = {name for name, *_ in distributions(new)}
+    records = (old_info.get("pythonLayer") or {}).get("records", {})
+    for relative, digest in records.items():
+        path = old / relative
+        if (len(Path(relative).parts) != 2 or not relative.endswith(".dist-info/RECORD")
+                or not path.is_relative_to(old) or path.resolve() != path
+                or not path.is_file() or sha(path) != digest):
+            raise ValueError(f"旧版内置包登记信息已变更，需核对依赖: {relative}")
     declared = {re.sub(r"[-_.]+", "-", p.split("==")[0].lower()) for p in old_info.get("dependencies", [])}
     previous = list(distributions(old))
     owned, omitted, users, stale_roots = set(), set(), [], set()
     for name, meta, files, roots in previous:
         if name in declared or (not declared and name in current):
+            if records and meta.name + "/RECORD" not in records:
+                raise ValueError(f"旧版内置包有同名覆盖: {name}")
             owned.update(files)
             omitted.add(meta.name)
             stale_roots.update(roots)
@@ -279,6 +294,14 @@ def merge_site(old, new, output, old_info):
     for path in old.rglob("*"):
         if path.is_symlink() and not path.resolve(strict=True).is_relative_to(old.parent.parent.parent):
             raise ValueError(f"Python 链接越界: {path}")
+
+    def official_only(directory):
+        for child in directory.rglob("*"):
+            if child.name == ".DS_Store" or "__pycache__" in child.parts or child.suffix in {".pyc", ".pyo"}:
+                continue
+            rel = child.relative_to(old)
+            if child.is_symlink() or (child.is_file() and rel not in owned):
+                raise ValueError(f"普通包中存在未登记的用户文件: {rel}")
 
     def merge(src):
         for item in src.iterdir():
@@ -296,6 +319,7 @@ def merge_site(old, new, output, old_info):
                 if builtin.exists() and (not builtin.is_dir() or (builtin / "__init__.py").exists()
                                          or (item / "__init__.py").exists()):
                     if rel.parts[0] in stale_roots and not any(p.is_relative_to(rel) for p in required):
+                        official_only(item)
                         continue
                     raise ValueError(f"普通包冲突: {rel}")
                 if dst.exists() and (not dst.is_dir() or (dst / "__init__.py").exists()
@@ -353,6 +377,7 @@ def migrate(backup, stage, source, runtime, user, full):
     check_release(runtime)
     check_release(old)
     previous = []
+    restored = set()
     if saved.is_dir():
         copy(saved, stage, full)
         if (stage / profile.LAYOUT).exists():
@@ -373,6 +398,25 @@ def migrate(backup, stage, source, runtime, user, full):
                              "runtime-manifest.json", "browser-bundle.json", ".DS_Store", "__pycache__"}:
                 continue
             require_plain(part)
+            if part.name == "outputs" and part.is_dir():
+                # The downloadable extension is a release asset. Keep any
+                # other outputs (including files in that subdirectory).
+                browser = old / "browser-bundle.json"
+                require_plain(browser)
+                assets = json.loads(browser.read_bytes()).get("files", []) if browser.is_file() else []
+                checksums = {a["path"]: a["sha256"] for a in assets}
+                for item in part.iterdir():
+                    require_plain(item)
+                    if item.name == "browser-extension" and item.is_dir():
+                        for child in item.iterdir():
+                            require_plain(child)
+                            expected = checksums.get(child.relative_to(old).as_posix())
+                            if expected and child.is_file() and sha(child) == expected:
+                                continue
+                            copy(child, stage / child.relative_to(old), full)
+                    else:
+                        copy(item, stage / item.relative_to(old), full)
+                continue
             copy(part, stage / part.name, full)
         for name in (".env", "config.bin", "model_profiles.json", "mcp_servers.json", "hooks.json",
                      "tool_search.json", "skill_states.json", "mcp_tools_state.json"):
@@ -392,17 +436,17 @@ def migrate(backup, stage, source, runtime, user, full):
             previous.append(str(user))
         (stage / "python-overlay").mkdir(mode=0o700)
         safe_tree(stage)
-        plugin_state(old / "plugins", runtime, stage, info, full)
+        restored = plugin_state(old / "plugins", runtime, stage, info, full)
         for site in (old / "python/lib").glob("python*/site-packages"):
             merge_site(site, runtime / site.relative_to(old), stage / "python-overlay", info)
         for name in ("app/.env", "app/config.bin", "config.bin"):
             if (stage / name).exists():
                 (stage / name).chmod(0o600)
-    profile.prepare(stage, previous=previous)
+    profile.prepare(stage, previous=previous, runtime=runtime)
     safe_tree(stage)
     check_user_layers(stage, runtime, info, target)
     profile.validate(stage)
-    return previous
+    return previous, restored
 
 
 def move(src, dst):
@@ -452,7 +496,7 @@ def take_snapshot(app, backup, user, full):
     # These stores already live outside the app. Snapshot, never relocate,
     # combine or grant authority by restoring a previous policy over a new one.
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "sugaragent"
-    for name in ("security", "session-control", "plugins"):
+    for name in ("security", "session-control", "plugins", "browser-use"):
         location = state / name
         if os.path.lexists(location):
             if location.resolve() != location:
@@ -481,9 +525,9 @@ class Import:
         original = self.app / RUNTIME
         roots = take_snapshot(self.app, backup, self.user, full)
         stage = self.saved / "staged"
-        previous = migrate(backup, stage, original, runtime, self.user, full)
+        previous, restored = migrate(backup, stage, original, runtime, self.user, full)
         record = dict(format=2, nonce=self.nonce, app=str(self.app),
-                      sourceId=profile.identity(self.app), source=roots["legacy"],
+                      sourceId=profile.identity(self.app), source=roots["legacy"], roots=roots,
                       target=sha(runtime / "runtime-manifest.json"),
                       oldProfile=profile.identity(self.live), profileId=profile.identity(stage),
                       profile=inventory(stage), oldMarker=self.flag.read_text() if self.flag.exists() else None,
@@ -509,7 +553,12 @@ class Import:
             move(stage, self.live)
             profile.publish(self.flag, profile.VERSION)
             profile.validate(self.live)
-            profile.paths(self.live, original, previous, os.environ)
+            settings = profile.paths(self.live, original, previous, os.environ)
+            if restored:
+                storage = settings.get("PLUGIN_STORAGE_DIR") or settings.get("MYAGENT_PLUGIN_STORAGE_DIR")
+                destination = Path(storage) if storage else Path(settings["WORK_DIR"]) / ".config/plugins"
+                if destination != self.live / "workspace/.config/plugins":
+                    raise ValueError("自定义插件状态路径需要先核对旧版插件数据")
             if inventory(self.live) != record["profile"] or inventory(original) != record["source"]:
                 raise ValueError("迁移后内容变化")
             move(self.pending, self.receipt)
@@ -547,10 +596,12 @@ class Import:
 
 
 def main():
+    if sys.platform != "darwin":
+        raise RuntimeError("仅支持 macOS")
     action, target, parent, full = sys.argv[1:]
     app, user, runtime = Path(target), profile.USER, Path(__file__).resolve().parents[1]
     os.umask(0o077)
-    if (not app.is_absolute() or app.resolve() != app or user.is_relative_to(app)
+    if (not app.is_absolute() or app.resolve() != app or app.suffix != ".app" or user.is_relative_to(app)
             or app.is_relative_to(user) or not (app / RUNTIME).is_dir()):
         raise ValueError("缺少旧应用或安装路径冲突")
     if release(runtime).get("persistentLayout") != 2:

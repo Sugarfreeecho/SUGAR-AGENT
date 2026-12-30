@@ -410,3 +410,65 @@ def test_only_replaces_app_and_does_not_snapshot_data(upgrade):
     assert stable.read_text() == "added on new version"
     assert len(list(upgrade.backup.iterdir())) == 1
     assert not (upgrade.old / RUNTIME / "workspace").exists()
+
+
+@pytest.mark.parametrize("fault", ["backup", "profile", "marker", "fallback"])
+def test_verify_and_swap_both_block_drift(upgrade, fault):
+    if fault == "fallback":
+        upgrade.user.mkdir(parents=True)
+        (upgrade.old / RUNTIME / "workspace").rename(upgrade.user / "workspace")
+    result = upgrade.migrate()
+    assert not result.returncode, result.stderr
+    assert not upgrade.migrate("--verify").returncode
+    if fault == "backup":
+        next(upgrade.backup.glob("*/legacy/app/.env")).write_text("changed")
+    elif fault == "profile":
+        (upgrade.live / "app/.env").write_text("changed")
+    elif fault == "marker":
+        (upgrade.user / ".sugaragent-profile").rename(upgrade.user / "missing")
+    else:
+        write(upgrade.user / "workspace/late", "new")
+    assert upgrade.migrate("--verify").returncode
+    upgrade.assert_original(upgrade.swap())
+    assert len(list(upgrade.backup.iterdir())) == 1
+
+
+@pytest.mark.parametrize("fault", ["record", "ordinary", "credentials", "orphan", "permission"])
+def test_conflicting_user_extensions_are_preserved_for_review(upgrade, fault):
+    old = upgrade.old / RUNTIME
+    if fault == "record":
+        write(old / "runtime-manifest.json",
+              '{"pythonLayer":{"records":{"builtin-1.dist-info/RECORD":"changed"}}}')
+    elif fault == "ordinary":
+        write(old / SITE / "builtin-1.dist-info/RECORD", "builtin/__init__.py,,\n")
+        write(old / SITE / "builtin/__init__.py", "old")
+        write(old / SITE / "builtin/manual.py", "user")
+        write(upgrade.new / RUNTIME / SITE / "builtin/__init__.py", "new")
+    elif fault == "credentials":
+        (old / "config.bin").symlink_to(old / "app/.env")
+    elif fault == "orphan":
+        write(old / "workspace/missing.sqlite-wal", "data")
+    else:
+        upgrade.user.mkdir(parents=True)
+        upgrade.user.chmod(0o777)
+    upgrade.assert_original(upgrade.migrate())
+    assert not upgrade.live.exists()
+
+
+def test_rollback_to_v1_retains_both_generations_and_retry(upgrade):
+    (upgrade.old / RUNTIME / "workspace").rename(upgrade.root / "unused")
+    write(upgrade.user / ".sugaragent-profile", "v1\n", 0o600)
+    for item in (upgrade.live, upgrade.live / "workspace", upgrade.live / "python-site"):
+        item.mkdir(mode=0o700)
+    original = upgrade.live.stat().st_ino
+    write(upgrade.live / "workspace/pre", "v1")
+    assert not upgrade.migrate().returncode
+    write(upgrade.live / "workspace/post", "v2")
+    assert not upgrade.migrate("--rollback").returncode
+    assert upgrade.live.stat().st_ino == original
+    assert (upgrade.live / "workspace/pre").read_text() == "v1"
+    retained = next(upgrade.user.glob(".profile-generation-*/retained-profile"))
+    assert (retained / "workspace/post").read_text() == "v2"
+    assert not upgrade.migrate().returncode
+    assert (retained / "workspace/post").read_text() == "v2"
+    assert len(list(upgrade.backup.iterdir())) == 2

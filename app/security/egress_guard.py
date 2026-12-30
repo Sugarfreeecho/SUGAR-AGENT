@@ -190,10 +190,8 @@ def sandbox_protected_paths(sessions_dir: Path) -> list[str]:
         *(home / rel for rel in (".ssh", ".aws", ".azure", ".gnupg", ".config/gh")),
     ]
     if sys.platform == "darwin":
-        from mac_profile import PACKAGED, DATA
-        if PACKAGED:
-            candidates.extend(DATA / name for name in (
-                "app", ".config", ".sugaragent", ".myagent", "config.bin", "python-site", "python-overlay"))
+        from mac_profile import protected_paths
+        candidates.extend(protected_paths())
         candidates.extend(
             home / rel
             for rel in (
