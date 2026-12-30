@@ -107,8 +107,8 @@ Var sugarDeleteAppData
 !macro customUnInstall
   ${StdUtils.TestParameter} $sugarUpgradeMode "updated"
   ${StdUtils.TestParameter} $sugarDeleteAppData "delete-app-data"
-  StrCmp "$sugarDeleteAppData" "true" sugar_uninstall_thorough 0
   StrCmp "$sugarUpgradeMode" "true" sugar_uninstall_upgrade 0
+  StrCmp "$sugarDeleteAppData" "true" sugar_uninstall_thorough 0
 
   ; ---- 用户主动卸载：清掉本产品痕迹（工作目录与用户数据保留策略见 un.SugarAgentRemoveFiles）----
   sugar_uninstall_thorough:
@@ -154,7 +154,7 @@ Function un.SugarAgentRemoveTempDirs
 FunctionEnd
 
 ; patch-nsis.mjs 保留升级时的原子移动/失败回滚，排除用户工作目录和配置。
-; 最终删除阶段从模板回调到这里，仅递归进入用户数据的两级祖先，
+; 最终删除阶段从模板回调到这里，递归进入所有受保护路径的祖先，
 ; 其余应用目录用原生 RMDir /r 清理，保留目录本身不遍历、不移动。
 Function un.SugarAgentRemoveFiles
   Exch $R0
@@ -171,6 +171,11 @@ Function un.SugarAgentRemoveFiles
     ; 不被清理，新包文件由安装器原地覆盖。主动卸载不跳过，仍随安装目录删除。
     StrCmp "$sugarUpgradeMode" "true" 0 sugar_remove_not_upgrade
     StrCmp "$R0\$R2" "\resources\runtime\python\Lib\site-packages" sugar_remove_next
+    StrCmp "$R0\$R2" "\resources\runtime\plugins" sugar_remove_next
+    StrCmp "$R0\$R2" "\resources\runtime\app\.env" sugar_remove_next
+    StrCmp "$R0\$R2" "\resources\runtime\app" sugar_remove_ancestor
+    StrCmp "$R0\$R2" "\resources\runtime\python" sugar_remove_ancestor
+    StrCmp "$R0\$R2" "\resources\runtime\python\Lib" sugar_remove_ancestor
   sugar_remove_not_upgrade:
     StrCmp "$R0\$R2" "\resources\runtime\workspace" sugar_remove_next
     StrCmp "$R0\$R2" "\resources\runtime\.config" sugar_remove_next

@@ -38,21 +38,24 @@ class Upgrade:
         write(self.new / RUNTIME / "plugins/builtin/plugin.py", "new")
         write(self.new / RUNTIME / SITE / "builtin.py", "new")
         write(self.new / RUNTIME / SITE / "builtin-2.dist-info/METADATA", "Name: builtin")
-        write(self.new / RUNTIME / "python/bin/python3", "#!/bin/sh\nexit 0\n", 0o755)
+        write(self.new / RUNTIME / "python/bin/python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', 0o755)
         write(self.new / RUNTIME / "node/node", "#!/bin/sh\nexit 0\n", 0o755)
         write(self.new / RUNTIME / "runtime-manifest.json", "{}")
         write(self.new / "Contents/Resources/app.asar", "desktop")
         write(self.new / ENTRY, "#!/bin/sh\nexit 1\n", 0o755)
         (self.new / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "SugarAgent"}))
         self.stub("codesign", "exit 0")
+        self.stub("ps", "exit 0")
 
     def stub(self, name, body):
         write(self.bin / name, "#!/bin/sh\n" + body + "\n", 0o755)
 
-    def run(self, launch=False):
+    def run(self, launch=False, *, full_copy=False):
         archive = self.root / "fixture.zip"
         subprocess.run(["ditto", "-c", "-k", "--keepParent", self.new, archive], check=True)
         command = ["/bin/bash", SCRIPT, archive, "--app", self.old, "--backup-root", self.backup]
+        if full_copy:
+            command.append("--full-copy")
         if not launch:
             command.append("--no-launch")
         return subprocess.run(command, text=True, capture_output=True, timeout=18, env={
@@ -70,6 +73,43 @@ class Upgrade:
 @pytest.fixture
 def upgrade(tmp_path):
     return Upgrade(tmp_path)
+
+
+def test_builtin_plugin_keeps_state_without_reviving_removed_code(upgrade):
+    old = upgrade.old / RUNTIME / "plugins/builtin"
+    write(old / "state", "private", 0o600)
+    write(old / "data/notes.json", '{"pending":true}', 0o600)
+    write(old / "removed.py", "never load")
+    write(old / ".myagent-plugin/plugin.json", '{"id":"builtin","version":1}')
+    write(upgrade.new / RUNTIME / "plugins/builtin/.myagent-plugin/plugin.json", '{"id":"builtin","version":2}')
+    result = upgrade.run()
+    assert result.returncode == 0, result.stderr
+    assert (old / "state").read_text() == "private"
+    assert (old / "data/notes.json").stat().st_mode & 0o777 == 0o600
+    assert (old / "plugin.py").read_text() == "new"
+    assert not (old / "removed.py").exists()
+    assert '"version":2' in (old / ".myagent-plugin/plugin.json").read_text()
+    assert next(upgrade.backup.glob("*/plugins/builtin/removed.py")).is_file()
+
+
+def test_python_shared_namespace_restores_only_missing_distribution(upgrade):
+    old = upgrade.old / RUNTIME / SITE
+    new = upgrade.new / RUNTIME / SITE
+    write(new / "google/core/api.py", "new")
+    write(old / "google/core/api.py", "old")
+    write(old / "google/removed.py", "obsolete")
+    write(old / "builtin-1.dist-info/RECORD", "google/core/api.py,,\ngoogle/removed.py,,\n")
+    write(old / "google/user_pkg/__init__.py", "custom")
+    write(old / "google/user.py", "manual")
+    write(old / "user_pkg-1.dist-info/METADATA", "Name: user-pkg")
+    write(old / "user_pkg-1.dist-info/RECORD", "google/user_pkg/__init__.py,,\nuser_pkg-1.dist-info/RECORD,,\n")
+    result = upgrade.run()
+    assert result.returncode == 0, result.stderr
+    assert (old / "google/core/api.py").read_text() == "new"
+    assert (old / "google/user_pkg/__init__.py").read_text() == "custom"
+    assert (old / "google/user.py").read_text() == "manual"
+    assert not (old / "google/removed.py").exists()
+    assert (old / "user_pkg-1.dist-info/METADATA").is_file()
 
 
 def test_preserve_settings_and_ignore_unrelated_arguments(upgrade):
@@ -167,3 +207,83 @@ printf 200'''
     assert "-p 98765 -iTCP:8196" in (upgrade.root / "socket").read_text()
     assert "127.0.0.1:8196/api/ready" in (upgrade.root / "probe").read_text()
     assert (upgrade.old / RUNTIME / "app/main.py").read_text() == "new"
+
+
+@pytest.mark.parametrize("unsafe", ["link", "identity", "conflict", "abi"])
+def test_ambiguous_state_aborts_before_swap(upgrade, unsafe):
+    old = upgrade.old / RUNTIME / "plugins/builtin"
+    new = upgrade.new / RUNTIME / "plugins/builtin"
+    write(old / "state.json", '{"user":true}')
+    if unsafe == "link":
+        (new / "state.json").symlink_to(upgrade.root / "outside")
+    if unsafe == "identity":
+        write(old / ".myagent-plugin/plugin.json", '{"id":"private"}')
+        write(new / ".myagent-plugin/plugin.json", '{"id":"other"}')
+    if unsafe == "conflict":
+        write(new / "state.json", '{"default":true}')
+    if unsafe == "abi":
+        (upgrade.new / RUNTIME / "python/lib/python3.10").rename(upgrade.new / RUNTIME / "python/lib/python3.11")
+    upgrade.assert_original(upgrade.run())
+    assert not (upgrade.root / "outside").exists()
+    assert (old / "state.json").read_text() == '{"user":true}'
+
+
+@pytest.mark.parametrize("mode", ["clone", "fallback", "full"])
+def test_backup_copy_modes_are_independent_and_leave_old_restore_points(upgrade, mode):
+    write(upgrade.backup / "prior/workspace/keep", "unchanged")
+    workspace = upgrade.old / RUNTIME / "workspace"
+    (workspace / "alias").symlink_to("new notes.txt")
+    if mode == "fallback":
+        upgrade.stub("cp", 'case "$1" in -*c*) exit 1 ;; esac\nexec /bin/cp "$@"')
+    result = upgrade.run(full_copy=mode == "full")
+    assert result.returncode == 0, result.stderr
+    saved = next(upgrade.backup.glob("*/workspace/new notes.txt"))
+    assert (saved.parent / "alias").is_symlink()
+    assert (workspace / "alias").is_symlink()
+    assert saved.stat().st_ino != (workspace / "new notes.txt").stat().st_ino
+    (workspace / "new notes.txt").write_text("updated")
+    assert saved.read_text() == "local"
+    assert (upgrade.backup / "prior/workspace/keep").read_text() == "unchanged"
+    report = (saved.parents[1] / "copy-methods.tsv").read_text()
+    assert ("clone-requested" if mode == "clone" else "copy") + "\tworkspace" in report
+
+
+def test_upgrade_keeps_sqlite_sidecars_as_one_plugin_state(upgrade):
+    root = upgrade.old / RUNTIME / "plugins/builtin"
+    for name in ("state.db", "state.db-wal", "state.db-shm"):
+        write(root / name, name)
+    result = upgrade.run()
+    assert result.returncode == 0, result.stderr
+    for name in ("state.db", "state.db-wal", "state.db-shm"):
+        assert (root / name).read_text() == name
+
+
+def test_external_pilot_profile_is_backed_up_without_moving_it(upgrade):
+    import json
+    home = upgrade.root / "Library/Application Support/SugarAgent"
+    folder = home / "runtime-data-v1"
+    (upgrade.old / RUNTIME / "workspace").rename(upgrade.root / "legacy-fixture")
+    write(home / ".sugaragent-profile", "v1\n", 0o600)
+    for path in (folder, folder / "workspace", folder / "python-site"):
+        path.mkdir(mode=0o700)
+    write(folder / "workspace/sample", "original")
+    write(folder / "python-site/extra.py", "user-module")
+    result = upgrade.run()
+    assert result.returncode == 0, result.stderr
+    backup = next(upgrade.backup.iterdir())
+    copy = backup / "desktop-profile/runtime-data-v1"
+    assert (folder / "workspace/sample").read_text() == "original"
+    (folder / "workspace/sample").write_text("updated")
+    assert (copy / "workspace/sample").read_text() == "original"
+    assert (copy / "python-site/extra.py").read_text() == "user-module"
+    assert (backup / "desktop-profile/.sugaragent-profile").read_text() == "v1\n"
+    meta = json.loads((backup / "backup-manifest.json").read_text())
+    assert meta["generation"] == backup.name
+    assert meta["format"] == 1
+    assert meta["roots"]["desktop-profile"]["mode"] == "0700"
+
+
+def test_missing_external_profile_stops_before_swap(upgrade):
+    home = upgrade.root / "Library/Application Support/SugarAgent"
+    write(home / ".sugaragent-profile", "v1\n", 0o600)
+    upgrade.assert_original(upgrade.run())

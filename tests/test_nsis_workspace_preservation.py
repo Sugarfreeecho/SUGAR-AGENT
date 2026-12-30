@@ -57,16 +57,14 @@ def test_workspace_patch_preserves_atomic_rollback_and_is_idempotent(tmp_path, p
         target = templates / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source_templates / name, target)
+    template = templates / 'uninstaller.nsh'
+    source = template.read_text(encoding='utf-8')
+    import re
+    source = re.sub(r'(?m)^    StrCmp "\$R0\\\$R2" "\\resources\\runtime\\.*?" continue\n', '', source)
     if previous_patch:
-        template = templates / 'uninstaller.nsh'
-        source = template.read_text(encoding='utf-8')
-        source = source.replace(
-            '    StrCmp "$R0\\$R2" "\\resources\\runtime\\.config" continue\n'
-            '    StrCmp "$R0\\$R2" "\\resources\\runtime\\.sugaragent" continue\n',
-            '', 1,
-        )
-        assert '\\resources\\runtime\\.config' not in source
-        template.write_text(source, encoding='utf-8')
+        marker = '    StrCmp $R2 ".." continue\n'
+        source = source.replace(marker, marker + '    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n', 1)
+    template.write_text(source, encoding='utf-8')
     outputs = []
     for _ in range(2):
         result = subprocess.run([node, str(script)], capture_output=True, timeout=15)
@@ -81,6 +79,8 @@ def test_workspace_patch_preserves_atomic_rollback_and_is_idempotent(tmp_path, p
     assert '\\resources\\runtime\\.config' in atomic
     assert '\\resources\\runtime\\.sugaragent' in atomic
     assert '\\resources\\runtime\\python\\Lib\\site-packages' in atomic
+    for suffix in ('plugins', 'app\\.env'):
+        assert f'\\resources\\runtime\\{suffix}" continue' in atomic
     assert 'workspace' not in restore and '.config' not in restore
     assert 'Call un.restoreFiles' in source
     assert 'Call un.SugarAgentRemoveFiles' in source
@@ -89,6 +89,18 @@ def test_workspace_patch_preserves_atomic_rollback_and_is_idempotent(tmp_path, p
     assert installer_app.count('sugar_skip_installer_store') == 2
     assert 'IfFileExists "$INSTDIR\\resources\\app-update.yml" 0 sugar_skip_installer_store' in installer_app
     assert installer_app.index('!insertmacro copyFile "$EXEPATH"') < installer_app.index('sugar_skip_installer_store:')
+
+
+def test_final_removal_visits_every_ancestor_before_recursive_delete():
+    source = (ROOT / 'packaging/nsis/installer.nsh').read_text(encoding='utf-8')
+    removal = source.split('Function un.SugarAgentRemoveFiles', 1)[1].split('FunctionEnd', 1)[0]
+    checks = removal.split('RMDir /r "$INSTDIR$R0\\$R2"', 1)[0]
+    for target in (r'\resources\runtime\python\Lib\site-packages',
+                   r'\resources\runtime\plugins', r'\resources\runtime\app\.env'):
+        assert f'"{target}" sugar_remove_next' in checks
+        while target.count('\\') > 1:
+            target = target.rsplit('\\', 1)[0]
+            assert f'"{target}" sugar_remove_ancestor' in checks
 
 
 def test_workspace_patch_fails_when_required_template_changes(tmp_path):

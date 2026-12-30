@@ -18,22 +18,16 @@
 #
 # 保留策略（与 Windows NSIS 对齐）：
 #   · app/.env、.config（含 .config/python-site）、workspace、.sugaragent：旧包有就完整回填。
-#   · plugins：新包已有的同名插件用新包（不混入旧文件）；旧包独有的第三方插件整目录回填。
-#   · python/lib/python*/site-packages：只补新包没有的包，不覆盖新包自带的官方包 / 版本：
-#       - 新包已有的 distribution（按 dist-info / egg-info 的 Name 归一化判断）整个跳过，
-#         包括旧版遗留、新包已不再提供的顶层文件（依据旧 dist-info 的 RECORD / top_level.txt）；
-#       - 其余旧包顶层条目，只有新 site-packages 里同名路径不存在才整份复制；
-#       - 旧包独有 distribution 的 dist-info / egg-info 一并回填，方便 pip 识别；
-#         若它的顶层模块与新包同名冲突，则跳过旧元数据并提示（新包优先）。
-#     风险：按顶层路径合并，不合并同名目录内部；命名空间包（如 google.*）共享顶层目录时，
-#     若新包已有该顶层目录，旧包里同命名空间的用户包不会被回填；新版本已删除的官方包会作为
-#     “旧包独有”保留下来（与 Windows 跳过 site-packages 删除的行为一致）。
+#   · plugins：同名插件仅按身份恢复数据，旧包独有插件整目录回填。
+#   · Python：按发行包和 RECORD 识别旧版残留。共享命名空间补齐用户子模块。
+#     不明冲突和 Python 版本目录变化均停止切换，保留旧包和备份。
 #
 set -euo pipefail
 
 APP="${SUGARAGENT_APP_PATH:-/Applications/SugarAgent.app}"
 BACKUP_ROOT="${SUGARAGENT_UPGRADE_BACKUP_ROOT:-$HOME/Library/Application Support/SugarAgent-upgrade-backup}"
 LAUNCH=1
+FULL_COPY=0
 ZIP=""
 STAGING=""
 SWITCHING=0
@@ -46,6 +40,7 @@ usage() {
 用法: bash upgrade-mac.sh <SugarAgent-x.y.z-arm64.zip> [--no-launch] [--app PATH] [--backup-root DIR]
 
   --no-launch        升级完成后不启动 SugarAgent
+  --full-copy        不请求文件系统克隆，备份与还原均执行普通复制
   --app PATH         目标 app 路径（默认 /Applications/SugarAgent.app）
   --backup-root DIR  备份根目录（默认 ~/Library/Application Support/SugarAgent-upgrade-backup）
 
@@ -92,6 +87,7 @@ trap 'exit 143' TERM
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-launch) LAUNCH=0 ;;
+    --full-copy) FULL_COPY=1 ;;
     --app)
       [ $# -ge 2 ] || die "--app 需要路径参数"
       APP="$2"
@@ -121,7 +117,7 @@ done
 ZIP_LOWER="$(printf '%s' "$ZIP" | tr '[:upper:]' '[:lower:]')"
 case "$ZIP_LOWER" in
   *.zip) ;;
-  *) die "目前只支持 .zip 安装包（dmg 请手动拖拽替换）：$ZIP" ;;
+  *) die "目前只支持 .zip 安装包（请勿直接拖拽覆盖含有用户数据的旧安装）：$ZIP" ;;
 esac
 [ -f "$ZIP" ] || die "找不到安装包：$ZIP"
 
@@ -202,14 +198,36 @@ stop_running_app() {
   return 1
 }
 
+# Never update an existing recovery point. The new generation stays usable
+# independently even after either side writes to an APFS clone.
+copy_tree() {
+  local src="$1" dst="$2" scratch
+  COPY_METHOD=copy
+  [ ! -e "$dst" ] && [ ! -L "$dst" ] || die "目标路径已存在：$dst"
+  if [ "$FULL_COPY" = 0 ] && [ "$(stat -f %d "$src")" = "$(stat -f %d "$(dirname "$dst")")" ]; then
+    scratch="$(mktemp -d "$(dirname "$dst")/.clone.XXXXXXXX")" || die "无法创建复制暂存目录"
+    if cp -cRpP "$src" "$scratch/content"; then
+      mv "$scratch/content" "$dst" || die "无法发布克隆副本：$dst"
+      rmdir "$scratch" || die "无法清理复制暂存目录"
+      COPY_METHOD=clone-requested
+      return
+    fi
+    # Only our failed, uncommitted clone attempt may be removed.
+    rm -rf "$scratch" || die "无法清理未完成的克隆"
+    warn "克隆不可用，改为完整复制"
+  fi
+  cp -RpP "$src" "$dst"
+}
+
 backup_user_data() {
   local R="$1"
   local src dst label
   cp_backup_part() {
     src="$1"; dst="$2"; label="$3"
-    if ! cp -R "$src" "$dst"; then
+    if ! copy_tree "$src" "$dst"; then
       die "备份 ${label} 失败：${src} → ${dst}（磁盘空间或权限不足？）。旧 app 未被修改；未完成的备份目录 ${BACKUP} 可删"
     fi
+    printf '%s\t%s\n' "$COPY_METHOD" "$label" >> "$BACKUP/copy-methods.tsv"
   }
 
   log "· 备份用户态 → $BACKUP"
@@ -223,6 +241,27 @@ backup_user_data() {
       log "  + $part"
     fi
   done
+
+  # A fresh desktop pilot keeps these two mutable roots outside the .app.
+  # Include them in recovery generations, never copy them back into runtime.
+  local home="$HOME/Library/Application Support/SugarAgent"
+  local profile="$home/runtime-data-v1" marker="$home/.sugaragent-profile" dir
+  if [ -e "$marker" ] || [ -L "$marker" ] || [ -e "$profile" ] || [ -L "$profile" ]; then
+    [ ! -L "$home" ] && [ ! -L "$marker" ] && [ -f "$marker" ] &&
+      [ "$(stat -f '%u:%Lp:%l:%z' "$marker")" = "$UID:600:1:3" ] &&
+      [ "$(cat "$marker")" = v1 ] || die "用户目录标记无效，未修改旧安装"
+    for dir in "$profile" "$profile/workspace" "$profile/python-site"; do
+      [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -f '%u:%Lp' "$dir")" = "$UID:700" ] ||
+        die "持久目录缺失或权限不符，未修改旧安装"
+    done
+    case "$BACKUP_ROOT/" in "$(cd "$profile" && pwd -P)/"*) die "备份目录不能位于持久目录内" ;; esac
+    for dir in "$R/workspace" "$R/.config/python-site" "$home/workspace"; do
+      if [ -e "$dir" ] || [ -L "$dir" ]; then die "检测到两套工作区或机主依赖，未修改旧安装"; fi
+    done
+    mkdir -m 700 "$BACKUP/desktop-profile"
+    cp -p "$marker" "$BACKUP/desktop-profile/.sugaragent-profile"
+    cp_backup_part "$profile" "$BACKUP/desktop-profile/runtime-data-v1" desktop-profile
+  fi
 
   local site pyver
   local had_site=0
@@ -241,172 +280,232 @@ backup_user_data() {
   fi
 }
 
-normalize_dist_name() {
-  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[-_.]+/-/g'
-}
+# Keep this script standalone. Use the signed, staged interpreter, never site hooks
+# or modules from the old package. Only write to staging and the new backup.
+restore_overlaps() {
+  "$NEW_R/python/bin/python3" -I -S -B - "$BACKUP" "$NEW_R" "$STAGING/merge.ok" "$OLD_R" <<'PY_MERGE'
+import csv
+import filecmp
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+from email.parser import BytesHeaderParser
+from pathlib import Path
 
-metadata_dist_name() {
-  local entry="$1"
-  local meta=""
-  local raw=""
-  case "$entry" in
-    *.dist-info)
-      [ -f "$entry/METADATA" ] && meta="$entry/METADATA"
-      ;;
-    *.egg-info)
-      if [ -d "$entry" ] && [ -f "$entry/PKG-INFO" ]; then
-        meta="$entry/PKG-INFO"
-      elif [ -f "$entry" ]; then
-        meta="$entry"
-      fi
-      ;;
-  esac
-  if [ -n "$meta" ]; then
-    raw="$(awk -F': *' 'tolower($1)=="name" {print $2; exit}' "$meta" 2>/dev/null | tr -d '\r' || true)"
-  fi
-  if [ -z "$raw" ]; then
-    raw="$(basename "$entry")"
-    raw="${raw%.dist-info}"
-    raw="${raw%.egg-info}"
-    case "$raw" in
-      *-*) raw="${raw%-*}" ;;
-    esac
-  fi
-  [ -n "$raw" ] && normalize_dist_name "$raw"
-}
+backup, runtime, marker, previous_runtime = map(Path, sys.argv[1:])
 
-dist_owned_toplevel() {
-  local entry="$1"
-  local name="$2"
-  if [ -d "$entry" ] && [ -f "$entry/RECORD" ]; then
-    awk -F',' '
-      {
-        p = $1
-        gsub(/^"/, "", p)
-        gsub(/"$/, "", p)
-        sub(/^\.\//, "", p)
-        if (p == "" || p ~ /^\.\.\// || p ~ /^\//) next
-        split(p, parts, "/")
-        if (parts[1] != "" && parts[1] != ".") print parts[1]
-      }
-    ' "$entry/RECORD"
-  elif [ -d "$entry" ] && [ -f "$entry/top_level.txt" ]; then
-    awk '
-      NF {
-        p = $1
-        sub(/^\.\//, "", p)
-        split(p, parts, "/")
-        if (parts[1] != "" && parts[1] != ".") print parts[1]
-      }
-    ' "$entry/top_level.txt"
-  elif [ -n "$name" ]; then
-    printf '%s\n' "$name"
-    printf '%s\n' "${name//-/_}"
-  fi
-}
 
-merge_site_packages() {
-  local old_site="$1"
-  local new_site="$2"
-  local work="$STAGING/site-work"
-  local meta name entry base top conflict owned_file
-  local copied=0 skipped_existing=0 skipped_stale=0
+def require_plain(path):
+    if path.is_symlink():
+        raise RuntimeError(f"拒绝沿符号链接合并 {path}")
+    if path.exists() and not (path.is_dir() or path.is_file()):
+        raise RuntimeError(f"未知文件类型 {path}")
 
-  rm -rf "$work"
-  mkdir -p "$work" || die "无法创建临时目录：$work"
-  : > "$work/new_dists.txt"
-  : > "$work/superseded_toplevel.txt"
-  : > "$work/new_original.txt"
-  # Capture find failures here. Process substitution would hide the exit
-  # status and could silently leave a partial set of packages behind.
-  find "$new_site" -mindepth 1 -maxdepth 1 -print0 > "$work/new.entries"
-  find "$old_site" -mindepth 1 -maxdepth 1 -print0 > "$work/old.entries"
-  find "$new_site" -mindepth 1 -maxdepth 1 \( -name '*.dist-info' -o -name '*.egg-info' \) -print0 > "$work/new.meta"
-  find "$old_site" -mindepth 1 -maxdepth 1 \( -name '*.dist-info' -o -name '*.egg-info' \) -print0 > "$work/old.meta"
 
-  # 记录合并前新包已有的顶层路径，后面判断“旧包独有包是否与新包冲突”要用原始名单
-  while IFS= read -r -d '' entry; do
-    basename "$entry" >> "$work/new_original.txt"
-  done < "$work/new.entries"
+def plugin_id(root):
+    meta = root / ".myagent-plugin"
+    path = meta / "plugin.json"
+    require_plain(meta)
+    require_plain(path)
+    if not path.exists():
+        return root.name
+    value = json.loads(path.read_text(encoding="utf-8")).get("id")
+    if not isinstance(value, str) or not value:
+        raise RuntimeError(f"无法确认插件身份 {root.name}")
+    return value
 
-  # 新包已有的 distribution 名单（PEP 503 归一化名称）
-  while IFS= read -r -d '' meta; do
-    name="$(metadata_dist_name "$meta" || true)"
-    [ -n "$name" ] && printf '%s\n' "$name" >> "$work/new_dists.txt"
-  done < "$work/new.meta"
-  if [ -s "$work/new_dists.txt" ]; then
-    sort -u "$work/new_dists.txt" > "$work/new_dists.sorted"
-    mv "$work/new_dists.sorted" "$work/new_dists.txt"
-  fi
 
-  # 旧包中与新包同名的 distribution：不覆盖，并收集其旧版遗留的顶层路径
-  while IFS= read -r -d '' meta; do
-    name="$(metadata_dist_name "$meta" || true)"
-    [ -n "$name" ] || name="$(basename "$meta")"
-    if grep -Fqx "$name" "$work/new_dists.txt"; then
-      dist_owned_toplevel "$meta" "$name" >> "$work/superseded_toplevel.txt" 2>/dev/null || true
-    fi
-  done < "$work/old.meta"
-  if [ -s "$work/superseded_toplevel.txt" ]; then
-    sort -u "$work/superseded_toplevel.txt" > "$work/superseded_toplevel.sorted"
-    mv "$work/superseded_toplevel.sorted" "$work/superseded_toplevel.txt"
-  fi
+# Limit old-to-new overlays to data. Never copy a worker, hook, plugin
+# declaration or executable into a new trusted plugin.
+def restore_state(src, dst):
+    require_plain(src)
+    require_plain(dst)
+    if src.is_dir():
+        if not dst.exists():
+            dst.mkdir(mode=stat.S_IMODE(src.stat().st_mode))
+        if not dst.is_dir():
+            raise RuntimeError(f"插件状态目录冲突 {src}")
+        for item in src.iterdir():
+            restore_state(item, dst / item.name)
+        return
+    if (src.stat().st_mode & 0o111 or src.suffix.lower() not in {
+            "", ".json", ".jsonl", ".txt", ".log", ".sqlite", ".sqlite3", ".db",
+            ".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm", ".sqlite3-wal", ".sqlite3-shm",
+            ".db-journal", ".sqlite-journal", ".sqlite3-journal"}):
+        raise RuntimeError(f"插件状态中存在未知格式或可执行文件，保留旧安装以便核对 {src}")
+    if dst.exists():
+        if not dst.is_file() or not filecmp.cmp(src, dst, shallow=False):
+            raise RuntimeError(f"插件状态文件冲突 {dst}")
+        dst.chmod(stat.S_IMODE(src.stat().st_mode) & stat.S_IMODE(dst.stat().st_mode))
+    else:
+        shutil.copy2(src, dst)
 
-  # 先合并普通顶层条目：目标不存在才复制；新包已有或旧版官方遗留都跳过
-  while IFS= read -r -d '' entry; do
-    base="$(basename "$entry")"
-    case "$base" in
-      __pycache__|.DS_Store) continue ;;
-      *.dist-info|*.egg-info) continue ;;
-    esac
-    if [ -e "$new_site/$base" ] || [ -L "$new_site/$base" ]; then
-      skipped_existing=$((skipped_existing + 1))
-      continue
-    fi
-    if grep -Fqx "$base" "$work/superseded_toplevel.txt"; then
-      skipped_stale=$((skipped_stale + 1))
-      echo "  - ${base}（旧版官方包遗留，新包已不含，跳过）"
-      continue
-    fi
-    if ! cp -R "$entry" "$new_site/$base"; then
-      die "回填 Python 包 ${base} 失败：${entry} → ${new_site}/${base}"
-    fi
-    copied=$((copied + 1))
-    echo "  + ${base}（Python 包）"
-  done < "$work/old.entries"
 
-  # 再处理旧包独有的 dist-info / egg-info 元数据
-  owned_file="$work/owned.tmp"
-  while IFS= read -r -d '' meta; do
-    name="$(metadata_dist_name "$meta" || true)"
-    [ -n "$name" ] || name="$(basename "$meta")"
-    if grep -Fqx "$name" "$work/new_dists.txt"; then
-      continue
-    fi
-    dist_owned_toplevel "$meta" "$name" > "$owned_file" 2>/dev/null || true
-    conflict=0
-    while IFS= read -r top; do
-      [ -n "$top" ] || continue
-      if grep -Fqx "$top" "$work/new_original.txt"; then
-        conflict=1
-        break
-      fi
-    done < "$owned_file"
-    if [ "$conflict" = "1" ]; then
-      warn "Python 包 ${name} 与新包顶层模块同名，跳过旧元数据（新包优先）"
-      continue
-    fi
-    base="$(basename "$meta")"
-    if [ -e "$new_site/$base" ] || [ -L "$new_site/$base" ]; then
-      continue
-    fi
-    if ! cp -R "$meta" "$new_site/$base"; then
-      die "回填 Python 包元数据 ${base} 失败：${meta} → ${new_site}/${base}"
-    fi
-    echo "  + ${base}（Python 包元数据）"
-  done < "$work/old.meta"
+old_plugins, new_plugins = backup / "plugins", runtime / "plugins"
+require_plain(old_plugins)
+require_plain(new_plugins)
+if old_plugins.is_dir():
+    for old in old_plugins.iterdir():
+        new = new_plugins / old.name
+        if not old.is_dir() or not new.is_dir():
+            continue
+        require_plain(old)
+        require_plain(new)
+        state = ["state", ".state", "state.json", "data", ".data", "storage"]
+        for db in ("state.db", "state.sqlite", "state.sqlite3"):
+            state.append(db)
+            for suffix in ("-wal", "-shm", "-journal"):
+                if os.path.lexists(old / (db + suffix)) and not (old / db).is_file():
+                    raise RuntimeError(f"数据库伴随文件缺少原库 {old.name}/{db}")
+                state.append(db + suffix)
+        for name in state:
+            source = old / name
+            if not os.path.lexists(source):
+                continue
+            if plugin_id(old) != plugin_id(new):
+                raise RuntimeError(f"同名插件标识不同，停止迁移 {old.name}")
+            restore_state(source, new / name)
 
-  log "  · Python 包合并：新增 ${copied} 项，新包已有同名路径跳过 ${skipped_existing} 项，旧版官方遗留跳过 ${skipped_stale} 项"
+
+def distributions(site):
+    for meta in site.iterdir():
+        if not meta.name.endswith((".dist-info", ".egg-info")):
+            continue
+        require_plain(meta)
+        header = meta / ("METADATA" if meta.suffix == ".dist-info" else "PKG-INFO") if meta.is_dir() else meta
+        require_plain(header)
+        name = None
+        if header.is_file():
+            with header.open("rb") as stream:
+                name = BytesHeaderParser().parse(stream).get("Name")
+        name = re.sub(r"[-_.]+", "-", (name or meta.stem.rsplit("-", 1)[0]).lower())
+        record, top = meta / "RECORD", meta / "top_level.txt"
+        if meta.is_dir():
+            require_plain(record)
+            require_plain(top)
+        files = set()
+        if record.is_file():
+            with record.open(encoding="utf-8", newline="") as stream:
+                for row in csv.reader(stream, strict=True):
+                    if not row or not row[0]:
+                        continue
+                    path = Path(row[0])
+                    if (not path.parts or path.is_absolute() or ".." in path.parts
+                            or path.parts[0] == meta.name or "__pycache__" in path.parts):
+                        continue
+                    files.add(path)
+        roots = {path.parts[0] for path in files}
+        if not roots and top.is_file():
+            roots.update(top.read_text(encoding="utf-8").split())
+        if not roots:
+            roots = {name, name.replace("-", "_")}
+        yield name, meta, files, roots
+
+
+def merge_site(old, new):
+    require_plain(old)
+    require_plain(new)
+    if not new.is_dir():
+        raise RuntimeError(f"Python ABI 目录变化，停止自动回填 {old.parent.name}")
+    bundled = {name for name, *_ in distributions(new)}
+    previous = list(distributions(old))
+    obsolete, stale_roots = set(), set()
+    for name, _, files, roots in previous:
+        if name in bundled:
+            obsolete.update(files)
+            stale_roots.update(roots)
+    restored = set()
+    copied_roots = set()
+
+    def merge_dir(src, dst):
+        for entry in src.iterdir():
+            if entry.name in ("__pycache__", ".DS_Store") or entry.name.endswith((".dist-info", ".egg-info")):
+                continue
+            rel = entry.relative_to(old)
+            target = dst / entry.name
+            if rel in obsolete:
+                continue
+            if os.path.lexists(target):
+                # Only PEP 420 namespace directories permit merging. Replacing
+                # pieces of an ordinary package can silently mix two versions.
+                if (not entry.is_symlink() and not target.is_symlink()
+                        and entry.is_dir() and target.is_dir()
+                        and not any(os.path.lexists(d / "__init__.py") for d in (entry, target))):
+                    merge_dir(entry, target)
+                continue
+            if src == old and entry.name in stale_roots:
+                continue
+            if src != old:
+                require_plain(entry)
+                if entry.name.endswith((".pyc", ".pth")):
+                    continue
+            if entry.is_symlink():
+                target.symlink_to(os.readlink(entry))
+            elif entry.is_dir():
+                # An old distribution may own a subset of a shared namespace.
+                if src != old:
+                    target.mkdir(mode=stat.S_IMODE(entry.stat().st_mode))
+                    merge_dir(entry, target)
+                else:
+                    shutil.copytree(entry, target, symlinks=True)
+            elif entry.is_file():
+                shutil.copy2(entry, target)
+            else:
+                raise RuntimeError(f"未知 Python 依赖文件 {entry}")
+            if src == old:
+                copied_roots.add(entry.name)
+            restored.add(rel)
+
+    merge_dir(old, new)
+    for name, meta, files, roots in previous:
+        target = new / meta.name
+        if name in bundled or os.path.lexists(target):
+            continue
+        if files:
+            complete = all(p.parts[0] in copied_roots or p in restored for p in files)
+        else:
+            complete = not any(os.path.lexists(new / root) and root not in copied_roots for root in roots)
+        if not complete:
+            raise RuntimeError(f"无法完整保留 Python 包 {name}，旧安装未替换")
+        if meta.is_dir():
+            shutil.copytree(meta, target, symlinks=True)
+        else:
+            shutil.copy2(meta, target)
+
+
+for site in (backup / "python/lib").glob("python*/site-packages"):
+    target = runtime / site.relative_to(backup)
+    for directory in (runtime / "python", runtime / "python/lib", target.parent):
+        require_plain(directory)
+    merge_site(site, target)
+# A generation is self-contained. Clones never require another directory to
+# remain available. Record release manifest digests, not user file contents.
+def release(base):
+    path = base / "runtime-manifest.json"
+    require_plain(path)
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    return {"manifestSha256": hashlib.sha256(data).hexdigest()}
+
+
+roots = {}
+for entry in sorted(backup.iterdir()):
+    info = entry.lstat()
+    roots[entry.name] = {"mode": format(stat.S_IMODE(info.st_mode), "04o"),
+                         "uid": info.st_uid, "gid": info.st_gid}
+with (backup / "backup-manifest.json").open("x", encoding="utf8") as handle:
+    json.dump({"format": 1, "generation": backup.name, "roots": roots,
+               "source": release(previous_runtime), "target": release(runtime)}, handle)
+    handle.flush()
+    os.fsync(handle.fileno())
+marker.touch(exist_ok=False)
+PY_MERGE
+  [ -f "$STAGING/merge.ok" ] || die "未完成用户态校验，旧安装未替换"
 }
 
 restore_user_data() {
@@ -421,15 +520,16 @@ restore_user_data() {
     if [ -d "$BACKUP/$part" ]; then
       rm -rf "$R/$part" || die "清理新包 ${part} 失败"
       mkdir -p "$R" || die "创建 runtime 目录失败：$R"
-      cp -R "$BACKUP/$part" "$R/$part" || die "还原 ${part} 失败：${BACKUP}/${part} → ${R}/${part}"
+      copy_tree "$BACKUP/$part" "$R/$part" || die "还原 ${part} 失败：${BACKUP}/${part} → ${R}/${part}"
       log "  + $part"
     fi
   done
 
+  restore_overlaps
   if [ -d "$BACKUP/plugins" ]; then
-    log "· 回填插件（同名用新包，旧包独有才补）"
+    log "· 回填插件（同名插件已核验状态，补齐独有插件）"
     mkdir -p "$R/plugins" || die "创建 plugins 目录失败：$R/plugins"
-    find "$BACKUP/plugins" -mindepth 1 -maxdepth 1 -print0 > "$STAGING/plugins.entries"
+    find "$BACKUP/plugins" -mindepth 1 -maxdepth 1 -print0 | sort -z > "$STAGING/plugins.entries"
     while IFS= read -r -d '' entry; do
       name="$(basename "$entry")"
       case "$name" in
@@ -438,7 +538,7 @@ restore_user_data() {
       if [ -e "$R/plugins/$name" ] || [ -L "$R/plugins/$name" ]; then
         echo "  = ${name}（新包已自带，跳过）"
       else
-        if ! cp -R "$entry" "$R/plugins/$name"; then
+        if ! copy_tree "$entry" "$R/plugins/$name"; then
           die "回填插件 ${name} 失败：${entry} → ${R}/plugins/${name}"
         fi
         echo "  + ${name}"
@@ -446,30 +546,6 @@ restore_user_data() {
     done < "$STAGING/plugins.entries"
   fi
 
-  local old_site pyver new_site candidate
-  local found_new
-  shopt -s nullglob
-  for old_site in "$BACKUP"/python/lib/python*/site-packages; do
-    [ -d "$old_site" ] || continue
-    pyver="$(basename "$(dirname "$old_site")")"
-    new_site="$R/python/lib/$pyver/site-packages"
-    if [ ! -d "$new_site" ]; then
-      found_new=""
-      for candidate in "$R"/python/lib/python*/site-packages; do
-        [ -d "$candidate" ] || continue
-        found_new="$candidate"
-        break
-      done
-      if [ -z "$found_new" ]; then
-        warn "新包没有 python/lib/python*/site-packages，跳过 Python 包回填（旧包备份在 ${old_site}）"
-        continue
-      fi
-      new_site="$found_new"
-      warn "Python 版本目录不同（旧 ${pyver} → 新 $(basename "$(dirname "$new_site")")）：已尝试回填，含 C 扩展的旧包可能不兼容，必要时重装"
-    fi
-    merge_site_packages "$old_site" "$new_site"
-  done
-  shopt -u nullglob
 }
 
 desktop_ready() {
@@ -528,5 +604,5 @@ COMMITTED=1
 log "· 安装完成：$APP"
 version="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist" 2>/dev/null)" && log "· 版本：$version"
 if [ -n "$BACKUP" ]; then
-  log "备份留在：${BACKUP}（确认无误后可删）"
+  log "备份留在：${BACKUP}（保留用于回滚）"
 fi

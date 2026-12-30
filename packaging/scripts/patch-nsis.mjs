@@ -25,6 +25,27 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PACKAGING = path.resolve(HERE, '..')
 const TEMPLATE_ROOT = path.join(PACKAGING, 'node_modules', 'app-builder-lib', 'templates', 'nsis')
 
+// Only change the move-to-rollback pass. un.restoreFiles has the same loop.
+function protectUpgrade(source) {
+  const marker = '    StrCmp $R2 ".." continue'
+  const guard = '    IfFileExists "$INSTDIR$R0\\$R2\\*.*" isDir isNotDir'
+  const sections = source.match(/^Function un\.atomicRMDir\n[\s\S]*?^FunctionEnd$/gm) || []
+  const original = sections[0] || ''
+  const paths = ['workspace', '.config', '.sugaragent', 'python\\Lib\\site-packages', 'plugins', 'app\\.env']
+  const rules = paths.map(name => '    StrCmp "$R0\\$R2" "\\resources\\runtime\\' + name + '" continue')
+  // Recognise the earlier workspace-only and partial patches, and nothing else.
+  const lines = original.split('\n').filter(line => !rules.includes(line))
+  const index = lines.indexOf(marker)
+  if (sections.length !== 1 || index < 0 || index !== lines.lastIndexOf(marker)
+      || lines.filter(line => line === guard).length !== 1
+      || lines.slice(index + 1).find(line => line.trim()) !== guard
+      || !original.includes('Call un.atomicRMDir') || !source.includes('Call un.restoreFiles')) {
+    throw new Error('NSIS 原子卸载模板发生变化，拒绝生成可能丢失用户数据的安装器')
+  }
+  lines.splice(index + 1, 0, ...rules)
+  return source.replace(original, () => lines.join('\n'))
+}
+
 const PATCHES = [
   {
     file: 'multiUserUi.nsh',
@@ -35,21 +56,6 @@ const PATCHES = [
     file: 'multiUserUi.nsh',
     from: '${NSD_CreateRadioButton} 10u 50u 280u 20u "$9 ($0)"',
     to: '${NSD_CreateRadioButton} 10u 50u 280u 20u "$9（当前用户：$0）"',
-  },
-  {
-    // 只替换首次匹配（un.atomicRMDir），保留升级失败时的 un.restoreFiles。
-    file: 'uninstaller.nsh',
-    from: '    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue',
-    to: '    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.config" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.sugaragent" continue',
-    required: true,
-  },
-  {
-    // 覆盖升级时保留内置 Python 的 site-packages（用户额外 pip 安装的依赖），
-    // 由新安装包原地覆盖官方包文件；un.atomicRMDir 只在 isUpdated 分支执行。
-    file: 'uninstaller.nsh',
-    from: '    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.config" continue',
-    to: '    StrCmp "$R0\\$R2" "\\resources\\runtime\\python\\Lib\\site-packages" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\workspace" continue\n    StrCmp "$R0\\$R2" "\\resources\\runtime\\.config" continue',
-    required: true,
   },
   {
     file: 'uninstaller.nsh',
@@ -73,6 +79,8 @@ let applied = 0
 let already = 0
 const missing = []
 
+// Validate every mandatory anchor before touching any template.
+const staged = new Map()
 for (const patch of PATCHES) {
   const target = path.join(TEMPLATE_ROOT, patch.file)
   if (!fs.existsSync(target)) {
@@ -80,7 +88,9 @@ for (const patch of PATCHES) {
     missing.push(patch.file)
     continue
   }
-  const source = fs.readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
+  const raw = fs.readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
+  const source = patch.file === 'uninstaller.nsh' ? protectUpgrade(raw) : (staged.get(target) ?? raw)
+  if (source !== raw) staged.set(target, source)
   if (source.includes(patch.to)) {
     already += 1
     continue
@@ -91,9 +101,11 @@ for (const patch of PATCHES) {
     missing.push(`${patch.file} :: ${patch.from.slice(0, 60)}…`)
     continue
   }
-  fs.writeFileSync(target, source.replace(from, patch.to), 'utf8')
+  staged.set(target, source.replace(from, () => patch.to))
   applied += 1
 }
+
+for (const [target, source] of staged) fs.writeFileSync(target, source, 'utf8')
 
 console.log(`NSIS 模板补丁：新应用 ${applied} 处，已是最新 ${already} 处${missing.length ? `，未匹配 ${missing.length} 处` : ''}`)
 if (missing.length) console.log(`  未匹配：${missing.join(' | ')}`)
