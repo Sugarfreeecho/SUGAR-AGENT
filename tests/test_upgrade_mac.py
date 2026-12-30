@@ -287,3 +287,57 @@ def test_missing_external_profile_stops_before_swap(upgrade):
     home = upgrade.root / "Library/Application Support/SugarAgent"
     write(home / ".sugaragent-profile", "v1\n", 0o600)
     upgrade.assert_original(upgrade.run())
+
+
+@pytest.mark.parametrize("fault", ["arch", "abi", "native", "env", "workspace", "collision", "plugin"])
+def test_unverified_overlay_stops_before_swap(upgrade, fault):
+    old, new = upgrade.old / RUNTIME, upgrade.new / RUNTIME
+    if fault == "arch":
+        write(old / "runtime-manifest.json", '{"arch":"x64"}')
+        write(new / "runtime-manifest.json", '{"arch":"arm64"}')
+    elif fault == "abi":
+        write(old / SITE / "extra.cpython-311-darwin.so", "wrong ABI")
+    elif fault == "native":
+        write(old / ".config/python-site/extra.abi3.so", "not a Mach-O")
+    elif fault == "env":
+        (new / "app/.env").symlink_to(upgrade.root / "outside")
+    elif fault == "workspace":
+        (old / "workspace").rename(upgrade.root / "outside")
+        (old / "workspace").symlink_to(upgrade.root / "outside")
+    elif fault == "collision":
+        write(new / SITE / "extra.py", "different")
+    elif fault == "plugin":
+        write(old / "plugins/builtin/.myagent-plugin/plugin.json", '{"id":"third-party"}')
+    upgrade.assert_original(upgrade.run())
+    assert not (upgrade.root / "outside").is_file()
+    assert (old / SITE / "extra.py").read_text() == "custom"
+
+
+def test_native_user_package_is_importable_after_upgrade(upgrade):
+    native = Path(pytest.importorskip("orjson.orjson").__file__)
+    site = upgrade.old / RUNTIME / SITE
+    plugin = upgrade.old / RUNTIME / "plugins/extra"
+    write(plugin / "private.db", "state", 0o600)
+    write(site / "user_native/__init__.py", "from .orjson import dumps\n")
+    (site / "user_native" / native.name).write_bytes(native.read_bytes())
+    write(site / "user_native-1.dist-info/METADATA", "Name: user-native\n")
+    write(site / "user_native-1.dist-info/RECORD",
+          f"user_native/__init__.py,,\nuser_native/{native.name},,\n")
+    result = upgrade.run()
+    assert result.returncode == 0, result.stderr
+    subprocess.run([upgrade.old / RUNTIME / "python/bin/python3", "-I", "-B", "-S", "-c",
+                    "import sys;sys.path.insert(0,sys.argv[1]);import user_native;assert user_native.dumps(49)==b'49'",
+                    site], check=True)
+    assert (plugin / "private.db").read_bytes() == b"state"
+    assert next(upgrade.backup.glob(f"*/{SITE}/user_native/{native.name}")).read_bytes() == native.read_bytes()
+
+
+def test_failed_launch_preserves_writes_from_both_generations(upgrade):
+    write(upgrade.new / ENTRY, """#!/bin/sh
+echo new > "$TEST_APP/Contents/Resources/runtime/workspace/new-after-launch"
+exit 1
+""", 0o755)
+    upgrade.assert_original(upgrade.run(launch=True))
+    assert (upgrade.old / RUNTIME / "workspace/new notes.txt").read_text() == "local"
+    saved, = upgrade.backup.glob("*/failed-runtime/workspace/new-after-launch")
+    assert saved.read_text() == "new\n"

@@ -72,6 +72,16 @@ cleanup() {
         fi
         warn "已回滚到旧版本：$APP"
       fi
+      # The failed process may have accepted work before the health check.
+      # Never discard its runtime or fold those writes into the old generation.
+      if [ -d "$STAGING/failed.app" ]; then
+        if [ -z "$BACKUP" ] || [ -e "$BACKUP/failed-runtime" ] ||
+           ! mv "$STAGING/failed.app/Contents/Resources/runtime" "$BACKUP/failed-runtime"; then
+          warn "启动失败，保留新实例目录供恢复：$STAGING/failed.app"
+          exit "$code"
+        fi
+        warn "新实例运行目录已保留：$BACKUP/failed-runtime"
+      fi
     fi
   fi
   if [ -n "$STAGING" ] && [ -d "$STAGING" ]; then
@@ -150,12 +160,28 @@ done
 # before inserting any user files, and before stopping the working installation.
 codesign --verify --deep --strict "$NEW_APP" || die "安装包签名校验失败，旧 app 未改动"
 
+check_roots() {
+  local bundle="$1" base="$1/Contents/Resources/runtime" part
+  for part in "$bundle/Contents" "$bundle/Contents/Resources" "$base" "$base/app" \
+              "$base/.config" "$base/.config/python-site" "$base/workspace" "$base/logs" \
+              "$base/plugins" "$base/.sugaragent" "$base/python" "$base/python/lib" \
+              "$base"/python/lib/python* "$base"/python/lib/python*/site-packages; do
+    if [ -L "$part" ] || { [ -e "$part" ] && [ ! -d "$part" ]; }; then
+      die "升级路径类型不明或重定向：$part"
+    fi
+  done
+  if [ -L "$base/app/.env" ] || { [ -e "$base/app/.env" ] && [ ! -f "$base/app/.env" ]; }; then
+    die "配置文件缺失或重定向：$base/app/.env"
+  fi
+}
+check_roots "$NEW_APP"
 has_old_app=0
 OLD_R=""
 if [ -d "$APP" ]; then
   has_old_app=1
   OLD_R="$APP/Contents/Resources/runtime"
   [ -d "$OLD_R" ] || die "旧 app 缺少 Contents/Resources/runtime，拒绝继续（避免误删）：$OLD_R"
+  check_roots "$APP"
 
   mkdir -p "$BACKUP_ROOT" || die "无法创建备份目录：$BACKUP_ROOT"
   BACKUP_ROOT="$(cd "$BACKUP_ROOT" && pwd -P)"
@@ -235,7 +261,7 @@ backup_user_data() {
     mkdir -p "$BACKUP/app"
     cp -p "$R/app/.env" "$BACKUP/app/.env" || die "备份 app/.env 失败"
   fi
-  for part in .config workspace plugins .sugaragent; do
+  for part in .config workspace plugins .sugaragent logs; do
     if [ -d "$R/$part" ]; then
       cp_backup_part "$R/$part" "$BACKUP/$part" "$part"
       log "  + $part"
@@ -289,9 +315,11 @@ import filecmp
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import stat
+import subprocess
 import sys
 from email.parser import BytesHeaderParser
 from pathlib import Path
@@ -304,6 +332,44 @@ def require_plain(path):
         raise RuntimeError(f"拒绝沿符号链接合并 {path}")
     if path.exists() and not (path.is_dir() or path.is_file()):
         raise RuntimeError(f"未知文件类型 {path}")
+
+
+def check_release(base):
+    path = base / "runtime-manifest.json"
+    require_plain(path)
+    if not path.exists():
+        return
+    info = json.loads(path.read_bytes())
+    layer = info.get("pythonLayer") or {}
+    machine = platform.machine()
+    arch = "x64" if machine == "x86_64" else machine
+    if (info.get("arch", arch) != arch
+            or layer.get("machine", machine) != machine
+            or layer.get("abi", sys.implementation.cache_tag) != sys.implementation.cache_tag):
+        raise RuntimeError("架构或 Python ABI 变化，保留旧安装以便重新准备原生依赖")
+
+
+def check_native(root):
+    # Inspect the file header. Do not import third-party code in the upgrader.
+    for path in [root] if not root.is_dir() else root.rglob("*"):
+        if path.suffix.lower() not in {".so", ".dylib", ".node"} or path.is_dir():
+            continue
+        if path.is_symlink() and path.resolve(strict=True).is_relative_to(root):
+            continue
+        require_plain(path)
+        tag = re.search(r"\.(cpython-\d+[a-z]*)-", path.name)
+        if tag and tag[1] != sys.implementation.cache_tag:
+            raise RuntimeError(f"用户原生包 Python ABI 不匹配：{path}")
+        result = subprocess.run(["/usr/bin/lipo", "-archs", path], text=True, capture_output=True)
+        if result.returncode or platform.machine() not in result.stdout.split():
+            raise RuntimeError(f"用户原生包架构无法确认：{path}")
+
+
+check_release(previous_runtime)
+check_release(runtime)
+for layer in (backup / ".config/python-site", backup / "desktop-profile/runtime-data-v1/python-site"):
+    if layer.exists():
+        check_native(layer)
 
 
 def plugin_id(root):
@@ -351,10 +417,14 @@ require_plain(new_plugins)
 if old_plugins.is_dir():
     for old in old_plugins.iterdir():
         new = new_plugins / old.name
-        if not old.is_dir() or not new.is_dir():
+        if not os.path.lexists(new):
+            if old.is_dir() and not old.is_symlink():
+                check_native(old)
             continue
         require_plain(old)
         require_plain(new)
+        if not old.is_dir() or not new.is_dir() or plugin_id(old) != plugin_id(new):
+            raise RuntimeError(f"同名插件标识或类型不同，停止迁移 {old.name}")
         state = ["state", ".state", "state.json", "data", ".data", "storage"]
         for db in ("state.db", "state.sqlite", "state.sqlite3"):
             state.append(db)
@@ -366,8 +436,6 @@ if old_plugins.is_dir():
             source = old / name
             if not os.path.lexists(source):
                 continue
-            if plugin_id(old) != plugin_id(new):
-                raise RuntimeError(f"同名插件标识不同，停止迁移 {old.name}")
             restore_state(source, new / name)
 
 
@@ -394,6 +462,11 @@ def distributions(site):
                     if not row or not row[0]:
                         continue
                     path = Path(row[0])
+                    # pip --target relocates scripts into site-packages/bin.
+                    # Map this one wheel layout without following "..".
+                    if (len(path.parts) == 4 and path.parts[:3] == ("..", "..", "bin")
+                            and path.name != ".." and os.path.lexists(site / "bin" / path.name)):
+                        path = Path("bin") / path.name
                     if (not path.parts or path.is_absolute() or ".." in path.parts
                             or path.parts[0] == meta.name or "__pycache__" in path.parts):
                         continue
@@ -418,6 +491,7 @@ def merge_site(old, new):
         if name in bundled:
             obsolete.update(files)
             stale_roots.update(roots)
+            obsolete.add(Path(name.replace("-", "_") + ".py"))
     restored = set()
     copied_roots = set()
 
@@ -436,6 +510,11 @@ def merge_site(old, new):
                         and entry.is_dir() and target.is_dir()
                         and not any(os.path.lexists(d / "__init__.py") for d in (entry, target))):
                     merge_dir(entry, target)
+                elif (not (src == old and entry.name in stale_roots)
+                      and not (entry.is_file() and target.is_file()
+                               and not entry.is_symlink() and not target.is_symlink()
+                               and filecmp.cmp(entry, target, shallow=False))):
+                    raise RuntimeError(f"用户依赖与新包冲突：{entry}")
                 continue
             if src == old and entry.name in stale_roots:
                 continue
@@ -451,8 +530,10 @@ def merge_site(old, new):
                     target.mkdir(mode=stat.S_IMODE(entry.stat().st_mode))
                     merge_dir(entry, target)
                 else:
+                    check_native(entry)
                     shutil.copytree(entry, target, symlinks=True)
             elif entry.is_file():
+                check_native(entry)
                 shutil.copy2(entry, target)
             else:
                 raise RuntimeError(f"未知 Python 依赖文件 {entry}")
@@ -516,7 +597,7 @@ restore_user_data() {
   if [ -f "$BACKUP/app/.env" ]; then
     cp -p "$BACKUP/app/.env" "$R/app/.env" || die "还原 app/.env 失败"
   fi
-  for part in .config workspace .sugaragent; do
+  for part in .config workspace .sugaragent logs; do
     if [ -d "$BACKUP/$part" ]; then
       rm -rf "$R/$part" || die "清理新包 ${part} 失败"
       mkdir -p "$R" || die "创建 runtime 目录失败：$R"
