@@ -967,7 +967,7 @@ def truncate_tool_result_for_llm(text: Any, keep_chars: int) -> str:
 # ==================== 日志配置 ====================
 import log_safety
 from attachments.logging import ImagePayloadFilter
-from logging.handlers import RotatingFileHandler
+from session_log_rotation import RotatingFileHandler
 
 _LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 logging.basicConfig(level=logging.INFO, format=_LOG_FORMAT)
