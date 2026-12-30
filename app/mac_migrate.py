@@ -424,6 +424,11 @@ def migrate(backup, stage, source, runtime, user, full):
             require_plain(path)
             if path.is_file():
                 copy(path, stage / "app" / name, full)
+        # Old dotenv discovery could walk up to runtime/.env only when
+        # app/.env was absent. Never merge, parse and re-serialize secrets.
+        if (stage / ".env").exists() and not (stage / "app/.env").exists():
+            (stage / "app").mkdir(mode=0o700, exist_ok=True)
+            (stage / ".env").rename(stage / "app/.env")
         for base in (".config", ".sugaragent"):
             host = stage / base / "python-site"
             require_plain(host)
@@ -439,8 +444,11 @@ def migrate(backup, stage, source, runtime, user, full):
         restored = plugin_state(old / "plugins", runtime, stage, info, full)
         for site in (old / "python/lib").glob("python*/site-packages"):
             merge_site(site, runtime / site.relative_to(old), stage / "python-overlay", info)
-        for name in ("app/.env", "app/config.bin", "config.bin"):
+        for name in ("app/.env", ".env", "app/config.bin", "config.bin"):
             if (stage / name).exists():
+                require_plain(stage / name)
+                if not (stage / name).is_file():
+                    raise ValueError(f"未知凭据类型: {name}")
                 (stage / name).chmod(0o600)
     profile.prepare(stage, previous=previous, runtime=runtime)
     safe_tree(stage)
@@ -610,7 +618,11 @@ def main():
         profile.identity(directory)
     for rel in ("app", "plugins", "workspace", ".config", ".sugaragent", "python", "python/lib"):
         profile.identity(app / RUNTIME / rel)
-    require_plain(app / RUNTIME / "app/.env")
+    for secret in ("app/.env", ".env", "app/config.bin", "config.bin"):
+        path = app / RUNTIME / secret
+        require_plain(path)
+        if path.exists() and not path.is_file():
+            raise ValueError(f"凭据必须是普通文件: {secret}")
     pending = user / ".migration-pending"
     receipt = user / ".migration-completed"
     if action == "verify":

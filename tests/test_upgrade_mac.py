@@ -316,7 +316,7 @@ def test_missing_external_profile_stops_before_swap(upgrade):
     upgrade.assert_original(upgrade.run())
 
 
-@pytest.mark.parametrize("fault", ["arch", "abi", "native", "env", "workspace", "collision", "plugin"])
+@pytest.mark.parametrize("fault", ["arch", "abi", "native", "env", "embedded", "workspace", "collision", "plugin"])
 def test_unverified_overlay_stops_before_swap(upgrade, fault):
     old, new = upgrade.old / RUNTIME, upgrade.new / RUNTIME
     if fault == "arch":
@@ -328,6 +328,8 @@ def test_unverified_overlay_stops_before_swap(upgrade, fault):
         write(old / ".config/python-site/extra.abi3.so", "not a Mach-O")
     elif fault == "env":
         (new / "app/.env").symlink_to(upgrade.root / "outside")
+    elif fault == "embedded":
+        write(new / ".env", "ACCIDENTAL_SECRET=test", 0o600)
     elif fault == "workspace":
         (old / "workspace").rename(upgrade.root / "outside")
         (old / "workspace").symlink_to(upgrade.root / "outside")
@@ -472,3 +474,26 @@ def test_rollback_to_v1_retains_both_generations_and_retry(upgrade):
     assert not upgrade.migrate().returncode
     assert (retained / "workspace/post").read_text() == "v2"
     assert len(list(upgrade.backup.iterdir())) == 2
+
+
+@pytest.mark.parametrize("primary", [True, False])
+def test_dotenv_discovery_preserves_original_bytes_and_precedence(upgrade, primary):
+    runtime = upgrade.old / RUNTIME
+    fallback = runtime / ".env"
+    write(fallback, "# 旧配置\r\nUNIQUE_NAME='a = b # c'\r\n")
+    initial = fallback.read_bytes()
+    if not primary:
+        (runtime / "app/.env").rename(upgrade.root / "unused-primary")
+    result = upgrade.migrate()
+    assert not result.returncode, result.stderr
+    selected = upgrade.live / "app/.env"
+    assert selected.read_bytes() == (b"ASK_USER_ENABLED=0\n" if primary else initial)
+    assert selected.stat().st_mode & 0o777 == 0o600
+    if primary:
+        assert (upgrade.live / ".env").read_bytes() == initial
+        assert (upgrade.live / ".env").stat().st_mode & 0o777 == 0o600
+    assert next(upgrade.backup.glob("*/legacy/.env")).read_bytes() == initial
+    assert fallback.read_bytes() == initial
+    assert not upgrade.migrate("--verify").returncode
+    assert not upgrade.swap().returncode
+    assert not fallback.exists()

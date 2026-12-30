@@ -21,6 +21,8 @@ LAYOUT = ".layout.json"
 DATA = USER / NAME if PACKAGED else CODE
 DIRECTORIES = ("workspace", "python-site", "python-overlay", "plugins", ".config", "app", "logs")
 VERSION = b"v2\n"
+LEGACY_MUTABLE = ("workspace", ".config", ".sugaragent", ".myagent", "logs", "app/.env",
+                  ".env", "config.bin", "app/config.bin", "app/model_profiles.json")
 
 
 @lru_cache(maxsize=1)
@@ -36,7 +38,7 @@ def protected_paths():
         backups.append(Path(json.loads(completed.read_bytes())["backup"]))
     return (
         *(DATA / name for name in ("app", ".config", ".sugaragent", ".myagent",
-                                    "config.bin", "python-site", "python-overlay", LAYOUT)),
+                                    ".env", "config.bin", "python-site", "python-overlay", LAYOUT)),
         *(USER / name for name in (MARKER, ".migration-pending", ".migration-completed", ".profile-lock")),
         *backups,
         CODE.parents[3] / ("." + CODE.parents[2].name + ".releases"),
@@ -85,6 +87,8 @@ def identity(path):
 
 
 def compatibility(runtime):
+    if any(os.path.lexists(runtime / name) for name in LEGACY_MUTABLE):
+        raise ValueError("程序包内含可变数据，请先核对旧版迁移状态")
     path = runtime / "runtime-manifest.json"
     release = json.loads(path.read_bytes()) if path.exists() else {}
     layer = release.get("pythonLayer") or {}
@@ -124,6 +128,8 @@ def check_replacement(app, candidate, user=USER):
         check_compatibility(root, validate(root), candidate)
     elif os.path.lexists(receipt) or os.path.lexists(user / "workspace"):
         raise ValueError("存在未确认的旧用户数据")
+    if not initialized:
+        compatibility(candidate)
     if not app.exists():
         return "fresh"
     old = app / "Contents/Resources/runtime"
@@ -132,7 +138,7 @@ def check_replacement(app, candidate, user=USER):
         raise ValueError("redirected release metadata")
     manifest = json.loads(release.read_bytes()) if release.is_file() else {}
     if manifest.get("persistentLayout") == 2:
-        if any(os.path.lexists(old / name) for name in ("workspace", ".config", "logs", ".sugaragent", "app/.env")):
+        if any(os.path.lexists(old / name) for name in LEGACY_MUTABLE):
             raise ValueError("安装包内存在意外的用户数据")
         return "external"
     if not initialized or not os.path.lexists(receipt):
@@ -235,7 +241,7 @@ def validate(root):
                 location.parts[-3:] != ("Contents", "Resources", "runtime")
                 or location.parents[2].suffix != ".app"):
             raise ValueError("invalid legacy application path")
-    for name in ("app/.env", "app/config.bin", "config.bin"):
+    for name in ("app/.env", ".env", "app/config.bin", "config.bin"):
         if os.path.lexists(root / name):
             private(root / name, file=True)
     return data
@@ -251,8 +257,8 @@ def initialize(user=USER):
             private(flag, file=True)
             if flag.read_bytes() != VERSION:
                 raise ValueError("旧持久目录需要通过 migrate-mac.sh 独立迁移")
-        elif os.path.lexists(user / ".migration-completed") or os.path.lexists(user / "workspace") or any(os.path.lexists(CODE / name) for name in
-                ("workspace", ".config", ".sugaragent", "app/.env")):
+        elif (os.path.lexists(user / ".migration-completed") or os.path.lexists(user / "workspace")
+              or any(os.path.lexists(CODE / name) for name in LEGACY_MUTABLE)):
             raise ValueError("发现旧版数据，请使用 migrate-mac.sh 独立迁移")
         elif not os.path.lexists(root):
             stage = Path(tempfile.mkdtemp(prefix=".new-profile-", dir=user))
