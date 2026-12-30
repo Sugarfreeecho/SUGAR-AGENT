@@ -55,6 +55,8 @@ def assemble_session_system_segments(
     segment before applying the child's current value, including explicit clear.
     """
     context, mode = validate_system_context(effective_system_context(metadata), effective_system_context_mode(metadata))
+    from mac_profile import instruction_paths
+    context = instruction_paths(context)
     if mode == "replace":
         # 只替换第一段（角色与回答原则）：工具契约、技能目录、环境保持原样。
         base = tuple(base_segments)

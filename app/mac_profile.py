@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
@@ -316,6 +317,70 @@ def workspace_reference(path):
                 raise ValueError("redirected workspace reference")
             return target
     return path
+
+
+def saved_workspace(value):
+    """Project an existing absolute path. Leave relative arguments and spelling intact."""
+    if not PACKAGED or not isinstance(value, str) or not os.path.isabs(value):
+        return value
+    for previous in _previous():
+        base = Path(previous) / "workspace"
+        if Path(value).is_relative_to(base):
+            if ".." in Path(value).parts:
+                raise ValueError("ambiguous saved workspace path")
+            return str(workspace_reference(value))
+    return value
+
+
+def saved_policy(policy):
+    if not PACKAGED or not isinstance(policy, dict):
+        return policy
+    result = dict(policy)
+    if "workspace" in policy:
+        result["workspace"] = saved_workspace(policy["workspace"])
+    if isinstance(policy.get("workspaces"), list):
+        result["workspaces"] = [saved_workspace(p) for p in policy["workspaces"]]
+    return result
+
+
+def saved_automation(task):
+    """Translate structured control fields only, preserving the original document."""
+    if not PACKAGED or not task:
+        return task
+    result = dict(task)
+    if "workspace" in result:
+        result["workspace"] = saved_workspace(result["workspace"])
+    if "policy" in result:
+        result["policy"] = saved_policy(result["policy"])
+    if isinstance(task.get("_principal"), dict):
+        origin = result["_principal"] = dict(task["_principal"])
+        if "policy" in origin:
+            origin["policy"] = saved_policy(origin["policy"])
+        if "delegated_policies" in origin:
+            origin["delegated_policies"] = [saved_policy(p) for p in origin["delegated_policies"]]
+    return result
+
+
+def instruction_paths(text):
+    """Render path tokens in live, stored instructions only. Never process event history."""
+    if not PACKAGED or not text:
+        return text
+    for previous in _previous():
+        prefix = str(Path(previous) / "workspace")
+        if prefix not in text:
+            continue
+        # Application Support contains a space. Respect existing quoting and
+        # quote bare, whitespace-delimited paths when substituting them.
+        token = re.escape(prefix) + r"""(?:/[^\s"'<>|\x60;，。；]*)?"""
+        def project(match):
+            value = match["path"]
+            target = saved_workspace(value)
+            if not match["quote"] and " " in target and target != value:
+                return '"' + target + '"'
+            return match["quote"] + target
+        text = re.sub(r"""(?P<quote>["'\x60]|(?<!\S))(?P<path>""" + token +
+                      r""")(?=$|[\s"'\x60<;，。；])""", project, text)
+    return text
 
 
 @lru_cache(maxsize=1)

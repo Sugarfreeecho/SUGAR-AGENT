@@ -124,7 +124,10 @@ class IdentityService:
                                  (hashlib.sha256(token.encode()).hexdigest(), time.time())).fetchone()
             if row:
                 p = json.loads(row[0])
-                return Principal(**p, policy=json.loads(row[1]), credential_id=hashlib.sha256(token.encode()).hexdigest())
+                from mac_profile import saved_policy
+                if "delegated_policies" in p:
+                    p["delegated_policies"] = [saved_policy(d) for d in p["delegated_policies"]]
+                return Principal(**p, policy=saved_policy(json.loads(row[1])), credential_id=hashlib.sha256(token.encode()).hexdigest())
         else:
             p = self.remote.authenticate_device(token)
             if p:

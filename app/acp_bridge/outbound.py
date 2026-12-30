@@ -12,6 +12,8 @@ import time
 import uuid
 from pathlib import Path
 
+import mac_profile
+
 from .peer import ACPPeer, valid_session_id
 
 ACTIVE = {"queued", "running"}
@@ -108,7 +110,11 @@ class OutboundStore:
                 args = (origin,)
             if table == "outbox":
                 query += " ORDER BY rowid"
-            return [json.loads(row[0]) for row in self.db.execute(query, args)]
+            values = [json.loads(row[0]) for row in self.db.execute(query, args)]
+            if table == "sessions" and mac_profile.PACKAGED:
+                for value in values:
+                    value["cwd"] = mac_profile.saved_workspace(value["cwd"])
+            return values
 
     def task(self, task_id, origin=None):
         with self.lock:
@@ -148,14 +154,30 @@ class OutboundStore:
             return [json.loads(row[0]) for row in self.db.execute(
                 "SELECT data FROM outbox WHERE pending=1 ORDER BY rowid LIMIT 256")]
 
+    def _binding(self, scope):
+        """Look up an exact binding, including pre-move keys for this workspace."""
+        origin, agent, target_hash, cwd, sid = scope
+        identity = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+        row = self.db.execute("SELECT data FROM sessions WHERE id=? AND origin=?", (identity, origin)).fetchone()
+        if row or not mac_profile.PACKAGED or not Path(cwd).is_relative_to(mac_profile.DATA / "workspace"):
+            return identity, row
+        for raw in mac_profile._previous():
+            old = str(Path(raw) / "workspace" / Path(cwd).relative_to(mac_profile.DATA / "workspace"))
+            if mac_profile.saved_workspace(old) != cwd:
+                continue
+            previous = hashlib.sha256(json.dumps((origin, agent, target_hash, old, sid)).encode()).hexdigest()
+            record = self.db.execute("SELECT data FROM sessions WHERE id=? AND origin=?", (previous, origin)).fetchone()
+            if record:
+                return previous, record
+        return identity, None
+
     def bind(self, origin, target, cwd, sid, title=""):
         sid = valid_session_id(sid)
         scope = (origin, target.name, fingerprint(target), workspace_key(cwd), sid)
-        identity = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
-        row = {"binding_id": identity, "origin": origin, "agent": target.name, "fingerprint": scope[2],
-               "cwd": scope[3], "session_id": sid, "title": title[:200], "last_used": time.time()}
         with self.lock, self.db:
-            existing = self.db.execute("SELECT data FROM sessions WHERE id=?", (identity,)).fetchone()
+            identity, existing = self._binding(scope)
+            row = {"binding_id": identity, "origin": origin, "agent": target.name, "fingerprint": scope[2],
+                   "cwd": scope[3], "session_id": sid, "title": title[:200], "last_used": time.time()}
             if not existing and self.db.execute("SELECT COUNT(*) FROM sessions WHERE origin=?", (origin,)).fetchone()[0] >= 256:
                 raise ValueError("ACP session catalog is full; use another source session")
             if existing and not title:
@@ -165,12 +187,13 @@ class OutboundStore:
 
     def require_binding(self, origin, target, cwd, sid):
         scope = (origin, target.name, fingerprint(target), workspace_key(cwd), valid_session_id(sid))
-        identity = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
         with self.lock:
-            row = self.db.execute("SELECT data FROM sessions WHERE id=?", (identity,)).fetchone()
+            _, row = self._binding(scope)
         if row is None:
             raise ValueError("session is not in this source's target/workspace catalog; use acp_sessions first")
-        return json.loads(row[0])
+        value = json.loads(row[0])
+        value["cwd"] = mac_profile.saved_workspace(value["cwd"])
+        return value
 
     def prune(self):
         with self.lock, self.db:

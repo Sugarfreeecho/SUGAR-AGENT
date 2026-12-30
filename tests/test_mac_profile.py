@@ -1,5 +1,6 @@
 """Local profile tests. No server, Electron launch or live home."""
 import os
+import json
 from pathlib import Path
 import pytest
 
@@ -109,3 +110,135 @@ def test_invalid_previous_cannot_redirect_external_directories(roots):
     profile.prepare(root, previous=[user.parent], runtime=code)
     with pytest.raises(ValueError, match="legacy"):
         profile.initialize(user)
+
+
+def test_browser_lock_links_retained_outside_active_profile(tmp_path):
+    import mac_migrate as migration
+    stage = tmp_path / "staged"
+    folder = stage / "workspace/TempOutput/user"
+    (folder / "Default").mkdir(parents=True)
+    (folder / "Local State").write_text("{}")
+    (folder / "SingletonCookie").symlink_to("1234")
+    (folder / "SingletonSocket").symlink_to("/private/tmp/com.google.Chrome.test/SingletonSocket")
+    (folder / "SingletonLock").symlink_to("host-123")
+    (folder / "RunningChromeVersion").symlink_to("1.0:1")
+    migration.detach_browser_locks(stage)
+    migration.safe_tree(stage)
+    assert (folder / "Local State").is_file()
+    retained = tmp_path / "retained-browser-links" / folder.relative_to(stage)
+    assert len([p for p in retained.iterdir() if p.is_symlink()]) == 4
+    (folder / "SingletonSocket").symlink_to("/private/tmp/other")
+    migration.detach_browser_locks(stage)
+    with pytest.raises(ValueError):
+        migration.safe_tree(stage)
+
+
+def test_only_exact_same_bundle_virtual_environment_launcher_allowed(roots):
+    import mac_migrate as migration
+    user, root, code = roots
+    new = user / "candidate"
+    for base in (code, new):
+        (base / "python/bin").mkdir(parents=True)
+        exe = base / "python/bin/python3.10"
+        exe.write_text("test")
+        exe.chmod(0o700)
+        (exe.parent / "python3").symlink_to(exe.name)
+    venv = root / "workspace/venv/bin"
+    venv.mkdir(parents=True)
+    (venv / "python3").symlink_to(code / "python/bin/python3")
+    (venv / "python").symlink_to("python3")
+    with pytest.raises(ValueError):
+        migration.safe_tree(root, legacy=code, candidate=new)
+    (venv.parent / "pyvenv.cfg").write_text("home = python")
+    migration.safe_tree(root, legacy=code, candidate=new)
+    (venv / "python3.10").symlink_to("/usr/bin/python3")
+    with pytest.raises(ValueError):
+        migration.safe_tree(root, legacy=code, candidate=new)
+
+
+@pytest.fixture
+def moved(roots, monkeypatch):
+    user, root, code = roots
+    monkeypatch.setattr(profile, "PACKAGED", True)
+    monkeypatch.setattr(profile, "DATA", root)
+    monkeypatch.setattr(profile, "_previous", lambda: [str(code)])
+    (code / "workspace").mkdir()
+    return code / "workspace", root / "workspace"
+
+
+def test_schedule_policy_projection_preserves_source_and_grant_scope(moved):
+    from session_control.store import ControlStore
+    old, new = map(str, moved)
+    policy = {"scope": "workspaces", "workspaces": [old + "/a", "/outside"], "capabilities": ["read"]}
+    task = {"workspace": old, "policy": policy, "_principal": {"policy": policy, "delegated_policies": [policy]},
+            "action": {"kind": "prompt", "text": old + "/tool.py"}}
+    store = ControlStore(Path(new) / "test.sqlite")
+    stored = store.put("automations", "task", task)
+    current = store.get("automations", "task")
+    assert current == store.list("automations")[0]
+    assert current["workspace"] == new
+    for value in [current["policy"], current["_principal"]["policy"], *current["_principal"]["delegated_policies"]]:
+        assert value == {**policy, "workspaces": [new + "/a", "/outside"]}
+    assert current["action"] == stored["action"]
+    with store.transaction() as conn:
+        assert json.loads(conn.execute("SELECT body FROM documents").fetchone()[0]) == stored
+    assert profile.saved_workspace(old + "-other") == old + "-other"
+    with pytest.raises(ValueError):
+        profile.saved_workspace(old + "/../.config")
+
+
+def test_render_only_current_instruction_paths(moved):
+    from session_system_context import assemble_session_system_segments
+    old, new = map(str, moved)
+    text = f'python "{old}/test.py" {old}/YYYY-MM-DD {old}-suffix https://example.org{old}/abc'
+    meta = {"system_context": text}
+    value = assemble_session_system_segments([], "", meta)[-1]
+    assert value.endswith(f'python "{new}/test.py" "{new}/YYYY-MM-DD" {old}-suffix https://example.org{old}/abc')
+    assert meta["system_context"] == text
+    assert profile.instruction_paths(value) == value
+
+
+def test_external_acp_keeps_exact_target_and_binding(moved):
+    from acp_bridge.client import AgentTarget
+    from acp_bridge.outbound import OutboundStore, fingerprint
+    old, new = moved
+    store = OutboundStore(new / "catalog.sqlite")
+    try:
+        target = AgentTarget("peer", "node", (str(old / "acp/cli.js"),))
+        first = store.bind("owner", target, str(old), "sid")
+        assert store.rows("sessions")[0]["cwd"] == str(new)
+        assert profile.saved_workspace(target.args[0]) == str(new / "acp/cli.js")
+        row = store.require_binding("owner", target, str(new), "sid")
+        assert row["fingerprint"] == fingerprint(target) and row["cwd"] == str(new)
+        assert row["binding_id"] == first["binding_id"]
+        for who, peer in [("other", target), ("owner", AgentTarget("peer", "different"))]:
+            with pytest.raises(ValueError):
+                store.require_binding(who, peer, str(new), "sid")
+        store.bind("owner", target, str(new), "sid")
+        assert len(store.rows("sessions")) == 1
+    finally:
+        store.close()
+
+
+def test_index_moves_only_paths_on_verified_copy(roots):
+    import sqlite3
+    import mac_migrate as migration
+    user, root, code = roots
+    stage = user / "stage"
+    relative = Path("workspace/sessions/s/events.jsonl")
+    for base in (stage, code):
+        (base / relative).parent.mkdir(parents=True)
+        (base / relative).write_text("event\n")
+    old = str(code / relative)
+    index = stage / "workspace/sessions/.history-search-global.sqlite3"
+    db = sqlite3.connect(index)
+    with db:
+        db.execute("CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER,mtime INTEGER,ctime INTEGER)")
+        db.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY,path TEXT,content TEXT)")
+        db.execute("INSERT INTO files VALUES(?,0,0,0)", (old,))
+        db.execute("INSERT INTO docs VALUES(17,?,?)", (old, old))
+    migration.relocate_search_indexes(stage, code, root)
+    migration.relocate_search_indexes(stage, code, root)
+    assert db.execute("SELECT * FROM docs").fetchall() == [(17, str(root / relative), old)]
+    assert db.execute("SELECT path,ctime FROM files").fetchall() == [(str(root / relative), 0)]
+    db.close()

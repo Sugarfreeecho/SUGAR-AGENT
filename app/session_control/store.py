@@ -10,6 +10,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from mac_profile import saved_automation
+
 from .errors import ControlError
 
 
@@ -249,11 +251,13 @@ class ControlStore:
     def get(self, family, identity):
         with self.transaction() as db:
             row = db.execute("SELECT body FROM documents WHERE family=? AND id=?", (family, identity)).fetchone()
-            return json.loads(row[0]) if row else None
+            value = json.loads(row[0]) if row else None
+            return saved_automation(value) if family == "automations" else value
 
     def list(self, family):
         with self.transaction() as db:
-            return [json.loads(r[0]) for r in db.execute("SELECT body FROM documents WHERE family=? ORDER BY id", (family,))]
+            rows = [json.loads(r[0]) for r in db.execute("SELECT body FROM documents WHERE family=? ORDER BY id", (family,))]
+            return [saved_automation(row) for row in rows] if family == "automations" else rows
 
     def put(self, family, identity, body, *, expected=None):
         with self.transaction() as db:

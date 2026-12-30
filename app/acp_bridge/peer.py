@@ -82,8 +82,11 @@ class ACPPeer:
         self.closed = False
 
     async def start(self):
+        from mac_profile import saved_workspace
         options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
-        self.process = await asyncio.create_subprocess_exec(self.target.command, *self.target.args,
+        # Expand only at launch. The persisted target fingerprint must remain stable.
+        self.process = await asyncio.create_subprocess_exec(saved_workspace(self.target.command),
+            *map(saved_workspace, self.target.args),
             cwd=self.cwd, env=self.target.environment(), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=8 * 1024 * 1024, **options)
         self.connection = acp.connect_to_agent(self.client, self.process.stdin, self.process.stdout, use_unstable_protocol=True)
