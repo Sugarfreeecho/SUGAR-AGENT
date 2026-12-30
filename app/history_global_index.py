@@ -22,6 +22,11 @@ import sqlite3
 import threading
 from typing import Iterable, Optional
 
+if __package__:
+    from .event_archive import open_events
+else:
+    from event_archive import open_events
+
 _NAME = ".history-search-global.sqlite3"
 _EXTERNAL_NAME = ".history-search-global-v4.sqlite3"
 _SKIP_BYTES = 256 * 1024 * 1024
@@ -231,7 +236,7 @@ def _index_file(db: sqlite3.Connection, path: Path, render, render_ui=None) -> N
         docs = 0
     else:
         docs = int(existing[5] or 0)
-    with resolved.open("rb") as handle:
+    with open_events(resolved) as handle:
         handle.seek(offset)
         while True:
             start = handle.tell()

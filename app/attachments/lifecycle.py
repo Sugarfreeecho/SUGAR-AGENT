@@ -7,6 +7,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from event_archive import open_text
 from .errors import AttachmentError
 from .local import atomic_write, checked_id, digest, rollback_created, store_max_bytes, unlink_readonly
 from .locking import attachment_lock
@@ -26,7 +27,7 @@ def collect_references(roots):
             if path.is_symlink() or not path.is_file() or path.suffix not in {".json", ".jsonl", ".md", ".txt"}:
                 continue
             # A read error must stop GC, never turn into an empty reference set.
-            with path.open(encoding="utf-8", errors="replace") as source:
+            with open_text(path, errors="replace") as source:
                 for line in source:
                     identities.update(IDENTITY_RE.findall(line))
     return identities
@@ -57,7 +58,7 @@ def collect_image_references(roots):
         for path in Path(root).rglob("*"):
             if path.is_symlink() or not path.is_file() or path.suffix not in {".json", ".jsonl"}:
                 continue
-            with path.open(encoding="utf-8", errors="replace") as source:
+            with open_text(path, errors="replace") as source:
                 records = source if path.suffix == ".jsonl" else [source.read()]
                 for record in records:
                     try:

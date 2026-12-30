@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from run_ownership import inspect_session_run_fence
+from event_archive import open_text
 
 from .event_log import REACT_RECOVERY_MARKER, SessionEventLog
 from .execution_journal import ExecutionJournal
@@ -293,7 +294,7 @@ class RuntimeV2LogCompactionService:
             try:
                 if event_path.stat().st_size < 200:
                     continue
-                with event_path.open("r", encoding="utf-8") as fh:
+                with open_text(event_path) as fh:
                     for line in fh:
                         if "history_branch_created" not in line:
                             continue

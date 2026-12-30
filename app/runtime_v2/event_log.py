@@ -17,6 +17,7 @@ from collections import deque, OrderedDict
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional
 from agent_local_timing import local_step, local_timed
+from event_archive import open_events, open_text
 
 from .event_schema import RuntimeEvent
 from .attachment_migration import event_from_record, migrate_payload
@@ -368,7 +369,7 @@ class SessionEventLog:
             offset = int(entries[pos][1]) if pos >= 0 else 0
             grouped.setdefault(offset, []).append(seq)
         result = []
-        with path.open("rb") as fh:
+        with open_events(path) as fh:
             for offset, targets in grouped.items():
                 remaining = set(targets)
                 fh.seek(offset)
@@ -435,7 +436,7 @@ class SessionEventLog:
             return [], True
         read_size = min(size, max_bytes)
         reached_start = read_size >= size
-        with path.open("rb") as fh:
+        with open_events(path) as fh:
             fh.seek(size - read_size)
             data = fh.read(read_size)
         if not reached_start:
@@ -569,7 +570,7 @@ class SessionEventLog:
                     return
         # Rebuilds stream large fact logs; a bounded larger buffer reduces
         # file reads/GIL handoffs without materializing the whole history.
-        with path.open("rb", buffering=256 * 1024) as stream:
+        with open_events(path, buffering=256 * 1024) as stream:
             stream.seek(offset)
             yield stream, 0, os.fstat(stream.fileno())
 
@@ -631,7 +632,7 @@ class SessionEventLog:
             return []
         entries: List[List[int]] = []
         offset = 0
-        with event_path.open("rb") as fh:
+        with open_events(event_path) as fh:
             for ordinal, raw_line in enumerate(fh):
                 line = raw_line.strip()
                 if line:
@@ -747,7 +748,7 @@ class SessionEventLog:
     def _read_last_seq_from_tail(path: Path, chunk_size: int = 64 * 1024) -> int:
         """Return the newest valid sequence without scanning a long JSONL file."""
         try:
-            with path.open("rb") as fh:
+            with open_events(path) as fh:
                 fh.seek(0, os.SEEK_END)
                 pos = fh.tell()
                 pending = b""
@@ -792,7 +793,7 @@ class SessionEventLog:
                 return {"kept": 0, "dropped": 0, "duplicates": 0, "non_monotonic": 0}
             kept: List[RuntimeEvent] = []
             dropped = 0
-            with path.open("r", encoding="utf-8") as fh:
+            with open_text(path) as fh:
                 for line in fh:
                     try:
                         ev = event_from_record(json.loads(line))

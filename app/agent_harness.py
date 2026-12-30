@@ -968,6 +968,7 @@ def truncate_tool_result_for_llm(text: Any, keep_chars: int) -> str:
 import log_safety
 from attachments.logging import ImagePayloadFilter
 from session_log_rotation import RotatingFileHandler
+from event_archive import open_events
 
 _LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 logging.basicConfig(level=logging.INFO, format=_LOG_FORMAT)
@@ -4193,7 +4194,7 @@ def _session_log_activity_timestamp(
     if size <= 0:
         return None, True
     try:
-        with open(log_path, "rb") as stream:
+        with open_events(log_path) as stream:
             position = int(size)
             pending_chunks: List[bytes] = []
             scanned = 0

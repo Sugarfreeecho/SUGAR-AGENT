@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from event_archive import open_events
 from .event_log import SessionEventLog
 from .event_schema import RuntimeEvent
 from .projector import RuntimeProjector
@@ -333,7 +334,7 @@ class RuntimeV2SubagentRepairService:
             return [], []
         events: list[RuntimeEvent] = []
         malformed: list[dict] = []
-        with path.open("rb") as fh:
+        with open_events(path) as fh:
             for line_number, raw in enumerate(fh, start=1):
                 if not raw.strip():
                     continue

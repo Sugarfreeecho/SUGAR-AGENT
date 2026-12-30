@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 import threading
 
+from event_archive import open_events
+
 _MAX_READERS = 32
 _guard = threading.Lock()
 _pool = ContextVar("event_probe_readers", default=None)
@@ -129,7 +131,7 @@ def close_probe_readers():
 @contextmanager
 def open_probe_reader(path: Path):
     if os.name != "nt":
-        with path.open("rb") as file:
+        with open_events(path) as file:
             yield file
         return
     key = os.path.normcase(os.path.abspath(path))

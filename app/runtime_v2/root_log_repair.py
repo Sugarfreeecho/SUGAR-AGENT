@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from event_archive import open_events
 from .event_log import SessionEventLog
 from .event_schema import RuntimeEvent
 from .projector import RuntimeProjector
@@ -378,7 +379,7 @@ class RuntimeV2RootEventLogRepairService:
             path = directory / "events.jsonl"
             if not path.is_file():
                 continue
-            with path.open("rb") as fh:
+            with open_events(path) as fh:
                 for line_number, raw in enumerate(fh, 1):
                     try:
                         row = json.loads(raw.decode("utf-8"))
@@ -469,7 +470,7 @@ class RuntimeV2RootEventLogRepairService:
         malformed: list[dict] = []
         if not path.is_file():
             return events, malformed
-        with path.open("rb") as fh:
+        with open_events(path) as fh:
             for line_number, raw in enumerate(fh, 1):
                 stripped = raw.strip()
                 if not stripped:

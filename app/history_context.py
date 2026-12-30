@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from agent_messages import AssistantMessage, SystemMessage, ToolMessage, UserMessage
+from event_archive import open_events, open_text
 
 
 ARCHIVE_DIR_NAME = "history_context_archives"
@@ -414,7 +415,7 @@ def _search_snippet(text: str, terms: list[str], max_chars: int = 700) -> str:
 
 def _read_jsonl(path: Path) -> Iterable[dict[str, Any]]:
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
+        with open_text(path, errors="replace") as handle:
             for line in handle:
                 try:
                     row = json.loads(line)
@@ -429,7 +430,7 @@ def _read_jsonl(path: Path) -> Iterable[dict[str, Any]]:
 def _matching_jsonl(path: Path, terms: list[str]) -> Iterable[tuple[dict[str, Any], str]]:
     """Filter raw JSONL before decoding; global history search stays bounded by I/O."""
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
+        with open_text(path, errors="replace") as handle:
             for line in handle:
                 folded = line.casefold()
                 if not all(term in folded for term in terms):
@@ -475,7 +476,7 @@ def _file_may_contain(path: Path, terms: list[str]) -> bool:
     overlap = max([len(term) for term in lowered + literal] or [1]) - 1
     tail = b""
     try:
-        with path.open("rb") as handle:
+        with open_events(path) as handle:
             while pending:
                 chunk = handle.read(_SCAN_CHUNK)
                 if not chunk:
@@ -519,7 +520,7 @@ def _matching_events(path: Path, terms: list[str]) -> Iterable[tuple[int, Option
     except OSError:
         return
     try:
-        with path.open("rb") as handle:
+        with open_events(path) as handle:
             for raw in handle:
                 lowered = raw.lower() if lowered_terms else b""
                 if not all(term in lowered for term in lowered_terms):
@@ -695,7 +696,7 @@ def _load_deletion_ops(session_dir: Path) -> tuple[tuple[Any, ...], ...]:
     # Fallback: C-level byte prefilter on events.jsonl; zero JSON decoding when untouched.
     matched_rows: list[Mapping[str, Any]] = []
     try:
-        with events_path.open("rb") as handle:
+        with open_events(events_path) as handle:
             for raw in handle:
                 if b"visible_range_changed" not in raw and b"message_deleted" not in raw:
                     continue
@@ -742,7 +743,7 @@ def _compacted_row_runtime_seq(
     if compacted_seq not in cache:
         seqs: Optional[list[Optional[int]]] = None
         try:
-            with events_path.open("rb") as handle:
+            with open_events(events_path) as handle:
                 for raw in handle:
                     if b"runtime_snapshot_compacted" not in raw:
                         continue
@@ -786,7 +787,7 @@ def _archive_is_deleted(
     saw_active_ref = False
     try:
         if events_path.is_file():
-            with events_path.open("rb") as handle:
+            with open_events(events_path) as handle:
                 for raw in handle:
                     if needle not in raw:
                         continue
@@ -1082,7 +1083,7 @@ def _verify_spans(
     session_id = parent.parent.name if is_archive_file else parent.name
     cache: dict[tuple[int, int], Any] = {}
     try:
-        with open(path, "rb") as handle:
+        with open_events(path) as handle:
             for start, end, ref, stored in items:
                 ref_text = str(ref or "")
                 is_archive = is_archive_file or ref_text.startswith("archive:")

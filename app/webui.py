@@ -35,6 +35,7 @@ from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from agent_local_timing import LocalOperationTrace
+from event_archive import open_events, open_text
 
 from agent import (
     astream_events,
@@ -8979,7 +8980,14 @@ def _build_session_export_archive(session_id: str) -> tuple[Path, str]:
                 except ValueError as exc:
                     raise PermissionError("session export entry is outside the session directory") from exc
                 archive_name = (Path(archive_root) / relative).as_posix()
-                output.write(resolved, archive_name)
+                if resolved.name == "events.jsonl" and resolved.is_file() and os.getenv("SUGARAGENT_COLD_HISTORY") == "1":
+                    import shutil
+                    info = zipfile.ZipInfo.from_file(resolved, archive_name)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    with open_events(resolved) as source_stream, output.open(info, "w", force_zip64=True) as entry:
+                        shutil.copyfileobj(source_stream, entry)
+                else:
+                    output.write(resolved, archive_name)
             from attachments.lifecycle import add_bundle, collect_image_references
             from attachments.locking import attachment_lock
             store = get_attachment_store(WORK_DIR)
@@ -9045,7 +9053,7 @@ def _session_origin_id(session_dir: Path) -> str:
     except ValueError:
         pass
     try:
-        with (session_dir / "events.jsonl").open(encoding="utf-8", errors="replace") as source:
+        with open_text(session_dir / "events.jsonl", errors="replace") as source:
             for line in source:
                 line = line.strip()
                 if not line:
