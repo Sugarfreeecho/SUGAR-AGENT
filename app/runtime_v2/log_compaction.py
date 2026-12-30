@@ -228,10 +228,15 @@ class RuntimeV2LogCompactionService:
         for row in (snapshot.get("executions") or {}).values():
             if not isinstance(row, dict):
                 return False
+            # A saved model delta can remain "generating" after an interrupted
+            # turn. Its text survives projection. Only tools can have an
+            # outstanding external side effect independent of the run owner.
+            if row.get("kind") != "tool":
+                continue
             status = row.get("status")
-            if (status in {"running", "generating", "waiting_input", "waiting_execution", "pending"}
-                    or (row.get("kind") == "tool" and row.get("executed")
-                        and status in {"unknown", "interrupted"} and row.get("process_state") != "stopped")):
+            if (status in {"running", "generating", "waiting_input", "waiting_execution", "waiting_approval", "pending"}
+                    or (row.get("executed") and status in {"unknown", "interrupted"}
+                        and row.get("process_state") != "stopped")):
                 return False
         tools = snapshot.get("extensions", {}).get("execution-tools", {})
         for name, row in tools.items():
