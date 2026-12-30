@@ -26,6 +26,10 @@ class Upgrade:
         self.new = self.root / "stage/SugarAgent.app"
         self.backup = self.root / "backups"
         self.bin = self.root / "bin"
+        self.user = self.root / "Library/Application Support/SugarAgent"
+        self.live = self.user / "runtime-data-v1"
+        for name in ("mac_profile.py", "mac_migrate.py"):
+            write(self.new / RUNTIME / "app" / name, (SCRIPT.parents[2] / "app" / name).read_text())
         write(self.old / RUNTIME / "app/main.py", "old")
         write(self.old / RUNTIME / "app/.env", "ASK_USER_ENABLED=0\n", 0o600)
         write(self.old / RUNTIME / "workspace/new notes.txt", "local")
@@ -40,7 +44,7 @@ class Upgrade:
         write(self.new / RUNTIME / SITE / "builtin-2.dist-info/METADATA", "Name: builtin")
         write(self.new / RUNTIME / "python/bin/python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', 0o755)
         write(self.new / RUNTIME / "node/node", "#!/bin/sh\nexit 0\n", 0o755)
-        write(self.new / RUNTIME / "runtime-manifest.json", "{}")
+        write(self.new / RUNTIME / "runtime-manifest.json", '{"persistentLayout":2}')
         write(self.new / "Contents/Resources/app.asar", "desktop")
         write(self.new / ENTRY, "#!/bin/sh\nexit 1\n", 0o755)
         (self.new / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "SugarAgent"}))
@@ -50,10 +54,12 @@ class Upgrade:
     def stub(self, name, body):
         write(self.bin / name, "#!/bin/sh\n" + body + "\n", 0o755)
 
-    def run(self, launch=False, *, full_copy=False):
+    def run(self, launch=False, *, full_copy=False, action=None):
         archive = self.root / "fixture.zip"
         subprocess.run(["ditto", "-c", "-k", "--keepParent", self.new, archive], check=True)
         command = ["/bin/bash", SCRIPT, archive, "--app", self.old, "--backup-root", self.backup]
+        if action:
+            command.append(action)
         if full_copy:
             command.append("--full-copy")
         if not launch:
@@ -84,12 +90,14 @@ def test_builtin_plugin_keeps_state_without_reviving_removed_code(upgrade):
     write(upgrade.new / RUNTIME / "plugins/builtin/.myagent-plugin/plugin.json", '{"id":"builtin","version":2}')
     result = upgrade.run()
     assert result.returncode == 0, result.stderr
-    assert (old / "state").read_text() == "private"
-    assert (old / "data/notes.json").stat().st_mode & 0o777 == 0o600
+    data = upgrade.live / "workspace/.config/plugins/builtin/data"
+    assert not (old / "state").exists()
+    assert (data / "state").read_text() == "private"
+    assert (data / "notes.json").stat().st_mode & 0o777 == 0o600
     assert (old / "plugin.py").read_text() == "new"
     assert not (old / "removed.py").exists()
     assert '"version":2' in (old / ".myagent-plugin/plugin.json").read_text()
-    assert next(upgrade.backup.glob("*/plugins/builtin/removed.py")).is_file()
+    assert next(upgrade.backup.glob("*/legacy/plugins/builtin/removed.py")).is_file()
 
 
 def test_python_shared_namespace_restores_only_missing_distribution(upgrade):
@@ -106,6 +114,8 @@ def test_python_shared_namespace_restores_only_missing_distribution(upgrade):
     result = upgrade.run()
     assert result.returncode == 0, result.stderr
     assert (old / "google/core/api.py").read_text() == "new"
+    assert not (old / "google/user_pkg").exists()
+    old = upgrade.live / "python-overlay"
     assert (old / "google/user_pkg/__init__.py").read_text() == "custom"
     assert (old / "google/user.py").read_text() == "manual"
     assert not (old / "google/removed.py").exists()
@@ -123,13 +133,15 @@ def test_preserve_settings_and_ignore_unrelated_arguments(upgrade):
     assert str(upgrade.backup) in result.stdout and "unbound variable" not in result.stderr
     assert not (upgrade.root / "signalled").exists()
     runtime = upgrade.old / RUNTIME
-    for path in (runtime / "app/.env", next(upgrade.backup.glob("*/app/.env"))):
+    assert not (runtime / "app/.env").exists()
+    assert not (runtime / "workspace").exists()
+    for path in (upgrade.live / "app/.env", next(upgrade.backup.glob("*/legacy/app/.env"))):
         assert path.read_text() == "ASK_USER_ENABLED=0\n"
         assert path.stat().st_mode & 0o777 == 0o600
-    assert (runtime / "workspace/new notes.txt").read_text() == "local"
-    assert (runtime / "plugins/extra/plugin.py").read_text() == "custom"
+    assert (upgrade.live / "workspace/new notes.txt").read_text() == "local"
+    assert (upgrade.live / "plugins/extra/plugin.py").read_text() == "custom"
     assert (runtime / "plugins/builtin/plugin.py").read_text() == "new"
-    assert (runtime / SITE / "extra.py").read_text() == "custom"
+    assert (upgrade.live / "python-overlay/extra.py").read_text() == "custom"
     assert (runtime / SITE / "builtin.py").read_text() == "new"
     assert not (runtime / SITE / "builtin-1.dist-info").exists()
 
@@ -147,10 +159,12 @@ def test_invalid_zip_rejected_before_shutdown(upgrade, missing):
     assert not (upgrade.root / "scanned").exists()
 
 
-@pytest.mark.parametrize("failure", ["sort", "find", "mv", "signal", "launch"])
+@pytest.mark.parametrize("failure", ["copy", "verify", "mv", "signal", "launch"])
 def test_failed_upgrade_keeps_old_bundle(upgrade, failure):
-    if failure in {"sort", "find"}:
-        upgrade.stub(failure, "exit 1")
+    if failure == "copy":
+        upgrade.stub("cp", 'case "$1" in -*R*) echo "No space left on device" >&2; exit 1;; esac\nexec /bin/cp "$@"')
+    if failure == "verify":
+        upgrade.stub("codesign", 'test ! -f "$HOME/verified" || exit 1\ntouch "$HOME/verified"')
     if failure in {"mv", "signal"}:
         action = 'kill -TERM "$PPID"' if failure == "signal" else "exit 1"
         upgrade.stub("mv", f'case "$1" in */unpacked/SugarAgent.app) {action} ;; esac\nexec /bin/mv "$@"')
@@ -237,15 +251,16 @@ def test_backup_copy_modes_are_independent_and_leave_old_restore_points(upgrade,
         upgrade.stub("cp", 'case "$1" in -*c*) exit 1 ;; esac\nexec /bin/cp "$@"')
     result = upgrade.run(full_copy=mode == "full")
     assert result.returncode == 0, result.stderr
-    saved = next(upgrade.backup.glob("*/workspace/new notes.txt"))
+    workspace = upgrade.live / "workspace"
+    saved = next(upgrade.backup.glob("*/legacy/workspace/new notes.txt"))
     assert (saved.parent / "alias").is_symlink()
     assert (workspace / "alias").is_symlink()
     assert saved.stat().st_ino != (workspace / "new notes.txt").stat().st_ino
     (workspace / "new notes.txt").write_text("updated")
     assert saved.read_text() == "local"
     assert (upgrade.backup / "prior/workspace/keep").read_text() == "unchanged"
-    report = (saved.parents[1] / "copy-methods.tsv").read_text()
-    assert ("clone-requested" if mode == "clone" else "copy") + "\tworkspace" in report
+    report = (saved.parents[2] / "copy-methods.tsv").read_text()
+    assert ("clone-requested" if mode == "clone" else "copy") + "\tlegacy" in report
 
 
 def test_upgrade_keeps_sqlite_sidecars_as_one_plugin_state(upgrade):
@@ -255,7 +270,7 @@ def test_upgrade_keeps_sqlite_sidecars_as_one_plugin_state(upgrade):
     result = upgrade.run()
     assert result.returncode == 0, result.stderr
     for name in ("state.db", "state.db-wal", "state.db-shm"):
-        assert (root / name).read_text() == name
+        assert (upgrade.live / "workspace/.config/plugins/builtin/data" / name).read_text() == name
 
 
 def test_external_pilot_profile_is_backed_up_without_moving_it(upgrade):
@@ -276,11 +291,14 @@ def test_external_pilot_profile_is_backed_up_without_moving_it(upgrade):
     (folder / "workspace/sample").write_text("updated")
     assert (copy / "workspace/sample").read_text() == "original"
     assert (copy / "python-site/extra.py").read_text() == "user-module"
+    assert (folder / "python-site/extra.py").read_text() == "user-module"
+    assert (folder / "python-overlay/extra.py").read_text() == "custom"
     assert (backup / "desktop-profile/.sugaragent-profile").read_text() == "v1\n"
     meta = json.loads((backup / "backup-manifest.json").read_text())
     assert meta["generation"] == backup.name
-    assert meta["format"] == 1
-    assert meta["roots"]["desktop-profile"]["mode"] == "0700"
+    assert meta["format"] == 2
+    assert meta["roots"]["desktop-profile/runtime-data-v1"]
+    assert (home / ".sugaragent-profile").read_text() == "v2\n"
 
 
 def test_missing_external_profile_stops_before_swap(upgrade):
@@ -294,7 +312,7 @@ def test_unverified_overlay_stops_before_swap(upgrade, fault):
     old, new = upgrade.old / RUNTIME, upgrade.new / RUNTIME
     if fault == "arch":
         write(old / "runtime-manifest.json", '{"arch":"x64"}')
-        write(new / "runtime-manifest.json", '{"arch":"arm64"}')
+        write(new / "runtime-manifest.json", '{"arch":"arm64","persistentLayout":2}')
     elif fault == "abi":
         write(old / SITE / "extra.cpython-311-darwin.so", "wrong ABI")
     elif fault == "native":
@@ -327,17 +345,17 @@ def test_native_user_package_is_importable_after_upgrade(upgrade):
     assert result.returncode == 0, result.stderr
     subprocess.run([upgrade.old / RUNTIME / "python/bin/python3", "-I", "-B", "-S", "-c",
                     "import sys;sys.path.insert(0,sys.argv[1]);import user_native;assert user_native.dumps(49)==b'49'",
-                    site], check=True)
-    assert (plugin / "private.db").read_bytes() == b"state"
-    assert next(upgrade.backup.glob(f"*/{SITE}/user_native/{native.name}")).read_bytes() == native.read_bytes()
+                    upgrade.live / "python-overlay"], check=True)
+    assert (upgrade.live / "plugins/extra/private.db").read_bytes() == b"state"
+    assert next(upgrade.backup.glob(f"*/legacy/{SITE}/user_native/{native.name}")).read_bytes() == native.read_bytes()
 
 
 def test_failed_launch_preserves_writes_from_both_generations(upgrade):
     write(upgrade.new / ENTRY, """#!/bin/sh
-echo new > "$TEST_APP/Contents/Resources/runtime/workspace/new-after-launch"
+echo new > "$HOME/Library/Application Support/SugarAgent/runtime-data-v1/workspace/new-after-launch"
 exit 1
 """, 0o755)
     upgrade.assert_original(upgrade.run(launch=True))
     assert (upgrade.old / RUNTIME / "workspace/new notes.txt").read_text() == "local"
-    saved, = upgrade.backup.glob("*/failed-runtime/workspace/new-after-launch")
+    saved, = upgrade.user.glob(".profile-generation-*/failed-profile/workspace/new-after-launch")
     assert saved.read_text() == "new\n"
