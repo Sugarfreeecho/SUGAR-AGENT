@@ -862,7 +862,7 @@ class PluginRuntimeRegistry:
 
     def _capabilities(
         self, plugins: Sequence[PluginDefinition], *, context_only: bool = False,
-        only_plugin_id: str = "", hook_only: bool = False,
+        only_plugin_id: str = "", hook_only: bool = False, background_only: bool = False,
     ) -> Dict[str, tuple[PluginDefinition, Mapping[str, Any]]]:
         from plugin_context import declared
         workers = self._workers if hook_only else self._synchronise_workers(plugins)
@@ -870,6 +870,10 @@ class PluginRuntimeRegistry:
         deadline = time.monotonic() + 8 if context_only else None
         for plugin in sorted(plugins, key=lambda item: item.plugin_id):
             if plugin.runtime is None or (only_plugin_id and plugin.plugin_id != only_plugin_id):
+                continue
+            # Synchronize the full approved generation above. Filtering the
+            # input to _synchronise_workers would retire unrelated leases.
+            if background_only and not _background_services_declared(plugin):
                 continue
             if context_only and not declared(plugin):
                 continue
@@ -1236,7 +1240,7 @@ class PluginRuntimeRegistry:
     ) -> list[Dict[str, Any]]:
         plugin_rows = tuple(plugins)
         with self._lock:
-            capabilities = self._capabilities(plugin_rows)
+            capabilities = self._capabilities(plugin_rows, background_only=True)
             workers = [
                 (plugin_id, plugin, self._workers[(plugin_id, plugin.content_signature)])
                 for plugin_id, (plugin, _description) in capabilities.items()

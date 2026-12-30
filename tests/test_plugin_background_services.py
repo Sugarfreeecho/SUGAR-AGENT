@@ -178,3 +178,23 @@ exports.setup = (plugin) => {
 
     assert status["name"] == "heartbeat"
     assert status["runs"] >= 1
+
+def test_status_does_not_describe_or_retire_non_background_plugins(tmp_path, monkeypatch):
+    from plugins import PluginRuntimeRegistry, load_plugin
+    from plugins.runtime import _PersistentPluginWorker
+
+    plugin = load_plugin(_make_python_service_plugin(tmp_path / "plugins", declared=False))
+    registry = PluginRuntimeRegistry(storage_root=tmp_path / "storage")
+    calls = []
+    monkeypatch.setattr(_PersistentPluginWorker, "request", lambda _, method, *a, **kw: calls.append(method) or {})
+    key = (plugin.plugin_id, plugin.content_signature)
+    try:
+        with registry._lock:
+            previous = registry._synchronise_workers([plugin])[key]
+        assert registry.background_status([plugin]) == []
+        assert registry._workers[key] is previous
+        assert calls == []
+        registry.tool_definitions([plugin])
+        assert calls == ["plugin.describe"]
+    finally:
+        registry.close()

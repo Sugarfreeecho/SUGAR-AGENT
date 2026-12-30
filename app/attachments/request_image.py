@@ -44,10 +44,23 @@ def _trim_cache(store, incoming, keep):
 def read_request_image(store, ref, policy):
     descriptor = json.dumps([TRANSFORM_VERSION, pillow_version, ref["attachmentId"], asdict(policy), QUALITIES, WEBP_EFFORT], separators=(",", ":"))
     key = hashlib.sha256(descriptor.encode()).hexdigest()
+    # Always authenticate the durable object, even when a variant is cached.
+    source = store.read_image_sync(ref)
+    size = dimensions(ref["width"], ref["height"], policy.max_pixels)
+    if (ref["width"], ref["height"]) == size and len(source.data) <= policy.max_bytes:
+        media_type = ref["mediaType"]
+
+        def validate_direct():
+            with Image.open(BytesIO(source.data)) as image:
+                _, alpha = strip_ineffective_alpha(image)
+            verify_normalized(source.data, media_type, size, alpha)
+            return alpha
+
+        alpha = verify_once(("direct", ref["attachmentId"], media_type, size), validate_direct)
+        count("cache.source_reused")
+        return RequestImageAttachment("sha256:" + key, dict(ref), source.data, media_type, *size, has_alpha=alpha)
     with attachment_lock(store.cache_root, key):
-        source = store.read_image_sync(ref)
         path = store.cache_root / key[:2] / key
-        size = dimensions(ref["width"], ref["height"], policy.max_pixels)
         try:
             data = path.read_bytes()
             meta = json.loads(path.with_suffix(".sha256").read_text())
@@ -63,12 +76,8 @@ def read_request_image(store, ref, policy):
             if image.size != size:
                 image = image.resize(size, Image.Resampling.LANCZOS)
             image, alpha = strip_ineffective_alpha(image)
-            media_type = "image/webp" if alpha else "image/jpeg"
-            if (ref["width"], ref["height"]) == size and len(source.data) <= policy.max_bytes:
-                data, media_type = source.data, ref["mediaType"]
-            else:
-                image.info.clear()
-                data, media_type = encode_image(image, policy.max_bytes)
+            image.info.clear()
+            data, media_type = encode_image(image, policy.max_bytes)
             verify_normalized(data, media_type, size, alpha)
         try:
             with attachment_lock(store.cache_root, "cache-catalog"):

@@ -15,6 +15,7 @@ from contextlib import closing
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import queue
 import sqlite3
@@ -22,7 +23,7 @@ import threading
 from typing import Iterable, Optional
 
 _NAME = ".history-search-global.sqlite3"
-_VERSION = 3
+_EXTERNAL_NAME = ".history-search-global-v4.sqlite3"
 _SKIP_BYTES = 256 * 1024 * 1024
 _WORKER_IDLE_SECONDS = 2.0
 
@@ -42,7 +43,17 @@ def _norm_path(path) -> Path:
 
 
 def db_path(root) -> Path:
-    return _norm_root(root) / _NAME
+    # Existing installations keep their working v3 until explicitly switched.
+    # An older release can always reopen/rebuild v3 without touching v4.
+    root = _norm_root(root)
+    mode = os.getenv("SUGARAGENT_HISTORY_INDEX_FORMAT", "auto").strip().lower()
+    if mode == "legacy" or (mode != "external" and (root / _NAME).exists()):
+        return root / _NAME
+    return root / _EXTERNAL_NAME
+
+
+def _schema_version(path: Path) -> int:
+    return 4 if path.name == _EXTERNAL_NAME else 3
 
 
 def _unlink_db_files(target: Path) -> None:
@@ -68,15 +79,15 @@ def _has_fts(db: sqlite3.Connection) -> bool:
     return bool(row)
 
 
-def _init_schema(db: sqlite3.Connection) -> None:
+def _init_schema(db: sqlite3.Connection, expected: int) -> None:
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA wal_autocheckpoint=4000")
     db.execute("PRAGMA synchronous=OFF")  # Derived cache; rebuilt automatically if corrupt.
     db.execute("CREATE TABLE IF NOT EXISTS meta(id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
     row = db.execute("SELECT value FROM meta WHERE id=1").fetchone()
     version = json.loads(row[0]).get("version") if row else None
-    if version != _VERSION:
-        if version == 2:
+    if version != expected:
+        if version == 2 and expected == 3:
             # Keep the projection and only adopt boundary-checked appends.
             try:
                 db.execute("ALTER TABLE files ADD COLUMN boundary TEXT")
@@ -92,7 +103,7 @@ def _init_schema(db: sqlite3.Connection) -> None:
             db.execute("DROP TABLE IF EXISTS docs")
             db.execute("DROP TABLE IF EXISTS docs_fts")
             db.execute("DROP TABLE IF EXISTS files")
-        db.execute("INSERT OR REPLACE INTO meta VALUES(1,?)", (json.dumps({"version": _VERSION}),))
+        db.execute("INSERT OR REPLACE INTO meta VALUES(1,?)", (json.dumps({"version": expected}),))
     db.execute(
         "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, "
         "ctime INTEGER, offset INTEGER, digest TEXT, docs INTEGER, skipped INTEGER, boundary TEXT)"
@@ -103,9 +114,18 @@ def _init_schema(db: sqlite3.Connection) -> None:
     )
     db.execute("CREATE INDEX IF NOT EXISTS docs_path ON docs(path)")
     try:
-        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(folded, tokenize='trigram')")
+        options = ", content='docs', content_rowid='id'" if expected == 4 else ""
+        was_missing = not _has_fts(db)
+        db.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(folded, tokenize='trigram'{options})")
     except sqlite3.OperationalError:
-        pass
+        return
+    if expected == 4 and was_missing and db.execute("SELECT 1 FROM docs LIMIT 1").fetchone():
+        # Never leave an empty inverted index over rows written without FTS.
+        try:
+            db.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')")
+        except sqlite3.Error:
+            db.execute("DROP TABLE docs_fts")
+            raise
 
 
 def _connect(root) -> sqlite3.Connection:
@@ -114,7 +134,7 @@ def _connect(root) -> sqlite3.Connection:
     for attempt in range(2):
         db = sqlite3.connect(str(target), timeout=2, check_same_thread=False)
         try:
-            _init_schema(db)
+            _init_schema(db, _schema_version(target))
             return db
         except sqlite3.Error as exc:
             try:
@@ -138,7 +158,7 @@ def _connect_ro(root) -> Optional[sqlite3.Connection]:
     try:
         row = db.execute("SELECT value FROM meta WHERE id=1").fetchone()
         version = json.loads(row[0]).get("version") if row else None
-        if version != _VERSION:
+        if version != _schema_version(target):
             db.close()
             return _connect(root)
         return db
@@ -168,6 +188,7 @@ def _hash_tail(path: Path, offset: int, window: int = 64 * 1024) -> str:
 
 
 def _drop(db: sqlite3.Connection, path: str, *, has_fts: bool) -> None:
+    # External-content FTS5 must read the old folded value before docs is deleted.
     if has_fts:
         db.execute("DELETE FROM docs_fts WHERE rowid IN (SELECT id FROM docs WHERE path=?)", (path,))
     db.execute("DELETE FROM docs WHERE path=?", (path,))
