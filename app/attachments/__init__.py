@@ -153,11 +153,18 @@ def budget_policy(client=None):
     legacy = os.getenv("MULTIMODAL_INLINE_MAX_BYTES")
     if legacy:
         warnings.warn("MULTIMODAL_INLINE_MAX_BYTES is deprecated; use MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES", FutureWarning, stacklevel=2)
+    # Existing explicit total-budget overrides keep their prior semantics
+    # unless the owner also chooses a historical budget.
+    explicit_total = ("maxInlineRequestImageBytes" in raw or bool(legacy)
+                      or bool(os.getenv("MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES", "").strip()))
+    historical_default = None if explicit_total else RequestImageOffloadPolicy.max_historical_bytes
     return RequestImageOffloadPolicy(
-        int(raw.get("maxInlineRequestImageBytes", _integer("MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES", int(legacy) if legacy else 20 * 1024 * 1024))),
+        int(raw.get("maxInlineRequestImageBytes", _integer("MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES", int(legacy) if legacy else RequestImageOffloadPolicy.max_bytes))),
         raw.get("maxImagesPerRequest", _integer("MULTIMODAL_MAX_IMAGES_PER_REQUEST", None)),
-        int(raw.get("byteQuantum", _integer("MULTIMODAL_IMAGE_BYTE_QUANTUM", 10 * 1024 * 1024))),
+        int(raw.get("byteQuantum", _integer("MULTIMODAL_IMAGE_BYTE_QUANTUM", RequestImageOffloadPolicy.byte_quantum))),
         int(raw.get("countQuantum", _integer("MULTIMODAL_IMAGE_COUNT_QUANTUM", 20))),
+        max_historical_bytes=raw.get("maxHistoricalRequestImageBytes", _integer(
+            "MULTIMODAL_MAX_HISTORICAL_REQUEST_IMAGE_BYTES", historical_default)),
     )
 
 

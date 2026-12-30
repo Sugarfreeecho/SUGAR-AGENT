@@ -12,6 +12,56 @@ _current: ContextVar[Optional["RequestPreparationTrace"]] = ContextVar("request_
 _send_path: ContextVar[Optional["RequestSendPath"]] = ContextVar("request_send_path", default=None)
 _UNSET = object()
 
+# Keep the retry decision separate from optional diagnostic collection. Each
+# first-token contender owns its physical HTTP write progress.
+_write_progress: ContextVar[Optional["RequestWriteProgress"]] = ContextVar(
+    "request_write_progress", default=None,
+)
+LARGE_HEDGE_BODY_BYTES = 2 * 1024 * 1024
+WRITE_PROGRESS_POLL_SEC = 0.25
+
+
+class RequestWriteProgress:
+    """Avoid racing another large upload against a write still in progress."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._writing = False
+        self._finished_at: Optional[float] = None
+
+    def begin(self, size: int) -> None:
+        if size >= LARGE_HEDGE_BODY_BYTES:
+            with self._lock:
+                self._writing = True
+
+    def finish(self) -> None:
+        with self._lock:
+            if self._writing:
+                self._writing = False
+                self._finished_at = time.monotonic()
+
+    def hedge_delay(self, timeout: float) -> float:
+        with self._lock:
+            if self._writing:
+                # Re-check after the trace advances, without spinning or
+                # requiring a cross-thread wakeup from an HTTP callback.
+                return WRITE_PROGRESS_POLL_SEC
+            if self._finished_at is None:
+                return 0.0
+            return max(0.0, self._finished_at + timeout - time.monotonic())
+
+
+def current_request_write_progress() -> Optional[RequestWriteProgress]:
+    return _write_progress.get()
+
+
+@contextmanager
+def request_write_scope(progress: RequestWriteProgress):
+    token = _write_progress.set(progress)
+    try:
+        yield
+    finally:
+        _write_progress.reset(token)
+
 
 class RequestSendPath:
     """Bounded ordered points for one worker/first-token path, without payloads.

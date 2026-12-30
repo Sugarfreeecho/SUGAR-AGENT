@@ -319,9 +319,10 @@ newHeight = max(1, floor(height × r))
 | --- | --- |
 | 单图请求面积 `maxPixels` | 4,194,304 px |
 | 单图请求编码软目标 `maxBytes` | 4,194,304 bytes |
-| 全请求图片表示长度 `maxInlineRequestImageBytes` | 20,971,520 bytes |
+| 全请求图片表示长度 `maxInlineRequestImageBytes` | 6,291,456 bytes（6 MiB） |
+| 历史图片表示长度 `maxHistoricalRequestImageBytes` | 524,288 bytes（512 KiB） |
 | 全请求图片数量 `maxImagesPerRequest` | 未设置时不限 |
-| 字节移除步长 `byteQuantum` | 10,485,760 bytes |
+| 字节移除步长 `byteQuantum` | 1,048,576 bytes |
 | 数量移除步长 `countQuantum` | 20 |
 
 20 张是输入批次准入限制，不是默认的历史请求图片数量上限。请求可能包含多轮历史图片，必须区分这两个维度。
@@ -344,7 +345,7 @@ byteTarget  = ceil(excessBytes / byteQuantum) × byteQuantum
     byteQuantum > 1 时 removedBytes > byteTarget
 ```
 
-最后一个严格大于条件是当前 DSH 对齐行为，不能当作 off-by-one 随意改成大于等于。若遍历完所有图片仍未达到步长目标，则全部图片被省略。
+最后一个严格大于条件是当前 DSH 对齐行为，不能当作 off-by-one 随意改成大于等于。若步长目标将省略全部图片，但最后一张单独符合总字节与数量硬预算，则保留最后一张；只有硬预算无法容纳它时才全部省略。原始附件与历史不变。最新用户消息之前的图片额外受历史预算约束（默认 512 KiB、最大 128 KiB 省略步长）；新用户消息及其后的工具图片仍可使用总预算。显式配置总预算时保持原策略，除非另外设置历史预算。历史预算和总预算分别计算最旧前缀，取二者最大省略数。
 
 例如：3 张图片各占 6 MiB，预算为 10 MiB，字节步长为 10 MiB。超出 8 MiB，目标向上取整为 10 MiB，需移除最旧两张共 12 MiB，留下最新一张。数量超限时也可能一次省略 20 张，这是确定性步长策略，不是最少移除策略。
 
@@ -519,9 +520,10 @@ byteTarget  = ceil(excessBytes / byteQuantum) × byteQuantum
 | `ATTACHMENT_NORMALIZATION_MAX_BYTES` | 4194304 | 归一化编码软目标 |
 | `MULTIMODAL_REQUEST_IMAGE_MAX_PIXELS` | 4194304 | 请求版面积 |
 | `MULTIMODAL_REQUEST_IMAGE_MAX_BYTES` | 4194304 | 请求版编码软目标 |
-| `MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES` | 20971520 | 请求图片表示字节总量 |
+| `MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES` | 6291456 | 请求图片表示字节总量 |
+| `MULTIMODAL_MAX_HISTORICAL_REQUEST_IMAGE_BYTES` | 524288 | 最新用户消息之前的历史图片表示字节总量 |
 | `MULTIMODAL_MAX_IMAGES_PER_REQUEST` | 未设置 | 请求图片数量上限 |
-| `MULTIMODAL_IMAGE_BYTE_QUANTUM` | 10485760 | 字节省略步长 |
+| `MULTIMODAL_IMAGE_BYTE_QUANTUM` | 1048576 | 字节省略步长 |
 | `MULTIMODAL_IMAGE_COUNT_QUANTUM` | 20 | 数量省略步长 |
 | `MULTIMODAL_TEXT_PATH_SCAN` | `on` | 用户文本本地图片路径扫描 |
 | `MULTIMODAL_INLINE_MAX_BYTES` | 未设置 | 请求总图片预算的旧别名 |

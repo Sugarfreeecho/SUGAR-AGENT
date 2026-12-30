@@ -272,3 +272,122 @@ def test_fallback_before_first_delta_uses_original_candidate_policy(monkeypatch)
         assert calls == ["fixture", "backup"]
 
     asyncio.run(serve(handler, exercise))
+
+
+@pytest.mark.parametrize("async_io", [True, False])
+@pytest.mark.parametrize("wait_after_upload", [False, True])
+def test_large_body_does_not_hedge_during_upload(monkeypatch, async_io, wait_after_upload):
+    # Real HTTPX/httpcore, production facade/SDK, and an actual loopback socket
+    # with delayed reads. No live model or user's history is used.
+    import time
+    monkeypatch.setenv("MYAGENT_ASYNC_MODEL_IO", str(int(async_io)))
+    monkeypatch.setattr(models, "OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC", .15)
+    monkeypatch.setattr(models, "OPENAI_FIRST_TOKEN_HEDGE_MAX_RETRIES", 1)
+    entries, errors = [], []
+    active = set()
+    primary_body_done = []
+    primary_closed = asyncio.Event()
+    hedge_sent = asyncio.Event()
+
+    async def connection(reader, writer):
+        active.add(asyncio.current_task())
+        try:
+            heads = (await reader.readuntil(b"\r\n\r\n")).lower()
+            length = int(heads.split(b"content-length: ")[1].split(b"\r")[0])
+            entries.append(time.monotonic())
+            first = len(entries) == 1
+            if first:
+                # The 12 MiB write cannot fit in the socket/StreamReader's
+                # buffers. Hold reads for more than three hedge intervals.
+                await asyncio.sleep(.5)
+                assert len(entries) == 1, "hedge raced an unfinished body"
+            body = await reader.readexactly(length)
+            assert len(body) == length and length > 12 * 1024 * 1024
+            if first:
+                primary_body_done.append(time.monotonic())
+            if first and wait_after_upload and async_io:
+                assert await reader.read(1) == b""
+                primary_closed.set()
+            else:
+                if first and wait_after_upload:
+                    # Legacy blocking SDKs cannot always close a socket before
+                    # response headers. Let the slow primary finish late; its
+                    # result must not replace the selected retry's response.
+                    await hedge_sent.wait()
+                    await asyncio.sleep(.05)
+                tail = start_stream(writer, "chat", "late" if first and wait_after_upload else "success")
+                writer.write(tail)
+                await writer.drain()
+                if not first:
+                    hedge_sent.set()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            writer.close()
+            active.discard(asyncio.current_task())
+
+    async def exercise():
+        async with await asyncio.start_server(connection, "127.0.0.1", 0) as server:
+            candidate = candidate_for("chat", server.sockets[0].getsockname()[1])
+            result = await asyncio.wait_for(request(candidate, "x" * (12 * 1024 * 1024), False), 8)
+            assert result == "success ok"
+            if wait_after_upload and async_io:
+                await asyncio.wait_for(primary_closed.wait(), 3)
+            if active:
+                await asyncio.wait_for(asyncio.gather(*active), 3)
+            assert not errors, errors
+            assert len(entries) == (2 if wait_after_upload else 1)
+            if wait_after_upload:
+                # Actual write completion can lead the peer finishing its
+                # read by a little; allow that scheduling difference.
+                assert entries[1] - primary_body_done[0] >= .08
+
+    asyncio.run(exercise())
+
+
+def test_cancel_large_upload_and_start_next_request(monkeypatch):
+    monkeypatch.setattr(models, "OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC", .12)
+    monkeypatch.setattr(models, "OPENAI_FIRST_TOKEN_HEDGE_MAX_RETRIES", 1)
+    connected = asyncio.Event()
+    closed = asyncio.Event()
+    calls = []
+    active = set()
+
+    async def connection(reader, writer):
+        active.add(asyncio.current_task())
+        try:
+            heads = (await reader.readuntil(b"\r\n\r\n")).lower()
+            size = int(heads.split(b"content-length: ")[1].split(b"\r")[0])
+            calls.append(size)
+            if len(calls) == 1:
+                connected.set()
+                await asyncio.sleep(.35)
+                # The writer is cancelled during a backpressured large upload.
+                data = await reader.read()
+                assert len(data) < size
+                closed.set()
+            else:
+                await reader.readexactly(size)
+                writer.write(start_stream(writer, "chat", "next"))
+                await writer.drain()
+        finally:
+            writer.close()
+            active.discard(asyncio.current_task())
+
+    async def exercise():
+        async with await asyncio.start_server(connection, "127.0.0.1", 0) as server:
+            candidate = candidate_for("chat", server.sockets[0].getsockname()[1])
+            task = asyncio.create_task(request(candidate, "x" * (12 * 1024 * 1024), False))
+            await asyncio.wait_for(connected.wait(), 3)
+            await asyncio.sleep(.17)
+            assert len(calls) == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(closed.wait(), 3)
+            assert await request(candidate, "normal", False) == "next ok"
+            assert len(calls) == 2
+            if active:
+                await asyncio.wait_for(asyncio.gather(*active), 3)
+
+    asyncio.run(exercise())

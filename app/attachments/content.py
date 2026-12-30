@@ -51,13 +51,15 @@ def project_request_images(messages, *, image_enabled=True, client=None, store=N
                 if ref["attachmentId"] not in versions:
                     versions[ref["attachmentId"]] = store.read_request_image_sync(ref, request_policy(client))
         if image_states is not None:
-            from .request_budget import offloaded_image_prefix_count
+            from .request_budget import offloaded_image_prefix_count, historical_image_count
             policy = budget_policy(client)
             inputs = [b for m in messages for b in walk_images(m.get("content"), include_inline=True)]
             sizes = [b.size if isinstance(b, InlineImage) else versions[b["attachment"]["attachmentId"]].bytes
                      for b in inputs]
             lengths = [encoded_base64_length(size) for size in sizes] if policy.representation == "base64" else sizes
-            omitted = offloaded_image_prefix_count(lengths, policy)
+            omitted = offloaded_image_prefix_count(
+                lengths, policy, historical_count=historical_image_count(messages),
+            )
             for index, block in enumerate(inputs):
                 if isinstance(block, InlineImage):
                     continue

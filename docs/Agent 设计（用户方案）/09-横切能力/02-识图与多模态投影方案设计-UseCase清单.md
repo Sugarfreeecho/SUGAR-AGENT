@@ -130,7 +130,7 @@ API 识图把上传、粘贴、拖拽、本地路径、远程图片链接和工�
 
 - **触发**：本次请求图片的 base64 表示长度或出现次数超过候选 profile 的预算。
 - **预期现象**：按消息与内容顺序从最旧图片开始省略，生成可恢复文字引用；同样输入和策略得到同样结果，不修改会话历史。
-- **规则与边界**：默认 base64 总预算 20 MiB，图片数量默认不另设上限；按 DSH byte/count quantum 取整，byte quantum 大于 1 时必须严格超过目标才停止省略。模型 profile 可覆盖 `maxInlineRequestImageBytes/maxImagesPerRequest/byteQuantum/countQuantum`。
+- **规则与边界**：默认 base64 总预算 6 MiB（当前用户轮与历史合计）、最新用户消息前历史图片另限 512 KiB、字节步长 1 MiB（历史最多128 KiB），图片数量默认不另设上限；按 DSH byte/count quantum 取整，byte quantum 大于 1 时通常严格超过目标才停止省略。若舍入会丢掉符合硬预算的最后一张图片，则保留最后一张。模型 profile 可覆盖 `maxInlineRequestImageBytes/maxHistoricalRequestImageBytes/maxImagesPerRequest/byteQuantum/countQuantum`。
 - **依据**：`attachments/request_budget.py::offloaded_image_prefix_count/offload_request_images_with_policy`、`attachments/__init__.py::budget_policy`。
 
 ### UC-9B14 工具与 MCP 图片

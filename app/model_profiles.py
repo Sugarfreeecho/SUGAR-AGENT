@@ -2182,11 +2182,13 @@ def register_legacy_env_model_profile(project_root: Path, env: dict[str, Any]) -
 def normalize_image_request_policy(value):
     if not isinstance(value, dict):
         raise ValueError("image_request_policy must be an object")
-    supported = {"maxPixels", "maxBytes", "maxInlineRequestImageBytes", "maxImagesPerRequest", "byteQuantum", "countQuantum"}
+    supported = {"maxPixels", "maxBytes", "maxInlineRequestImageBytes", "maxImagesPerRequest",
+                 "maxHistoricalRequestImageBytes", "byteQuantum", "countQuantum"}
     if set(value) - supported:
         raise ValueError("Unknown image request policy field")
     for name, number in value.items():
-        minimum = 0 if name in {"maxInlineRequestImageBytes", "maxImagesPerRequest"} else 1
+        minimum = 0 if name in {"maxInlineRequestImageBytes", "maxImagesPerRequest",
+                                "maxHistoricalRequestImageBytes"} else 1
         if type(number) is not int or number < minimum:
             raise ValueError(f"{name} must be an integer >= {minimum}")
     return dict(value)

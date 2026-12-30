@@ -1346,7 +1346,8 @@ class RequestResponseLogger(httpx.Client):
         return 0
 
     def send(self, request, *args, **kwargs):
-        from agent_request_timing import mark_send_path
+        from agent_request_timing import mark_send_path, current_request_write_progress
+        write_progress = current_request_write_progress()
         mark_send_path("http_client_send_called")
         group = agent_async_http.current()
         delegate = super().send
@@ -1365,10 +1366,9 @@ class RequestResponseLogger(httpx.Client):
         if local_request_trace is not None:
             local_request_trace.mark("http_send_entered", connection["http_attempt_started"])
         mark_send_path("http_send_entered")
-        if local_request_trace is not None:
-            if current is None:
-                self.start_transport_trace()
-                current = self._armed_context()
+        if (local_request_trace is not None or write_progress is not None) and current is None:
+            self.start_transport_trace()
+            current = self._armed_context()
         if not isinstance(current, dict):
             # No trace armed on this thread: the transport metrics for this
             # request will be empty. Logged sparingly -- this is a hot path.
@@ -1415,7 +1415,12 @@ class RequestResponseLogger(httpx.Client):
             events.append({"event": name, "at_ms": at_ms})
             if name.endswith("send_request_body.started"):
                 metrics["body_started_ms"] = at_ms
+                if (write_progress is not None
+                        and getattr((info or {}).get("request"), "method", None) not in (b"CONNECT", "CONNECT")):
+                    write_progress.begin(int(metrics["request_bytes"]))
             elif name.endswith("send_request_body.complete"):
+                if write_progress is not None:
+                    write_progress.finish()
                 # NOTE: with a buffered body this fires as soon as the body is
                 # handed to the connection -- it does NOT grow with body size
                 # (measured: 491 ms at 10 KB, 285 ms at 2 MB). Read it as
@@ -1446,7 +1451,13 @@ class RequestResponseLogger(httpx.Client):
 
         _send_started = time.perf_counter()
         mark_send_path("http_transport_delegate_entered")
-        response = delegate(request, *args, **kwargs)
+        try:
+            response = delegate(request, *args, **kwargs)
+        finally:
+            # An exception/cancel during a write must never leave a retry
+            # contender marked as uploading. The logical deadline still applies.
+            if write_progress is not None:
+                write_progress.finish()
         _note_llm_connection_use()
         # Wall time of the whole delegate call: request write + server + the
         # response-header round trip. Subtracting ``server_wait_ms`` leaves the

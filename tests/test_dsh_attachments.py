@@ -654,3 +654,71 @@ def test_admit_content_fast_path_scans_nested_text_blocks(store):
     admitted = admit_content(nested, AdmissionContext(store))
     assert admitted[0]["content"][0]["type"] == "image"
     assert admitted[0]["content"][0]["attachment"]["attachmentId"].startswith("sha256:")
+
+
+def test_default_image_budget_is_bounded_and_preserves_latest(monkeypatch):
+    from attachments import budget_policy
+    for key in ("MULTIMODAL_INLINE_MAX_BYTES", "MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES",
+                "MULTIMODAL_MAX_IMAGES_PER_REQUEST", "MULTIMODAL_IMAGE_BYTE_QUANTUM",
+                "MULTIMODAL_IMAGE_COUNT_QUANTUM"):
+        monkeypatch.delenv(key, raising=False)
+    policy = budget_policy()
+    assert policy.max_bytes == 6 * 1024 * 1024
+    assert policy.byte_quantum == 1024 * 1024
+    assert policy.max_images is None
+    mib = 1024 * 1024
+    # The current image fits but a rounded byte target would otherwise
+    # discard it when the previous image is exactly one quantum.
+    assert offloaded_image_prefix_count([mib, 6 * mib], policy) == 1
+    assert offloaded_image_prefix_count([mib, 7 * mib], policy) == 2
+    assert offloaded_image_prefix_count([mib], RequestImageOffloadPolicy(max_images=0)) == 1
+    assert offloaded_image_prefix_count([mib], RequestImageOffloadPolicy(max_bytes=0)) == 1
+    assert budget_policy(SimpleNamespace(_myagent_image_request_policy={
+        "maxInlineRequestImageBytes":20*mib,"byteQuantum":10*mib,
+    })).max_bytes == 20*mib
+    # Old images may be omitted, but never changed or deleted in history.
+    lengths = [mib] * 15 + [12000] * 6
+    removed = offloaded_image_prefix_count(lengths, policy)
+    assert sum(lengths[removed:]) <= policy.max_bytes
+    assert len(lengths[removed:]) >= 6
+
+
+def test_history_images_have_a_small_separate_budget_and_current_turn_survives(store, monkeypatch):
+    from attachments import budget_policy
+    from attachments.request_budget import historical_image_count
+    monkeypatch.delenv("MULTIMODAL_INLINE_MAX_BYTES", raising=False)
+    monkeypatch.delenv("MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES", raising=False)
+    monkeypatch.delenv("MULTIMODAL_MAX_HISTORICAL_REQUEST_IMAGE_BYTES", raising=False)
+    policy = budget_policy()
+    assert policy.max_historical_bytes == 512 * 1024
+    mib = 1024 * 1024
+    lengths = [128 * 1024] * 32 + [3*mib]
+    removed = offloaded_image_prefix_count(lengths, policy, historical_count=32)
+    assert len(lengths) - removed >= 1
+    assert sum(lengths[removed:32]) <= policy.max_historical_bytes
+    assert sum(lengths[removed:]) <= policy.max_bytes
+    assert offloaded_image_prefix_count([mib], policy, historical_count=1) == 1
+    assert offloaded_image_prefix_count([mib], policy, historical_count=0) == 0
+    override = budget_policy(SimpleNamespace(_myagent_image_request_policy={"maxInlineRequestImageBytes":20*mib}))
+    assert override.max_historical_bytes is None
+    explicit = budget_policy(SimpleNamespace(_myagent_image_request_policy={
+        "maxInlineRequestImageBytes":20*mib,"maxHistoricalRequestImageBytes":0,
+    }))
+    assert explicit.max_historical_bytes == 0
+    ref = save(store)
+    messages = [
+        {"role":"user","content":[{"type":"image","attachment":ref}]},
+        {"role":"assistant","content":"old"},
+        {"role":"user","content":[{"type":"text","text":"new"},{"type":"image","attachment":ref}]},
+        {"role":"tool","tool_call_id":"a","content":[{"type":"image","attachment":ref}]},
+    ]
+    assert historical_image_count(messages) == 1
+    original = json.dumps(messages)
+    states = []
+    client = SimpleNamespace(_myagent_image_request_policy={"maxHistoricalRequestImageBytes":0})
+    wire = project_request_images(messages, store=store, client=client, language="en", image_states=states)
+    assert "image omitted to fit" in json.dumps(wire[0])
+    assert wire[2]["content"][-1]["type"] == "image_url"
+    assert wire[3]["content"][-1]["type"] == "image_url"
+    assert [row["state"] for row in states] == ["omitted_budget","prepared","prepared"]
+    assert json.dumps(messages) == original

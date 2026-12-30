@@ -481,13 +481,14 @@ Chat Completions 将工具图片抽取到连续工具结果之后的 user 消息
 | `ATTACHMENT_NORMALIZATION_MAX_BYTES` | 4194304 |
 | `MULTIMODAL_REQUEST_IMAGE_MAX_PIXELS` | 4194304 |
 | `MULTIMODAL_REQUEST_IMAGE_MAX_BYTES` | 4194304 |
-| `MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES` | 20971520（base64 表示后的长度） |
+| `MULTIMODAL_MAX_INLINE_REQUEST_IMAGE_BYTES` | 6291456（base64 表示后的长度，当前轮和历史合计上限 6 MiB） |
+| `MULTIMODAL_MAX_HISTORICAL_REQUEST_IMAGE_BYTES` | 524288（最新用户消息之前的历史图片 base64 上限，512 KiB） |
 | `MULTIMODAL_MAX_IMAGES_PER_REQUEST` | 未设置时数量不限 |
-| `MULTIMODAL_IMAGE_BYTE_QUANTUM` | 10485760 |
+| `MULTIMODAL_IMAGE_BYTE_QUANTUM` | 1048576 |
 | `MULTIMODAL_IMAGE_COUNT_QUANTUM` | 20 |
 | `MULTIMODAL_TEXT_PATH_SCAN` | `on`；`off` 关闭文本图片路径扫描 |
 
-`MULTIMODAL_INLINE_MAX_BYTES` 保留为请求总图片预算的弃用别名，新变量优先。音频/视频单文件上限独立使用 `MULTIMODAL_NON_IMAGE_MAX_BYTES`（默认 10 MiB）。model profile 可用 `image_request_policy` 中的 `maxPixels`、`maxBytes`、`maxInlineRequestImageBytes`、`maxImagesPerRequest`、`byteQuantum`、`countQuantum` 覆盖请求策略，备用模型单独应用自己的策略。编码字节数为软目标，质量阶梯全部超限时保留最小档，再交给请求总预算处理。
+`MULTIMODAL_INLINE_MAX_BYTES` 保留为请求总图片预算的弃用别名，新变量优先。音频/视频单文件上限独立使用 `MULTIMODAL_NON_IMAGE_MAX_BYTES`（默认 10 MiB）。model profile 可用 `image_request_policy` 中的 `maxPixels`、`maxBytes`、`maxInlineRequestImageBytes`、`maxHistoricalRequestImageBytes`、`maxImagesPerRequest`、`byteQuantum`、`countQuantum` 覆盖请求策略，备用模型单独应用自己的策略。编码字节数为软目标，质量阶梯全部超限时保留最小档，再交给请求总预算处理。
 
 接受 PNG/JPEG/WebP/GIF；旧本地 BMP 转为 PNG 后准入。归一化执行 EXIF 旋转、8 位 sRGB、去元数据、等比缩放及质量阶梯；动画取首帧、保留有效透明通道。旧 `local_file` 和 data URL 在消息入口懒迁移，引用不随源文件后续修改而改变。旧会话读取并重新保存时更新，原历史不做破坏性批量重写。
 

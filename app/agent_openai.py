@@ -2493,6 +2493,7 @@ def run_chat_completion_stream_worker(
     try:
         from agent_request_timing import (
             current_request_trace, mark_send_path, new_send_path, send_path_scope,
+            RequestWriteProgress, request_write_scope,
         )
 
         local_trace = current_request_trace()
@@ -2584,6 +2585,7 @@ def run_chat_completion_stream_worker(
             active_streams: Dict[str, Any] = {}
             active_streams_lock = threading.Lock()
             in_flight_roles: set[str] = set()
+            write_progress_by_role: Dict[str, RequestWriteProgress] = {}
             race_cancelled = threading.Event()
             group = agent_async_http.current()
             race_results = agent_async_http.RaceQueue() if group else Queue()
@@ -2716,6 +2718,8 @@ def run_chat_completion_stream_worker(
                     if not request_budget.claim():
                         return False
                     in_flight_roles.add(request_role)
+                    progress = RequestWriteProgress()
+                    write_progress_by_role[request_role] = progress
                 path = new_send_path(request_role)
                 if path is not None:
                     path.mark("thread_scheduled")
@@ -2728,7 +2732,7 @@ def run_chat_completion_stream_worker(
                             transport_observer.start_transport_trace()
                         except Exception:
                             logger.debug("Unable to arm attempt trace", exc_info=True)
-                    with send_path_scope(request_role, path=path):
+                    with send_path_scope(request_role, path=path), request_write_scope(progress):
                         open_until_first_token(request_role)
 
                 if group:
@@ -2750,6 +2754,22 @@ def run_chat_completion_stream_worker(
                 attempt_hedges_started = 0
                 outcomes: Dict[str, Tuple[str, Any]] = {}
                 winner: Optional[Tuple[str, str, Any]] = None
+
+                def next_hedge_delay() -> Optional[float]:
+                    timeout = OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC
+                    if (hedges_used >= first_token_hedge_limit or timeout <= 0
+                            or len(in_flight_roles) >= OPENAI_MAX_INFLIGHT_REQUESTS
+                            or request_budget.exhausted):
+                        return None
+                    elapsed = time.monotonic() - race_started_at
+                    delay = max(0.0, timeout * (attempt_hedges_started + 1) - elapsed)
+                    # The wall clock alone cannot distinguish a slow
+                    # upload from a slow model. For observed large HTTP
+                    # bodies, start the response-wait budget at write end.
+                    for role in in_flight_roles:
+                        delay = max(delay, write_progress_by_role[role].hedge_delay(timeout))
+                    return delay
+
                 while winner is None:
                     if time.monotonic() >= logical_deadline_at:
                         raise TimeoutError(
@@ -2764,17 +2784,12 @@ def run_chat_completion_stream_worker(
                             close_stream_quietly(pending_stream)
                         put_stream_timing("aborted_waiting_first_token", attempt=attempt + 1)
                         return
-                    elapsed = time.monotonic() - race_started_at
+
                     try:
                         result = race_results.get_nowait()
                     except Empty:
-                        if (
-                            hedges_used < first_token_hedge_limit
-                            and OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC > 0
-                            and elapsed
-                            >= OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC
-                            * (attempt_hedges_started + 1)
-                        ):
+                        hedge_delay = next_hedge_delay()
+                        if hedge_delay is not None and hedge_delay <= 0.0:
                             next_hedge_index = hedges_used + 1
                             hedge_role = f"hedge_{next_hedge_index}"
                             if start_first_token_request(hedge_role):
@@ -2800,20 +2815,9 @@ def run_chat_completion_stream_worker(
                         wait_timeout = 0.05
                         if group and (cancel_via_task or should_abort is None):
                             wait_timeout = max(0.001, logical_deadline_at - time.monotonic())
-                        if (
-                            hedges_used < first_token_hedge_limit
-                            and OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC > 0
-                            and len(in_flight_roles) < OPENAI_MAX_INFLIGHT_REQUESTS
-                            and not request_budget.exhausted
-                        ):
-                            next_hedge_at = (
-                                OPENAI_FIRST_TOKEN_HEDGE_TIMEOUT_SEC
-                                * (attempt_hedges_started + 1)
-                            )
-                            wait_timeout = min(
-                                wait_timeout,
-                                max(0.001, next_hedge_at - elapsed),
-                            )
+                        hedge_delay = next_hedge_delay()
+                        if hedge_delay is not None:
+                            wait_timeout = min(wait_timeout, max(0.001, hedge_delay))
                         try:
                             result = race_results.get(timeout=wait_timeout)
                         except Empty:
