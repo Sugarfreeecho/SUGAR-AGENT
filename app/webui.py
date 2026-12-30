@@ -160,7 +160,7 @@ _WORKSPACE_MEDIA_MIME_OVERRIDES = {
 
 # SSE 响应头：降低反向代理/浏览器对小块的缓冲
 _SSE_HEADERS = {
-    "Cache-Control": "no-cache, no-transform",
+    "Cache-Control": "no-store, no-cache, no-transform",
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
@@ -11428,6 +11428,19 @@ fastapi_app.state.remote_control_gateway = _remote_control_gateway
 from fastapi.responses import RedirectResponse as _RedirectResponse
 @fastapi_app.middleware("http")
 async def _config_check(req: _Request, call_next):
+    response = await _checked_response(req, call_next)
+    path = req.url.path
+    if path == "/sessions" or path.startswith(("/sessions/", "/runtime-v2/sessions/", "/api/sessions/")):
+        # Applies to errors and redirects too. Never materialize a streaming body.
+        directives = [item.strip() for item in response.headers.get("Cache-Control", "").split(",")]
+        if "no-store" not in directives:
+            response.headers["Cache-Control"] = "no-store" + (
+                ", no-transform" if "no-transform" in directives else ""
+            )
+    return response
+
+
+async def _checked_response(req: _Request, call_next):
     p = req.url.path
     from local_access import (
         attach_local_token_cookie as _attach_local_token_cookie,

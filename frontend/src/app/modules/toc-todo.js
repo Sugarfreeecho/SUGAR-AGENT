@@ -366,7 +366,7 @@ function rebuildToc(options) {
                 turns = tocTurnsCacheBySession.get(sid) || [];
             } else {
                 try {
-                    const r = await fetch('/sessions/' + encodeURIComponent(sid) + '/user_turns');
+                    const r = await fetch('/sessions/' + encodeURIComponent(sid) + '/user_turns', { cache: 'no-store' });
                     if (epoch !== tocRebuildEpoch || sid !== currentSessionId) return;
                     if (r.ok) {
                         const j = await r.json();

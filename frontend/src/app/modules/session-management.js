@@ -1304,7 +1304,7 @@ async function refreshSingleSessionRow(sessionId) {
 async function refreshSingleSessionRowInner(sessionId) {
     if (!sessionId || !sessionsList) return;
     try {
-        const response = await fetch('/sessions/' + encodeURIComponent(sessionId));
+        const response = await fetch('/sessions/' + encodeURIComponent(sessionId), { cache: 'no-store' });
         if (!response.ok) return;
         const sess = await response.json();
         if (!sess || !sess.id) return;
@@ -1953,6 +1953,7 @@ async function fetchWithTimeout(url, options, timeoutMs, consume) {
     }
     const timer = setTimeout(function () { if (!abortReason) abortReason = 'timeout'; controller.abort(); }, ms);
     const nextOptions = Object.assign({}, options, { signal: controller.signal });
+    if (/^\/(?:runtime-v2\/|api\/)?sessions(?:[/?#]|$)/.test(url)) nextOptions.cache = 'no-store';
     try {
         const response = await fetch(url, nextOptions);
         // Keep cancellation and the deadline alive while a JSON body is read.

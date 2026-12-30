@@ -413,7 +413,7 @@ async function openSessionSearchHit(sid, hit) {
         var target = null;
         if (hit && hit.ref) {
             var response = await fetch('/sessions/' + encodeURIComponent(sid) + '/search-hit?ref=' + encodeURIComponent(hit.ref)
-                + '&source_version=' + encodeURIComponent(hit.source_version) + '&offset=' + encodeURIComponent(hit.match_offset || 0));
+                + '&source_version=' + encodeURIComponent(hit.source_version) + '&offset=' + encodeURIComponent(hit.match_offset || 0), { cache: 'no-store' });
             target = await response.json();
             if (!response.ok) throw new Error(target.error || '无法定位命中内容');
         }

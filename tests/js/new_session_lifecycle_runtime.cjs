@@ -61,6 +61,7 @@ const pendingStorage = new Map();
 const legacyStorage = new Map();
 let welcomeDirectoryClickHandler = null;
 const ctx = vm.createContext({
+  sessionsList: null,
   console: { warn() {}, error: console.error.bind(console), log: console.log.bind(console) },
   Promise,
   String,

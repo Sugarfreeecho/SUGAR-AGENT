@@ -10070,7 +10070,7 @@ async function refreshContextTokensFromServer(sid, seq, force) {
     // 补取机会在这里消费：只有真的发出去了才算用过，被在途请求挡下的那次不算。
     if (force) contextBreakdownRefetchTried[sid] = true;
     try {
-        const r = await fetch('/sessions/' + encodeURIComponent(sid) + '/context_tokens');
+        const r = await fetch('/sessions/' + encodeURIComponent(sid) + '/context_tokens', { cache: 'no-store' });
         const j = await r.json();
         if (tokenVersion != null && tokenVersion !== getContextTokenVersion(sid)) return;
         if (r.ok && j && j.ok && j.estimated != null && j.estimated >= 0) {
@@ -10778,7 +10778,7 @@ async function loadHistoryWindowAroundEventIndex(sessionId, eventIndex, opts) {
         var url = '/sessions/' + encodeURIComponent(sid)
             + '/messages?turns=' + encodeURIComponent(String(turns))
             + '&target_index=' + encodeURIComponent(String(Math.floor(ei)));
-        var response = await fetch(url);
+        var response = await fetch(url, { cache: 'no-store' });
         var data = await response.json().catch(function () { return null; });
         if (!response.ok || !data || typeof data !== 'object' || !Array.isArray(data.events)) return false;
         if (sid !== currentSessionId) return false;
@@ -11669,6 +11669,7 @@ async function getUiEventCount(sessionId, opts) {
         let r;
         try {
             r = await fetch('/sessions/' + encodeURIComponent(sid) + '/messages/count', {
+                cache: 'no-store',
                 signal: controller.signal
             });
         } finally {
@@ -12370,7 +12371,7 @@ function rebuildToc(options) {
                 turns = tocTurnsCacheBySession.get(sid) || [];
             } else {
                 try {
-                    const r = await fetch('/sessions/' + encodeURIComponent(sid) + '/user_turns');
+                    const r = await fetch('/sessions/' + encodeURIComponent(sid) + '/user_turns', { cache: 'no-store' });
                     if (epoch !== tocRebuildEpoch || sid !== currentSessionId) return;
                     if (r.ok) {
                         const j = await r.json();
@@ -23635,8 +23636,8 @@ async function refreshHumanInteractions(sessionId, options) {
     var refreshEpoch = ++state.refreshEpoch;
     try {
         var responses = await Promise.all([
-            fetch('/sessions/' + encodeURIComponent(sid) + '/interactions?status=pending&include_descendants=1'),
-            fetch('/sessions/' + encodeURIComponent(sid) + '/approvals?status=pending&include_descendants=1'),
+            fetch('/sessions/' + encodeURIComponent(sid) + '/interactions?status=pending&include_descendants=1', { cache: 'no-store' }),
+            fetch('/sessions/' + encodeURIComponent(sid) + '/approvals?status=pending&include_descendants=1', { cache: 'no-store' }),
         ]);
         if (!responses[0].ok || !responses[1].ok) throw new Error('HTTP ' + responses[0].status + '/' + responses[1].status);
         var payloads = await Promise.all([responses[0].json(), responses[1].json()]);
@@ -26569,7 +26570,7 @@ async function refreshSingleSessionRow(sessionId) {
 async function refreshSingleSessionRowInner(sessionId) {
     if (!sessionId || !sessionsList) return;
     try {
-        const response = await fetch('/sessions/' + encodeURIComponent(sessionId));
+        const response = await fetch('/sessions/' + encodeURIComponent(sessionId), { cache: 'no-store' });
         if (!response.ok) return;
         const sess = await response.json();
         if (!sess || !sess.id) return;
@@ -27218,6 +27219,7 @@ async function fetchWithTimeout(url, options, timeoutMs, consume) {
     }
     const timer = setTimeout(function () { if (!abortReason) abortReason = 'timeout'; controller.abort(); }, ms);
     const nextOptions = Object.assign({}, options, { signal: controller.signal });
+    if (/^\\/(?:runtime-v2\\/|api\\/)?sessions(?:[/?#]|$)/.test(url)) nextOptions.cache = 'no-store';
     try {
         const response = await fetch(url, nextOptions);
         // Keep cancellation and the deadline alive while a JSON body is read.
@@ -30530,7 +30532,7 @@ async function openSessionSearchHit(sid, hit) {
         var target = null;
         if (hit && hit.ref) {
             var response = await fetch('/sessions/' + encodeURIComponent(sid) + '/search-hit?ref=' + encodeURIComponent(hit.ref)
-                + '&source_version=' + encodeURIComponent(hit.source_version) + '&offset=' + encodeURIComponent(hit.match_offset || 0));
+                + '&source_version=' + encodeURIComponent(hit.source_version) + '&offset=' + encodeURIComponent(hit.match_offset || 0), { cache: 'no-store' });
             target = await response.json();
             if (!response.ok) throw new Error(target.error || '无法定位命中内容');
         }
@@ -31353,7 +31355,7 @@ async function fetchSessionEventStream(url, controller) {
     var timer = null;
     try {
         return await Promise.race([
-            fetch(url, { signal: controller.signal }),
+            fetch(url, { cache: 'no-store', signal: controller.signal }),
             new Promise(function (_resolve, reject) {
                 timer = setTimeout(function () {
                     var error = new Error('SSE connection timeout after ' + SSE_CONNECT_TIMEOUT_MS + 'ms');
@@ -33845,7 +33847,7 @@ async function cancelSteerMessage(sessionId, item) {
 async function fetchSteerStatus(sessionId, item) {
     var steerId = String(item && item.steerId || '');
     if (!sessionId || !steerId) return null;
-    var r = await fetch('/sessions/' + encodeURIComponent(sessionId) + '/steer/' + encodeURIComponent(steerId));
+    var r = await fetch('/sessions/' + encodeURIComponent(sessionId) + '/steer/' + encodeURIComponent(steerId), { cache: 'no-store' });
     var j = await r.json().catch(function () { return null; });
     if (!r.ok || !j || !j.ok) return null;
     return j.item || null;
@@ -33864,7 +33866,7 @@ async function recoverSteerForRestart(sessionId, item) {
 async function syncFollowupQueueFromServer(sessionId) {
     var sid = String(sessionId || '');
     if (!sid || followupServerSyncInFlight[sid]) return followupServerSyncInFlight[sid] || null;
-    followupServerSyncInFlight[sid] = fetch('/sessions/' + encodeURIComponent(sid) + '/steer?include_terminal=true')
+    followupServerSyncInFlight[sid] = fetch('/sessions/' + encodeURIComponent(sid) + '/steer?include_terminal=true', { cache: 'no-store' })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (payload) {
             if (!payload || !payload.ok || !Array.isArray(payload.items)) return;

@@ -85,3 +85,17 @@ test('background sidebar refreshes are traced and owned loads end only once',asy
     assert(rt.rows().filter(row=>row.event==='request_end').every(row=>row.route==='state'&&row.status==='success'));
   } finally {rt.dispose();}
 });
+
+test('diagnostic and ordinary session reads bypass the browser cache', async () => {
+  const calls = [];
+  const rt = setup(async (url, options) => {
+    calls.push([url, options.cache]);
+    return {ok:true,status:200,json:async()=>({})};
+  });
+  try {
+    await rt.c.diagnostics.fetchJSON(null,'/sessions/state',{},3000);
+    await rt.c.fetchWithTimeout('/sessions/s/history_snapshot',{},3000);
+    await rt.c.fetchWithTimeout('/assets/example.js',{cache:'force-cache'},3000);
+    assert.deepEqual(calls.map(c=>c[1]),['no-store','no-store','force-cache']);
+  } finally { rt.dispose(); }
+});

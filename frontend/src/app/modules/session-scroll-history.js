@@ -234,7 +234,7 @@ async function refreshContextTokensFromServer(sid, seq, force) {
     // 补取机会在这里消费：只有真的发出去了才算用过，被在途请求挡下的那次不算。
     if (force) contextBreakdownRefetchTried[sid] = true;
     try {
-        const r = await fetch('/sessions/' + encodeURIComponent(sid) + '/context_tokens');
+        const r = await fetch('/sessions/' + encodeURIComponent(sid) + '/context_tokens', { cache: 'no-store' });
         const j = await r.json();
         if (tokenVersion != null && tokenVersion !== getContextTokenVersion(sid)) return;
         if (r.ok && j && j.ok && j.estimated != null && j.estimated >= 0) {
@@ -942,7 +942,7 @@ async function loadHistoryWindowAroundEventIndex(sessionId, eventIndex, opts) {
         var url = '/sessions/' + encodeURIComponent(sid)
             + '/messages?turns=' + encodeURIComponent(String(turns))
             + '&target_index=' + encodeURIComponent(String(Math.floor(ei)));
-        var response = await fetch(url);
+        var response = await fetch(url, { cache: 'no-store' });
         var data = await response.json().catch(function () { return null; });
         if (!response.ok || !data || typeof data !== 'object' || !Array.isArray(data.events)) return false;
         if (sid !== currentSessionId) return false;
@@ -1833,6 +1833,7 @@ async function getUiEventCount(sessionId, opts) {
         let r;
         try {
             r = await fetch('/sessions/' + encodeURIComponent(sid) + '/messages/count', {
+                cache: 'no-store',
                 signal: controller.signal
             });
         } finally {

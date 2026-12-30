@@ -101,3 +101,23 @@ def test_metrics_index_is_lightweight_and_cached_separately(client, monkeypatch)
         assert response.headers["cache-control"] == "no-store"
         assert response.json() == {"ok": True, "data": {"sessions": [{"session_id": "s", "session_name": "Chat"}]}}
     assert len(calls) == 1
+
+
+def test_dynamic_session_responses_bypass_http_cache(client, monkeypatch):
+    import webui
+
+    async def state(include_archived):
+        return {"archived": include_archived}
+
+    monkeypatch.setattr(webui, "_sessions_state_payload_async", state)
+    response = client.get("/sessions/state?ui_request_id=timing", headers={"X-Request-ID": "timing"})
+    assert response.status_code == 200 and response.json() == {"archived": False}
+    assert response.headers["x-request-id"] == "timing"
+    assert "no-store" in response.headers["cache-control"]
+    for path in ("/sessions/state?include_archived=invalid", "/sessions/s/missing-route",
+                 "/runtime-v2/sessions/s/events?limit=-1"):
+        error = client.get(path)
+        assert error.status_code in (404, 422)
+        assert "no-store" in error.headers["cache-control"]
+    assert {"no-transform", "no-store"} <= set(webui._SSE_HEADERS["Cache-Control"].split(", "))
+    assert webui._SSE_HEADERS["X-Accel-Buffering"] == "no"

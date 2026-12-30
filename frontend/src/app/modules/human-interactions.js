@@ -1818,8 +1818,8 @@ async function refreshHumanInteractions(sessionId, options) {
     var refreshEpoch = ++state.refreshEpoch;
     try {
         var responses = await Promise.all([
-            fetch('/sessions/' + encodeURIComponent(sid) + '/interactions?status=pending&include_descendants=1'),
-            fetch('/sessions/' + encodeURIComponent(sid) + '/approvals?status=pending&include_descendants=1'),
+            fetch('/sessions/' + encodeURIComponent(sid) + '/interactions?status=pending&include_descendants=1', { cache: 'no-store' }),
+            fetch('/sessions/' + encodeURIComponent(sid) + '/approvals?status=pending&include_descendants=1', { cache: 'no-store' }),
         ]);
         if (!responses[0].ok || !responses[1].ok) throw new Error('HTTP ' + responses[0].status + '/' + responses[1].status);
         var payloads = await Promise.all([responses[0].json(), responses[1].json()]);

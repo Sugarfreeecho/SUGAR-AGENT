@@ -24,7 +24,8 @@ function fixture() {
     setTimeout(callback, delay) { const id = nextTimer++; timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
     currentSessionId: 's', navigator: { onLine: true },
-    sessionStore: { ui: {}, getActiveRunInfo: () => ({ run_id: 'run' }) },
+    sessionStreamAttachments: new Set(), seedTurnAnchorFromStream() {},
+    sessionStore: { ui: {}, isTerminalRun: () => false, getActiveRunInfo: () => ({ run_id: 'run' }) },
     runtimeTakeoverBySession: Object.create(null),
     executionRecoveryBySession: new Map(), streamHistoryRecoveryBySession: new Set(),
     getSessionRunState: () => run,
@@ -37,7 +38,7 @@ function fixture() {
     requestExtensionStateConvergence() {}, resetLlmState() {}, initRunFinalTracking() {},
     finalizeLlmStreamChunks() {}, finalizeProgressStreamChunks() {},
     setSendButtonState() {}, syncSessionListIndicatorClasses() {}, appendLog() {},
-    refreshSingleSessionRow: async () => {}, reconcileRunStateFromServer: async () => {},
+    refreshSingleSessionRow: async () => ({run_active:active}), reconcileRunStateFromServer: async () => {},
     getUiEventCount: async () => 0, getRunAbortReason: () => '',
     applyContextTokenLabelForCurrentSession() {},
     scheduleFinalVisibleAfterRunIfEnabled() {},
@@ -47,6 +48,7 @@ function fixture() {
     document: { dispatchEvent() {} }, CustomEvent: class {},
     consumeAgentSseResponse: async (_response, ctx) => { ctx.terminalSeen = true; },
     fetch: (_url, options) => {
+      assert.equal(options.cache, 'no-store');
       requests++;
       return new Promise((_resolve, reject) => {
         options.signal.addEventListener('abort', () => {

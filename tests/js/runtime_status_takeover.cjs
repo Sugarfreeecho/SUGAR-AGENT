@@ -31,7 +31,13 @@ async function main() {
     getSessionRunState: () => null,
     setSessionServerStreamActive: (_sid, active) => { if (active) activeMarks += 1; },
     resetStreamReconnectState: () => { reconnectResets += 1; },
-    refreshSingleSessionRow: async () => { refreshes += 1; },
+    isServerStreamActive: () => true,
+    sessionStore: {getActiveRunInfo: () => ({run_id:'active'}), isTerminalRun: () => false},
+    refreshSingleSessionRow: async sid => {
+      refreshes += 1;
+      assert.equal(sid, 's1');
+      return {run_active:true};
+    },
     attachSessionEventStream: async () => {
       attaches += 1;
       await new Promise(resolve => { releaseAttach = resolve; });
@@ -50,8 +56,9 @@ async function main() {
 
   context.maybeTakeOverActiveRuntimeSession({ active_session_ids: ['s1'] });
   context.maybeTakeOverActiveRuntimeSession({ active_session_ids: ['s1'] });
+  await flush();
   assert.equal(attaches, 1, 'overlapping heartbeats must share one takeover');
-  assert.equal(activeMarks, 1);
+  assert.equal(activeMarks, 0, 'heartbeat must await authoritative detail, not mark a stale run active');
   assert.equal(reconnectResets, 1);
   assert.equal(refreshes, 1);
   releaseAttach();

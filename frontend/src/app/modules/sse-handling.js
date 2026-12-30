@@ -408,7 +408,7 @@ async function fetchSessionEventStream(url, controller) {
     var timer = null;
     try {
         return await Promise.race([
-            fetch(url, { signal: controller.signal }),
+            fetch(url, { cache: 'no-store', signal: controller.signal }),
             new Promise(function (_resolve, reject) {
                 timer = setTimeout(function () {
                     var error = new Error('SSE connection timeout after ' + SSE_CONNECT_TIMEOUT_MS + 'ms');
@@ -2900,7 +2900,7 @@ async function cancelSteerMessage(sessionId, item) {
 async function fetchSteerStatus(sessionId, item) {
     var steerId = String(item && item.steerId || '');
     if (!sessionId || !steerId) return null;
-    var r = await fetch('/sessions/' + encodeURIComponent(sessionId) + '/steer/' + encodeURIComponent(steerId));
+    var r = await fetch('/sessions/' + encodeURIComponent(sessionId) + '/steer/' + encodeURIComponent(steerId), { cache: 'no-store' });
     var j = await r.json().catch(function () { return null; });
     if (!r.ok || !j || !j.ok) return null;
     return j.item || null;
@@ -2919,7 +2919,7 @@ async function recoverSteerForRestart(sessionId, item) {
 async function syncFollowupQueueFromServer(sessionId) {
     var sid = String(sessionId || '');
     if (!sid || followupServerSyncInFlight[sid]) return followupServerSyncInFlight[sid] || null;
-    followupServerSyncInFlight[sid] = fetch('/sessions/' + encodeURIComponent(sid) + '/steer?include_terminal=true')
+    followupServerSyncInFlight[sid] = fetch('/sessions/' + encodeURIComponent(sid) + '/steer?include_terminal=true', { cache: 'no-store' })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (payload) {
             if (!payload || !payload.ok || !Array.isArray(payload.items)) return;
