@@ -20,6 +20,8 @@ const { createNotificationBridge } = require('./notifications')
 const { removeLegacyElectronShortcuts } = require('./desktop-shortcuts')
 const { openWorkspacePath } = require('./local-paths')
 const { createLifecycleBridge } = require('./lifecycle-bridge')
+const { persistentLayout } = require('./persistent-layout')
+const { createBackendLog } = require('./backend-log')
 
 const HOST = '127.0.0.1'
 const BASE_PORT = Number(process.env.SUGARAGENT_PORT || 8192)
@@ -129,28 +131,35 @@ function resolveLayout(refresh = false) {
   // 保持源码目录关系：workspace/ 与 app/、python/ 同级。
   // 只读安装目录沿用用户目录兜底，不依赖启动快捷方式的工作目录。
   const cwd = writable ? RUNTIME_DIR : USER_DIR
-  layout = {
+  const profile = persistentLayout({ runtime: RUNTIME_DIR, user: USER_DIR, env: process.env, platform: process.platform })
+  const candidate = {
     writable,
     workDir: path.join(cwd, 'workspace'),
     logDir: path.join(USER_DIR, 'app-logs'),
     cwd,
+    ...profile,
   }
   // Use the backend's path resolver before seeding or exposing native actions.
   const probe = spawnSync(PYTHON_EXE, [path.join(RUNTIME_DIR, 'app', 'workspace_paths.py'),
-    '--project-root', RUNTIME_DIR, '--work-dir', layout.workDir, '--log-dir', layout.logDir], {
+    '--project-root', RUNTIME_DIR, '--work-dir', candidate.workDir, '--log-dir', candidate.logDir, ...(profile ? ['--check-host-site', profile.hostSite] : [])], {
     cwd,
-    env: { ...process.env, WORK_DIR: process.env.WORK_DIR || layout.workDir, LOG_DIR: process.env.LOG_DIR || layout.logDir, MYAGENT_DOTENV_OVERRIDE: '1', PYTHONUTF8: '1' },
+    env: { ...process.env, WORK_DIR: process.env.WORK_DIR || candidate.workDir, LOG_DIR: process.env.LOG_DIR || candidate.logDir, MYAGENT_DOTENV_OVERRIDE: '1', PYTHONUTF8: '1' },
     encoding: 'utf8', windowsHide: true, timeout: 10000,
   })
   try {
     if (probe.status !== 0) throw new Error('path probe failed')
     const paths = JSON.parse(probe.stdout)
     if (!path.isAbsolute(paths.work_dir) || !path.isAbsolute(paths.skills_dir) || !path.isAbsolute(paths.log_dir)) throw new Error('invalid configured paths')
-    Object.assign(layout, { workDir: paths.work_dir, skillsDir: paths.skills_dir, logDir: paths.log_dir })
+    if (profile && (paths.work_dir !== profile.workDir || paths.skills_dir !== path.join(profile.workDir, 'skills'))) {
+      throw new Error('工作区与持久目录配置冲突')
+    }
+    Object.assign(candidate, { workDir: paths.work_dir, skillsDir: paths.skills_dir, logDir: paths.log_dir })
   } catch (error) {
+    if (profile) throw error
     log(`工作目录配置读取失败，使用默认路径：${error.message}`)
   }
   if (!writable) log('安装目录不可写：后端将使用用户目录作为工作根')
+  layout = candidate
   return layout
 }
 
@@ -191,6 +200,7 @@ function backendEnv() {
     MYAGENT_SERVER_PORT: String(activePort),
     MYAGENT_SUPERVISOR_PID: String(process.pid || ''),
     WORK_DIR: current.workDir,
+    ...(current.hostSite ? { AGENT_HOST_SITE_DIR: current.hostSite } : {}),
     SKILLS_DIR: current.skillsDir || path.join(current.workDir, 'skills'),
     LOG_DIR: current.logDir,
     ...(lifecycleBridge ? lifecycleBridge.environment() : {}),
@@ -216,15 +226,24 @@ function seedWorkspace() {
 
 function openBackendLog() {
   ensureLogDir()
-  const name = `backend-${new Date().toISOString().slice(0, 10)}.log`
-  backendLogFile = path.join(LOG_DIR, name)
-  backendLogStream = fs.createWriteStream(backendLogFile, { flags: 'a' })
-  backendLogStream.on('error', error => log(`后端日志写入失败：${error.message}`))
-  return backendLogStream
+  const stream = createBackendLog(LOG_DIR, { warn: error => log(`后端日志写入或归档失败：${error.message}`) })
+  backendLogStream = stream
+  backendLogFile = stream.currentPath
+  stream.on('rotate', file => {
+    if (backendLogStream === stream) backendLogFile = file
+  })
+  return stream
 }
 
 /** 与源码版“运行日志”一致：在独立终端中实时追踪后端输出并按级别着色。 */
 function openBackendLogs() {
+  if (backendLogFile && !fs.existsSync(backendLogFile)) {
+    // A closed generation may already be compressed. Never recreate a
+    // misleading empty .log or race an exclusive open during startup.
+    if (fs.existsSync(backendLogFile + '.gz')) shell.showItemInFolder(backendLogFile + '.gz')
+    else shell.openPath(LOG_DIR).catch(() => {})
+    return true
+  }
   if (!IS_WINDOWS) {
     // macOS 没有 PowerShell 彩色查看器，用“控制台”应用打开当前日志文件。
     ensureLogDir()
@@ -980,7 +999,7 @@ if (!gotLock) {
     if (quitting) return
     if (!ready) {
       const message = backend ? '内置服务在 180 秒内未就绪。' : '内置服务启动失败或已退出。'
-      fatal(`${message}\n日志：${path.join(LOG_DIR, `backend-${new Date().toISOString().slice(0, 10)}.log`)}`)
+      fatal(`${message}\n日志：${backendLogFile || LOG_DIR}`)
       return
     }
     const initialActivation = pendingActivation

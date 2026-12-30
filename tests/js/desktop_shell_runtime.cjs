@@ -166,6 +166,11 @@ function shellHarness({ argv = [], configured = true, reused = true, packaged = 
         calls.pathOpen = { options, payload }
         return Promise.resolve({ ok: true, path: 'D:\\validated.txt' })
       } },
+      './persistent-layout': require('../../packaging/electron/persistent-layout'),
+      './backend-log': { createBackendLog: dir => {
+        const file = path.win32.join(dir, 'backend-test.log')
+        return Object.assign(fakeFs.createWriteStream(file), { currentPath: file })
+      } },
       './desktop-shortcuts': { removeLegacyElectronShortcuts() {} },
       './lifecycle-bridge': { createLifecycleBridge: callbacks => { calls.lifecycleCallbacks = callbacks; return ({
         newInstance: () => 'test-instance', environment: () => ({ MYAGENT_LIFECYCLE_INSTANCE_ID: 'test-instance' }),

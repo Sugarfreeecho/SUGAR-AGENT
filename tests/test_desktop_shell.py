@@ -18,6 +18,8 @@ def test_electron_shell_runtime():
         pytest.skip("Node.js is unavailable")
     result = subprocess.run(
         [node, "--test", str(ROOT / "tests/js/desktop_shell_runtime.cjs"),
+         str(ROOT / "tests/js/backend_log.cjs"),
+         str(ROOT / "tests/js/persistent_layout.cjs"),
          str(ROOT / "tests/js/desktop_notifications.cjs"),
          str(ROOT / "tests/js/desktop_local_paths.cjs"),
          str(ROOT / "tests/js/desktop_path_delegation.cjs"),
@@ -146,3 +148,29 @@ def test_toast_xml_escapes_target_query_separator():
     source = (ROOT / "app/notify_ui_closed.ps1").read_text(encoding="utf-8")
     assert "$safeLaunchUri = [System.Security.SecurityElement]::Escape($OpenUiLaunchUri)" in source
     assert 'launch="$safeLaunchUri"' in source
+
+@pytest.mark.skipif(os.sys.platform != "darwin", reason="fresh Mac desktop layout")
+def test_persistent_layout_path_and_host_site_probes(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is unavailable")
+    runtime, user = tmp_path / "runtime", tmp_path / "user"
+    (runtime / "app").mkdir(parents=True)
+    user.mkdir(mode=0o700)
+    probe = """const { persistentLayout } = require('./packaging/electron/persistent-layout')
+const [runtime,user] = process.argv.slice(1)
+console.log(JSON.stringify(persistentLayout({runtime,user,env:{SUGARAGENT_NEW_PROFILE:"1"},platform:process.platform})))
+"""
+    data = json.loads(subprocess.check_output([node, "-e", probe, runtime, user], cwd=ROOT))
+    env = {"HOME": str(tmp_path), "WORK_DIR": data["workDir"], "AGENT_HOST_SITE_DIR": data["hostSite"]}
+    command = [os.sys.executable, "-B", ROOT / "app/workspace_paths.py", "--project-root", runtime,
+               "--check-host-site", data["hostSite"]]
+    paths = json.loads(subprocess.check_output(command, env=env))
+    assert Path(paths["sessions_dir"]) == Path(data["workDir"]) / "sessions"
+    result = subprocess.check_output([os.sys.executable, "-B", "-c",
+                                      "import host_site; print(host_site.ensure_host_site_on_path())"],
+                                     cwd=ROOT / "app", env=env, text=True)
+    assert result.strip() == data["hostSite"]
+    (runtime / "app/.env").write_text("AGENT_HOST_SITE_DIR=/elsewhere\n")
+    assert subprocess.run(command, env=env, capture_output=True).returncode != 0
+    assert not (runtime / ".config").exists()

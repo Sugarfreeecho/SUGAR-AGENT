@@ -58,7 +58,15 @@ if __name__ == "__main__":
     parser.add_argument("--work-dir", help="Fallback when WORK_DIR is not configured")
     parser.add_argument("--log-dir", help="Fallback when LOG_DIR is not configured")
     parser.add_argument("--sandbox", action="store_true", help="Include protected paths for ACL provisioning")
+    parser.add_argument("--check-host-site", help="Check a fresh desktop profile for conflicting overrides")
     args = parser.parse_args()
+    if args.check_host_site:
+        primary = Path(args.project_root) / "app" / ".env"
+        if primary.is_file():
+            from dotenv import dotenv_values
+            for key, value in dotenv_values(primary).items():
+                if key.lstrip("\ufeff") == "AGENT_HOST_SITE_DIR" and value != args.check_host_site:
+                    parser.error("configured host site differs from desktop profile")
     paths = configured_paths(args.project_root, default_work_dir=args.work_dir, default_log_dir=args.log_dir)
     result: dict[str, object] = dict(paths)
     if args.sandbox:
