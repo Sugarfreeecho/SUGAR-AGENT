@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -29,8 +30,69 @@ inventory = profile.inventory
 sha = profile.sha
 
 
-def safe_tree(root):
-    """Accept relative links only inside their own namespace. Never follow external aliases."""
+def _venv_launcher(item, workspace, legacy, candidate):
+    """A venv may reference only the same installed, ABI-checked interpreter."""
+    if (item.parent.name != "bin" or not item.is_relative_to(workspace)
+            or not re.fullmatch(r"python(?:3(?:\.\d+)?)?", item.name)):
+        return False
+    config = item.parent.parent / "pyvenv.cfg"
+    if config.is_symlink() or not config.is_file():
+        return False
+    link = item
+    seen = set()
+    while link.is_symlink() and link not in seen:
+        seen.add(link)
+        name = os.readlink(link)
+        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", name):
+            link = link.parent / name
+            continue
+        if not re.fullmatch(r"python3(?:\.\d+)?", Path(name).name):
+            return False
+        relative = Path("python/bin") / Path(name).name
+        if name != str(legacy / relative):
+            return False
+        for base in (legacy, candidate):
+            exe = (base / relative).resolve(strict=True)
+            if (exe.parent != base / "python/bin" or not exe.is_file()
+                    or not re.fullmatch(r"python3(?:\.\d+)?", exe.name)
+                    or not os.access(exe, os.X_OK)):
+                return False
+        return True
+    return False
+
+
+def detach_browser_locks(stage):
+    """Retain stale Chromium IPC links beside the staged profile, never activate them."""
+    workspace = stage / "workspace"
+    require_plain(workspace)
+    saved = stage.parent / "retained-browser-links"
+    for name in ("TempOutput", ".trash"):
+        base = workspace / name
+        require_plain(base)
+        if not base.is_dir():
+            continue
+        for folder, _, files in os.walk(base, followlinks=False):
+            directory = Path(folder)
+            cookie, socket = directory / "SingletonCookie", directory / "SingletonSocket"
+            if not (cookie.is_symlink() and socket.is_symlink()):
+                continue
+            if (not os.readlink(cookie).isdigit() or Path(os.readlink(socket)).name != "SingletonSocket"
+                    or not any(p.startswith("com.google.") for p in Path(os.readlink(socket)).parts)):
+                continue
+            if name == "TempOutput" and not (
+                    (directory / "Local State").is_file() and (directory / "Default").is_dir()):
+                continue
+            # Never follow a socket, even in a browser profile from another Mac.
+            for leaf in ("SingletonCookie", "SingletonSocket", "SingletonLock", "RunningChromeVersion"):
+                path = directory / leaf
+                if path.is_symlink():
+                    destination = saved / path.relative_to(stage)
+                    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    move(path, destination)
+
+
+def safe_tree(root, *, legacy=None, candidate=None):
+    """Only internal relative links, except verified venv launchers in the workspace."""
     require_plain(root)
     if not root.is_dir():
         raise ValueError(f"missing state directory: {root}")
@@ -39,6 +101,8 @@ def safe_tree(root):
         if info.st_uid != os.getuid():
             raise ValueError(f"文件属主不匹配: {item}")
         if stat.S_ISLNK(info.st_mode):
+            if legacy and candidate and _venv_launcher(item, root / "workspace", legacy, candidate):
+                continue
             if os.path.isabs(os.readlink(item)) or not item.resolve(strict=True).is_relative_to(root):
                 raise ValueError(f"指向外部的链接: {item}")
         elif not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode):
@@ -369,6 +433,56 @@ def check_user_layers(root, code, old_info, new_info):
                 raise ValueError(f"机主与新版 Python 发行包同名: {name}")
 
 
+def relocate_search_indexes(stage, source, destination):
+    """Re-key only derived file references on the private copy, keeping FTS row IDs."""
+    relative = Path("workspace/sessions")
+    sessions = stage / relative
+    if not sessions.exists():
+        return
+    if sessions.resolve() != sessions:
+        raise ValueError("redirected session index")
+    for name in (".history-search-global.sqlite3", ".history-search-global-v4.sqlite3"):
+        db = sessions / name
+        if not db.exists():
+            continue
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            part = sessions / (name + suffix)
+            require_plain(part)
+            if part.exists() and (not part.is_file() or part.stat().st_nlink != 1):
+                raise ValueError("unsafe search index file")
+        conn = sqlite3.connect(db.as_uri() + "?mode=rw", uri=True)
+        try:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger'").fetchone():
+                raise ValueError("unexpected search index triggers")
+            rows = conn.execute("SELECT path,size,mtime,ctime FROM files").fetchall()
+            for key, size, mtime, ctime in rows:
+                original = Path(key)
+                if not original.is_relative_to(source / relative) or ".." in original.parts:
+                    continue
+                tail = original.relative_to(source)
+                copy_path = stage / tail
+                if copy_path.resolve() != copy_path or not copy_path.is_file():
+                    continue
+                replacement = str(destination / tail)
+                if conn.execute("SELECT 1 FROM docs WHERE path=? LIMIT 1", (replacement,)).fetchone():
+                    raise ValueError("existing search index destination")
+                # Never mark stale projections fresh. A known-current file has
+                # identical verified bytes, but cloning changes its inode ctime.
+                new_ctime = ctime
+                if original.resolve() == original and original.is_file():
+                    old, new = original.stat(), copy_path.stat()
+                    if ((old.st_size, old.st_mtime_ns, old.st_ctime_ns) == (size, mtime, ctime)
+                            and (new.st_size, new.st_mtime_ns) == (size, mtime)):
+                        new_ctime = new.st_ctime_ns
+                conn.execute("UPDATE files SET path=?,ctime=? WHERE path=?", (replacement, new_ctime, key))
+                conn.execute("UPDATE docs SET path=? WHERE path=?", (replacement, key))
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def migrate(backup, stage, source, runtime, user, full):
     old = backup / "legacy"
     saved = backup / "desktop-profile" / profile.NAME
@@ -440,7 +554,9 @@ def migrate(backup, stage, source, runtime, user, full):
             copy(backup / "fallback-workspace", stage / "workspace", full)
             previous.append(str(user))
         (stage / "python-overlay").mkdir(mode=0o700)
-        safe_tree(stage)
+        detach_browser_locks(stage)
+        safe_tree(stage, legacy=source, candidate=runtime)
+        relocate_search_indexes(stage, source, user / profile.NAME)
         restored = plugin_state(old / "plugins", runtime, stage, info, full)
         for site in (old / "python/lib").glob("python*/site-packages"):
             merge_site(site, runtime / site.relative_to(old), stage / "python-overlay", info)
@@ -451,7 +567,7 @@ def migrate(backup, stage, source, runtime, user, full):
                     raise ValueError(f"未知凭据类型: {name}")
                 (stage / name).chmod(0o600)
     profile.prepare(stage, previous=previous, runtime=runtime)
-    safe_tree(stage)
+    safe_tree(stage, legacy=source, candidate=runtime)
     check_user_layers(stage, runtime, info, target)
     profile.validate(stage)
     return previous, restored
