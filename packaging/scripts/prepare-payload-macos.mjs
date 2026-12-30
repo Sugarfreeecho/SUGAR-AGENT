@@ -17,6 +17,7 @@
  *   node scripts/prepare-payload-macos.mjs                 # 当前架构
  *   node scripts/prepare-payload-macos.mjs --arch arm64    # 指定架构（arm64 / x64）
  *   node scripts/prepare-payload-macos.mjs --python /path/to/python3.10
+ *   node scripts/prepare-payload-macos.mjs --slim-python   # 仅单架构构建，签名前精简
  *   node scripts/prepare-payload-macos.mjs --skip-deps     # 复用已装好的 site-packages
  *   node scripts/prepare-payload-macos.mjs --output build/payload-test
  *
@@ -25,6 +26,7 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -44,13 +46,14 @@ const REPO = path.resolve(PACKAGING, '..')
 const BUILD = path.join(PACKAGING, 'build')
 const REQUIREMENTS = path.join(PACKAGING, 'requirements.desktop.txt')
 const PACKAGE_JSON = JSON.parse(fs.readFileSync(path.join(PACKAGING, 'package.json'), 'utf8'))
-const PYTHON_BUILD_ENV = { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' }
+const PYTHON_BUILD_ENV = { ...process.env, PYTHONPATH: '', PYTHONNOUSERSITE: '1', PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' }
 
 const flags = new Set(process.argv.slice(2))
 const argValue = name => {
   const index = process.argv.indexOf(name)
   return index > 0 ? process.argv[index + 1] : null
 }
+const SLIM_PYTHON = flags.has('--slim-python')
 const SKIP_DEPS = flags.has('--skip-deps')
 const ARCH = argValue('--arch') || process.arch
 const OUTPUT = path.resolve(PACKAGING, argValue('--output') || 'build/payload')
@@ -100,7 +103,7 @@ function inventory(root) {
 // ------------------------------------------------------------------ python ---
 
 function pythonProbe(exe, code) {
-  const result = capture(exe, ['-c', code], { env: PYTHON_BUILD_ENV })
+  const result = capture(exe, ['-I', '-B', '-S', '-c', code], { env: PYTHON_BUILD_ENV })
   if (result.status !== 0) throw new Error(`无法执行 ${exe}：${(result.stderr || '').trim()}`)
   return result.stdout.trim()
 }
@@ -217,6 +220,12 @@ function copyPythonBase(exe, info, destination) {
     `lib/python${version}/test`, `lib/python${version}/idle_test`,
     `lib/python${version}/tkinter/test`, 'share/man', 'share/doc',
   ])
+  // Fresh builds bootstrap pip from the standard library. Never import
+  // third-party packages or stale rg from the build interpreter.
+  if (!SKIP_DEPS) {
+    excludedPrefixes.add(`lib/python${version}/site-packages`)
+    excludedPrefixes.add('bin/rg')
+  }
   log(`· 复制 Python ${info.version} 基座（${basePrefix}）…`)
   fs.cpSync(basePrefix, destination, {
     recursive: true,
@@ -409,7 +418,7 @@ function installDependencies(pythonBinary, sitePackages) {
     log('· 跳过依赖安装（--skip-deps），复用现有 site-packages')
     return
   }
-  ensurePip(pythonBinary)
+  ensurePip(pythonBinary, sitePackages)
   fs.mkdirSync(sitePackages, { recursive: true })
   const args = [
     '-B', '-m', 'pip', 'install',
@@ -426,11 +435,26 @@ function installDependencies(pythonBinary, sitePackages) {
 }
 
 /** python-build-standalone 通常自带 pip；个别精简构建需要先 ensurepip。 */
-function ensurePip(pythonBinary) {
-  if (capture(pythonBinary, ['-m', 'pip', '--version']).status === 0) return
+function ensurePip(pythonBinary, sitePackages) {
+  if (capture(pythonBinary, ['-I', '-B', '-m', 'pip', '--version'], { env: PYTHON_BUILD_ENV }).status === 0) return
   log('· 载荷解释器缺少 pip，尝试 ensurepip…')
-  const result = capture(pythonBinary, ['-m', 'ensurepip', '--upgrade'], { stdio: 'inherit' })
-  if (result.status !== 0) throw new Error('解释器既没有 pip 也无法 ensurepip；请改用 uv 安装的 Python 3.10')
+  // Use a staging root so PEP 668 remains in force on uv interpreters.
+  // Only transfer bootstrapped wheels into the newly created payload.
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'sugaragent-bootstrap-'))
+  try {
+    const result = capture(pythonBinary, ['-I', '-B', '-m', 'ensurepip', '--root', stage, '--upgrade'],
+      { env: PYTHON_BUILD_ENV, stdio: 'inherit' })
+    const source = path.join(stage, fs.realpathSync(path.dirname(sitePackages)), 'site-packages')
+    if (result.status !== 0 || !fs.existsSync(path.join(source, 'pip'))) {
+      throw new Error('无法从独立解释器的 ensurepip 创建隔离依赖层')
+    }
+    fs.cpSync(source, sitePackages, {
+      recursive: true, errorOnExist: true, force: false,
+      filter: file => path.basename(file) !== '__pycache__' && !/\.py[co]$/.test(file),
+    })
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true })
+  }
 }
 
 /** 只拷贝插件源码：node_modules / 虚拟环境由各自的安装步骤处理。 */
@@ -480,6 +504,27 @@ function ensureRipgrep(root, sitePackages) {
   fs.chmodSync(existing, 0o755)
   log(`· 已安装 ripgrep：${path.relative(path.dirname(root), existing)}`)
   return existing
+}
+
+function stagePythonLayer(pythonBinary) {
+  const marker = path.join(OUTPUT, '.python-layer-staging')
+  fs.writeFileSync(marker, 'new-payload', {flag:'wx', mode:0o600})
+  try {
+    const result = capture(pythonBinary, [
+      '-I', '-B', '-S', path.join(HERE, 'stage-python-macos.py'), OUTPUT,
+      ARCH === 'arm64' ? 'arm64' : 'x86_64', SLIM_PYTHON ? 'slim' : 'inventory',
+    ], { env: PYTHON_BUILD_ENV })
+    if (result.status !== 0) throw new Error(String(result.stderr || 'Python layer validation failed'))
+    const layer = JSON.parse(result.stdout)
+    const expected = argValue('--python-layer-sha256')
+    if (flags.has('--python-layer-sha256') && expected !== layer.sha256) {
+      throw new Error('Python 依赖层与期望摘要不符')
+    }
+    log(`· 内置 Python 层 ${layer.sha256}（${layer.files} 文件）`)
+    return { ...layer, source: SKIP_DEPS ? 'reused' : 'desktop-requirements', requirements: sha256(REQUIREMENTS) }
+  } finally {
+    fs.unlinkSync(marker)
+  }
 }
 
 function resolveSkillsDir(pythonBinary) {
@@ -594,6 +639,8 @@ async function main() {
     bytecode = cleanupPyc(OUTPUT)
     log(`· 清理松散字节码：${bytecode.files} 文件`)
   }
+  // Hash the actual shipped tree after cleanup, before any signing.
+  const pythonLayer = stagePythonLayer(payloadPython)
   verifyImports(payloadPython, sitePackages)
 
   const pythonVersion = pythonProbe(payloadPython, 'import platform;print(platform.python_version())')
@@ -606,6 +653,7 @@ async function main() {
     arch: ARCH,
     builtAt: new Date().toISOString(),
     python: pythonVersion,
+    pythonLayer,
     dependencies: dependenciesList(payloadPython),
     skills: { mode: 'allowlist', packaged: skills.packaged.map(skill => skill.name) },
     plugins: pluginSelection.packaged.map(item => ({ id: item.name, tier: item.tier })),

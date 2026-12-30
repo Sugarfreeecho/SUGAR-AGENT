@@ -70,7 +70,8 @@ function assertHost() {
 }
 
 function preparePayload(arch) {
-  run(process.execPath, [path.join(HERE, 'prepare-payload-macos.mjs'), '--arch', arch], { cwd: PACKAGING })
+  run(process.execPath, [path.join(HERE, 'prepare-payload-macos.mjs'), '--arch', arch,
+    ...(flag('--slim-python') ? ['--slim-python'] : [])], { cwd: PACKAGING })
 }
 
 function icons() {
