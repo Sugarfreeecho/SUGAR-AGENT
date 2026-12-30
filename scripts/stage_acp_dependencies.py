@@ -4,7 +4,7 @@ Caller supplies one trusted lock's selected package entries and the matching,
 already integrity-checked extractions for the current user, platform and ABI.
 The lock's tarball digest is an identity constraint, not proof of extraction.
 Do not use the result as a complete node_modules tree. Discard a failed stage.
-This module is intentionally not invoked on startup, update or user npm trees.
+scripts.managed_acp invokes this only in an unpublished, offline npm install.
 """
 from __future__ import annotations
 
@@ -41,11 +41,7 @@ def _inventory(root: Path):
     return tuple(out)
 
 
-def stage_zod(source: Path, destination: Path, packages: dict) -> dict:
-    """Preserve every resolver path. Copy on write when available, never hard-link."""
-    source = source.resolve(strict=True)
-    if destination.resolve().is_relative_to(source):
-        raise ValueError("stage must be outside the input tree")
+def _plan(source, packages):
     plan = []
     for rel, locked in packages.items():
         if (not _PACKAGE.fullmatch(rel) or locked.get("hasInstallScript") or locked.get("link")
@@ -59,6 +55,15 @@ def stage_zod(source: Path, destination: Path, packages: dict) -> dict:
             raise ValueError("package identity mismatch or install hooks")
         key = (meta["version"], locked["integrity"], entries)
         plan.append((rel, key))
+    return plan
+
+
+def stage_zod(source: Path, destination: Path, packages: dict) -> dict:
+    """Preserve every resolver path. Copy on write when available, never hard-link."""
+    source = source.resolve(strict=True)
+    if destination.resolve().is_relative_to(source):
+        raise ValueError("stage must be outside the input tree")
+    plan = _plan(source, packages)
     destination.mkdir(mode=0o700, exist_ok=False)
     report = dict(matchingPackages=0, clonedFiles=0, clonedBytes=0, copiedFiles=0)
     staged = {}
@@ -87,4 +92,30 @@ def stage_zod(source: Path, destination: Path, packages: dict) -> dict:
         if _inventory(target) != key[2]:
             raise ValueError("staged tree does not match verified extraction")
         staged.setdefault(key, target)
+    return report
+
+
+def _share_installed_leaves(source: Path, scratch: Path, packages: dict) -> dict:
+    """Only replace verified peers inside a newly installed private generation."""
+    report = dict(matchingPackages=0, clonedFiles=0, clonedBytes=0)
+    peers = {}
+    for rel, key in _plan(source, packages):
+        target = source / rel
+        peer = peers.setdefault(key, target)
+        if peer == target:
+            continue
+        report["matchingPackages"] += 1
+        for path, _, digest in key[2]:
+            if digest is None:
+                continue
+            candidate = scratch / "candidate"
+            if not clone_file(peer / path, candidate):
+                continue  # npm already supplied a separate regular file.
+            if hashlib.sha256(candidate.read_bytes()).digest() != digest:
+                raise ValueError("peer changed during installation")
+            report["clonedFiles"] += 1
+            report["clonedBytes"] += candidate.stat().st_size
+            os.replace(candidate, target / path)
+        if _inventory(target) != key[2]:
+            raise ValueError("cloned package differs from npm extraction")
     return report
