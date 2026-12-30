@@ -80,7 +80,7 @@ def _bundled_plugins_root() -> Path:
     return Path(__file__).resolve().parents[1] / "plugins"
 
 
-def _plugin_installer():
+def _plugin_installer(plugin_id=""):
     """Keep lifecycle writes in a user/configured root, never bundled source."""
 
     try:
@@ -90,6 +90,15 @@ def _plugin_installer():
 
     discovery_dirs = tuple(plugin_manager().discovery_dirs)
     bundled = _bundled_plugins_root().resolve()
+    from mac_profile import PACKAGED, CODE
+    if PACKAGED:
+        available = [p for p in discovery_dirs if not Path(p).resolve().is_relative_to(CODE.parents[2])]
+        if not available:
+            raise ValueError("没有可写的外置插件目录")
+        owner = plugin_manager().plugin_root(plugin_id) if plugin_id else None
+        writable = next((p for p in available if owner and Path(owner).resolve().parent == Path(p).resolve()),
+                        available[-1])
+        return PluginInstaller(discovery_dirs, install_root=writable)
     writable = next(
         (
             path
@@ -1380,7 +1389,7 @@ def install_plugin(
 
 def uninstall_plugin(plugin_id: str) -> Dict[str, Any]:
     get_plugin_runtime_registry().invalidate()
-    installer = _plugin_installer()
+    installer = _plugin_installer(plugin_id)
     result = installer.uninstall(plugin_id)
     reload_extensions(release_disabled_leases=True)
     return result
@@ -1388,7 +1397,7 @@ def uninstall_plugin(plugin_id: str) -> Dict[str, Any]:
 
 def install_plugin_dependencies(plugin_id: str) -> Dict[str, Any]:
     get_plugin_runtime_registry().invalidate()
-    installer = _plugin_installer()
+    installer = _plugin_installer(plugin_id)
     result = installer.install_dependencies(plugin_id)
     invalidate_extension_caches()
     return result

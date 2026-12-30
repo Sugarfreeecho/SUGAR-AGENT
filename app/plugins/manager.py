@@ -110,19 +110,33 @@ def default_discovery_dirs() -> tuple[Path, ...]:
     """Resolve configurable project and user plugin search roots."""
 
     project_root = Path(__file__).resolve().parents[2]
+    from mac_profile import DATA, PACKAGED, remap
     def resolve(raw: str) -> Path:
         value = Path(raw.strip()).expanduser()
+        if PACKAGED and (value == Path("plugins") or value == project_root / "plugins"):
+            return project_root / "plugins"
+        if PACKAGED:
+            return remap(value).resolve()
         return (value if value.is_absolute() else project_root / value).resolve()
+    def expand(items):
+        roots = []
+        for item in items:
+            roots.append(item)
+            if PACKAGED and item == project_root / "plugins":
+                roots.append(DATA / "plugins")
+        return tuple(dict.fromkeys(roots))
     configured = os.getenv("PLUGINS_DIRS", "").strip()
     if configured:
-        return tuple(
+        return expand(
             resolve(item)
             for item in configured.split(os.pathsep)
             if item.strip()
         )
     single = os.getenv("PLUGINS_DIR", "").strip()
     if single:
-        return (resolve(single),)
+        return expand([resolve(single)])
+    if PACKAGED:
+        return (project_root / "plugins", DATA / "plugins", _user_plugins_dir())
     return (project_root / "plugins", _user_plugins_dir())
 
 
@@ -131,7 +145,8 @@ def default_state_path() -> Path:
     if configured:
         path = Path(configured).expanduser()
         return (path if path.is_absolute() else Path(__file__).resolve().parents[2] / path).resolve()
-    project_root = Path(__file__).resolve().parents[2]
+    from mac_profile import DATA
+    project_root = DATA
     return _migrate_legacy_path(
         config_path(project_root, "plugins-state.json"),
         project_root / ".myagent" / "plugins-state.json",

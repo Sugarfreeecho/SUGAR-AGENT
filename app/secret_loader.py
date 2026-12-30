@@ -21,7 +21,11 @@ XOR_KEY = b"MyAgent2026Secret"
 
 def _get_project_root() -> Path:
     """获取项目根目录（app/的上级）"""
-    return Path(__file__).resolve().parent.parent
+    if __package__:
+        from .mac_profile import DATA
+    else:
+        from mac_profile import DATA
+    return DATA
 
 def _decrypt(encrypted_data: bytes) -> str:
     """Base64解码 + XOR解密"""
@@ -39,7 +43,7 @@ def load_encrypted_config() -> dict:
     # 查找config.bin文件
     candidates = [
         _get_project_root() / "config.bin",
-        Path(__file__).resolve().parent / "config.bin",
+        _get_project_root() / "app/config.bin",
     ]
     
     for config_file in candidates:

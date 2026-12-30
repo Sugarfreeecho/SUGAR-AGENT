@@ -140,6 +140,10 @@ def sensitive_path(path: Path) -> bool:
 
 
 def security_control_path(path: Path) -> bool:
+    from mac_profile import DATA, PACKAGED
+    if PACKAGED and (any(is_within(path, DATA / folder) for folder in (
+            "app", ".config", ".sugaragent", ".myagent", "python-site")) or path == DATA / "config.bin"):
+        return True
     controller_root = Path(__file__).resolve().parent
     app_root = controller_root.parent
     mailbox = str(os.getenv("MYAGENT_LIFECYCLE_STATE_PATH") or "").strip()

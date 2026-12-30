@@ -5,8 +5,21 @@ const path = require('node:path')
 // Only for a supervised, fresh Mac install. No user-controlled paths in the
 // marker. A missing generation, partial initialization or override is an error,
 // never permission to seed an empty replacement for an existing workspace.
-function persistentLayout({runtime, user, env, platform}) {
+function persistentLayout({runtime, user, env, platform, python, spawnSync}) {
   if (platform !== 'darwin') return null
+  if (python) {
+    fs.mkdirSync(user, {recursive:true, mode:0o700})
+    const probe = spawnSync(python, ['-I', '-B', path.join(runtime, 'app', 'mac_profile.py'), user], {
+      env, encoding:'utf8', timeout:30000, cwd:user,
+    })
+    if (probe.status !== 0) throw new Error('无法确认外置用户目录或升级未完成，请用升级脚本检查并恢复。')
+    const result = JSON.parse(probe.stdout)
+    if (result.cwd !== path.join(user, 'runtime-data-v1') ||
+        ['workDir','skillsDir','logDir','hostSite'].some(k => !path.isAbsolute(result[k]))) {
+      throw new Error('无效的用户数据目录')
+    }
+    return { ...result, writable:false }
+  }
   const root = path.join(user, 'runtime-data-v1')
   const marker = path.join(user, '.sugaragent-profile')
   const stat = dir => fs.lstatSync(dir, {throwIfNoEntry:false})

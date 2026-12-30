@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import mac_profile
+mac_profile.activate()
+
 import ssl_bypass  # SSL certificate bypass
 
 import asyncio
@@ -72,6 +75,19 @@ if __name__ == "__main__":
     
     # 确保配置正确加载，避免重启后400/401错误
     refresh_executor_client_from_env()
+
+    # Exercise the installed imports and real configuration without starting
+    # lifespan tasks, recovering an unfinished run, or binding a server.
+    import sys
+    if sys.argv[1:] == ["--check-profile"]:
+        import json
+        from agent_harness import WORK_DIR, LOG_DIR, PROJECT_ROOT, dotenv_file_path
+        from plugins.manager import default_discovery_dirs, default_state_path
+        from host_site import host_site_dir
+        print(json.dumps(dict(root=str(PROJECT_ROOT), workspace=str(WORK_DIR), logs=str(LOG_DIR),
+                              dotenv=str(dotenv_file_path()), hostSite=str(host_site_dir()),
+                              pluginState=str(default_state_path()), plugins=list(map(str, default_discovery_dirs())))))
+        raise SystemExit(0)
 
     _listen_host = "127.0.0.1"
     # 桌面版/多实例支持：允许用 MYAGENT_SERVER_PORT 覆盖监听端口（默认仍是 8192）。

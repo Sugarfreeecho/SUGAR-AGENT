@@ -313,8 +313,9 @@ def _readable_roots(workspace: Path | None, session_id: str = "") -> list[Path]:
     try:
         from agent_harness import PROJECT_ROOT, SKILLS_DIR
 
-        roots.append(PROJECT_ROOT / "app")
-        roots.append(PROJECT_ROOT / "plugins")
+        from mac_profile import CODE
+        roots.append(CODE / "app")
+        roots.append(CODE / "plugins")
         roots.append(SKILLS_DIR)
     except Exception:
         runtime_root = Path(__file__).resolve().parents[2]

@@ -61,8 +61,10 @@ const EXPLICIT_PYTHON = argValue('--python') || process.env.SUGARAGENT_MAC_PYTHO
 const SKIP_BROWSER = flags.has('--skip-browser')
 
 const APP_EXCLUDE_NAMES = new Set(['__pycache__', '.pytest_cache', '.mypy_cache', 'logs'])
-const APP_EXCLUDE_REL = new Set(['.env', '.env.local', '.env.production', '.requirements.installed'])
-const PLUGIN_EXCLUDE_NAMES = new Set(['__pycache__', '.pytest_cache', 'node_modules', '.venv', 'venv'])
+const APP_EXCLUDE_REL = new Set(['.env', '.env.local', '.env.production', '.requirements.installed',
+  'config.bin', 'model_profiles.json', 'mcp_servers.json', 'hooks.json', 'tool_search.json'])
+const PLUGIN_EXCLUDE_NAMES = new Set(['__pycache__', '.pytest_cache', 'node_modules', '.venv', 'venv',
+  '.myagent-runtime', '.env', '.state', 'state.json', 'state.db', 'state.sqlite', 'state.sqlite3'])
 
 function log(message) {
   process.stdout.write(`${message}\n`)
@@ -648,6 +650,7 @@ async function main() {
   const manifest = {
     schemaVersion: 1,
     product: PACKAGE_JSON.productName || 'SugarAgent',
+    persistentLayout: 2,
     version: PACKAGE_JSON.version,
     platform: 'darwin',
     arch: ARCH,

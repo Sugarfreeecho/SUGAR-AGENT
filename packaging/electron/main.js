@@ -127,6 +127,12 @@ let layout = null
 function resolveLayout(refresh = false) {
   if (refresh) layout = null
   if (layout) return layout
+  if (process.platform === 'darwin') {
+    // Never probe writability inside a signed bundle, even with a transient file.
+    layout = persistentLayout({ runtime: RUNTIME_DIR, user: USER_DIR, env: process.env,
+      platform: process.platform, python: PYTHON_EXE, spawnSync })
+    return layout
+  }
   const writable = runtimeIsWritable()
   // 保持源码目录关系：workspace/ 与 app/、python/ 同级。
   // 只读安装目录沿用用户目录兜底，不依赖启动快捷方式的工作目录。
@@ -200,6 +206,7 @@ function backendEnv() {
     MYAGENT_SERVER_PORT: String(activePort),
     MYAGENT_SUPERVISOR_PID: String(process.pid || ''),
     WORK_DIR: current.workDir,
+    ...(process.platform === 'darwin' ? { PYTHONDONTWRITEBYTECODE: '1', PYTHONNOUSERSITE: '1' } : {}),
     ...(current.hostSite ? { AGENT_HOST_SITE_DIR: current.hostSite } : {}),
     SKILLS_DIR: current.skillsDir || path.join(current.workDir, 'skills'),
     LOG_DIR: current.logDir,
@@ -521,7 +528,7 @@ async function waitForBackend(timeoutMs = 180000, child = backend) {
 
 const CONFIG_PROBE = [
   'import sys',
-  'sys.path.insert(0, "app")',
+  'sys.path.insert(0, sys.argv[1])',
   'from pathlib import Path',
   'try:',
   '    import model_profiles as mp',
@@ -533,7 +540,7 @@ const CONFIG_PROBE = [
 
 /** 用应用自身的判定逻辑判断是否已完成模型配置。 */
 function isConfigured() {
-  const result = spawnSync(PYTHON_EXE, ['-c', CONFIG_PROBE], {
+  const result = spawnSync(PYTHON_EXE, ['-c', CONFIG_PROBE, path.dirname(APP_ENTRY)], {
     cwd: resolveLayout().cwd,
     env: backendEnv(),
     encoding: 'utf8',

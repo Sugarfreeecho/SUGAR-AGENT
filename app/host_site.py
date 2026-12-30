@@ -32,6 +32,12 @@ def host_site_dir(root: Path | str | None = None) -> Path:
     if override:
         return Path(override).expanduser().resolve()
     base = Path(root).resolve() if root is not None else ROOT
+    if __package__:
+        from .mac_profile import DATA, PACKAGED
+    else:
+        from mac_profile import DATA, PACKAGED
+    if PACKAGED and base == ROOT:
+        return DATA / SITE_DIR_NAME
     return config_dir(base) / SITE_DIR_NAME
 
 

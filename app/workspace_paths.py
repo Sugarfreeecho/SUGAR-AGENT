@@ -22,6 +22,15 @@ def configured_paths(project_root: Path | str | None = None, *,
                      default_log_dir: Path | str | None = None) -> dict[str, str]:
     root = Path(project_root or Path(__file__).resolve().parents[1]).resolve()
     values = dict(os.environ if environment is None else environment)
+    if __package__:
+        from . import mac_profile
+    else:
+        import mac_profile
+    if mac_profile.PACKAGED and root == mac_profile.CODE:
+        info = mac_profile.initialize()
+        resolved = mac_profile.paths(mac_profile.DATA, root, info["previous"], values)
+        return dict(work_dir=resolved["WORK_DIR"], skills_dir=resolved["SKILLS_DIR"],
+                    log_dir=resolved["LOG_DIR"], sessions_dir=str(Path(resolved["WORK_DIR"]) / "sessions"))
     primary = root / "app" / ".env"
     if primary.is_file():
         from dotenv import dotenv_values

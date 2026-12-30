@@ -42,6 +42,7 @@ import httpx
 from openai import OpenAI
 import threading
 import model_profiles
+import mac_profile
 import agent_async_http
 from agent_local_timing import local_timed
 import cpu_pressure
@@ -92,6 +93,8 @@ def _utc_from_timestamp(ts: float) -> str:
 
 def dotenv_file_path() -> Path:
     """与分发包一致的可写 .env：exe 同级（打包）；源码为项目根。"""
+    if mac_profile.PACKAGED:
+        return mac_profile.DATA / "app/.env"
     if getattr(sys, "frozen", False):
         try:
             return Path(sys.executable).resolve().parent / ".env"
@@ -106,6 +109,10 @@ def load_app_dotenv() -> None:
                      if key.startswith("MYAGENT_LIFECYCLE_") or key in {
                          "MYAGENT_SUPERVISOR_PID", "MYAGENT_TRAY_PID", "MYAGENT_SERVER_PORT"}}
     primary = dotenv_file_path()
+    if mac_profile.PACKAGED:
+        launch_values.update(mac_profile.environment())
+        launch_values.update({key: os.environ[key] for key in (
+            "HOME", "PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE") if key in os.environ})
     # Normal app startup keeps the historical "app/.env wins" behavior.  A
     # child process that deliberately supplies an isolated WORK_DIR (for
     # example the UI verifier) can opt out so its explicit environment is not
@@ -118,7 +125,8 @@ def load_app_dotenv() -> None:
     }
     if primary.is_file():
         dotenv.load_dotenv(primary, override=override_primary)
-    dotenv.load_dotenv(override=False)
+    if not mac_profile.PACKAGED:
+        dotenv.load_dotenv(override=False)
     for key in list(os.environ):
         if key.startswith("MYAGENT_LIFECYCLE_") and key not in launch_values:
             os.environ.pop(key, None)
@@ -131,7 +139,7 @@ refresh_request_recovery_config_from_env()
 
 # ==================== 运行配置（非模型项来自 .env，模型项来自 profile）====================
 # 工程根目录（app/ 的上级）；兼容旧名 PROJECT_ROOT
-PROJECT_ROOT = _PROJECT_ROOT.parent
+PROJECT_ROOT = mac_profile.data_root(_PROJECT_ROOT.parent)
 
 
 def _register_legacy_dotenv_model_profile() -> dict:
@@ -213,7 +221,7 @@ def session_work_dir_override(metadata: Optional[dict] = None) -> str:
     raw = str(metadata.get("work_dir") or "").strip()
     try:
         path = Path(raw).expanduser()
-        return str(Path(os.path.abspath(str(path)))) if raw and path.is_absolute() else ""
+        return str(mac_profile.remap(Path(os.path.abspath(str(path))))) if raw and path.is_absolute() else ""
     except (OSError, ValueError):
         return ""
 
@@ -235,7 +243,7 @@ def session_work_root_raw(metadata: Optional[dict] = None, *, metadata_loader=No
             continue
         if not path.is_absolute():
             continue
-        return str(path)
+        return str(mac_profile.remap(path))
     # Older child sessions did not persist the inherited root. Resolve their
     # parent chain without rewriting metadata or silently choosing another project.
     parent = str(meta.get("parent_session_id") or "").strip() if meta.get("is_subagent") else ""

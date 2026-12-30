@@ -102,6 +102,7 @@ def slim(root, site, arch):
 def inventory(site):
     """Bind the complete staged layer, including unowned files, to its build and ABI."""
     whole = sha256()
+    sealed = sha256()
     records = {}
     files = 0
     for file in sorted(site.rglob("*")):
@@ -119,8 +120,11 @@ def inventory(site):
         else:
             raise ValueError(f"non-file in package tree: {rel}")
         files += 1
-        whole.update(json.dumps([rel, file.lstat().st_mode, checksum], ensure_ascii=True).encode() + b"\n")
-    return dict(files=files, sha256=whole.hexdigest(), records=records,
+        mode = file.lstat().st_mode
+        whole.update(json.dumps([rel, mode, checksum], ensure_ascii=True).encode() + b"\n")
+        locked = mode if file.is_symlink() else mode & ~0o7222
+        sealed.update(json.dumps([rel, locked, checksum], ensure_ascii=True).encode() + b"\n")
+    return dict(files=files, sha256=whole.hexdigest(), sealedSha256=sealed.hexdigest(), records=records,
                 abi=sys.implementation.cache_tag, machine=platform.machine())
 
 

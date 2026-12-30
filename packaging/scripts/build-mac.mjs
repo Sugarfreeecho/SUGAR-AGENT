@@ -147,6 +147,18 @@ function build(arch) {
   }
 
   signApp(appPath)
+  // Lock the shipped runtime after signing. Never follow a symlink while
+  // changing modes. The bundle is replaced as a unit on subsequent upgrades.
+  function readOnly(entry) {
+    const info = fs.lstatSync(entry)
+    if (info.isSymbolicLink()) return
+    if (info.isDirectory()) {
+      for (const name of fs.readdirSync(entry)) readOnly(path.join(entry, name))
+    }
+    fs.chmodSync(entry, info.mode & 0o555)
+  }
+  readOnly(payload)
+  run('codesign', ['--verify', '--deep', '--strict', appPath])
   return [...(flag('--zip-only') ? [] : [makeDmg(appPath, arch)]), makeZip(appPath, arch)]
 }
 
@@ -165,8 +177,7 @@ function main() {
 
   log('\n构建产物：')
   for (const file of artifacts) log(`  ${file}（${human(fs.statSync(file).size)}）`)
-  log('\n首次打开提示：未公证的包会被 Gatekeeper 拦一次。右键 → 打开，或执行：')
-  log('  xattr -dr com.apple.quarantine /Applications/SugarAgent.app')
+  log('\n已验证本地签名。发布前仍需验证 Developer ID、时间戳、公证与 Gatekeeper。')
 }
 
 try {

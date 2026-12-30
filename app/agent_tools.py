@@ -1945,7 +1945,8 @@ def _bundled_subprocess_python_bin_dir() -> Optional[str]:
         except OSError:
             return None
     else:
-        root = PROJECT_ROOT
+        from mac_profile import CODE
+        root = CODE
     bundled = root / "python"
     if platform.system() == "Windows":
         if (bundled / "python.exe").is_file():
@@ -3897,8 +3898,8 @@ def _resolve_ripgrep_path() -> Optional[str]:
     runtime_dir = Path(sys.executable).resolve().parent
     candidates.extend([
         runtime_dir / ("Scripts" if os.name == "nt" else "bin") / executable,
-        PROJECT_ROOT / "python" / ("Scripts" if os.name == "nt" else "bin") / executable,
-        PROJECT_ROOT / "app" / "tools" / "ripgrep" / executable,
+        Path(__file__).resolve().parents[1] / "python" / ("Scripts" if os.name == "nt" else "bin") / executable,
+        Path(__file__).resolve().parent / "tools" / "ripgrep" / executable,
         PROJECT_ROOT / "tools" / "ripgrep" / executable,
     ])
     for candidate in candidates:

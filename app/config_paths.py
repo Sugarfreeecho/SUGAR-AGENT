@@ -5,6 +5,11 @@ import logging
 import threading
 from pathlib import Path
 
+if __package__:
+    from .mac_profile import data_root, remap
+else:
+    from mac_profile import data_root, remap
+
 
 logger = logging.getLogger(__name__)
 CONFIG_DIR_NAME = ".config"
@@ -29,7 +34,7 @@ def _move_missing(source: Path, target: Path) -> None:
 
 def config_dir(root: Path | str) -> Path:
     """Rename .sugaragent once per root, without overwriting newer config."""
-    root = Path(root).resolve()
+    root = data_root(root).resolve()
     target = root / CONFIG_DIR_NAME
     legacy = root / LEGACY_CONFIG_DIR_NAME
     with _migration_lock:
@@ -59,7 +64,7 @@ def config_path(root: Path | str, *parts: str) -> Path:
 def resolve_legacy_config_path(path: Path, root: Path | str) -> Path:
     """Keep saved attachment/Markdown paths working after the rename."""
     root = Path(root).resolve()
-    path = Path(path).resolve()
+    path = remap(path).resolve()
     try:
         relative = path.relative_to(root / LEGACY_CONFIG_DIR_NAME)
     except ValueError:
