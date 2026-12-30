@@ -9,7 +9,11 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
-from .event_log import SessionEventLog
+from run_ownership import inspect_session_run_fence
+
+from .event_log import REACT_RECOVERY_MARKER, SessionEventLog
+from .execution_journal import ExecutionJournal
+from .recovery_checkpoint import RecoveryCheckpoint
 from .event_schema import RuntimeEvent, now_iso
 from .projector import RuntimeProjector
 from .snapshot_store import SnapshotStore
@@ -133,16 +137,17 @@ class RuntimeV2LogCompactionService:
     # ------------------------------------------------------------------
     def subagent_roots(self, parent_session_id: str) -> list[Path]:
         """Return every subagent log root that belongs to one parent session."""
-        parent_dir = Path(self.sessions_dir) / parent_session_id / "subagents"
-        if not parent_dir.is_dir():
+        parent_dir = self.event_log.session_dir(parent_session_id) / "subagents"
+        if parent_dir.is_symlink() or not parent_dir.is_dir():
             return []
-        return [child for child in sorted(parent_dir.iterdir()) if (child / "events.jsonl").is_file()]
+        return [child for child in sorted(parent_dir.iterdir()) if not child.is_symlink()
+                and not (child / "events.jsonl").is_symlink() and (child / "events.jsonl").is_file()]
 
     def compact_subagents(
         self,
         parent_session_id: str,
         *,
-        keep_backup: bool = False,
+        keep_backup: bool = True,
         only_terminal: bool = True,
     ) -> list[dict]:
         """Compact finished subagent logs.
@@ -202,37 +207,70 @@ class RuntimeV2LogCompactionService:
         # cheap pre-filter so a live subagent is never even opened for rewrite.
         return bool(meta.get("subagent_run_finished_at") or meta.get("archived"))
 
-    def prune_derived(self, session_id: str) -> dict:
-        """Delete rebuildable side files of an idle session.
+    @staticmethod
+    def _idle_state(snapshot: dict) -> bool:
+        if not snapshot.get("last_seq") or any(snapshot.get(key) for key in
+                ("active_runs", "pending_interactions", "pending_approvals")):
+            return False
+        tools = snapshot.get("extensions", {}).get("execution-tools", {})
+        for name, row in tools.items():
+            if name.startswith(("job.", "terminal.")):
+                value = row.get("value") or {}
+                if (value.get("status") not in {"completed", "closed", "failed", "cancelled", "stopped"}
+                        or value.get("notice_pending") or value.get("result_pending")):
+                    return False
+        return True
 
-        ``execution_recovery.chk`` is a coalesced cache of the execution
-        journal: it is rebuilt from ``events.jsonl`` on the next run, so an idle
-        session does not need to keep it on disk. One archived session carried
-        14 MiB there plus 22 MiB across its subagents.
-        """
-        removed: list[str] = []
-        freed = 0
-        session_dir = Path(self.sessions_dir) / session_id
+    def _prune_idle(self, sid: str, root: Path, removed: list, *, child=False) -> int:
+        directory = self.event_log.session_dir(sid)
+        path = directory / "snapshots" / "execution_recovery.chk"
+        if (directory.is_symlink() or path.parent.is_symlink() or path.is_symlink()
+                or self.event_log.event_path(sid).is_symlink() or self.snapshots.path(sid).is_symlink()):
+            raise RuntimeV2LogCompactionError("unsafe session path")
+        if child and (not path.is_file() or (directory / "metadata.json").is_symlink()
+                      or not self._subagent_is_terminal(directory)):
+            return 0
+        journal = ExecutionJournal(self.sessions_dir, self.event_log._path_resolver)
+        with self.event_log.session_transaction(sid, timeout_seconds=0.5):
+            if (not self.snapshots.wait_for_checkpoint(sid, timeout_seconds=0.5)
+                    or not RecoveryCheckpoint.wait(journal, sid, timeout_seconds=0.5)):
+                raise RuntimeV2LogCompactionError("checkpoint busy")
+            # A readable but stale snapshot can predate a run or approval.
+            snapshot = self.snapshots.read(sid)
+            if not self._idle_state(snapshot):
+                raise RuntimeV2LogCompactionError("session is active or snapshot unavailable")
+            facts = self.projector.project(self.event_log.iter_events(sid))
+            if not self._idle_state(facts) or int(snapshot["last_seq"]) > int(facts["last_seq"]):
+                raise RuntimeV2LogCompactionError("session is active or journal incomplete")
+            with self.snapshots._cross_process_checkpoint_lock(path, timeout_seconds=0.5):
+                if (inspect_session_run_fence(directory).status != "absent"
+                        or (directory / REACT_RECOVERY_MARKER).exists()):
+                    raise RuntimeV2LogCompactionError("recovery or ownership pending")
+                freed = 0
+                if path.is_file() and not path.is_symlink():
+                    freed = path.stat().st_size
+                    path.unlink()
+                    removed.append(str(path.relative_to(root)))
+                # Hold the parent transaction while independently fencing each child.
+                if not child:
+                    for agent in self.subagent_roots(sid):
+                        try:
+                            service = RuntimeV2LogCompactionService(agent.parent)
+                            freed += service._prune_idle(agent.name, root, removed, child=True)
+                        except Exception:
+                            logger.warning("checkpoint_prune_child_skipped parent=%s agent=%s",
+                                           sid, agent.name, exc_info=True)
+                return freed
+
+    def prune_derived(self, session_id: str) -> dict:
+        """Only prune recovery checkpoints of independently verified idle owners."""
+        removed = []
         try:
-            snapshot = self.snapshots.read(session_id)
-        except Exception:
-            snapshot = {}
-        if snapshot.get("active_runs") or snapshot.get("pending_interactions") or snapshot.get("pending_approvals"):
-            return {"pruned": [], "bytes_freed": 0, "skipped": "session is active"}
-        targets = [session_dir / "snapshots" / "execution_recovery.chk"]
-        sub_root = session_dir / "subagents"
-        if sub_root.is_dir():
-            targets.extend(sorted(sub_root.glob("*/snapshots/execution_recovery.chk")))
-        for path in targets:
-            if not path.is_file():
-                continue
-            try:
-                size = path.stat().st_size
-                path.unlink()
-            except OSError:
-                continue
-            removed.append(str(path.relative_to(session_dir)))
-            freed += size
+            root = self.event_log.session_dir(session_id)
+            freed = self._prune_idle(session_id, root, removed)
+        except Exception as exc:
+            logger.warning("checkpoint_prune_skipped session=%s", session_id, exc_info=True)
+            return {"pruned": removed, "bytes_freed": 0, "skipped": str(exc)}
         return {"pruned": removed, "bytes_freed": freed}
 
     def _is_referenced_by_branch(self, session_id: str) -> bool:
