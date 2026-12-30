@@ -154,23 +154,33 @@ def test_persistent_layout_path_and_host_site_probes(tmp_path):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is unavailable")
-    runtime, user = tmp_path / "runtime", tmp_path / "user"
+    home = tmp_path.resolve()
+    runtime = home / "SugarAgent.app/Contents/Resources/runtime"
+    user = home / "Library/Application Support/SugarAgent"
     (runtime / "app").mkdir(parents=True)
-    user.mkdir(mode=0o700)
+    for name in ("mac_profile.py", "workspace_paths.py", "config_paths.py", "host_site.py"):
+        shutil.copy2(ROOT / "app" / name, runtime / "app" / name)
     probe = """const { persistentLayout } = require('./packaging/electron/persistent-layout')
-const [runtime,user] = process.argv.slice(1)
-console.log(JSON.stringify(persistentLayout({runtime,user,env:{SUGARAGENT_NEW_PROFILE:"1"},platform:process.platform})))
+const [runtime,user,python,HOME] = process.argv.slice(1)
+const {spawnSync} = require('node:child_process')
+console.log(JSON.stringify(persistentLayout({runtime,user,python,spawnSync,env:{HOME},platform:process.platform})))
 """
-    data = json.loads(subprocess.check_output([node, "-e", probe, runtime, user], cwd=ROOT))
-    env = {"HOME": str(tmp_path), "WORK_DIR": data["workDir"], "AGENT_HOST_SITE_DIR": data["hostSite"]}
-    command = [os.sys.executable, "-B", ROOT / "app/workspace_paths.py", "--project-root", runtime,
-               "--check-host-site", data["hostSite"]]
+    launch = [node, "-e", probe, runtime, user, os.sys.executable, home]
+    data = json.loads(subprocess.check_output(launch, cwd=ROOT))
+    assert data["writable"] is False
+    assert Path(data["cwd"]) == user / "runtime-data-v1"
+    env = {"HOME": str(home)}
+    command = [os.sys.executable, "-B", runtime / "app/workspace_paths.py", "--project-root", runtime]
     paths = json.loads(subprocess.check_output(command, env=env))
     assert Path(paths["sessions_dir"]) == Path(data["workDir"]) / "sessions"
     result = subprocess.check_output([os.sys.executable, "-B", "-c",
                                       "import host_site; print(host_site.ensure_host_site_on_path())"],
-                                     cwd=ROOT / "app", env=env, text=True)
+                                     cwd=runtime / "app", env=env, text=True)
     assert result.strip() == data["hostSite"]
-    (runtime / "app/.env").write_text("AGENT_HOST_SITE_DIR=/elsewhere\n")
+    dotenv = Path(data["cwd"]) / "app/.env"
+    dotenv.write_text(f"AGENT_HOST_SITE_DIR={runtime}/python\n")
+    dotenv.chmod(0o600)
+    assert subprocess.run(launch, cwd=ROOT, capture_output=True).returncode != 0
     assert subprocess.run(command, env=env, capture_output=True).returncode != 0
     assert not (runtime / ".config").exists()
+    assert not (runtime / "app/.env").exists()
