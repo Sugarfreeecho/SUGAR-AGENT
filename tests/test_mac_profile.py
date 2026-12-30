@@ -59,7 +59,7 @@ def test_migration_guard_and_legacy_profile(roots):
     with pytest.raises(ValueError):
         profile.initialize(user)
     profile.publish(flag, profile.VERSION)
-    profile.publish(user / ".upgrade-pending", b'{"phase":"rollback"}')
+    profile.publish(user / ".migration-pending", b'{"phase":"rollback"}')
     with pytest.raises(RuntimeError):
         profile.initialize(user)
 

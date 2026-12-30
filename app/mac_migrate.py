@@ -1,9 +1,10 @@
-"""Signed, offline macOS upgrade helper. Never import code from the old bundle."""
+"""One-time offline import. Never rename an application or import from its Python site."""
 from __future__ import annotations
 
 import csv
+import secrets
+import tempfile
 import filecmp
-import hashlib
 import json
 import os
 import platform
@@ -24,35 +25,8 @@ import mac_profile as profile
 RUNTIME = Path("Contents/Resources/runtime")
 
 
-def sha(path):
-    h = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
-def inventory(root):
-    """No symlink traversal. Bind file names, modes, bytes and link targets."""
-    def fail(err):
-        raise err
-    h = hashlib.sha256()
-    for directory, folders, names in os.walk(root, onerror=fail, followlinks=False):
-        folders.sort()
-        for name in sorted(names + folders):
-            path = Path(directory) / name
-            info = path.lstat()
-            mode = info.st_mode
-            if stat.S_ISREG(mode):
-                value = sha(path)
-            elif stat.S_ISLNK(mode):
-                value = os.readlink(path)
-            elif stat.S_ISDIR(mode):
-                value = None
-            else:
-                raise ValueError(f"特殊文件需要手动确认: {path}")
-            h.update(json.dumps([str(path.relative_to(root)), mode, value]).encode() + b"\n")
-    return h.hexdigest()
+inventory = profile.inventory
+sha = profile.sha
 
 
 def safe_tree(root):
@@ -85,7 +59,6 @@ def copy(source, target, full):
     if not full and source.stat().st_dev == target.parent.stat().st_dev:
         # Clone into a disposable sibling. Even a partial copy never replaces
         # an earlier generation or becomes a recovery point.
-        import tempfile
         with tempfile.TemporaryDirectory(dir=target.parent) as work:
             tmp = Path(work) / "copy"
             if subprocess.call(["cp", "-cRpP", source, tmp]) == 0:
@@ -432,16 +405,6 @@ def migrate(backup, stage, source, runtime, user, full):
     return previous
 
 
-def ident(path):
-    if not os.path.lexists(path):
-        return None
-    require_plain(path)
-    if not path.is_dir():
-        raise ValueError(f"expected directory: {path}")
-    info = path.lstat()
-    return [info.st_dev, info.st_ino]
-
-
 def move(src, dst):
     if os.path.lexists(dst):
         raise FileExistsError(dst)
@@ -500,169 +463,133 @@ def take_snapshot(app, backup, user, full):
     return roots
 
 
-class Transaction:
-    """The journal precedes all renames. Each stored identity tolerates a crash on either side."""
+class Import:
+    """Journal only the data hand-off. Application replacement is a separate operation."""
     def __init__(self, app, user, nonce):
         if not re.fullmatch(r"[0-9a-f]{32}", nonce):
             raise ValueError("invalid generation id")
         self.app, self.user, self.nonce = app, user, nonce
-        self.pending = user / ".upgrade-pending"
-        self.last = user / ".upgrade-last"
+        self.pending = user / ".migration-pending"
+        self.receipt = user / ".migration-completed"
         self.live = user / profile.NAME
         self.flag = user / profile.MARKER
         self.saved = user / (".profile-generation-" + nonce)
-        self.bundles = app.parent / (".sugaragent-release-" + nonce)
 
-    def begin(self, candidate, backup, full):
-        if os.path.lexists(self.pending):
-            raise ValueError("存在未完成的升级，请先执行 --recover")
+    def run(self, runtime, backup, full):
         profile.private(backup)
         self.saved.mkdir(mode=0o700)
-        self.bundles.mkdir(mode=0o700)
         original = self.app / RUNTIME
-        runtime = candidate / RUNTIME
         roots = take_snapshot(self.app, backup, self.user, full)
         stage = self.saved / "staged"
         previous = migrate(backup, stage, original, runtime, self.user, full)
-        new_id = ident(stage)
-        record = dict(format=2, nonce=self.nonce, app=str(self.app), phase="prepare",
-                      oldApp=ident(self.app), newApp=ident(candidate), oldProfile=ident(self.live),
-                      newProfile=new_id, oldMarker=self.flag.read_text() if self.flag.exists() else None,
-                      backup=str(backup), owner=os.getppid())
-        if os.path.lexists(self.last):
-            profile.private(self.last, file=True)
-            profile.publish(self.saved / "prior", self.last.read_bytes())
+        record = dict(format=2, nonce=self.nonce, app=str(self.app),
+                      sourceId=profile.identity(self.app), source=roots["legacy"],
+                      target=sha(runtime / "runtime-manifest.json"),
+                      oldProfile=profile.identity(self.live), profileId=profile.identity(stage),
+                      profile=inventory(stage), oldMarker=self.flag.read_text() if self.flag.exists() else None,
+                      backup=str(backup))
         def release_info(path):
             manifest = path / "runtime-manifest.json"
             return dict(manifestSha256=sha(manifest)) if manifest.exists() else None
-        # All copies and manifests are private and versioned. Preserve original
-        # on-disk names and keep the previous executable bundle as a whole.
-        details = dict(format=2, generation=backup.name, transaction=self.nonce,
-                       source=release_info(original), target=release_info(runtime),
-                       previousBundle=str(self.bundles / "previous.app"),
-                       previousProfile=str(self.saved / "previous"), roots=roots,
-                       stagedSha256=inventory(stage))
-        store(backup / "backup-manifest.json", details)
+        store(backup / "backup-manifest.json", dict(format=2, generation=backup.name, transaction=self.nonce,
+              source=release_info(original), target=release_info(runtime),
+              previousProfile=str(self.saved / "previous"), roots=roots, stagedSha256=record["profile"]))
         store(self.saved / "record", record)
         # Detect source changes throughout copying, including WAL/SHM churn.
         for label, path in [("legacy", original), ("desktop-profile/" + profile.NAME, self.live),
                             ("fallback-workspace", self.user / "workspace")]:
             if label in roots and inventory(path) != roots[label]:
                 raise ValueError(f"数据源正在变化: {label}")
+        if profile.identity(self.app) != record["sourceId"]:
+            raise ValueError("迁移期间程序已改变")
         store(self.pending, record)
-        if record["oldProfile"]:
-            move(self.live, self.saved / "previous")
-        move(stage, self.live)
-        profile.publish(self.flag, profile.VERSION)
-        # Only parse .env with the verified interpreter and its shipped dotenv.
-        # No import of packages from the profile in the migration process.
-        profile.paths(self.live, original, previous, os.environ)
-        if inventory(self.live) != details["stagedSha256"]:
-            raise ValueError("发布内容与迁移清单不一致")
-        print(f"· 用户数据备份 {backup}")
-
-    def launch(self, record):
-        if (record["phase"] != "prepare" or ident(self.app) != record["newApp"]
-                or ident(self.bundles / "previous.app") != record["oldApp"]
-                or ident(self.live) != record["newProfile"]):
-            raise ValueError("升级代次不一致")
-        profile.sync_dir(self.app.parent)
-        profile.sync_dir(self.bundles)
-        record["phase"] = "launch"
-        store(self.pending, record)
-
-    def commit(self, record):
-        if (record["phase"] != "launch" or ident(self.app) != record["newApp"]
-                or ident(self.live) != record["newProfile"]):
-            raise ValueError("提交前代次不一致")
-        profile.validate(self.live)
-        if self.flag.read_bytes() != profile.VERSION:
-            raise ValueError("持久目录标记已变化")
-        self.pending.replace(self.last)
-        profile.sync_dir(self.user)
+        try:
+            if record["oldProfile"]:
+                move(self.live, self.saved / "previous")
+            move(stage, self.live)
+            profile.publish(self.flag, profile.VERSION)
+            profile.validate(self.live)
+            profile.paths(self.live, original, previous, os.environ)
+            if inventory(self.live) != record["profile"] or inventory(original) != record["source"]:
+                raise ValueError("迁移后内容变化")
+            move(self.pending, self.receipt)
+        except BaseException:
+            if self.pending.exists():
+                self.restore(record)
+            raise
+        print(f"· 一次性迁移已完成，原应用未修改。独立备份 {backup}")
 
     def restore(self, record, manual=False):
+        if record["app"] != str(self.app) or record["sourceId"] != profile.identity(self.app):
+            raise ValueError("原应用已被替换，请先恢复原应用，禁止覆盖现有用户数据")
+        profile.private(self.saved)
+        previous, saved = self.saved / "previous", self.saved / "retained-profile"
+        current = profile.identity(self.live)
+        old, new = record["oldProfile"], record["profileId"]
+        if (current not in (old, new, None) or (current == new and os.path.lexists(saved))
+                or (current != old and profile.identity(previous) != old)
+                or (current == old and os.path.lexists(previous))):
+            raise ValueError("无法确认用户目录代次，已保留现场")
         if manual:
-            if os.path.lexists(self.pending):
-                raise ValueError("存在未完成的升级，请先执行 --recover")
-            if not record["oldApp"]:
-                raise ValueError("首次安装没有可退回的旧版")
-            if ident(self.app) != record["newApp"] or ident(self.live) != record["newProfile"]:
-                raise ValueError("当前代次与恢复记录不符")
-            record["manual"] = True
-            record["owner"] = os.getppid()
-            store(self.pending, record)
-        record["phase"] = "rollback"
-        store(self.pending, record)
-        # Validate BOTH sets before moving either. On interruption already
-        # restored originals are left alone. Never replace a failed generation.
-        pairs = [(self.app, self.bundles / "previous.app", self.bundles / "failed.app", "App"),
-                 (self.live, self.saved / "previous", self.saved / "failed-profile", "Profile")]
-        for current, previous, failed, kind in pairs:
-            old, new = record["old"+kind], record["new"+kind]
-            now, saved, moved = ident(current), ident(previous), ident(failed)
-            if (now not in (old, new, None) or moved not in (None, new)
-                    or (now == new and moved) or (now != old and saved != old)
-                    or (now == old and saved is not None)):
-                raise ValueError(f"代次来源不明，保留现场: {current}")
-        for current, previous, failed, kind in pairs:
-            if ident(current) == record["new"+kind]:
-                move(current, failed)
-            if ident(previous):
-                move(previous, current)
+            if current != new:
+                raise ValueError("用户目录代次不匹配")
+            move(self.receipt, self.pending)
+        if current == new:
+            move(self.live, saved)
+        if previous.exists():
+            move(previous, self.live)
         if record["oldMarker"]:
             profile.publish(self.flag, record["oldMarker"].encode())
         elif os.path.lexists(self.flag):
-            move(self.flag, self.saved / "failed-marker")
-        if record.get("manual"):
-            prior = self.saved / "prior"
-            if prior.exists():
-                profile.publish(self.last, prior.read_bytes())
-            elif self.last.exists():
-                move(self.last, self.saved / "completed")
+            move(self.flag, self.saved / "retained-marker")
         move(self.pending, self.saved / "rolled-back")
-        print(f"已回滚到旧版本，保留失败代次 {self.saved} 和 {self.bundles}", file=sys.stderr)
+        print(f"已恢复原目录。新数据保留在 {self.saved}")
 
 
 def main():
-    action, target, nonce, staged, backup, full = sys.argv[1:]
-    app, user = Path(target), profile.USER
+    action, target, parent, full = sys.argv[1:]
+    app, user, runtime = Path(target), profile.USER, Path(__file__).resolve().parents[1]
     os.umask(0o077)
-    if not app.is_absolute() or app.resolve() != app or user.is_relative_to(app):
-        raise ValueError("invalid app location")
-    if release(Path(__file__).resolve().parents[1]).get("persistentLayout") != 2:
+    if (not app.is_absolute() or app.resolve() != app or user.is_relative_to(app)
+            or app.is_relative_to(user) or not (app / RUNTIME).is_dir()):
+        raise ValueError("缺少旧应用或安装路径冲突")
+    if release(runtime).get("persistentLayout") != 2:
         raise ValueError("需要支持外置用户目录的版本")
+    for directory in (app / "Contents", app / "Contents/Resources", app / RUNTIME):
+        profile.identity(directory)
+    for rel in ("app", "plugins", "workspace", ".config", ".sugaragent", "python", "python/lib"):
+        profile.identity(app / RUNTIME / rel)
+    require_plain(app / RUNTIME / "app/.env")
+    pending = user / ".migration-pending"
+    receipt = user / ".migration-completed"
+    if action == "verify":
+        if profile.check_replacement(app, runtime, user) != "migrated":
+            raise ValueError("当前程序已经使用外置数据目录")
+        print("旧包和外置用户数据均通过校验")
+        return
     with profile.locked(user):
-        if action == "prepare":
-            Transaction(app, user, nonce).begin(Path(staged), Path(backup), full == "1")
+        if action in ("recover", "rollback"):
+            if action == "rollback" and os.path.lexists(pending):
+                raise ValueError("请先恢复未完成的迁移")
+            path = receipt if action == "rollback" else pending
+            profile.private(path, file=True)
+            record = json.loads(path.read_bytes())
+            Import(app, user, record["nonce"]).restore(record, action == "rollback")
             return
-        path = user / (".upgrade-last" if action == "rollback" else ".upgrade-pending")
-        if action == "abort" and not os.path.lexists(path):
+        if action != "migrate" or os.path.lexists(pending):
+            raise ValueError("存在未完成的迁移，请先执行 migrate-mac.sh --recover")
+        if release(app / RUNTIME).get("persistentLayout") == 2 or os.path.lexists(receipt):
+            profile.check_replacement(app, runtime, user)
+            print("当前数据已外置，无需重复迁移")
             return
-        profile.private(path, file=True)
-        record = json.loads(path.read_bytes())
-        if record["format"] != 2 or record["app"] != str(app):
-            raise ValueError("升级记录与应用不匹配")
-        tx = Transaction(app, user, record["nonce"])
-        profile.private(tx.saved)
-        profile.private(tx.bundles)
-        if action == "recover":
-            try:
-                os.kill(record["owner"], 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise ValueError("原升级进程可能仍在运行")
-        elif action != "rollback" and tx.nonce != nonce:
-            raise ValueError("升级事务已被更换")
-        if action in ("recover", "abort", "rollback"):
-            tx.restore(record, action == "rollback")
-        elif action == "launch":
-            tx.launch(record)
-        elif action == "commit":
-            tx.commit(record)
-        else:
-            raise ValueError("未知操作")
+        parent = Path(parent)
+        if (parent.resolve() != parent or parent.is_relative_to(app) or parent.is_relative_to(user)
+                or parent.is_relative_to(Path.home() / ".local/state/sugaragent")):
+            raise ValueError("备份根目录与数据或程序重叠")
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        profile.private(parent, shared=True)
+        backup = Path(tempfile.mkdtemp(dir=parent, prefix="migration-"))
+        Import(app, user, secrets.token_hex(16)).run(runtime, backup, full == "1")
 
 
 if __name__ == "__main__":

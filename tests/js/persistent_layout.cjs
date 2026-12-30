@@ -12,42 +12,38 @@ function fixture(t) {
   const runtime = path.join(base, 'runtime')
   const user = path.join(base, 'user')
   for (const dir of [runtime, user]) fs.mkdirSync(dir, {mode:0o700})
-  return { runtime, user, env:{ SUGARAGENT_NEW_PROFILE: '1' }, platform:'darwin' }
+  const cwd = path.join(user, 'runtime-data-v1')
+  const result = {cwd, workDir:path.join(cwd,'workspace'), skillsDir:path.join(cwd,'workspace','skills'),
+    logDir:path.join(cwd,'logs'), hostSite:path.join(cwd,'python-site')}
+  const python = path.join(runtime, 'python', 'bin', 'python3')
+  const spawnSync = (interpreter, args, opts) => {
+    assert.equal(interpreter, python)
+    assert.deepEqual(args, ['-I', '-B', path.join(runtime,'app','mac_profile.py'), user])
+    assert.equal(opts.cwd, user)
+    return {status:0, stdout:JSON.stringify(result)}
+  }
+  return { runtime, user, env:{}, platform:'darwin', python, spawnSync, result }
 }
 
-test('existing desktop path policy is the default, Windows ACL layout is unchanged', t => {
+test('Mac always delegates to the signed interpreter without an opt-in', t => {
   const options = fixture(t)
-  assert.equal(persistentLayout({...options, env:{}}), null)
-  assert.equal(persistentLayout({...options, platform:'win32'}), null)
+  assert.deepEqual(persistentLayout(options), {...options.result, writable:false})
+  assert.deepEqual(fs.readdirSync(options.runtime), [])
   assert.deepEqual(fs.readdirSync(options.user), [])
+  assert.equal(persistentLayout({...options, platform:'win32'}),null)
 })
 
-test('opt-in never imports or shadows previous workspace, dependencies or overrides', {skip:process.platform==='win32'}, t => {
+test('an unavailable or unsuccessful probe cannot fall back to the bundle', t => {
   const options = fixture(t)
-  for (const key of ['WORK_DIR', 'SKILLS_DIR', 'AGENT_HOST_SITE_DIR']) {
-    assert.throws(() => persistentLayout({...options, env:{...options.env, [key]:'old'}}))
-  }
-  for (const old of ['workspace', '.config', '.sugaragent', 'app/.env']) {
-    const dir = path.join(options.runtime, old)
-    fs.mkdirSync(dir, { recursive:true })
-    assert.throws(() => persistentLayout(options))
-    fs.rmdirSync(dir)
-  }
-  assert.deepEqual(fs.readdirSync(options.user), [])
+  assert.throws(() => persistentLayout({...options, python:null}))
+  assert.throws(() => persistentLayout({...options, spawnSync:() => ({status:1})}), /migrate-mac/)
+  assert.throws(() => persistentLayout({...options, spawnSync:() => ({status:null})}))
 })
 
-test('fresh desktop profile persists and rejects missing or redirected roots', {skip:process.platform==='win32'}, t => {
+test('require the expected userData location and absolute paths', t => {
   const options = fixture(t)
-  const result = persistentLayout(options)
-  assert.deepEqual(persistentLayout({...options, env:{}}),result)
-  for (const dir of [result.workDir, result.hostSite]) {
-    assert.equal(fs.statSync(dir).mode & 0o777,0o700)
-    assert(!dir.startsWith(options.runtime))
-    assert(dir.startsWith(options.user + path.sep))
+  for (const key of Object.keys(options.result)) {
+    const data = {...options.result, [key]:key === 'cwd' ? options.runtime : 'relative'}
+    assert.throws(() => persistentLayout({...options, spawnSync:() => ({status:0,stdout:JSON.stringify(data)})}))
   }
-  assert(!result.hostSite.startsWith(result.workDir))
-  fs.rmdirSync(result.hostSite)
-  assert.throws(() => persistentLayout({...options, env:{}}))
-  fs.symlinkSync(options.runtime, result.hostSite)
-  assert.throws(() => persistentLayout(options))
 })

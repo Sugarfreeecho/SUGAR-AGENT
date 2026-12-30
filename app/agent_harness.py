@@ -112,7 +112,7 @@ def load_app_dotenv() -> None:
     if mac_profile.PACKAGED:
         launch_values.update(mac_profile.environment())
         launch_values.update({key: os.environ[key] for key in (
-            "HOME", "PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE", "SUGARAGENT_UPGRADE_NONCE") if key in os.environ})
+            "HOME", "PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE") if key in os.environ})
     # Normal app startup keeps the historical "app/.env wins" behavior.  A
     # child process that deliberately supplies an isolated WORK_DIR (for
     # example the UI verifier) can opt out so its explicit environment is not

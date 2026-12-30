@@ -34,9 +34,36 @@ class Installation:
     def verify(self):
         subprocess.run(["codesign", "--verify", "--deep", "--strict", self.target], check=True)
 
-    def run(self, *args, error=False, **env):
-        result = subprocess.run(["/bin/bash", SCRIPT, ARTIFACT, "--app", self.target,
-                                 "--backup-root", self.backups, "--no-launch", *args],
+    def read_legacy_data(self):
+        subprocess.run([self.python, "-I", "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+import mac_profile
+mac_profile.activate()
+from host_site import ensure_host_site_on_path
+ensure_host_site_on_path()
+from runtime_v2.event_log import SessionEventLog
+from plugins.manager import PluginManager
+from plugins.storage import plugin_storage_layout
+import custom, extra_native
+assert extra_native.dumps(custom.answer) == b'42'
+root = mac_profile.DATA
+history = SessionEventLog(root / 'workspace/sessions').read_all('s')
+assert len(history) == 1 and history[0].payload['content'] == '保留'
+installed = {p.id:p for p in PluginManager().discover()}
+third = installed['third-party']
+assert not third.system_builtin and third.root == root / 'plugins/third-party'
+assert (third.root / 'state.db').read_text() == 'user-state'
+assert installed['browser-use'].root == mac_profile.CODE / 'plugins/browser-use'
+assert (plugin_storage_layout('browser-use').data_dir / 'state.json').read_text() == '{"items":[1]}'
+""", self.runtime / "app"], check=True, env=self.env)
+        self.verify()
+
+    def run(self, *args, error=False, migrate=False, **env):
+        command = ([SCRIPT.with_name("migrate-mac.sh"), ARTIFACT, "--app", self.target,
+                    "--backup-root", self.backups] if migrate else
+                   [SCRIPT, ARTIFACT, "--app", self.target, "--no-launch"])
+        result = subprocess.run(["/bin/bash", *command, *args],
                                 capture_output=True, text=True, timeout=210, env={**self.env, **env})
         if bool(result.returncode) != error:
             pytest.fail(result.stdout + result.stderr)
@@ -69,6 +96,7 @@ class Installation:
 def test_signed_first_install(tmp_path):
     instance = Installation(tmp_path)
     instance.run()
+    assert not instance.user.exists() and not instance.backups.exists()
     instance.check()
     assert (instance.user / ".sugaragent-profile").read_bytes() == b"v2\n"
     assert instance.data.stat().st_mode & 0o777 == 0o700
@@ -83,11 +111,13 @@ def test_signed_payload_upgrade(tmp_path, mode):
     subprocess.run(["ditto", "-x", "-k", LEGACY, root], check=True)
     app.verify()
     old_inode = target.stat().st_ino
-    write(runtime / "app/.env", "ASK_USER_ENABLED=0\n", 0o600)
+    dotenv = "# 用户原文\r\nCUSTOM_TEST='a # b = 值'\r\nASK_USER_ENABLED=0\r\n"
+    write(runtime / "app/.env", dotenv, 0o600)
     write(runtime / ".sugaragent/trust.json", '{"preserved":true}', 0o600)
     write(runtime / "config.bin", "opaque", 0o600)
     write(runtime / ".config/db.sqlite", "config", 0o600)
-    write(runtime / "plugins/third-party/.myagent-plugin/plugin.json", '{"id":"third-party"}')
+    write(runtime / "plugins/third-party/.myagent-plugin/plugin.json",
+          '{"schema_version":1,"id":"third-party","name":"Legacy","version":"1.0.1"}')
     write(runtime / "plugins/third-party/state.db", "user-state", 0o600)
     write(runtime / "plugins/browser-use/state.json", '{"items":[1]}', 0o600)
     write(runtime / "logs/history.log", "previous")
@@ -105,10 +135,10 @@ def test_signed_payload_upgrade(tmp_path, mode):
         for directory in (data, data / "workspace", host):
             directory.mkdir(mode=0o700)
     else:
-        write(runtime / "app/.env", f"WORK_DIR={runtime}/workspace\nSKILLS_DIR=workspace/skills\n", 0o600)
+        write(runtime / "app/.env", dotenv + f"WORK_DIR={runtime}/workspace\nSKILLS_DIR=workspace/skills\n", 0o600)
     write(host / "custom.py", "answer=42\n", 0o600)
     event = data / "workspace/sessions/s/events.jsonl"
-    write(event, '{"seq":1,"type":"user_turn_committed","payload":{"content":"保留"}}\n', 0o600)
+    write(event, '{"seq":1,"session_id":"s","type":"user_turn_committed","payload":{"content":"保留"}}\n', 0o600)
     db = runtime / "plugins/browser-use/state.db"
     # Close the process without SQLite checkpointing away the WAL.
     subprocess.run([sys.executable, "-I", "-B", "-c",
@@ -124,31 +154,49 @@ def test_signed_payload_upgrade(tmp_path, mode):
     tracked.update({site / "extra_native" / native.name:live / "python-overlay/extra_native" / native.name,
                     host / "custom.py":live / "python-site/custom.py", event:live / event.relative_to(data)})
     expected = {p:(p.read_bytes(), p.stat().st_mode) for p in tracked}
+    if mode == "in-bundle":
+        assert "迁移" in app.run(error=True).stderr
+        assert not live.exists() and target.stat().st_ino == old_inode
+    app.run(migrate=True)
+    assert target.stat().st_ino == old_inode
+    for path, original in expected.items():
+        assert (path.read_bytes(), path.stat().st_mode) == original
+    receipt = json.loads((app.user / ".migration-completed").read_bytes())
+    if mode == "in-bundle":
+        app.run("--verify", migrate=True)
+        app.run(migrate=True)
+    def same_files():
+        return {p: (p.stat().st_ino, p.stat().st_mode, p.read_bytes()) for p in tracked.values()}
+    identities = same_files()
+    original_profile = live.stat().st_ino
+    generation_root = root / ".SugarAgent.app.releases"
     if mode == "interrupted":
         hook = root / "interrupt"
         write(hook, 'mv() { case "$1" in */unpacked/SugarAgent.app) trap - EXIT; exit 81;; esac; /bin/mv "$@"; }\n')
         result = app.run(error=True, BASH_ENV=str(hook))
         assert result.returncode == 81 and not target.exists()
-        assert (app.user / ".upgrade-pending").exists()
+        assert (generation_root / "pending").exists()
         app.run("--recover")
-        assert target.stat().st_ino == old_inode and not live.exists()
+        assert target.stat().st_ino == old_inode and same_files() == identities
         for path, original in expected.items():
             assert (path.read_bytes(), path.stat().st_mode) == original
     if mode == "rollback":
         write(root / "bin/mv", '#!/bin/sh\ncase "$1" in */unpacked/SugarAgent.app) exit 1;; esac\nexec /bin/mv "$@"\n', 0o755)
         assert "回滚到旧版本" in app.run(error=True).stderr
-        assert target.stat().st_ino == old_inode and not live.exists()
+        assert target.stat().st_ino == old_inode and same_files() == identities
         for path, original in expected.items():
             assert (path.read_bytes(), path.stat().st_mode) == original
         return
     app.run("--require-sealed")
     assert target.stat().st_ino != old_inode
     assert (backups / "old/workspace/a").read_text() == "older"
-    completed = json.loads((app.user / ".upgrade-last").read_bytes())
-    manifest = Path(completed["backup"]) / "backup-manifest.json"
+    assert same_files() == identities and live.stat().st_ino == original_profile
+    completed = json.loads((generation_root / "latest").read_bytes())
+    manifest = Path(receipt["backup"]) / "backup-manifest.json"
     meta = json.loads(manifest.read_bytes())
     assert meta["target"]["manifestSha256"] and meta["source"]["manifestSha256"]
-    assert Path(meta["previousBundle"]).stat().st_ino == old_inode
+    assert (generation_root / completed["nonce"] / "previous.app").stat().st_ino == old_inode
+    assert len(list(backups.glob("*/backup-manifest.json"))) == 1
     for path, original in expected.items():
         deployed = tracked[path]
         assert (deployed.read_bytes(), deployed.stat().st_mode) == original
@@ -160,16 +208,17 @@ def test_signed_payload_upgrade(tmp_path, mode):
         assert db_handle.execute("pragma integrity_check").fetchone() == ("ok",)
     db_handle.close()
     app.check()
-    subprocess.run([app.python, "-I", "-B", "-c",
-                    "import sys;sys.path.insert(0,sys.argv[1]);import mac_profile;mac_profile.activate();"
-                    "from host_site import ensure_host_site_on_path;ensure_host_site_on_path();"
-                    "import custom,extra_native;assert extra_native.dumps(custom.answer)==b'42'",
-                    runtime / "app"], check=True, env=app.env)
-    app.verify()
+    app.read_legacy_data()
     if mode == "in-bundle":
         write(live / "workspace/added-before-repeat", "newer", 0o600)
         before = target.stat().st_ino
+        def files():
+            return {str(p.relative_to(live)): (p.stat().st_ino, p.stat().st_mode, p.read_bytes())
+                    for p in live.rglob("*") if p.is_file()}
+        saved = files()
         app.run()
+        assert files() == saved and live.stat().st_ino == original_profile
+        assert len(list(backups.glob("*/backup-manifest.json"))) == 1
         app.check()
         assert (live / "workspace/added-before-repeat").read_text() == "newer"
         assert tracked[event].read_bytes() == expected[event][0]
@@ -178,6 +227,23 @@ def test_signed_payload_upgrade(tmp_path, mode):
         app.run("--rollback")
         assert target.stat().st_ino == before
         assert (live / "workspace/added-before-repeat").read_text() == "newer"
-        saved, = app.user.glob(".profile-generation-*/failed-profile/workspace/added-after-repeat")
-        assert saved.read_text() == "do not lose"
+        assert (live / "workspace/added-after-repeat").read_text() == "do not lose"
+        assert live.stat().st_ino == original_profile
         app.check()
+        # Direct replacement with ditto and rename, without either script.
+        direct = root / "direct"
+        direct.mkdir()
+        subprocess.run(["ditto", "-x", "-k", ARTIFACT, direct], check=True)
+        saved = files()
+        target.rename(root / "prior-direct.app")
+        (direct / "SugarAgent.app").rename(target)
+        assert files() == saved and live.stat().st_ino == original_profile
+        app.check()
+        assert tracked[event].read_bytes() == expected[event][0]
+        assert (live / "plugins/third-party/state.db").read_text() == "user-state"
+        output = subprocess.check_output([app.python, "-c", "import custom,extra_native;print(extra_native.dumps(custom.answer))"],
+                                         text=True, env=app.env, cwd=app.home)
+        assert "42" in output
+        app.read_legacy_data()
+        assert (live / "app/.env").read_bytes() == expected[runtime / "app/.env"][0]
+        app.verify()

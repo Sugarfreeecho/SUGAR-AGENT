@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,88 @@ LAYOUT = ".layout.json"
 DATA = USER / NAME if PACKAGED else CODE
 DIRECTORIES = ("workspace", "python-site", "python-overlay", "plugins", ".config", "app", "logs")
 VERSION = b"v2\n"
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def inventory(root):
+    """No symlink traversal. Bind file names, modes, bytes and link targets."""
+    def fail(err):
+        raise err
+    h = hashlib.sha256()
+    for directory, folders, names in os.walk(root, onerror=fail, followlinks=False):
+        folders.sort()
+        for name in sorted(names + folders):
+            path = Path(directory) / name
+            info = path.lstat()
+            mode = info.st_mode
+            if stat.S_ISREG(mode):
+                value = sha(path)
+            elif stat.S_ISLNK(mode):
+                value = os.readlink(path)
+            elif stat.S_ISDIR(mode):
+                value = None
+            else:
+                raise ValueError(f"特殊文件需要手动确认: {path}")
+            h.update(json.dumps([str(path.relative_to(root)), mode, value]).encode() + b"\n")
+    return h.hexdigest()
+
+
+
+def identity(path):
+    if not os.path.lexists(path):
+        return None
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or path.resolve() != path:
+        raise ValueError(f"invalid directory identity: {path}")
+    return [info.st_dev, info.st_ino]
+
+
+def check_replacement(app, candidate, user=USER):
+    """Read-only eligibility check. Never initialize, copy, migrate or repair."""
+    root = user / NAME
+    marker = user / MARKER
+    receipt = user / ".migration-completed"
+    if os.path.lexists(user):
+        private(user, shared=True)
+    if os.path.lexists(user / ".migration-pending"):
+        raise ValueError("迁移中断，请先独立恢复")
+    initialized = os.path.lexists(marker) or os.path.lexists(root)
+    if initialized:
+        private(marker, file=True)
+        if marker.read_bytes() != VERSION:
+            raise ValueError("旧持久目录尚未迁移")
+        validate(root)
+    elif os.path.lexists(receipt) or os.path.lexists(user / "workspace"):
+        raise ValueError("存在未确认的旧用户数据")
+    if not app.exists():
+        return "fresh"
+    old = app / "Contents/Resources/runtime"
+    release = old / "runtime-manifest.json"
+    if release.is_symlink():
+        raise ValueError("redirected release metadata")
+    manifest = json.loads(release.read_bytes()) if release.is_file() else {}
+    if manifest.get("persistentLayout") == 2:
+        if any(os.path.lexists(old / name) for name in ("workspace", ".config", "logs", ".sugaragent", "app/.env")):
+            raise ValueError("安装包内存在意外的用户数据")
+        return "external"
+    if not initialized or not os.path.lexists(receipt):
+        raise ValueError("旧版用户数据尚未迁移，请先单独运行 migrate-mac.sh")
+    private(receipt, file=True)
+    record = json.loads(receipt.read_bytes())
+    if (record["app"] != str(app) or record["sourceId"] != identity(app)
+            or record["profileId"] != identity(root)
+            or record["target"] != sha(candidate / "runtime-manifest.json")
+            or record["source"] != inventory(old)
+            or record["profile"] != inventory(root)):
+        raise ValueError("一次性迁移后源、目标版本或用户数据已变化，未准许换包")
+    return "migrated"
 
 
 def private(path, *, file=False, shared=False):
@@ -92,20 +175,15 @@ def initialize(user=USER):
     """A missing live directory must never silently replace a working profile."""
     root, flag = user / NAME, user / MARKER
     with locked(user):
-        pending = user / ".upgrade-pending"
-        if os.path.lexists(pending):
-            private(pending, file=True)
-            ticket = json.loads(pending.read_bytes())
-            if (ticket.get("phase") != "launch" or ticket.get("app") != str(CODE.parents[2])
-                    or not ticket.get("nonce") or ticket["nonce"] != os.getenv("SUGARAGENT_UPGRADE_NONCE")):
-                raise RuntimeError("未完成升级，请使用升级脚本恢复")
+        if os.path.lexists(user / ".migration-pending"):
+            raise RuntimeError("未完成迁移，请使用独立迁移脚本恢复")
         if os.path.lexists(flag):
             private(flag, file=True)
             if flag.read_bytes() != VERSION:
-                raise ValueError("旧持久目录需要通过升级脚本迁移")
-        elif os.path.lexists(user / "workspace") or any(os.path.lexists(CODE / name) for name in
+                raise ValueError("旧持久目录需要通过 migrate-mac.sh 独立迁移")
+        elif os.path.lexists(user / ".migration-completed") or os.path.lexists(user / "workspace") or any(os.path.lexists(CODE / name) for name in
                 ("workspace", ".config", ".sugaragent", "app/.env")):
-            raise ValueError("发现旧版数据，请使用升级脚本迁移")
+            raise ValueError("发现旧版数据，请使用 migrate-mac.sh 独立迁移")
         elif not os.path.lexists(root):
             stage = Path(tempfile.mkdtemp(prefix=".new-profile-", dir=user))
             prepare(stage)

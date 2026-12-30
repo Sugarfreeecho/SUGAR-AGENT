@@ -28,7 +28,7 @@ class Upgrade:
         self.bin = self.root / "bin"
         self.user = self.root / "Library/Application Support/SugarAgent"
         self.live = self.user / "runtime-data-v1"
-        for name in ("mac_profile.py", "mac_migrate.py"):
+        for name in ("mac_profile.py", "mac_migrate.py", "mac_replace.py"):
             write(self.new / RUNTIME / "app" / name, (SCRIPT.parents[2] / "app" / name).read_text())
         write(self.old / RUNTIME / "app/main.py", "old")
         write(self.old / RUNTIME / "app/.env", "ASK_USER_ENABLED=0\n", 0o600)
@@ -54,20 +54,29 @@ class Upgrade:
     def stub(self, name, body):
         write(self.bin / name, "#!/bin/sh\n" + body + "\n", 0o755)
 
-    def run(self, launch=False, *, full_copy=False, action=None):
+    def invoke(self, script, *extra):
         archive = self.root / "fixture.zip"
-        subprocess.run(["ditto", "-c", "-k", "--keepParent", self.new, archive], check=True)
-        command = ["/bin/bash", SCRIPT, archive, "--app", self.old, "--backup-root", self.backup]
-        if action:
-            command.append(action)
-        if full_copy:
-            command.append("--full-copy")
-        if not launch:
-            command.append("--no-launch")
+        if not archive.exists():
+            subprocess.run(["ditto", "-c", "-k", "--keepParent", self.new, archive], check=True)
+        command = ["/bin/bash", SCRIPT.with_name(script), archive, "--app", self.old, *extra]
         return subprocess.run(command, text=True, capture_output=True, timeout=18, env={
             "HOME": str(self.root), "TMPDIR": str(self.root), "TEST_APP": str(self.old), "LANG": "en_US.UTF-8",
             "PATH": f"{self.bin}:/bin:/usr/bin:/usr/sbin:/sbin", "BASH_ENV": str(self.root / "bash-env"),
         })
+
+    def migrate(self, *extra):
+        return self.invoke("migrate-mac.sh", "--backup-root", self.backup, *extra)
+
+    def swap(self, *extra):
+        return self.invoke("upgrade-mac.sh", *extra)
+
+    def run(self, launch=False, *, full_copy=False):
+        # Two explicit, independent CLI invocations. The swap command has no
+        # data migration option and receives no backup directory.
+        imported = self.migrate(*(["--full-copy"] if full_copy else []))
+        if imported.returncode:
+            return imported
+        return self.swap("--launch" if launch else "--no-launch")
 
     def assert_original(self, result):
         assert result.returncode != 0, result.stdout
@@ -130,7 +139,7 @@ def test_preserve_settings_and_ignore_unrelated_arguments(upgrade):
     write(upgrade.root / "bash-env", 'kill() { touch "$HOME/signalled"; }\n')
     result = upgrade.run()
     assert result.returncode == 0, result.stderr
-    assert str(upgrade.backup) in result.stdout and "unbound variable" not in result.stderr
+    assert str(upgrade.backup) not in result.stdout and "unbound variable" not in result.stderr
     assert not (upgrade.root / "signalled").exists()
     runtime = upgrade.old / RUNTIME
     assert not (runtime / "app/.env").exists()
@@ -155,7 +164,7 @@ def test_invalid_zip_rejected_before_shutdown(upgrade, missing):
     else:
         (upgrade.new / missing).unlink()
     upgrade.stub("ps", 'touch "$HOME/scanned"')
-    upgrade.assert_original(upgrade.run())
+    upgrade.assert_original(upgrade.swap())
     assert not (upgrade.root / "scanned").exists()
 
 
@@ -185,7 +194,7 @@ esac''')
     upgrade.stub("sleep", "exit 0")
     write(upgrade.root / "bash-env", 'kill() { echo "$*" >> "$HOME/signalled"; }\n')
     upgrade.assert_original(upgrade.run())
-    assert (upgrade.root / "signalled").read_text().strip() == "-TERM 9999998"
+    assert not (upgrade.root / "signalled").exists()  # migration never stops a running app
     assert not list(upgrade.backup.glob("*/workspace"))
 
 
@@ -357,5 +366,47 @@ exit 1
 """, 0o755)
     upgrade.assert_original(upgrade.run(launch=True))
     assert (upgrade.old / RUNTIME / "workspace/new notes.txt").read_text() == "local"
-    saved, = upgrade.user.glob(".profile-generation-*/failed-profile/workspace/new-after-launch")
-    assert saved.read_text() == "new\n"
+    assert (upgrade.live / "workspace/new-after-launch").read_text() == "new\n"
+
+def test_swap_refuses_unmigrated_and_stale_profiles(upgrade):
+    upgrade.assert_original(upgrade.swap())
+    assert not upgrade.backup.exists() and not upgrade.user.exists()
+    assert upgrade.migrate().returncode == 0
+    assert upgrade.migrate("--verify").returncode == 0
+    assert upgrade.migrate().returncode == 0
+    assert len(list(upgrade.backup.iterdir())) == 1
+    write(upgrade.old / RUNTIME / "workspace/after", "late")
+    upgrade.assert_original(upgrade.swap())
+    assert upgrade.migrate("--verify").returncode != 0
+    assert upgrade.migrate("--rollback").returncode == 0
+    assert not upgrade.live.exists()
+    result = upgrade.migrate()
+    assert result.returncode == 0, result.stderr
+    assert (upgrade.live / "workspace/after").read_text() == "late"
+
+
+def test_migration_can_resume_after_profile_move(upgrade):
+    # Simulate an interruption after publication of the new profile but
+    # before the receipt rename. The eligibility gate must fail closed.
+    assert upgrade.migrate().returncode == 0
+    (upgrade.user / ".migration-completed").rename(upgrade.user / ".migration-pending")
+    upgrade.assert_original(upgrade.swap())
+    assert upgrade.migrate("--recover").returncode == 0
+    assert not upgrade.live.exists()
+    assert next(upgrade.user.glob(".profile-generation-*/retained-profile/workspace/new notes.txt")).read_text() == "local"
+    assert upgrade.migrate().returncode == 0
+
+
+def test_only_replaces_app_and_does_not_snapshot_data(upgrade):
+    assert upgrade.migrate().returncode == 0
+    stable = upgrade.live / "workspace/new notes.txt"
+    identity = (upgrade.live.stat().st_ino, stable.stat().st_ino)
+    for _ in range(2):
+        result = upgrade.swap()
+        assert not result.returncode, result.stderr
+        assert identity == (upgrade.live.stat().st_ino, stable.stat().st_ino)
+        stable.write_text("added on new version")
+    assert upgrade.swap("--rollback").returncode == 0
+    assert stable.read_text() == "added on new version"
+    assert len(list(upgrade.backup.iterdir())) == 1
+    assert not (upgrade.old / RUNTIME / "workspace").exists()

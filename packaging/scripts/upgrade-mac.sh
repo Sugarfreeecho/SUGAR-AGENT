@@ -4,29 +4,26 @@
 set -euo pipefail
 umask 077
 APP="${SUGARAGENT_APP_PATH:-/Applications/SugarAgent.app}"
-BACKUP_ROOT="${SUGARAGENT_UPGRADE_BACKUP_ROOT:-$HOME/Library/Application Support/SugarAgent-upgrade-backup}"
-LAUNCH=1
-FULL_COPY=0
+LAUNCH=0
 ACTION=upgrade
 ZIP=""
 STAGING=""
 SWITCHING=0
 COMMITTED=0
-BACKUP=""
 
 NONCE=""
 BUNDLE_STORE=""
 RUNNER=""
 usage() {
   cat <<'EOF'
-用法: bash upgrade-mac.sh <SugarAgent.zip> [--no-launch] [--app PATH] [--backup-root DIR]
-  --no-launch        完成切换但不启动桌面
-  --full-copy        对备份和数据目录执行完整复制
-  --require-sealed   兼容旧参数。新版始终强制验证签名
-  --recover          恢复中断前的应用与用户目录，不继续安装
-  --rollback         回退最近一次完成的升级，单独保留升级后的写入
+用法: bash upgrade-mac.sh <SugarAgent.zip> [--app PATH] [--launch]
+  仅替换程序。旧架构必须先单独运行 migrate-mac.sh 并通过核验。
+  --launch           切换后启动并检查就绪，默认不启动
+  --no-launch        兼容旧参数
+  --require-sealed   始终强制严格验证签名
+  --recover          恢复中断前的程序目录，保留用户数据
+  --rollback         回退最近一次换包，保留当前用户数据
   --app PATH         目标 .app
-  --backup-root DIR  每次使用新的独立备份目录
 EOF
 }
 
@@ -35,8 +32,7 @@ warn() { printf '! %s\n' "$*" >&2; }
 die() { printf '✖ %s\n' "$*" >&2; exit 1; }
 
 transaction() {
-  "$RUNNER/python/bin/python3" -I -B "$RUNNER/app/mac_migrate.py" "$1" "$APP" \
-    "$NONCE" "$NEW_APP" "$BACKUP" "$FULL_COPY"
+  "$RUNNER/python/bin/python3" -I -B -S "$RUNNER/app/mac_replace.py" "$1" "$APP" "$NEW_APP" "$NONCE"
 }
 
 cleanup() {
@@ -68,7 +64,7 @@ trap 'exit 143' TERM
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-launch) LAUNCH=0 ;;
-    --full-copy) FULL_COPY=1 ;;
+    --launch) LAUNCH=1 ;;
     --require-sealed) : ;;
     --recover|--rollback)
       [ "$ACTION" = upgrade ] || die "不能同时执行恢复和回滚"
@@ -77,11 +73,6 @@ while [ $# -gt 0 ]; do
     --app)
       [ $# -ge 2 ] || die "--app 需要路径参数"
       APP="$2"
-      shift
-      ;;
-    --backup-root)
-      [ $# -ge 2 ] || die "--backup-root 需要目录参数"
-      BACKUP_ROOT="$2"
       shift
       ;;
     -h|--help)
@@ -107,7 +98,7 @@ case "$ZIP_LOWER" in
 esac
 [ -f "$ZIP" ] || die "找不到安装包：$ZIP"
 
-[ -n "$APP" ] && [ -n "$BACKUP_ROOT" ] || die "应用路径和备份目录不能为空"
+[ -n "$APP" ] || die "应用路径不能为空"
 APP_PARENT="$(dirname "$APP")"
 mkdir -p "$APP_PARENT" || die "无法创建目录：$APP_PARENT"
 APP_PARENT="$(cd "$APP_PARENT" && pwd -P)"
@@ -151,7 +142,7 @@ check_roots() {
   fi
 }
 check_roots "$NEW_APP"
-for component in mac_profile.py mac_migrate.py; do
+for component in mac_profile.py mac_replace.py; do
   [ -f "$NEW_R/app/$component" ] && [ ! -L "$NEW_R/app/$component" ] ||
     die "升级包不支持只读应用和持久目录"
 done
@@ -228,45 +219,36 @@ desktop_ready() {
 # private runner is made only from the verified distribution, never the old site.
 RUNNER="$STAGING/runner"
 mkdir -m 700 -p "$RUNNER/app"
-cp -p "$NEW_R/app/mac_profile.py" "$NEW_R/app/mac_migrate.py" "$RUNNER/app/"
-cp -p "$NEW_R/runtime-manifest.json" "$RUNNER/"
-ditto "$NEW_R/python" "$RUNNER/python" || die "无法准备已验证的迁移解释器"
+cp -p "$NEW_R/app/mac_profile.py" "$NEW_R/app/mac_replace.py" "$RUNNER/app/"
+ditto "$NEW_R/python" "$RUNNER/python" || die "无法准备只读校验解释器"
 NONCE="$("$RUNNER/python/bin/python3" -I -S -B -c 'import secrets;print(secrets.token_hex(16))')"
-BUNDLE_STORE="$APP_PARENT/.sugaragent-release-$NONCE"
-if [ "$ACTION" != recover ] && [ -e "$HOME/Library/Application Support/SugarAgent/.upgrade-pending" ]; then
-  die "存在未完成的升级，停写后请先执行 --recover"
-fi
+BUNDLE_STORE="$APP_PARENT/.$(basename "$APP").releases/$NONCE"
 if [ "$ACTION" != upgrade ]; then
   if [ -d "$APP" ]; then stop_running_app || die "无法安全关闭旧进程"; fi
   transaction "$ACTION" || die "无法确认恢复代次，已保留现场"
   exit 0
 fi
-# Validate the physical backup root before writing the first generation.
-case "$BACKUP_ROOT/" in
-  "$APP/"*|"$HOME/Library/Application Support/SugarAgent/"*) die "备份根目录与应用或用户目录重叠" ;;
-esac
-[ ! -L "$BACKUP_ROOT" ] || die "备份根目录重定向"
-mkdir -p "$BACKUP_ROOT"
-[ "$(cd "$BACKUP_ROOT" && pwd -P)" = "$BACKUP_ROOT" ] || die "请使用备份目录的真实绝对路径"
-BACKUP="$(mktemp -d "$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S).XXXXXX")"
+layout="$(transaction check)" || die "外置数据未通过检查，程序未切换"
 if [ "$has_old_app" = 1 ]; then
+  if [ "$layout" = external ]; then
+    codesign --verify --deep --strict "$APP" || die "现有外置版签名异常，保留现场"
+  fi
   stop_running_app || die "无法安全停止旧版本，未执行替换"
 fi
 SWITCHING=1
-transaction prepare || die "无法完成迁移校验，备份保留在 $BACKUP"
+transaction prepare || die "无法准备程序切换"
 codesign --verify --deep --strict "$NEW_APP" || die "切换前签名无效"
 remaining="$(app_pids)"
-[ -z "$remaining" ] || die "备份期间应用重新启动，已取消替换"
+[ -z "$remaining" ] || die "切换期间应用重新启动，已取消替换"
 if [ "$has_old_app" = 1 ]; then
   mv "$APP" "$BUNDLE_STORE/previous.app" || die "无法保留旧安装"
 fi
 mv "$NEW_APP" "$APP" || die "无法安装新 app"
-transaction launch
 codesign --verify --deep --strict "$APP" || die "安装后签名无效"
 if [ "$LAUNCH" = 1 ]; then
   launch_log="$(mktemp "${TMPDIR:-/tmp}/sugaragent-launch.XXXXXX")"
   log "· 启动并等待新实例就绪，日志：$launch_log"
-  (cd /tmp && exec env -u ELECTRON_RUN_AS_NODE SUGARAGENT_UPGRADE_NONCE="$NONCE" "$APP/Contents/MacOS/SugarAgent") >"$launch_log" 2>&1 &
+  (cd /tmp && exec env -u ELECTRON_RUN_AS_NODE "$APP/Contents/MacOS/SugarAgent") >"$launch_log" 2>&1 &
   launch_pid=$!
   deadline=$((SECONDS + 190))
   until desktop_ready "$launch_pid" 2>>"$launch_log"; do
@@ -280,6 +262,4 @@ transaction commit || die "无法完成提交"
 COMMITTED=1
 log "· 安装完成：$APP"
 version="$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist" 2>/dev/null)" && log "· 版本：$version"
-if [ -n "$BACKUP" ]; then
-  log "备份留在：${BACKUP}（保留用于回滚）"
-fi
+log "本次程序代次：${BUNDLE_STORE}（用户目录未复制）"
