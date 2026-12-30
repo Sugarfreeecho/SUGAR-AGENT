@@ -1,4 +1,5 @@
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -83,3 +84,52 @@ def test_prune_requires_known_idle_state(tmp_path, monkeypatch, reason):
         (tmp_path / "s1/events.jsonl").write_text("broken")
     assert service.prune_derived("s1")["pruned"] == []
     assert chk.read_bytes() == b"recover"
+
+
+def _compactable_log(service, sid):
+    service.event_log.append(sid, "user_turn_committed", {"content": "question"})
+    service.event_log.append_batch(sid, [{"type": "run_heartbeat", "payload": {"pad": "x" * 4096}}
+                                         for _ in range(12)])
+    return service.event_log.event_path(sid)
+
+
+def test_prior_recovery_generation_is_never_overwritten(tmp_path):
+    service = RuntimeV2LogCompactionService(tmp_path)
+    path = _compactable_log(service, "s")
+    before = path.read_bytes()
+    prior = path.with_name("events.precompact.13.jsonl.bak")
+    prior.write_bytes(b"previous generation")
+    result = service.compact("s")
+    assert result["compacted"]
+    assert prior.read_bytes() == b"previous generation"
+    assert Path(result["backup"]).read_bytes() == before
+
+
+def test_recheck_new_and_compacted_branch_before_source_maintenance(tmp_path):
+    service = RuntimeV2LogCompactionService(tmp_path)
+    path = _compactable_log(service, "source")
+    before = path.read_bytes()
+    assert not service._is_referenced_by_branch("source")
+    service.event_log.append("child", "history_branch_created", {"source_session_id": "source"})
+    with pytest.raises(RuntimeV2LogCompactionError, match="branch"):
+        service.compact("source")
+    _compactable_log(service, "child")
+    assert service.compact("child")["compacted"]
+    with pytest.raises(RuntimeV2LogCompactionError, match="branch"):
+        RuntimeV2LogCompactionService(tmp_path).compact("source")
+    assert path.read_bytes() == before
+
+
+def test_unknown_tool_outcome_protects_log_and_checkpoint(tmp_path):
+    service = RuntimeV2LogCompactionService(tmp_path)
+    path = _compactable_log(service, "s")
+    service.event_log.append("s", "execution_recorded", {
+        "execution_id": "call", "kind": "tool", "tool": "write_file", "executed": True, "status": "unknown"})
+    facts = service.projector.project(service.event_log.read_all("s"))
+    service.snapshots.write("s", facts)
+    chk = path.parent / "snapshots/execution_recovery.chk"
+    chk.write_bytes(b"unknown")
+    assert service.prune_derived("s")["pruned"] == []
+    assert chk.read_bytes() == b"unknown"
+    with pytest.raises(RuntimeV2LogCompactionError, match="execution"):
+        service.compact("s")

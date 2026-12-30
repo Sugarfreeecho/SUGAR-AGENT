@@ -13,6 +13,7 @@ from run_ownership import inspect_session_run_fence
 from event_archive import open_text
 
 from .event_log import REACT_RECOVERY_MARKER, SessionEventLog
+from .attachment_migration import event_from_record
 from .execution_journal import ExecutionJournal
 from .recovery_checkpoint import RecoveryCheckpoint
 from .event_schema import RuntimeEvent, now_iso
@@ -41,6 +42,7 @@ class RuntimeV2LogCompactionService:
         self.snapshots = SnapshotStore(sessions_dir, path_resolver=path_resolver)
         self.projector = RuntimeProjector()
         self.ui_projection = RuntimeUiProjection(sessions_dir, path_resolver=path_resolver)
+        self._branch_files = {}
 
     def compact(
         self,
@@ -51,6 +53,8 @@ class RuntimeV2LogCompactionService:
     ) -> dict:
         with self.event_log.session_transaction(session_id):
             path = self.event_log.event_path(session_id)
+            if path.is_symlink() or path.parent.is_symlink():
+                raise RuntimeV2LogCompactionError("redirected event source")
             if not path.exists():
                 return {"compacted": False, "reason": "missing", "bytes_before": 0, "bytes_after": 0}
             events = self.event_log.read_all(session_id)
@@ -90,14 +94,20 @@ class RuntimeV2LogCompactionService:
                     fh.write(encoded)
                     fh.flush()
                     os.fsync(fh.fileno())
-                if keep_backup:
-                    shutil.copy2(path, backup)
-                os.replace(tmp, path)
-                rebuilt = self.projector.project(self.event_log.read_all(session_id))
+                # Validate the staged bytes before replacing the only live file,
+                # even if an offline caller explicitly opted out of a backup.
+                rebuilt = self.projector.project([event_from_record(json.loads(tmp.read_bytes()))])
                 if self._semantic_snapshot(rebuilt) != self._semantic_snapshot(snapshot):
-                    if keep_backup and backup.exists():
-                        os.replace(backup, path)
                     raise RuntimeV2LogCompactionError("compacted projection did not match source")
+                if keep_backup:
+                    if os.path.lexists(backup):
+                        backup = path.with_name(f"events.precompact.{compacted.seq}.{uuid.uuid4().hex}.jsonl.bak")
+                    with path.open("rb") as source, backup.open("xb") as saved:
+                        os.chmod(backup, 0o600)
+                        shutil.copyfileobj(source, saved)
+                        saved.flush()
+                        os.fsync(saved.fileno())
+                os.replace(tmp, path)
                 self.event_log.seq_offset_index_path(session_id).unlink(missing_ok=True)
                 self.event_log._update_seq_cache(session_id, int(compacted.seq))
                 self.snapshots.stamp_event_log(session_id, rebuilt, path)
@@ -125,6 +135,8 @@ class RuntimeV2LogCompactionService:
             raise RuntimeV2LogCompactionError("session has an active run")
         if snapshot.get("pending_interactions") or snapshot.get("pending_approvals"):
             raise RuntimeV2LogCompactionError("session has pending human interaction")
+        if not self._idle_state(snapshot):
+            raise RuntimeV2LogCompactionError("session has unfinished execution")
         # A *child* branch keeps a ``history_branch_created`` row describing
         # where it forked from. That row is what makes this session a branch,
         # not what makes it a branch source: compacting it only folds its own
@@ -213,6 +225,14 @@ class RuntimeV2LogCompactionService:
         if not snapshot.get("last_seq") or any(snapshot.get(key) for key in
                 ("active_runs", "pending_interactions", "pending_approvals")):
             return False
+        for row in (snapshot.get("executions") or {}).values():
+            if not isinstance(row, dict):
+                return False
+            status = row.get("status")
+            if (status in {"running", "generating", "waiting_input", "waiting_execution", "pending"}
+                    or (row.get("kind") == "tool" and row.get("executed")
+                        and status in {"unknown", "interrupted"} and row.get("process_state") != "stopped")):
+                return False
         tools = snapshot.get("extensions", {}).get("execution-tools", {})
         for name, row in tools.items():
             if name.startswith(("job.", "terminal.")):
@@ -281,36 +301,42 @@ class RuntimeV2LogCompactionService:
     def _branch_sources(self) -> set[str]:
         """Every session id that some other session branched from.
 
-        Built once per service instance. A full ``rglob`` per session made a
-        batch sweep quadratic — 17 GiB of logs re-read once per session — and
-        branch references can only come from a root session log, never from a
-        subagent log.
+        Recheck names and identities on each offline operation. Re-read only
+        changed files, including the lineage retained in a compacted branch.
         """
-        cached = getattr(self, "_branch_source_cache", None)
-        if cached is not None:
-            return cached
         sources: set[str] = set()
-        for event_path in self.sessions_dir.glob("*/events.jsonl"):
+        for folder in self.sessions_dir.iterdir():
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            event_path = folder / "events.jsonl"
             try:
-                if event_path.stat().st_size < 200:
-                    continue
+                info = event_path.lstat()
+            except FileNotFoundError:
+                continue
+            if event_path.is_symlink() or not event_path.is_file():
+                raise RuntimeV2LogCompactionError("unsafe branch source")
+            key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            cached = self._branch_files.get(event_path)
+            if cached and cached[0] == key:
+                sources.update(cached[1])
+                continue
+            refs = set()
+            try:
                 with open_text(event_path) as fh:
                     for line in fh:
                         if "history_branch_created" not in line:
                             continue
-                        try:
-                            data = json.loads(line)
-                        except ValueError:
-                            continue
-                        if data.get("type") != "history_branch_created":
-                            continue
-                        payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-                        source = str(payload.get("source_session_id") or "").strip()
-                        if source:
-                            sources.add(source)
-            except (OSError, TypeError):
-                continue
-        self._branch_source_cache = sources
+                        data = json.loads(line)
+                        events = [data]
+                        if data.get("type") == "runtime_snapshot_compacted":
+                            events = data["payload"]["snapshot"]["history_ops"]
+                        for item in events:
+                            if item.get("type") == "history_branch_created":
+                                refs.add(str(item["payload"]["source_session_id"]).strip())
+            except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
+                raise RuntimeV2LogCompactionError("cannot verify branch references") from error
+            self._branch_files[event_path] = key, refs
+            sources.update(refs)
         return sources
 
     @staticmethod

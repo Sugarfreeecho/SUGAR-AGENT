@@ -302,4 +302,7 @@ def open_events(path, *, buffering=-1):
 
 
 def open_text(path, *, errors="strict"):
+    path = Path(path)
+    if path.name != "events.jsonl" or os.getenv("SUGARAGENT_COLD_HISTORY") != "1":
+        return path.open("r", encoding="utf-8", errors=errors)
     return io.TextIOWrapper(open_events(path), encoding="utf-8", errors=errors)
