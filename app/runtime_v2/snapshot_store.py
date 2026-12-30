@@ -232,11 +232,9 @@ class SnapshotStore:
     def write_checkpointed(self, session_id: str, snapshot: Dict[str, Any], *, settled: bool = False) -> bool:
         """Publish in memory and schedule rebuildable disk checkpoints.
 
-        ``events.jsonl`` remains the durable fact source. On restart, at most
-        ``RUNTIME_V2_SNAPSHOT_CHECKPOINT_EVENTS - 1`` events are incrementally
-        replayed into the rebuildable snapshot cache. Disk serialization and
-        ``fsync`` run on bounded background workers so they cannot suspend the
-        ReAct hot path.
+        ``events.jsonl`` remains authoritative. Publish when a batch crosses
+        a checkpoint interval, even when it skips an exact multiple. Queued
+        and failed writes can still require longer replay after restart.
         """
         with local_step("snapshot_publish_path", min_ms=5):
             path = self.path(session_id)
@@ -247,6 +245,8 @@ class SnapshotStore:
             with self._checkpoint_condition, self._memory_cache_lock:
                 if key in self._checkpoint_cancelled:
                     return False
+                previous = self._memory_cache.get(key)
+                previous_seq = self._snapshot_seq(previous.snapshot) if previous else None
                 pressure = self._publish_locked(key, _Publication(signature, snapshot, False), settled=settled)
                 checkpoint_in_flight = key in self._checkpoint_active or key in self._checkpoint_pending
         interval = max(1, int(os.getenv("RUNTIME_V2_SNAPSHOT_CHECKPOINT_EVENTS", "32")))
@@ -259,6 +259,7 @@ class SnapshotStore:
                 (not signature[0] and not checkpoint_in_flight)
                 or last_seq <= 1
                 or last_seq % interval == 0
+                or (previous_seq is not None and previous_seq // interval < last_seq // interval)
                 or pressure
             )
         if checkpoint_due and async_enabled:

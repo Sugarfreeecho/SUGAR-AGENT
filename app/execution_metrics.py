@@ -5,8 +5,10 @@ import copy
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -16,6 +18,10 @@ _lock = threading.RLock()
 _root: Optional[Path] = None
 _path_resolver: Optional[Callable[[str], str | Path]] = None
 _sessions: Dict[str, dict] = {}
+_dashboard_readers = 0
+_deferred_release: set[str] = set()
+# Scheduling (including the worker consuming a deadline) must never clear dirtiness.
+_dirty_sessions: set[str] = set()
 _last_started_order_ns = 0
 _MAX_RUNS = max(1, int(os.getenv("EXECUTION_DASHBOARD_MAX_RUNS", "100")))
 _heartbeat_controls: set[tuple[str, str]] = set()
@@ -121,7 +127,7 @@ def _path(session_id: str) -> Optional[Path]:
     return (_root / session_id / "execution_metrics.json") if _root is not None and session_id else None
 
 
-def _load(session_id: str) -> dict:
+def _load(session_id: str, *, cache: bool = True) -> dict:
     cached = _sessions.get(session_id)
     if cached is not None:
         return cached
@@ -134,7 +140,8 @@ def _load(session_id: str) -> dict:
                 data = loaded
         except Exception:
             pass
-    _sessions[session_id] = data
+    if cache:
+        _sessions[session_id] = data
     return data
 
 
@@ -164,22 +171,101 @@ def _iter_run_json(value: Any):
     yield from _iter_object_with_chunked_array(value, "requests", _iter_request_json)
 
 
-def _write_now(session_id: str, data: dict) -> None:
+def _replace_changed_blocks(fh, chunks) -> int:
+    """Keep the original JSON bytes and write only changed clone ranges."""
+    block_size = 64 * 1024
+    pending = bytearray()
+    offset = written = 0
+
+    def publish(block):
+        nonlocal offset, written
+        if fh.read(len(block)) != block:
+            fh.seek(offset)
+            written += fh.write(block)
+        offset += len(block)
+
+    for chunk in chunks:
+        pending.extend(chunk.encode("utf-8"))
+        end = len(pending) // block_size * block_size
+        if end:
+            for pos in range(0, end, block_size):
+                publish(pending[pos:pos + block_size])
+            del pending[:end]
+    if pending:
+        publish(pending)
+    fh.truncate(offset)
+    return written
+
+
+def _write_now(session_id: str, data: dict) -> int:
     path = _path(session_id)
     if path is None:
-        return
+        raise OSError("metrics path unavailable")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A writer owns only its private temporary file, even across processes.
+    if os.getenv("SUGARAGENT_METRICS_CLONE") == "1" and os.sys.platform == "darwin":
+        from clone_file import clone_file
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        if info and info.st_size >= 256 * 1024 and info.st_mode & 0o777 == 0o600:
+            # No format/reader change. Compare the complete serialized stream:
+            # late updates can also change any earlier run.
+            with tempfile.TemporaryDirectory(dir=path.parent, prefix=".metrics-") as staging:
+                clone = Path(staging) / "private.tmp"
+                if clone_file(path, clone):
+                    with clone.open("r+b") as fh:
+                        written = _replace_changed_blocks(
+                            fh, _iter_object_with_chunked_array(data, "runs", _iter_run_json))
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(clone, path)
+                    return written
+    fh = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=".metrics-", suffix=".tmp", delete=False)
+    tmp = Path(fh.name)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        # The background worker still shares the interpreter with HTTP and
-        # Agent threads. A single C encoder call on all historical requests can
-        # retain the GIL for hundreds of ms. Encode individual requests while
-        # keeping the same atomic whole-file publication and JSON semantics.
-        with tmp.open("w", encoding="utf-8") as fh:
+        with fh:
+            # Keep C encoding bounded to one request on the background thread.
             fh.writelines(_iter_object_with_chunked_array(data, "runs", _iter_run_json))
+            fh.flush()
+            os.fsync(fh.fileno())
+            written = fh.tell()
         os.replace(tmp, path)
-    except Exception:
-        pass
+        return written
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _release_finished_locked(sid: str) -> None:
+    """Only called after publishing. Never evict active or newly dirty data."""
+    data = _sessions.get(sid)
+    if (not data or not data.get("runs") or sid in _dirty_sessions or sid in _flush_deadlines
+            or sid in _flush_failed_sessions or any(key[0] == sid for key in _heartbeat_controls)
+            or not all(run.get("finished_at") for run in data["runs"])):
+        return
+    if _dashboard_readers:
+        _deferred_release.add(sid)
+    else:
+        _sessions.pop(sid, None)
+
+
+@contextmanager
+def _pin_dashboard():
+    # A concurrent finish can publish after rglob visited the session. Pin the
+    # in-memory overlay until the scan and capture are both complete.
+    global _dashboard_readers
+    with _lock:
+        _dashboard_readers += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            _dashboard_readers -= 1
+            if not _dashboard_readers:
+                while _deferred_release:
+                    _release_finished_locked(_deferred_release.pop())
 
 
 def _flush_io_lock(session_id: str) -> threading.Lock:
@@ -199,14 +285,28 @@ def _flush_session(session_id: str, *, fired_timer: bool = False) -> None:
         io_acquired = time.perf_counter()
         with _lock:
             acquired = time.perf_counter()
-            if not fired_timer:
-                _flush_deadlines.pop(session_id, None)
-            _flush_failed_sessions.discard(session_id)
+            if session_id not in _dirty_sessions and session_id not in _flush_failed_sessions:
+                return
             data = _sessions.get(session_id)
             snapshot_data = _capture_snapshot(data) if data is not None else None
+            _flush_deadlines.pop(session_id, None)
+            retry = session_id in _flush_failed_sessions
+            _flush_failed_sessions.discard(session_id)
+            _dirty_sessions.discard(session_id)
         copied = time.perf_counter()
         if snapshot_data is not None:
-            _write_now(session_id, snapshot_data)
+            try:
+                _write_now(session_id, snapshot_data)
+            except Exception as error:
+                with _lock:
+                    _dirty_sessions.add(session_id)
+                    _flush_failed_sessions.add(session_id)
+                if not retry:
+                    _timing_logger.warning("execution_metrics_write_failed error=%s", type(error).__name__)
+                return
+            with _lock:
+                if data is _sessions.get(session_id):
+                    _release_finished_locked(session_id)
         finished = time.perf_counter()
     io_wait_ms = int((io_acquired - started) * 1000)
     lock_wait_ms = int((acquired - io_acquired) * 1000)
@@ -266,13 +366,13 @@ def _ensure_flush_worker() -> bool:
 def _save(session_id: str, data: dict, *, force: bool = False) -> None:
     """Mark metrics dirty and coalesce whole-file rewrites."""
     _sessions[session_id] = data
+    _deferred_release.discard(session_id)
+    _dirty_sessions.add(session_id)
     if force:
-        _flush_failed_sessions.add(session_id)
         return
     if session_id in _flush_deadlines:
         return
     if _flush_worker is None or not _flush_worker.is_alive():
-        _flush_failed_sessions.add(session_id)
         return
     _flush_deadlines[session_id] = time.monotonic() + _FLUSH_DELAY_SEC
     _flush_wakeup.set()
@@ -284,7 +384,7 @@ def flush(session_id: Optional[str] = None) -> None:
         _flush_session(str(session_id))
         return
     with _lock:
-        pending = set(_flush_deadlines) | set(_flush_failed_sessions) | set(_flush_active_sessions)
+        pending = set(_dirty_sessions) | set(_flush_deadlines) | set(_flush_failed_sessions) | set(_flush_active_sessions)
     for sid in pending:
         _flush_session(sid)
 
@@ -614,7 +714,7 @@ def snapshot(session_id: str) -> dict:
     # process-wide metrics lock used by active ReAct rounds.
     flush(str(session_id))
     with _lock:
-        captured = _capture_snapshot(_load(session_id))
+        captured = _capture_snapshot(_load(session_id, cache=False))
     data = json.loads(json.dumps(captured, ensure_ascii=False))
     try:
         import runtime_observability
@@ -625,6 +725,7 @@ def snapshot(session_id: str) -> dict:
     return data
 
 
+@_pin_dashboard()
 def snapshot_all(session_names: Optional[Dict[str, str]] = None) -> dict:
     """Return persisted metrics for every session, including inactive ones."""
     names = session_names or {}
@@ -674,6 +775,7 @@ def _scan_persisted_metrics(root: Optional[Path]) -> Dict[str, dict]:
     return rows
 
 
+@_pin_dashboard()
 def list_sessions(session_names: Optional[Dict[str, str]] = None) -> dict:
     """Lightweight session index for the dashboard (no request/phase payload)."""
     names = session_names or {}
