@@ -404,11 +404,9 @@ def test_task_schema_uses_action_discriminator():
     props = schema["parameters"]["properties"]
     assert props["action"]["enum"] == [
         "start",
-        "resume",
         "status",
-        "collect",
+        "resume",
         "interrupt",
-        "steer",
         "switch_model",
         "worktree",
     ]
@@ -416,17 +414,19 @@ def test_task_schema_uses_action_discriminator():
     assert len(schema["description"]) <= 600
     assert "self-contained handoff" in schema["description"]
     assert "Reuse an existing subagent for related work" in schema["description"]
-    assert "steer while running, resume when idle" in schema["description"]
+    assert "resume, whether running or idle" in schema["description"]
+    assert "steer" not in str(schema) and "collect" not in str(schema)
     assert "sugar-agent-manual" in schema["description"]
     assert "requires resume ID and non-empty prompt" in props["action"]["description"]
     assert "complete first-hand account" in props["action"]["description"]
     assert "status: list states and IDs" in props["action"]["description"]
-    assert "collect: non-blocking snapshot of current progress" in props["action"]["description"]
+    assert "non-blocking snapshot of current progress" in props["action"]["description"]
+    assert "keeps automatic notifications intact" in props["action"]["description"]
     assert "automatic notification" in props["run_in_background"]["description"]
     assert "collect" not in props["run_in_background"]["description"]
     assert "finish this turn" in props["run_in_background"]["description"]
     assert "continues, clarifies, corrects, or extends" in props["resume"]["description"]
-    assert "list all actual subagents recursively" in props["action"]["description"]
+    assert "visible descendants" in props["action"]["description"]
     assert "one direct-child ID" in props["action"]["description"]
     assert "objective; scope and exact paths" in props["prompt"]["description"]
     assert "files, commands/tools, observations" in props["prompt"]["description"]

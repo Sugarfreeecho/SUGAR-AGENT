@@ -128,22 +128,18 @@ Plugin/外部进程若显式使用绝对路径，cwd 本身不能构成硬边界
 `app_restricted` 依靠能力契约、路径校验和摘要绑定审批；它只适用于可信扩展。
 原生 OS 沙箱以后可作为可选纵深防御，不得成为正常执行的前置条件。
 
-## 运行中 steer
+## 查询和续接子代理
 
-父 Agent 可向仍在运行的子代理发送持久消息：
+父代理用 `status` 查看可见任务，带上直属子代理 ID 时读取进度或结果。查询独立于通知的领取和确认。
 
 ```text
-task(
-  action="steer",
-  resume="<running-child-id>",
-  prompt="新的约束或纠正",
-  steer_mode="interrupt" | "append",
-  client_id="<optional-idempotency-key>"
-)
+task(action="status")
+task(action="status", resume="<child-id>")
+task(action="resume", resume="<child-id>", prompt="新的约束或纠正", client_id="<retry-key>")
 ```
 
-`interrupt` 在安全边界停止当前步骤并用新消息重启；`append` 在下一轮加入消息。消息先
-持久化再消费，进程异常时不会静默丢失。
+运行中的子代理在安全边界读取追加的文字要求。已完成的子代理在原会话开始新一轮。
+系统按身份和目标轮次核对投递，重试同一请求时使用相同的 `client_id`。明确停止任务使用 `action="interrupt"`。
 
 ## Agent Team 自动调度
 

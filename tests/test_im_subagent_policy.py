@@ -225,27 +225,29 @@ def test_shared_parent_limits_task_operations_and_pending_cleanup_to_creator(tmp
 
         send = Mock(side_effect=AssertionError("foreign steer"))
         monkeypatch.setattr(agent_loop, "enqueue_session_steer", send)
-        for action in ("interrupt", "steer", "resume", "switch_model", "worktree", "collect", "status"):
+        for action in ("interrupt", "resume", "switch_model", "worktree", "status"):
             args = dict(action=action, resume=other, prompt="status")
             if action == "switch_model":
                 args["model_profile_id"] = "different"
             assert invoke(**args).startswith("Error:"), action
         assert invoke(resume=other, collect_result=True).startswith("Error:")
-        assert "other task" not in invoke(check_status=True)
-        report = invoke(action="collect")
+        assert invoke(check_status=True).startswith("Error:")
+        listing = invoke(action="status")
+        assert own in listing and other not in listing and "other task" not in listing
+        report = invoke(action="status", resume=own)
         assert "own output" in report and "private output" not in report and other not in report
-        assert [r["agent_id"] for r in manager._load_pending_subagent_results(parent)] == [other]
+        assert [r["agent_id"] for r in manager._load_pending_subagent_results(parent)] == [own, other]
         assert manager.clear_pending_subagent_results_by_agent_ids(parent, [other]) == 0
         sp.set_turn_actor(own, **foreign, is_subagent=True)
         try:
-            assert "运行中" in invoke(action="steer", resume=own, prompt="status")
+            assert "运行中" in invoke(action="resume", resume=own, prompt="status")
         finally:
             sp.clear_turn_actor(own)
         send.assert_not_called()
         for changed in ({"sender": "qq:carol"}, {"sender": ""}, {"subject": "carol"},
                         {"level": "private"}, {"channel": "sugar-assistant:wechat"}):
             sp.set_turn_actor(parent, **{**current, **changed})
-            assert invoke(action="collect", resume=own).startswith("Error:")
+            assert invoke(action="status", resume=own).startswith("Error:")
     finally:
         sp.clear_turn_actor(parent)
 

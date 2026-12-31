@@ -63,13 +63,11 @@ def is_read_only_tool_invocation(name: str, args: object = None, effect: str = "
         return True
     if key == "task" and isinstance(args, dict):
         action = str(args.get("action") or "").strip().lower()
-        if action in {"status", "collect"}:
+        if action == "status":
             return True
         if action == "worktree":
             wt_action = str(args.get("worktree_action") or "status").strip().lower()
             return wt_action in {"status", "diff"}
-        if not action and (bool(args.get("check_status")) or bool(args.get("collect_result"))):
-            return True
     return False
 
 

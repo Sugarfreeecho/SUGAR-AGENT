@@ -86,7 +86,7 @@ OpenClaw 把完成回传设计为独立 announce 步骤：
 - 回传带幂等键，并有直接投递、队列回退和有限重试。
 - 父 Agent收到的是内部编排上下文，需要重新组织成自然语言，而不是直接把内部元数据转给用户。
 - `sessions_send` 支持向既有会话发送消息；可选的 A2A 流程允许有限轮次往返，并通过 `REPLY_SKIP`/`ANNOUNCE_SKIP` 停止。
-- `steer` 会中止目标当前 run、清理旧队列，再在相同会话启动新的 run。
+- `task(action=resume)` 在运行中追加要求，结束后在同一子会话启动新轮次。
 
 ### 3.4 值得复用的设计
 
@@ -212,7 +212,7 @@ Claude Code 定义统一的 `TeammateExecutor`，屏蔽三种后端：
 
 - `app/agent_subagent.py`
   - 独立 child session。
-  - `start/resume/status/collect/interrupt`。
+  - `start/status/resume/interrupt/switch_model/worktree`。
   - 前台和后台运行。
   - 单 child 同时只允许一个 run 的 registry。
   - 父中断时取消 descendants。
@@ -886,7 +886,7 @@ Team 面板分成三个区域：
 - 增加 per-member/per-session run lock 的统一接口。
 - 补齐现有 subagent start/resume/interrupt 回归测试。
 
-验收：现有 subagent、background、collect、best-of-n、父中断和 Runtime V2 测试全部通过。
+验收：现有 subagent、background、status、best-of-n、父中断和 Runtime V2 测试全部通过。
 
 ### 阶段 1：Runtime V2 Team 内核
 
@@ -1071,7 +1071,7 @@ Team 面板分成三个区域：
 
 ### SugarAgent
 
-- `app/agent_subagent.py`：当前 child session、resume、background、collect、interrupt 和 best-of-n 执行。
+- `app/agent_subagent.py`：当前 child session、resume、background、status、interrupt 和 best-of-n 执行。
 - `app/runtime_v2/subagent_store.py`：父本地 child event/snapshot/metadata 和 pending result。
 - `app/runtime_v2/event_schema.py`：当前 durable event vocabulary。
 - `app/runtime_v2/projector.py`：run/subagent snapshot reducer。

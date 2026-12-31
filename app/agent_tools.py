@@ -4452,13 +4452,9 @@ def task(
     readonly: bool = False,
     model_profile_id: str = "",
     run_in_background: bool = False,
-    interrupt: bool = False,
-    check_status: bool = False,
-    collect_result: bool = False,
     file_attachments: Optional[List[Any]] = None,
     n: int = 0,
     isolation: str = "auto",
-    steer_mode: str = "interrupt",
     client_id: str = "",
     permission_id: str = "",
     decision: str = "",
@@ -4476,13 +4472,9 @@ def task(
         readonly,
         model_profile_id,
         run_in_background,
-        interrupt,
-        check_status,
-        collect_result,
         file_attachments,
         n,
         isolation,
-        steer_mode,
         client_id,
         permission_id,
         decision,
@@ -4875,7 +4867,7 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     _openai_function_schema(
         "task",
         "Delegate a bounded task with a self-contained handoff (objective, paths, constraints, acceptance). "
-        "Reuse an existing subagent for related work: steer while running, resume when idle. "
+        "Reuse an existing subagent for related work with resume, whether running or idle. "
         "Start a new child for independent work. Foreground returns the result. Background returns an ID "
         "and automatically delivers a completion notification. Continue other work or finish this turn. "
         "The parent verifies evidence and synthesizes the answer. Modes, media and worktree details: "
@@ -4885,24 +4877,20 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "type": "string",
                 "enum": [
                     "start",
-                    "resume",
                     "status",
-                    "collect",
+                    "resume",
                     "interrupt",
-                    "steer",
                     "switch_model",
                     "worktree",
                 ],
                 "description": (
                     "Prefer a suitable existing subagent for related work. "
-                    "resume: continue a direct child's work with a new instruction, clarification or correction. "
+                    "resume: append a follow-up at a safe boundary while running or continue the same child when idle. "
                     "This requires resume ID and non-empty prompt. For a complete first-hand account of execution, ask the child via resume. "
-                    "steer: send a follow-up to a running child using its resume ID and prompt. "
                     "start: create an independent subagent with description and prompt. "
-                    "status: list states and IDs when choosing a child. "
-                    "collect: non-blocking snapshot of current progress (plan, public updates, tools and blockers) or final output. "
-                    "Both status and collect take one direct-child ID in resume, or omit it to list all actual subagents recursively. "
-                    "Reading a finished result consumes its pending notification. "
+                    "status: list states and IDs of visible descendants. Pass one direct-child ID in resume for a "
+                    "non-blocking snapshot of current progress (plan, public updates, tools and blockers) or final output. "
+                    "Status is read-only and keeps automatic notifications intact. "
                     "interrupt: cancel a running subagent; requires resume ID. "
                     "switch_model: change an existing subagent to a registered model profile at a safe generation boundary; "
                     "requires resume ID and model_profile_id, preserves the same child history/worktree, and may include an optional prompt. "
@@ -4918,7 +4906,7 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "prompt": {
                 "type": "string",
                 "description": (
-                    "start/resume/steer, or optional for switch_model: self-contained handoff. Include objective; scope and exact paths; relevant facts or prior "
+                    "start/resume, or optional for switch_model: self-contained handoff. Include objective; scope and exact paths; relevant facts or prior "
                     "findings; constraints and non-goals; expected deliverable; and how to verify completion. Include exact errors, "
                     "data, and decisions the subagent cannot infer. For resume, provide only the new instruction and changed facts. "
                     "If the handoff references images, wrap each exact local image path in double quotes so it can be detected reliably; "
@@ -4979,9 +4967,9 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "resume": {
                 "type": "string",
                 "description": (
-                    "One direct-child ID for resume, steer, interrupt, switch_model or worktree. "
+                    "One direct-child ID for resume, interrupt, switch_model or worktree. "
                     "Reuse this ID when a request continues, clarifies, corrects, or extends the same task. "
-                    "For status/collect, omit the ID for all descendants. Best-of-n attempts have individual child IDs. "
+                    "For status, omit the ID for all descendants. Best-of-n attempts have individual child IDs. "
                     "Use 'self' with action=resume and prompt to fork the parent conversation into a new subagent."
                 ),
                 "default": "",
@@ -5002,18 +4990,9 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 ),
                 "default": "auto",
             },
-            "steer_mode": {
-                "type": "string",
-                "enum": ["interrupt", "append"],
-                "description": (
-                    "steer only. interrupt: stop the current model/tool boundary and restart with the queued message. "
-                    "append: preserve the current step and append the message at the next safe turn boundary."
-                ),
-                "default": "interrupt",
-            },
             "client_id": {
                 "type": "string",
-                "description": "steer only: optional caller-stable idempotency key.",
+                "description": "resume only: reuse the same key when retrying the same follow-up.",
             },
             "worktree_action": {
                 "type": "string",

@@ -1,4 +1,4 @@
-"""Read-only, run-scoped progress for task.collect. No model calls or worker waits."""
+"""Read-only, run-scoped progress for task status. No model calls or worker waits."""
 
 from __future__ import annotations
 

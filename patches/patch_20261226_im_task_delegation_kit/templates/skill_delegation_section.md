@@ -15,8 +15,8 @@
 2. **按任务类型分类复用子代理**
    - 分发任务前先按任务类型归类（例如：代码开发调试、文档表格制作、资料调研报告、环境运维命令、媒体图片处理、网页自动化等），并在新开子代理时用 `description` 明确标出任务类别。
    - 同类任务或同一任务的追问、补充、纠偏，**优先分发给已有的对应类别子代理执行**（必要时先用 `task(action="status")` 查看已有子代理）：
-     - 空闲时：`task(action="resume", resume=<id>, run_in_background=true, prompt=...)`
-     - 运行中：`task(action="steer", resume=<id>, prompt=...)`
+     - `task(action="resume", resume=<id>, run_in_background=true, prompt=...)` 在运行中追加要求，空闲时继续同一子代理。
+     - `task(action="status", resume=<id>)` 查询进度或结果，完成后系统自动通知。
    - 避免同类任务每次重复新开子代理；只有尚无同类型子代理，或需要并行隔离不同类别任务时才新建。
 3. **固定子代理模式与后台执行**
    - 所有子代理默认使用 `subagent_type="generalPurpose"`（若触发人本轮为只读身份如大群 `group`，系统会在执行层自动降级为只读 `explore` 且禁止续接可写子代理），且一律使用后台模式 `run_in_background=true`（不阻塞主会话前台等待）。

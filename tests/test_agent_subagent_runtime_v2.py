@@ -50,7 +50,7 @@ def test_task_action_resume_requires_a_real_followup_prompt():
     )
 
     assert "requires a non-empty follow-up prompt" in result
-    assert "action=collect" in result
+    assert "action=status" in result and "collect" not in result
 
 
 def test_resume_keeps_existing_explore_and_readonly_tool_profile(monkeypatch):
@@ -566,9 +566,8 @@ def test_task_tool_description_stays_short_and_defers_media_routing_to_skill(mon
         "best-of-n-runner",
         "worktree",
         "readonly=true",
-        'action="steer"',
         'action="resume"',
-        'action="collect"',
+        'action="status"',
         "自动通知",
     ):
         assert phrase in skill, phrase
@@ -1550,7 +1549,7 @@ def test_registry_wait_bridges_background_task_from_another_loop():
     assert result == "child done"
 
 
-def test_steer_updates_running_subagent_parent_run_id(monkeypatch, tmp_path):
+def test_resume_updates_running_subagent_parent_run_id(monkeypatch, tmp_path):
     import agent_harness
     import agent_loop
     import agent_subagent
@@ -1580,12 +1579,12 @@ def test_steer_updates_running_subagent_parent_run_id(monkeypatch, tmp_path):
         registry.set_parent_run(child, "parent-run-1")
         assert registry.parent_run(child) == "parent-run-1"
         reply = await agent_subagent._run_single_subagent(
-            tool_args={"action": "steer", "resume": child, "prompt": "switch plan"},
+            tool_args={"action": "resume", "resume": child, "prompt": "switch plan"},
             parent_session_id=parent,
             parent_run_id="parent-run-2",
             parent_actor={"level": "owner"},
         )
-        assert "Queued steer" in reply
+        assert "Queued follow-up" in reply
         assert registry.parent_run(child) == "parent-run-2"
         await registry.unregister(child, "sub-run-1")
         assert registry.parent_run(child, "fallback") == "fallback"
@@ -1593,4 +1592,5 @@ def test_steer_updates_running_subagent_parent_run_id(monkeypatch, tmp_path):
     asyncio.run(scenario())
     assert queued_calls[0][2]["source_run_id"] == "parent-run-2"
     assert queued_calls[0][2]["target_run_id"] == "sub-run-1"
-    assert aborted == ["sub-run-1"]
+    assert queued_calls[0][2]["mode"] == "append"
+    assert not aborted

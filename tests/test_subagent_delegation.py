@@ -61,7 +61,8 @@ def test_actor_scoped_directory_in_im_feedback_and_compaction(family, monkeypatc
                                   identity_denial=denied.constraints["identity_denial"])
     hint = result["tool_detail_llm"]
     assert child in hint and "修复登录页面" in hint and "空闲 · resume" in hint
-    assert active in hint and "运行中 · steer" in hint
+    assert active in hint and "运行中 · resume" in hint
+    assert 'action="status"' in hint and "steer" not in hint
     assert foreign not in hint and "其他用户任务" not in hint and nested not in hint
     assert child not in result["tool_detail_log"] and child not in result["tool_detail_ui"]
     assert "collect" not in hint
@@ -105,13 +106,13 @@ def test_notifications_and_snapshot_preserve_responses_prefix(family):
     assert child in str(snapshot["input"][-1]) and "执行成功" in str(after["input"][-1])
 
 
-def test_running_collect_is_immediate_and_only_reads_current_public_progress(family, monkeypatch):
+def test_running_status_is_immediate_and_only_reads_current_public_progress(family, monkeypatch):
     from session_event_bus import publish_session_event
     from session_todo_extension import write_todo_extension
 
     manager, parent, child, actor = family
     start(manager, parent, child)
-    wait = Mock(side_effect=AssertionError("collect must not wait"))
+    wait = Mock(side_effect=AssertionError("status must not wait"))
     monkeypatch.setattr(sub.subagent_registry, "wait", wait)
     write_todo_extension(manager, child, [
         {"id": "1", "text": "检查页面", "status": "completed"},
@@ -138,25 +139,26 @@ def test_running_collect_is_immediate_and_only_reads_current_public_progress(fam
         "actor": actor, "agent_id": child, "status": "completed", "run_id": "current",
         "result": "queued-final", "parent_run_id": "parent-run",
     })
-    for args in ({"action": "collect", "resume": child}, {"action": "collect"},
-                 {"collect_result": True, "resume": child}):
-        result = invoke(parent, **args)
+    listing = invoke(parent, action="status")
+    assert child in listing and "running" in listing and "queued-final" not in listing
+    for _ in range(2):
+        result = invoke(parent, action="status", resume=child)
         for expected in (child, "运行中", "2分", "1/2", "检查页面", "对接接口", "发现接口不匹配",
                          "read_file login.py", "file_missing", "edit_file test.py", "等待审批", "检查失败", "自动通知"):
             assert expected in result, result
         for hidden in ("private", "prior-", "secretvalue", "raw-tool-output", "raw-edit", "queued-final"):
             assert hidden not in result
         assert len(manager._load_pending_subagent_results(parent)) == 1
-    assert "steer" in invoke(parent, action="resume", resume=child, prompt="补充测试")
+    assert "Queued follow-up" in invoke(parent, action="resume", resume=child, prompt="补充测试")
     wait.assert_not_called()
     asyncio.run(sub.subagent_registry.unregister(child, "current"))
     manager.patch_subagent_metadata(child, {"subagent_run_status": "completed"})
-    assert "queued-final" in invoke(parent, action="collect", resume=child)
-    assert manager._load_pending_subagent_results(parent) == []
+    assert "queued-final" in invoke(parent, action="status", resume=child)
+    assert manager._load_pending_subagent_results(parent)[0]["result"] == "queued-final"
 
 
 @pytest.mark.parametrize("status, label", [("completed", "已完成"), ("failed", "失败"), ("interrupted", "已中断")])
-def test_terminal_collect_is_run_scoped_and_only_consumes_seen_results(family, status, label):
+def test_terminal_status_is_run_scoped_and_preserves_notifications(family, status, label):
     manager, parent, child, actor = family
     manager.patch_subagent_metadata(child, {"subagent_run_id": "current", "subagent_run_status": status})
     manager.append_ui_event(child, {"type": "final", "run_id": "old", "content": "outdated-final"})
@@ -165,10 +167,10 @@ def test_terminal_collect_is_run_scoped_and_only_consumes_seen_results(family, s
             "agent_id": child, "run_id": rid, "actor": actor, "status": status,
             "result": rid + "-result", "parent_run_id": "parent-run",
         })
-    result = invoke(parent, action="collect")
+    result = invoke(parent, action="status", resume=child)
     assert label in result and result.count("current-result") == 1
     assert "outdated-final" not in result and "another-result" not in result
-    assert [row["run_id"] for row in manager._load_pending_subagent_results(parent)] == ["another"]
+    assert [row["run_id"] for row in manager._load_pending_subagent_results(parent)] == ["current", "another"]
 
 
 def test_background_feedback_and_plan_tool_scope():
@@ -184,7 +186,7 @@ def test_background_feedback_and_plan_tool_scope():
         assert sub.filter_tools_for_session(tools, {**meta, **limit}) == []
 
 
-def test_live_background_resume_collect_then_automatic_delivery(family, monkeypatch):
+def test_live_background_resume_status_then_automatic_delivery(family, monkeypatch):
     """Drive the real background registry and V2 history, stopping only the model call."""
     import threading
     import agent_loop
@@ -222,20 +224,24 @@ def test_live_background_resume_collect_then_automatic_delivery(family, monkeypa
             assert "collect" not in result and "status" not in result
             assert await asyncio.to_thread(ready.wait, 3)
             progress = await asyncio.wait_for(sub.run_subagent_task(
-                tool_args={"action": "collect", "resume": child}, parent_session_id=parent), 2)
+                tool_args={"action": "status", "resume": child}, parent_session_id=parent), 2)
             assert "已定位登录问题" in progress and "验证修复" in progress and "run_shell" in progress
             assert sub.subagent_registry.is_running(child)
             assert not manager.has_pending_subagent_notifications(parent)
         finally:
             finish.set()
             await sub.subagent_registry.wait(child, 5)
+        for _ in range(2):
+            report = await sub.run_subagent_task(
+                tool_args={"action": "status", "resume": child}, parent_session_id=parent)
+            assert "已修复并验证" in report and "已完成" in report
         rows = manager.claim_pending_subagent_notifications(parent, "claim", parent_run_id="rootrun")
         assert len(rows) == 1 and rows[0]["status"] == "completed"
         assert "已修复并验证" in manager._pending_subagent_notification_line(rows[0])
         manager.resolve_pending_subagent_claim(parent, "claim", consumed=True)
         assert not manager.has_pending_subagent_notifications(parent)
         final = await sub.run_subagent_task(
-            tool_args={"action": "collect", "resume": child}, parent_session_id=parent)
+            tool_args={"action": "status", "resume": child}, parent_session_id=parent)
         assert final.count("已修复并验证") == 1 and "已完成" in final, final
 
     asyncio.run(scenario())
@@ -262,7 +268,7 @@ def test_native_compaction_preserves_committed_prefix_and_appends_same_note(fami
     assert request[-1].content == messages_for_openai_turns(history)[-1].content
 
 
-def test_legacy_collect_preserves_progress_after_interruption(family, monkeypatch):
+def test_status_preserves_legacy_progress_after_interruption(family, monkeypatch):
     manager, parent, child, _ = family
     monkeypatch.setattr(sub, "_runtime_v2_primary", lambda: False)
     manager.patch_subagent_metadata(child, {"subagent_run_status": "interrupted", "subagent_run_error": "用户停止"})
@@ -273,7 +279,7 @@ def test_legacy_collect_preserves_progress_after_interruption(family, monkeypatc
     ])
     monkeypatch.setattr(manager, "get_todo_plan_snapshot", lambda _: {
         "items": [{"status": "pending", "text": "执行验证"}]})
-    result = invoke(parent, collect_result=True, resume=child)
+    result = invoke(parent, action="status", resume=child)
     assert "已中断" in result and "用户停止" in result
     assert "执行验证" in result and "已完成分析" in result and "上轮产物" not in result
 
@@ -286,14 +292,14 @@ def test_answered_question_and_granted_approval_are_no_longer_blockers(family):
         {"type": "interaction_requested", "interaction_id": "q1", "questions": [{"question": "选择配置"}]},
     ]:
         manager.append_ui_event(child, {"run_id": "current", **event})
-    result = invoke(parent, action="collect", resume=child)
+    result = invoke(parent, action="status", resume=child)
     assert "等待审批 授权命令" in result and "等待用户协助 选择配置" in result
     for event in [
         {"type": "approval_resolved", "approval_id": "a1"},
         {"type": "interaction_resolved", "interaction_id": "q1"},
     ]:
         manager.append_ui_event(child, {"run_id": "current", **event})
-    result = invoke(parent, action="collect", resume=child)
+    result = invoke(parent, action="status", resume=child)
     assert "等待审批" not in result and "等待用户协助" not in result
 
 

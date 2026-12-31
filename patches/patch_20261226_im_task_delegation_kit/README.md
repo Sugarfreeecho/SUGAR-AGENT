@@ -8,7 +8,7 @@
 
 我们要达成的目标有 3 条：
 1. **IM 主会话保持清爽、快速响应**：主会话只做聊天答复、调用**本助手插件工具**与**只读工具**；凡涉及写文件、改代码、跑命令、外部写操作等，一律交给子代理完成。
-2. **按任务类型分类复用子代理**：按类别用 `description` 标记，同类追问优先 `resume` / `steer` 复用，避免重复起新子代理。
+2. **按任务类型分类复用子代理**：按类别用 `description` 标记，同类追问优先 `resume` 复用，避免重复起新子代理。
 3. **固定后台执行 + 按当轮身份严格约束**：IM 场景统一 `run_in_background=true`（不阻塞主会话收插话与并发消息）；可写身份默认用 `generalPurpose`，大群只读身份（`group`）自动降级为只读 `explore`，且群内多人共享会话时互相隔离。
 
 ```text
@@ -31,7 +31,7 @@ IM 消息入站 (feishu / wechat / qq / 你的通道)
    ├── stranger (tools=1)        → 禁止调用 task
    ├── group    (tools=2, 只读)  → 允许 task，新建强制降级 explore，禁止复用可写子代理
    ├── private/whitelist/owner   → IM 主会话强制 run_in_background=true + generalPurpose
-   ├── 共享会话按 (level, channel, subject) 隔离 status/collect/resume/steer/interrupt/worktree
+   ├── 共享会话按 (level, channel, subject) 隔离 status/resume/interrupt/worktree
    └── 子代理运行时挂 is_subagent=True → 子代理内部正常放行写工具
    │
    ▼
@@ -62,7 +62,7 @@ IM 消息入站 (feishu / wechat / qq / 你的通道)
 
 ## 三、身份 × 场景行为矩阵
 
-| 当轮身份（`tools` 轴） | 所在位置 | 写工具（`write_file`/`run_shell` 等） | 本插件 MCP / 只读工具 | `task(start)` | `task(resume/steer/interrupt/collect)` |
+| 当轮身份（`tools` 轴） | 所在位置 | 写工具（`write_file`/`run_shell` 等） | 本插件 MCP / 只读工具 | `task(start)` | `task(resume/interrupt/status)` |
 |---|---|---|---|---|---|
 | `owner` / `whitelist` / `private` (3~4) | IM 主会话 | **执行层拦截**，返回委派引导 | 放行 | 强制 `generalPurpose` + `run_in_background=true` | 仅可操作同 `(level, channel, subject)` 创建的子代理 |
 | `owner` / `whitelist` / `private` (3~4) | IM 子代理 | **放行**（`is_subagent=True`） | 放行 | 放行 | 按子代理权限正常执行 |
@@ -110,7 +110,7 @@ IM 消息入站 (feishu / wechat / qq / 你的通道)
 1. IM 主会话可写身份：只读 / 本插件 MCP / `task` 放行；写工具与第三方写 MCP 被拦并返回引导原文；项目 `MCP_SERVERS_JSON` 伪造同名 alias 被拒。
 2. IM 子代理（`is_subagent=True`）可写身份正常执行写工具；桌面 WebUI 主会话不受影响。
 3. `group` 只读身份调 `task` 自动降级 `explore` + 后台；`stranger` 禁止调 `task`。
-4. 共享群会话里，成员 B 不能 `status`/`collect`/`resume`/`steer`/`interrupt`/`switch_model`/`worktree` 成员 A 的子代理，也不能清掉成员 A 的 pending 结果。
+4. 共享群会话里，成员 B 不能 `status`/`resume`/`interrupt`/`switch_model`/`worktree` 成员 A 的子代理，也不能清掉成员 A 的 pending 结果。
 5. 后台子代理完成唤醒主会话时，保留原始 `level` / `channel` / `subject`（不会静默提权成 `owner`），不同成员结果分批唤醒不串号。
 6. 插件系统提示词同时包含精简委派 4 条规则，且不包含 `run_in_background=false`。
 

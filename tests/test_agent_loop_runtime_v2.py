@@ -425,10 +425,11 @@ def test_interrupt_steer_replanning_advances_react_iter_offset(monkeypatch):
 def test_read_only_task_actions_are_exempt_from_uncertain_write_block():
     from tool_execution_policy import is_read_only_tool_invocation
 
-    assert is_read_only_tool_invocation("task", {"action": "collect", "resume": "child-1"}, "write") is True
+    assert is_read_only_tool_invocation("task", {"action": "collect", "resume": "child-1"}, "write") is False
     assert is_read_only_tool_invocation("task", {"action": "status", "resume": "child-1"}, "write") is True
     assert is_read_only_tool_invocation("task", {"action": "worktree", "worktree_action": "diff"}, "write") is True
-    assert is_read_only_tool_invocation("task", {"collect_result": True, "resume": "child-1"}, "write") is True
+    assert is_read_only_tool_invocation("task", {"collect_result": True, "resume": "child-1"}, "write") is False
+    assert is_read_only_tool_invocation("task", {"action": "resume", "resume": "child-1", "prompt": "more"}, "write") is False
     assert is_read_only_tool_invocation("job_output", {"job_id": "j1"}, "write") is True
     assert is_read_only_tool_invocation("task", {"action": "start", "prompt": "do"}, "write") is False
     assert is_read_only_tool_invocation("task", {"action": "steer", "resume": "child-1", "prompt": "stop"}, "write") is False

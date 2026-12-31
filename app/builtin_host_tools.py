@@ -240,7 +240,7 @@ async def _invoke_task(
 
     try:
         task_args = dict(arguments)
-        if (task_args.get("action") in {"resume", "steer"} and context.run_id
+        if (str(task_args.get("action")).strip().lower() == "resume" and context.run_id
                 and context.tool_call_id and not task_args.get("client_id")):
             task_args["client_id"] = f"{context.run_id}:{context.tool_call_id}"
         result = await context.service("await_steerable")(
@@ -261,6 +261,8 @@ async def _invoke_task(
             raise
         message = f"subagent 执行异常：{exc}"
         return ToolOutcome.failed("subagent_error", message, content=message)
+    if isinstance(result, str) and result.startswith("Error:"):
+        return ToolOutcome.failed("subagent_error", result, content=result)
     return ToolOutcome.completed(
         result,
         metadata={"lifecycle_events": ["SubagentStop"]},

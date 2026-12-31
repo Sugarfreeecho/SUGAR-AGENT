@@ -22,7 +22,7 @@ def test_tool_workspace_override_is_context_local(tmp_path):
     assert agent_tools.active_tool_work_dir() == agent_tools.WORK_DIR.resolve()
 
 
-def test_task_steer_reuses_durable_session_inbox(monkeypatch, tmp_path):
+def test_task_resume_reuses_durable_session_inbox(monkeypatch, tmp_path):
     import agent_harness
     import agent_loop
     import agent_subagent
@@ -40,18 +40,17 @@ def test_task_steer_reuses_durable_session_inbox(monkeypatch, tmp_path):
     result = asyncio.run(
         agent_subagent._run_single_subagent(
             tool_args={
-                "action": "steer",
+                "action": "resume",
                 "resume": child,
                 "prompt": "Use the narrower implementation.",
-                "steer_mode": "interrupt",
             },
             parent_session_id=parent,
         )
     )
     item, = agent_loop.list_session_steers(child)["items"]
     assert item["id"] in result and item["content"] == "Use the narrower implementation."
-    assert item["target_run_id"] == "run-1" and agent_loop._has_session_steers(child, modes={"interrupt"})
-    assert "interrupted_current_step=True" in result
+    assert item["target_run_id"] == "run-1" and agent_loop._has_session_steers(child, modes={"append"})
+    assert not agent_loop._has_session_steers(child, modes={"interrupt"})
     asyncio.run(registry.unregister(child, "run-1"))
     assert agent_loop.get_session_steer(child, item["id"])["item"]["state"] == "cancelled"
 

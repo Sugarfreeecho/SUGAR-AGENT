@@ -408,8 +408,9 @@ def im_main_session_delegation_guidance(tool_name: str) -> str:
     """IM 主会话拦截写工具时返回给模型的明确引导文案（不暗示永久禁用）。"""
     return (
         f"请通过 task 后台委派本次 `{tool_name}` 操作，完成后系统会自动通知。"
-        "相关任务优先复用已有子代理：运行中用 action=\"steer\" 追加要求，空闲时用 action=\"resume\" 继续，"
-        "通过 resume 指定子代理 ID。独立任务用 action=\"start\"，填写简短的 description，"
+        "用 action=\"status\" 查看已有任务，带上 resume 指定的 ID 可查看进度或结果。"
+        "相关任务用 action=\"resume\"、已有子代理的 ID 和补充 prompt，运行中追加，空闲时继续。"
+        "独立任务用 action=\"start\"，填写简短的 description，"
         "选择 subagent_type=\"generalPurpose\" 和 run_in_background=true。"
         "在 prompt 中说明目标、路径、约束、验收标准及附件。"
     )

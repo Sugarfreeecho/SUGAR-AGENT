@@ -243,19 +243,18 @@ def test_parent_subagent_steer_and_model_switch_handover_are_not_tagged(monkeypa
     )
     monkeypatch.setattr(agent_subagent, "reset_executor_failure_state_for_session", lambda child: 1)
 
-    # 1) Parent-to-child task(action="steer") -> source="parent_agent" -> NOT tagged.
+    # 1) Parent-to-child resume uses the durable append path without a user tag.
     parent_steer_res = asyncio.run(
         agent_subagent._run_single_subagent(
             tool_args={
-                "action": "steer",
+                "action": "resume",
                 "resume": "child-parent-steer",
                 "prompt": "Use the narrower implementation.",
-                "steer_mode": "interrupt",
             },
             parent_session_id="parent",
         )
     )
-    assert "Queued steer for running subagent child-parent-steer" in parent_steer_res
+    assert "Queued follow-up for running subagent child-parent-steer" in parent_steer_res
     listed_parent = agent_loop.list_session_steers("child-parent-steer")["items"]
     assert listed_parent[-1]["source"] == "parent_agent"
     assert listed_parent[-1]["target_run_id"] == "run-child-1"
@@ -269,7 +268,7 @@ def test_parent_subagent_steer_and_model_switch_handover_are_not_tagged(monkeypa
         "dialogue": [],
         "stream_events": [],
     }
-    assert asyncio.run(agent_loop._consume_steer_messages(state_parent, modes={"interrupt"})) is True
+    assert asyncio.run(agent_loop._consume_steer_messages(state_parent, modes={"append"})) is True
     assert state_parent["llm_history"][-1].content == "Use the narrower implementation."
 
     # 2) Subagent model-switch handover -> source="model_switch" -> NOT tagged.

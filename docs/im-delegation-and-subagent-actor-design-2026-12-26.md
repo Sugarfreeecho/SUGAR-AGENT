@@ -16,7 +16,7 @@
 
 - `session_permissions.py`：`READ_TOOLS` 加入 `task`；新增 `IM_DELEGATE_CHANNELS = {feishu, wechat, qq}`、`IM_DELEGATE_PLUGIN_PREFIXES = ("sugar-assistant",)`、`IM_MAIN_SESSION_DIRECT_TOOLS = READ_TOOLS ∪ {list_dir, activate_skill, context_manage, update_todo, reload_plugin, request_restart}`。
 - `im_main_session_tool_allowed(tool_name)`：允许只读工具、主会话专属工具、小Sugar助手插件 MCP 工具（需 `agent_mcp.get_tool_plugin_id` 返回 `sugar-assistant`）以及声明 `effect=read` 的 MCP 工具。
-- `im_main_session_delegation_guidance(tool_name)`：固定引导用 `task` + `subagent_type="generalPurpose"` + `run_in_background=true`，按任务类型填 `description`，优先 `resume` / `steer` 复用已有子代理。
+- `im_main_session_delegation_guidance(tool_name)`：固定引导用 `task` + `subagent_type="generalPurpose"` + `run_in_background=true`，按任务类型填 `description`，优先 `resume` 复用已有子代理。
 - `security/runtime.py::_identity_tool_decision`：仅对非子代理的 IM 主会话且 `tools >= 3` 拦截未放行工具，返回 DENY，规则 `im.main_session.delegate_to_subagent`，把引导文案放在 `identity_denial.llm_guidance`。
 - `agent_loop.py::_blocked_tool_result`：若 `identity_denial.llm_guidance` 存在则原样透传给模型（不再被“权限档位不足”泛化覆盖）。
 - `agent_mcp.py`：新增 `_PluginServerConfig` 携带 `plugin_id`（不进入服务器/项目 JSON），注册时写入 `_registered_plugin_id`，新增 `get_tool_plugin_id()`；配置签名加入 `owner`，避免项目覆盖伪装插件工具。
@@ -28,7 +28,7 @@
   - `tools == 2`（group 只读）：允许 `task`，新建时强制 `explore`，不修改已有可写子代理；best-of-n 也走单子代理规范链路。
   - IM 主会话可写身份：新建统一 `generalPurpose`，并强制 `run_in_background=true`；自动调整会在结果末尾附加 `[策略说明]`。
 - 写工具在子代理内部不受拦截（子代理 actor 标 `is_subagent=True` 或会话元数据 `is_subagent=True`）。
-- `_subagent_access_error` / `_check_subagent_reuse_identity`：status / collect / resume / steer / interrupt / switch_model 等操作校验创建者与运行中身份，一致才允许；旧数据仅在 owner 下按兼容处理。
+- `_subagent_access_error` / `_check_subagent_reuse_identity`：status / resume / interrupt / switch_model 等操作校验创建者与运行中身份，一致才允许；旧数据仅在 owner 下按兼容处理。
 
 ### 第 3 层：身份快照与共享会话隔离
 

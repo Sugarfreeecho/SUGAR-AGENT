@@ -6018,7 +6018,7 @@ class SessionManager:
                 if visible is not None and not visible(cid, meta):
                     continue
                 if metadata_only:
-                    # Delegation hints and collect need a cheap, validated index.
+                    # Delegation hints and status need a cheap, validated index.
                     # Avoid loading dialogue, projections and metrics for every child.
                     if not meta.get("is_subagent") or meta.get("parent_session_id") != parent_id:
                         continue

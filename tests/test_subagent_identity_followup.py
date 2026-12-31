@@ -43,7 +43,7 @@ def test_incomplete_or_different_actor_cannot_resume_or_claim_history(family, cu
     row = dict(agent_id=child, actor=creator, status="completed", result="secret", result_id="old",
                parent_run_id="parent-run")
     manager.append_pending_subagent_result(parent, row)
-    for action in ("steer", "resume", "collect", "status", "interrupt"):
+    for action in ("resume", "status", "interrupt"):
         response = invoke(parent, action=action, resume=child, prompt="continue")
         assert response.startswith("Error:") and "secret" not in response
     assert child not in sub.format_subagent_directory(parent)
@@ -126,16 +126,53 @@ def offline(family, monkeypatch):
     return family
 
 
-async def task(parent, child, action, prompt, call, *, run="root-run"):
+async def invoke_host(parent, arguments, call="call", *, run="root-run"):
     async def wait(awaitable, stage):
         return await awaitable
 
     ctx = HostToolInvocationContext(session_id=parent, run_id=run, tool_call_id=call,
         services={"await_steerable": wait, "should_propagate_exception": lambda exc: True})
-    result = await host_tool_invokers.invoke("task", ctx, {
-        "action": action, "resume": child, "prompt": prompt, "steer_mode": "append",
-    })
+    return await host_tool_invokers.invoke("task", ctx, arguments)
+
+
+async def task(parent, child, action, prompt, call, *, run="root-run"):
+    result = await invoke_host(parent, {"action": action, "resume": child, "prompt": prompt}, call, run=run)
     return result.content
+
+
+@run_async
+async def test_removed_actions_and_options_cannot_fall_through_to_execution(offline):
+    manager, parent, child, _ = offline
+    for args in [
+        {"action": "collect"}, {"action": "steer", "resume": child, "prompt": "write"},
+        {"action": "resume", "resume": child, "steer_mode": "append", "prompt": "write"},
+        {"action": "status", "collect_result": False}, {"check_status": True},
+        {"subagent_type": "best-of-n-runner", "collect_result": True, "prompt": "write"},
+        {"action": "start", "interrupt": True, "prompt": "write"},
+        {"resume": child, "prompt": "more"}, {"action": "resume", "prompt": "more"},
+        *({"action": "resume", "resume": child, "prompt": value} for value in [None, "  ", {}]),
+    ]:
+        outcome = await invoke_host(parent, args)
+        assert outcome.code == "subagent_error" and outcome.content.startswith("Error:"), args
+    assert [row["id"] for row in manager.list_subagents_flat(parent)] == [child]
+    assert not sub.subagent_registry.is_running(child)
+    assert not agent_loop.list_session_steers(child)["items"]
+
+
+@run_async
+async def test_simultaneous_status_reads_leave_one_bounded_notification(offline):
+    manager, parent, child, actor = offline
+    manager.patch_subagent_metadata(child, {"subagent_run_id": "last", "subagent_run_status": "completed"})
+    manager.append_pending_subagent_result(parent, dict(
+        agent_id=child, actor=actor, status="completed", result_id="result", run_id="last",
+        parent_run_id="root-run", result="output-" + "x" * 10000))
+    reports = await asyncio.gather(*(
+        invoke_host(parent, {"action": "status", "resume": child}) for _ in range(4)))
+    for report in reports:
+        assert "output-" in report.content and "结果较长" in report.content and len(report.content) < 8500
+    assert len(manager.claim_pending_subagent_notifications(parent, "claim", parent_run_id="root-run")) == 1
+    assert not manager.claim_pending_subagent_notifications(parent, "other", parent_run_id="root-run")
+    assert not sub.subagent_registry.is_running(child)
 
 
 def finish(state, text):
@@ -161,16 +198,17 @@ async def test_racing_followups_late_inbox_and_retry_use_same_child_once(offline
     try:
         await task(parent, child, "resume", "battery plan", "1")
         assert await asyncio.to_thread(ready.wait, 3)
-        assert "Queued steer" in await task(parent, child, "resume", "include standby", "2")
-        assert "Duplicate" in await task(parent, child, "steer", "include standby", "2")
+        replies = await asyncio.gather(*(task(parent, child, "resume", "include standby", "2") for _ in range(3)))
+        assert sum("Queued follow-up" in r for r in replies) == 1
+        assert sum("Duplicate" in r for r in replies) == 2
         assert "conflicting" in await task(parent, child, "resume", "changed", "2")
     finally:
         release.set()
         await sub.subagent_registry.wait(child, 5)
     assert len(calls) == 2 and calls[0][1] == calls[1][1] and calls[1][2] == "include standby"
     assert manager._load_metadata(child)["subagent_run_status"] == "completed"
-    assert "Duplicate" in await task(parent, child, "steer", "include standby", "2")
-    assert "自动通知" in await task(parent, child, "steer", "change schedule", "3")
+    assert "Duplicate" in await task(parent, child, "resume", "include standby", "2")
+    assert "自动通知" in await task(parent, child, "resume", "change schedule", "3")
     await sub.subagent_registry.wait(child, 5)
     assert "Duplicate" in await task(parent, child, "resume", "change schedule", "3")
     assert len(calls) == 3 and calls[2][1] != calls[1][1]
@@ -197,7 +235,7 @@ async def test_sealed_run_handoff_and_manual_owner_exclusion(offline, monkeypatc
         return finish(state, "done")
 
     monkeypatch.setattr(agent_loop, "react_node", react)
-    pending = asyncio.create_task(task(parent, child, "steer", "amend", "4"))
+    pending = asyncio.create_task(task(parent, child, "resume", "amend", "4"))
     await asyncio.sleep(.03)
     assert not pending.done()
     manager.patch_subagent_metadata(child, {"subagent_run_status": "completed", "subagent_run_id": "old"})
@@ -208,19 +246,19 @@ async def test_sealed_run_handoff_and_manual_owner_exclusion(offline, monkeypatc
     manual = agent_loop._register_steer_run_control(child, "manual")
     try:
         assert not await registry.reserve(child, "other")
-        assert "not delivered" in await task(parent, child, "steer", "manual", "5")
+        assert "not delivered" in await task(parent, child, "resume", "manual", "5")
         assert not agent_loop.list_session_steers(child)["items"]
     finally:
         agent_loop._clear_steer_run_control(child, manual)
 
 
-@pytest.mark.parametrize("status", ["failed", "interrupted", "running", "pending", "completed"])
-def test_steer_never_wakes_stopped_or_unfinished_child(offline, status):
+@pytest.mark.parametrize("status", ["orphaned", "interrupted", "running", "pending", "completed"])
+def test_resume_never_wakes_stopped_or_unfinished_child(offline, status):
     manager, parent, child, _ = offline
     manager.patch_subagent_metadata(child, {"subagent_run_status": status, "subagent_run_id": "old"})
     if status == "completed":
         manager.request_interrupt(child, reason="user_stop")
-    assert invoke(parent, action="steer", resume=child, prompt="more").startswith("Error:")
+    assert invoke(parent, action="resume", resume=child, prompt="more").startswith("Error:")
     assert not sub.subagent_registry.is_running(child)
     assert not agent_loop.list_session_steers(child)["items"]
     if status == "completed":
@@ -240,7 +278,7 @@ async def test_cancelled_append_cannot_reach_successor(offline, monkeypatch):
     monkeypatch.setattr(agent_loop, "react_node", react)
     await task(parent, child, "resume", "start", "1")
     assert await asyncio.to_thread(ready.wait, 3)
-    assert "Queued steer" in await task(parent, child, "steer", "late", "2")
+    assert "Queued follow-up" in await task(parent, child, "resume", "late", "2")
     reply = await sub.run_subagent_task(
         parent_session_id=parent, tool_args={"action": "interrupt", "resume": child})
     assert "interrupted" in reply
@@ -268,8 +306,8 @@ async def test_manual_takeover_preserves_creator_and_keeps_own_result(offline):
     assert sp.same_subagent_actor(meta["subagent_actor"], creator)
     assert meta["subagent_run_actor"]["level"] == "owner"
     assert "desktop-only" not in await sub.run_subagent_task(
-        parent_session_id=parent, tool_args={"action": "collect"})
-    assert (await task(parent, child, "steer", "late", "1")).startswith("Error:")
+        parent_session_id=parent, tool_args={"action": "status"})
+    assert (await task(parent, child, "resume", "late", "1")).startswith("Error:")
     assert not manager.claim_pending_subagent_notifications(parent, "claim", parent_run_id="later")
 
 
@@ -299,8 +337,7 @@ async def test_continuous_nine_followups_keep_child_and_emit_each_result(offline
 
     monkeypatch.setattr(agent_loop, "_react_node_once", pass_once)
     for i in range(9):
-        action = "resume" if i % 2 == 0 else "steer"
-        assert "自动通知" in await task(parent, child, action, f"step-{i}", f"call-{i}")
+        assert "自动通知" in await task(parent, child, "resume", f"step-{i}", f"call-{i}")
         await sub.subagent_registry.wait(child, 5)
     assert len(calls) == len(set(calls)) == 9 and {sid for sid, _ in calls} == {child}
     results = manager._load_pending_subagent_results(parent)
