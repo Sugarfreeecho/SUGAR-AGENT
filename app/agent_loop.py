@@ -2265,6 +2265,7 @@ def _persist_session_messages(state: State) -> None:
         [_message_to_dict(m) for m in state["llm_history"]],
         state.get("key_context", ""),
         dialogue_history=session_manager.dialogue_dicts_from_ui_events_file(state["session_id"]),
+        **history_options(state),
     )
 
 
@@ -13031,8 +13032,8 @@ async def astream_events(
     _pre_api_timing_mark(pre_run_timings, "load_work_messages", _t_pre)
 
     _t_pre = time.perf_counter()
-    prev_work_messages = [_dict_to_message(m) for m in visible_history(work_messages_dicts, session_id)]
     history_state = {}
+    prev_work_messages = [_dict_to_message(m) for m in visible_history(work_messages_dicts, session_id, state=history_state)]
     prev_llm_history = [_dict_to_message(m) for m in visible_history(llm_history_dicts, session_id, state=history_state)]
     _pre_api_timing_mark(pre_run_timings, "decode_histories", _t_pre)
     init_timings["history"] = _timing_ms(_t_history)
@@ -13464,8 +13465,8 @@ async def astream_events_continuation(
     _pre_api_timing_mark(pre_run_timings, "load_work_messages", _t_pre)
 
     _t_pre = time.perf_counter()
-    prev_work_messages = [_dict_to_message(m) for m in visible_history(work_messages_dicts, session_id)]
     history_state = {}
+    prev_work_messages = [_dict_to_message(m) for m in visible_history(work_messages_dicts, session_id, state=history_state)]
     prev_llm_history = [_dict_to_message(m) for m in visible_history(llm_history_dicts, session_id, state=history_state)]
     _pre_api_timing_mark(pre_run_timings, "decode_histories", _t_pre)
     prior_work_messages_for_judge = list(prev_work_messages)

@@ -253,7 +253,8 @@ def _persist_subagent_run_state(child_id: str, state_out: Dict[str, Any]) -> Non
         return
     work_messages = [_message_to_dict(m) for m in state_out.get("work_messages", [])]
     llm_history = [_message_to_dict(m) for m in state_out.get("llm_history", [])]
-    session_manager.update_session(child_id, work_messages, llm_history, key_context)
+    session_manager.update_session(child_id, work_messages, llm_history, key_context,
+                                   **task_directory.history_options(state_out))
 
 
 @local_operation("subagent_metrics_finish")
@@ -301,7 +302,7 @@ async def _await_subagent_write(function, /, *args, **kwargs):
 def _commit_subagent_initial_turn(child_id: str, run_id: str, user_message: Any,
                                   ui_text: str, attachments: List[dict],
                                   work_messages: List[Any], llm_history: List[Any],
-                                  key_context: str) -> None:
+                                  key_context: str, state: dict) -> None:
     """Persist the assigned prompt before ownership transfers to react_node."""
     if not _runtime_v2_primary():
         session_manager.append_ui_event(
@@ -312,6 +313,7 @@ def _commit_subagent_initial_turn(child_id: str, run_id: str, user_message: Any,
             [_message_to_dict(m) for m in work_messages],
             [_message_to_dict(m) for m in llm_history],
             key_context,
+            **task_directory.history_options(state),
         )
         return
     from runtime_v2 import RuntimeHistoryOps, runtime_v2_react_transaction_timeout_seconds
@@ -2614,7 +2616,7 @@ async def _execute_subagent_run(
         todo_manager.sync_session_from_key_context(child_id, key_context or "")
         _commit_subagent_initial_turn(
             child_id, subagent_run_id, user_message, user_text,
-            image_attachments or [], new_work, new_llm, key_context,
+            image_attachments or [], new_work, new_llm, key_context, state,
         )
         if receipt:
             from agent_loop import transition_session_steer

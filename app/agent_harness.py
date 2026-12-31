@@ -8402,8 +8402,18 @@ class SessionManager:
         key_context: str,
         metadata: dict = None,
         dialogue_history: List[dict] = None,
+        *,
+        history_view: Optional[Callable[[list[dict]], Iterable[tuple[int, dict]]]] = None,
     ):
         """更新会话；若传入 dialogue_history 则另存为仅主对话的 JSON（应与 ui_events 主链一致）。"""
+        if history_view is not None:
+            # The legacy JSON writer replaces whole lists. A filtered model
+            # view must never replace another participant's stored tool calls.
+            from runtime_v2 import RuntimeHistoryOps
+            work_messages = RuntimeHistoryOps.merge_history_view(
+                self._load_work_messages(session_id), work_messages, history_view)
+            llm_history = RuntimeHistoryOps.merge_history_view(
+                self._load_llm_history(session_id), llm_history, history_view)
         self._save_work_messages(session_id, work_messages)
         self._save_llm_history(session_id, llm_history)
         self._save_key_context(session_id, key_context)

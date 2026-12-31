@@ -1069,6 +1069,23 @@ class RuntimeHistoryOps:
             self.snapshots.write_checkpointed(session_id, snapshot)
             return event
 
+    @classmethod
+    def merge_history_view(cls, current: list[dict], target: list[dict],
+                           history_view: Callable[[list[dict]], Iterable[tuple[int, dict]]]) -> list[dict]:
+        """Translate a visible edit to source positions, preserving omitted rows."""
+        indexed = list(history_view(current))
+        visible = [item for _, item in indexed]
+        if visible == target:
+            return current
+        if visible == current:
+            return target
+        head, tail = cls._common_head_tail(visible, target)
+        start = indexed[head][0] if head < len(indexed) else len(current)
+        end = indexed[-tail][0] if tail else len(current)
+        editable = {i for i, _ in indexed[head:len(indexed) - tail]}
+        protected = [current[i] for i in range(start, end) if i not in editable]
+        return current[:start] + protected + target[head:len(target) - tail] + current[end:]
+
     def reconcile_model_history(
         self,
         session_id: str,
@@ -1099,18 +1116,9 @@ class RuntimeHistoryOps:
             if current == target:
                 return None
             if history_view is not None:
-                # This run saw a restricted view. Diff inside that view, then
-                # translate the edit back to the original snapshot positions.
-                indexed = list(history_view(current))
-                visible = [item for _, item in indexed]
-                if visible == target:
+                target = self.merge_history_view(current, target, history_view)
+                if target is current:
                     return None
-                head, tail = self._common_head_tail(visible, target)
-                start = indexed[head][0] if head < len(indexed) else len(current)
-                end = indexed[-tail][0] if tail else len(current)
-                editable = {i for i, _ in indexed[head:len(indexed) - tail]}
-                protected = [current[i] for i in range(start, end) if i not in editable]
-                target = current[:start] + protected + target[head:len(target) - tail] + current[end:]
 
             event_type = ""
             payload: dict = {"reason": str(reason or "")}

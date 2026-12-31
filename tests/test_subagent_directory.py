@@ -310,3 +310,25 @@ def test_identical_finals_are_deduplicated_only_within_their_own_turn(project):
         ops.commit_assistant_final(parent, "完成", operation_id="final-" + turn, run_id=turn)
         assert [agent_harness._message_to_dict(m) for m in finalized] == projection.read_message_dicts(parent)
     assert [row["content"] for row in projection.read_message_dicts(parent)] == ["first", "完成", "second", "完成"]
+
+
+def test_legacy_filtered_save_keeps_pending_history_for_original_actor(project, monkeypatch):
+    from agent_messages import UserMessage
+
+    manager, parent, _, actor, _ = project
+    monkeypatch.setenv("RUNTIME_VERSION", "1")
+    original = [{"type": "system", "metadata": {"subagent_scope": directory.actor_scope(parent)},
+                 "content": "[后台子代理更新]\nprivate result"}]
+    manager.update_session(parent, original, original, "")
+    permissions.set_turn_actor(parent, **{**actor, "sender": "different"})
+    try:
+        state = {"session_id": parent}
+        for key, load in (("work_messages", manager._load_work_messages), ("llm_history", manager._load_llm_history)):
+            assert not list(directory.visible_history(load(parent), parent, state=state))
+            state[key] = [UserMessage("next")]
+        agent_loop._persist_session_messages(state)
+        agent_loop._persist_session_messages(state)
+    finally:
+        permissions.set_turn_actor(parent, **actor)
+    for load in (manager._load_work_messages, manager._load_llm_history):
+        assert load(parent) == [*original, {"type": "user", "content": "next"}]
