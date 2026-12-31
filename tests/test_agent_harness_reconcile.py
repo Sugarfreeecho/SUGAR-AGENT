@@ -589,8 +589,11 @@ def test_branch_session_strips_managed_worktree_and_subagent_ownership(tmp_path)
 def test_delete_session_removes_subagent_descendants_and_index(tmp_path, monkeypatch):
     import json
     import agent_harness
+    import session_lifecycle
     from runtime_v2 import SnapshotStore
 
+    # This synthetic tree shares common IDs with the runtime reservation tests.
+    monkeypatch.setattr(session_lifecycle, "_deleted", set())
     monkeypatch.setattr(
         agent_harness.SessionManager,
         "_normalize_session_id",
@@ -641,6 +644,8 @@ def test_delete_session_removes_subagent_descendants_and_index(tmp_path, monkeyp
     monkeypatch.setattr(SnapshotStore, "cancel_checkpoint", record_cancel)
     mgr.delete_session(root_id)
 
+    assert all(session_lifecycle.is_session_deleted(sid) for sid in (root_id, child_id, grandchild_id))
+    assert not session_lifecycle.is_session_deleted(other_id)
     assert not (sessions_dir / root_id).exists()
     assert not nested_child.exists()
     assert not nested_grandchild.exists()
