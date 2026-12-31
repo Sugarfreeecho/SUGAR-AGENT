@@ -161,9 +161,11 @@ def resolve_level(
     return GROUP
 
 
-def actor_key(*, level: str, subject: str = "", channel: str = "", sender: str = "") -> str:
+def actor_key(*, level: str, subject: str = "", channel: str = "", sender: str = "", account: str = "") -> str:
     """同一身份 + 同一主体的连续提问才允许合并成一轮。"""
     key = "|".join((normalize_level(level), str(channel or ""), str(subject or "")))
+    if account:
+        key += "|account=" + account
     return f"{key}|{sender}" if sender else key
 
 
@@ -175,6 +177,7 @@ def set_turn_actor(
     channel: str = "",
     label: str = "",
     sender: str = "",
+    account: str = "",
     is_subagent: bool = False,
 ) -> dict:
     actor = {
@@ -183,10 +186,12 @@ def set_turn_actor(
         "channel": str(channel or ""),
         "label": str(label or ""),
         "is_subagent": bool(is_subagent),
-        "key": actor_key(level=level, subject=subject, channel=channel, sender=sender),
+        "key": actor_key(level=level, subject=subject, channel=channel, sender=sender, account=account),
     }
     if sender:
         actor["sender"] = str(sender)
+    if account:
+        actor["account"] = str(account)
     if str(session_id or "").strip():
         with _LOCK:
             _ACTORS[str(session_id)] = actor
@@ -218,30 +223,64 @@ def turn_level(session_id: str) -> str:
     return get_turn_actor(session_id)["level"]
 
 
+def shared_im_subject(subject: object) -> bool:
+    """Bridge-owned conversations and Feishu chats do not identify a human."""
+    value = str(subject or "")
+    return value in {"sugar:sugar-assistant:owner", "sugar-assistant:owner"} or value.startswith("feishu-chat:")
+
+
 def subagent_actor_snapshot(actor: object) -> dict[str, str] | None:
     """Only persist explicit, canonical identities. A missing record is never owner."""
     if not isinstance(actor, dict) or actor.get("level") not in LEVELS:
         return None
+    for name in ("subject", "channel", "sender", "account"):
+        if name in actor and not isinstance(actor[name], str):
+            return None
+    if shared_im_subject(actor.get("subject")):
+        sender = actor.get("sender", "")
+        if not sender.strip():
+            return None
+        channel = actor.get("channel", "")
+        if channel.startswith("sugar-assistant:") and (
+            not sender.startswith(channel.split(":", 1)[1] + ":") or not sender.partition(":")[2].strip()
+        ):
+            return None
     return {
         "level": actor["level"],
         "subject": str(actor.get("subject") or ""),
         "channel": str(actor.get("channel") or ""),
         "label": str(actor.get("label") or ""),
         **({"sender": str(actor["sender"])} if actor.get("sender") else {}),
+        **({"account": str(actor["account"])} if actor.get("account") else {}),
     }
 
 
-def turn_identity(actor: object) -> tuple[str, str, str, str] | None:
+def turn_identity(actor: object) -> tuple[str, str, str, str, str] | None:
     """A shared IM subject may have many senders. Display labels are not identity."""
     fields = subagent_actor_snapshot(actor)
     if not fields:
         return None
-    return fields["level"], fields["channel"], fields["subject"], fields.get("sender", "")
+    return fields["level"], fields["channel"], fields["subject"], fields.get("sender", ""), fields.get("account", "")
 
 
 def same_subagent_actor(left: object, right: object) -> bool:
     key = turn_identity(left)
     return key is not None and key == turn_identity(right)
+
+
+def same_schedule_origin(owner: str, stored: dict, caller: dict) -> bool:
+    """Compare both the member and its original source authorization on replays."""
+    actor = stored.get("actor")
+    shared = shared_im_subject(owner)
+    if not (shared or actor or caller.get("actor")):
+        # Desktop and service schedules use their normal principal/scope checks.
+        return True
+    return (
+        owner == stored.get("id") == caller.get("id")
+        and same_subagent_actor(actor, caller.get("actor"))
+        and (not shared or actor.get("subject") == owner)
+        and stored.get("source_ancestors", []) == caller.get("source_ancestors", [])
+    )
 
 
 def control_level(method: str, params: dict | None = None) -> int:

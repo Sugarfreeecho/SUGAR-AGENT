@@ -387,7 +387,7 @@ except Exception:
 _STEER_LOCK = threading.Lock()
 _STEER_QUEUES: Dict[str, List[Dict[str, Any]]] = {}
 _STEER_RUN_LOCK = threading.Lock()
-_STEER_FENCE_REGISTRATION_LOCKS: Dict[str, threading.Lock] = {}
+_STEER_FENCE_REGISTRATION_LOCKS: Dict[str, threading.RLock] = {}
 _ACTIVE_STEER_RUNS: Dict[str, Any] = {}
 _CONTEXT_POLICY_LOCKS_LOCK = threading.Lock()
 _CONTEXT_POLICY_LOCKS: Dict[str, threading.Lock] = {}
@@ -1326,13 +1326,18 @@ class _SteerRunControl:
             self._abort_listeners.discard((loop, event))
 
 
-def _steer_fence_registration_lock(session_id: str) -> threading.Lock:
+def _steer_fence_registration_lock(session_id: str) -> threading.RLock:
     with _STEER_RUN_LOCK:
         lock = _STEER_FENCE_REGISTRATION_LOCKS.get(session_id)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _STEER_FENCE_REGISTRATION_LOCKS[session_id] = lock
         return lock
+
+
+def has_registered_run(session_id: str) -> bool:
+    with _STEER_RUN_LOCK:
+        return session_id in _ACTIVE_STEER_RUNS
 
 
 def _register_steer_run_control(session_id: str, run_id: str) -> _SteerRunControl:
@@ -1352,6 +1357,9 @@ def _register_steer_run_control(session_id: str, run_id: str) -> _SteerRunContro
             # another session must still be able to check or cancel its run.
             with (_steer_fence_registration_lock(sid),
                   local_step("steer_fence_register_io"), _steer_transaction(sid)):
+                from agent_subagent import subagent_registry
+                if subagent_registry.is_running(sid):
+                    raise RuntimeError("Subagent already owns this session")
                 owner = inspect_run_fence(fence_path)
                 if owner.status == "unknown" or (owner.status == "live" and owner.pid != owner_pid):
                     raise RuntimeError(
@@ -1675,6 +1683,10 @@ def _has_session_steers(session_id: str, *, modes: Optional[set[str]] = None) ->
     with _STEER_RUN_LOCK:
         active = _ACTIVE_STEER_RUNS.get(sid)
         run_id = active.run_id if active else ""
+    if not run_id:
+        # Delegated runs execute react_node directly, outside the UI run map.
+        from agent_subagent import subagent_registry
+        run_id = subagent_registry.active_run_id(sid)
     with _STEER_LOCK:
         return any(
             str((x or {}).get("state") or "queued") in _STEER_CLAIMABLE_STATES
@@ -12724,7 +12736,7 @@ def _release_pending_queued_turn(state: State) -> None:
 
 
 @local_operation('queued_turn_handoff', slow_ms=100)
-async def _continue_with_queued_turn(state: State, emit, should_stop=None) -> bool:
+async def _continue_with_queued_turn(state: State, emit, should_stop=None, *, subagent_followup=False) -> bool:
     """Keep the run and transport alive after a complete, persisted answer."""
     sid = state["session_id"]
     if (state.get("_run_error") or state.get("react_limit_reached") or state.get("_queue_continuation_blocked")
@@ -12734,7 +12746,7 @@ async def _continue_with_queued_turn(state: State, emit, should_stop=None) -> bo
                 and _state_interrupt_requested(state))
             or (should_stop and should_stop(sid))):
         return False
-    if not await _consume_steer_messages(state, emit=emit, after_turn=True):
+    if not await _consume_steer_messages(state, emit=emit, after_turn=not subagent_followup):
         return False
     state["_queued_react_iter_offset"] = int(state.get("_current_react_iter") or 0)
     state["final_response"] = ""

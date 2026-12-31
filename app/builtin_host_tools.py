@@ -239,9 +239,13 @@ async def _invoke_task(
     from agent_subagent import run_subagent_task
 
     try:
+        task_args = dict(arguments)
+        if (task_args.get("action") in {"resume", "steer"} and context.run_id
+                and context.tool_call_id and not task_args.get("client_id")):
+            task_args["client_id"] = f"{context.run_id}:{context.tool_call_id}"
         result = await context.service("await_steerable")(
             run_subagent_task(
-                tool_args=dict(arguments),
+                tool_args=task_args,
                 parent_session_id=context.session_id,
                 parent_key_context=context.state.get("key_context", ""),
                 emit=context.services.get("raw_emit"),

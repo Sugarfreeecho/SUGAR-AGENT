@@ -86,6 +86,8 @@ def _arguments(name, arguments):
 
 
 def _actor(context, app, parent):
+    from session_permissions import axes_for, get_turn_actor, same_subagent_actor, shared_im_subject, subagent_actor_snapshot
+
     manager = context.service("session_manager")
     if manager is not app.service.manager:
         raise ControlError("control_unavailable", "The current runtime belongs to a different backend", status=503)
@@ -96,14 +98,17 @@ def _actor(context, app, parent):
     workspace = str(session_work_root(meta))
     actor_info = copy.deepcopy(parent.actor) if (parent and getattr(parent, "actor", None)) else None
     if actor_info is None and (parent is None or not parent.admin):
-        from session_permissions import get_turn_actor
-
+        if parent and shared_im_subject(parent.id):
+            raise ControlError("scope_denied", "Missing schedule caller identity", status=403)
         current_actor = get_turn_actor(context.session_id)
         if current_actor.get("level") and current_actor["level"] != "owner":
             actor_info = dict(current_actor)
     policy = copy.deepcopy(parent.policy) if parent and not parent.admin else validate_policy({}, workspace=workspace, current_session=context.session_id)
     if actor_info is not None:
-        from session_permissions import axes_for
+        actor_info = subagent_actor_snapshot(actor_info)
+        live = get_turn_actor(context.session_id, default="")
+        if not actor_info or (live.get("level") and not same_subagent_actor(live, actor_info)):
+            raise ControlError("scope_denied", "Schedule caller identity cannot be verified", status=403)
 
         if axes_for(actor_info.get("level")).scope <= 2 and policy.get("scope") in {"all", "workspaces"}:
             policy = {**policy, "scope": "workspace", "workspace": workspace, "workspaces": []}

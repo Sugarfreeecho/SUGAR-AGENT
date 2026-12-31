@@ -450,12 +450,12 @@ def test_plugin_private_and_whitelist_schedules_are_workspace_scoped_and_inherit
 
             turn_priv_a = c.service._turn_principal(
                 plugin_principal,
-                {"_level": "private", "_subject": "sugar:sugar-assistant:owner", "_source": {"id": "sugar-assistant"}},
+                {"_level": "private", "_subject": "sugar:sugar-assistant:owner", "_source": source, "_sender": "qq:a"},
                 sid_a,
             )
             turn_priv_b = c.service._turn_principal(
                 plugin_principal,
-                {"_level": "private", "_subject": "sugar:sugar-assistant:owner", "_source": {"id": "sugar-assistant"}},
+                {"_level": "private", "_subject": "sugar:sugar-assistant:owner", "_source": source, "_sender": "qq:b"},
                 sid_b,
             )
             turn_group_a = c.service._turn_principal(
@@ -465,7 +465,7 @@ def test_plugin_private_and_whitelist_schedules_are_workspace_scoped_and_inherit
             )
             turn_wl_a = c.service._turn_principal(
                 plugin_principal,
-                {"_level": "whitelist", "_subject": "sugar:sugar-assistant:owner", "_source": {"id": "sugar-assistant"}},
+                {"_level": "whitelist", "_subject": "sugar:sugar-assistant:owner", "_source": source, "_sender": "qq:a"},
                 sid_a,
             )
 

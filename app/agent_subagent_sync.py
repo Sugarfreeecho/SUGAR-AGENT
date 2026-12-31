@@ -34,8 +34,16 @@ async def start_manual_subagent_run(manager, state: dict) -> None:
     parent = str(meta.get("parent_session_id") or "") if meta.get("is_subagent") else ""
     if not parent:
         return
-    from session_permissions import get_turn_actor, subagent_actor_snapshot
+    from session_permissions import get_turn_actor, same_subagent_actor, subagent_actor_snapshot
     state["_manual_subagent_actor"] = subagent_actor_snapshot(get_turn_actor(sid))
+    actor = state["_manual_subagent_actor"]
+    if not actor:
+        raise PermissionError("Missing manual subagent identity")
+    if actor["level"] != "owner" and (
+        not same_subagent_actor(actor, meta.get("subagent_actor"))
+        or ("subagent_run_actor" in meta and not same_subagent_actor(actor, meta["subagent_run_actor"]))
+    ):
+        raise PermissionError("Manual subagent identity does not match this child")
     run_id = str(state.get("_runtime_v2_run_id") or "")
     state["_manual_subagent"] = {
         "parent_session_id": parent,
@@ -44,13 +52,14 @@ async def start_manual_subagent_run(manager, state: dict) -> None:
     }
     now = datetime.now(timezone.utc).isoformat()
     manager.patch_subagent_metadata(sid, {
-        "subagent_actor": state["_manual_subagent_actor"],
+        "subagent_run_actor": actor, "subagent_run_manual": True, "subagent_parent_run_id": "",
         "subagent_run_id": run_id, "subagent_run_status": "running",
         "subagent_run_started_at": now, "subagent_run_finished_at": "",
         "subagent_run_heartbeat_at": now, "subagent_run_error": "",
         "subagent_ok": None, "subagent_error": "", "result_preview": "",
     })
     manager.upsert_subagent_task(parent, sid, {
+        "subagent_run_actor": actor, "subagent_run_manual": True, "subagent_parent_run_id": "",
         "status": "running", "run_id": run_id, "started_at": now,
         "finished_at": "", "error": "", "result_preview": "",
     })

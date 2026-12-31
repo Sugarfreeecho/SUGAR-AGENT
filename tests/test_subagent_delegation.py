@@ -13,10 +13,12 @@ import session_permissions as permissions
 
 @pytest.fixture
 def family(monkeypatch, tmp_path):
+    import agent_loop
     monkeypatch.setenv("RUNTIME_VERSION", "2")
     manager = agent_harness.SessionManager(tmp_path, tmp_path / "sessions.json")
     monkeypatch.setattr(sub, "session_manager", manager)
     monkeypatch.setattr(agent_harness, "session_manager", manager)
+    monkeypatch.setattr(agent_loop, "session_manager", manager)
     monkeypatch.setattr(sub, "subagent_registry", sub.SubagentTaskRegistry())
     monkeypatch.setattr(sub, "list_executor_model_profile_choices", lambda: [])
     parent = manager.get_or_create_session()[0]

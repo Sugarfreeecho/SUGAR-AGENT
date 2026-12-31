@@ -1550,7 +1550,8 @@ def test_registry_wait_bridges_background_task_from_another_loop():
     assert result == "child done"
 
 
-def test_steer_updates_running_subagent_parent_run_id(monkeypatch):
+def test_steer_updates_running_subagent_parent_run_id(monkeypatch, tmp_path):
+    import agent_harness
     import agent_loop
     import agent_subagent
 
@@ -1558,30 +1559,38 @@ def test_steer_updates_running_subagent_parent_run_id(monkeypatch):
     queued_calls = []
 
     monkeypatch.setattr(agent_subagent, "subagent_registry", registry)
-    monkeypatch.setattr(agent_subagent.session_manager, "validate_subagent_resume", lambda p, c: c)
-    monkeypatch.setattr(agent_subagent, "_check_subagent_reuse_identity", lambda p, c: "")
+    manager = agent_harness.SessionManager(tmp_path, tmp_path / "sessions.json")
+    monkeypatch.setattr(agent_loop, "session_manager", manager)
+    monkeypatch.setattr(agent_subagent, "session_manager", manager)
+    parent = manager.get_or_create_session()[0]
+    child = manager.create_subagent_session(parent, "test", "generalPurpose", 1)
+    enqueue = agent_loop.enqueue_session_steer
     monkeypatch.setattr(
         agent_loop,
         "enqueue_session_steer",
         lambda child_id, prompt, **kwargs: queued_calls.append((child_id, prompt, kwargs))
-        or {"ok": True, "item": {"id": "steer-1"}, "deduplicated": False},
+        or enqueue(child_id, prompt, **kwargs),
     )
-    monkeypatch.setattr(agent_loop, "abort_session_steer_run", lambda child_id, reason="": True)
+    aborted = []
+    monkeypatch.setattr(agent_loop, "abort_session_steer_run",
+                        lambda child_id, reason="", expected_run_id="": aborted.append(expected_run_id) or True)
 
     async def scenario():
-        assert await registry.reserve("child-1", "sub-run-1", parent_session_id="parent-1")
-        registry.set_parent_run("child-1", "parent-run-1")
-        assert registry.parent_run("child-1") == "parent-run-1"
+        assert await registry.reserve(child, "sub-run-1", parent_session_id=parent)
+        registry.set_parent_run(child, "parent-run-1")
+        assert registry.parent_run(child) == "parent-run-1"
         reply = await agent_subagent._run_single_subagent(
-            tool_args={"action": "steer", "resume": "child-1", "prompt": "switch plan"},
-            parent_session_id="parent-1",
+            tool_args={"action": "steer", "resume": child, "prompt": "switch plan"},
+            parent_session_id=parent,
             parent_run_id="parent-run-2",
             parent_actor={"level": "owner"},
         )
         assert "Queued steer" in reply
-        assert registry.parent_run("child-1") == "parent-run-2"
-        await registry.unregister("child-1", "sub-run-1")
-        assert registry.parent_run("child-1", "fallback") == "fallback"
+        assert registry.parent_run(child) == "parent-run-2"
+        await registry.unregister(child, "sub-run-1")
+        assert registry.parent_run(child, "fallback") == "fallback"
 
     asyncio.run(scenario())
     assert queued_calls[0][2]["source_run_id"] == "parent-run-2"
+    assert queued_calls[0][2]["target_run_id"] == "sub-run-1"
+    assert aborted == ["sub-run-1"]

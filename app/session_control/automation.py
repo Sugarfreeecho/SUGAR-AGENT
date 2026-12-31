@@ -206,6 +206,8 @@ class AutomationService:
                 # to the settings admin or erase its captured origin ceiling.
                 value["_principal"] = (previous["_principal"] if previous and previous["owner"] != principal.id
                                        else dataclasses.asdict(principal))
+                if not principal.admin:
+                    self.control._check_schedule_actor(principal, value)
                 value["active_since"] = time.time()
         else:
             raise ControlError("method_not_found", "Unknown automation action", status=404)
@@ -271,10 +273,13 @@ class AutomationService:
             parent_id=origin.get("parent_id", ""), runtime_ceiling=origin.get("runtime_ceiling"),
             delegated_policies=origin.get("delegated_policies", []), source_ancestors=origin.get("source_ancestors", []),
             actor=origin.get("actor"))
+        # Check before creating a target or replaying a receipt.
+        self.control._check_schedule_actor(principal, task)
         trigger_key = f"{task['id']}:{task['revision']}:{key}"
         admission_key = "auto:" + hashlib.sha256(trigger_key.encode()).hexdigest()
         previous = self.store.find_operation(principal.id, admission_key)
         if previous:
+            self.control._check_schedule_operation(principal, previous)
             self.control.authorize(principal, previous["method"], previous["request"])
             return self.control.receipt(previous)
         target = task["target"]

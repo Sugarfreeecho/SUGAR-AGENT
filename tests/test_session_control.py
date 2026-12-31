@@ -785,7 +785,7 @@ async def test_im_channel_same_turn_followup_steers_with_interrupt(composed, mon
         credential_kind="plugin",
     )
     c.service.workers[sid] = (asyncio.Future(), {"run_id": "sugar-run", "principal": principal.device_id})
-    c.service._apply_turn_actor(c.service.principal(principal), {"_level": "whitelist"}, sid)
+    c.service._apply_turn_actor(c.service.principal(principal), {"_level": "whitelist", "_sender": "qq:caller"}, sid)
     try:
         receipt, _ = await c.service.execute(
             principal,
@@ -796,6 +796,7 @@ async def test_im_channel_same_turn_followup_steers_with_interrupt(composed, mon
                 "mode": "queue",
                 "_run_source": "im",
                 "_level": "whitelist",
+                "_sender": "qq:caller",
                 # 自动转 steer 保持既有 queue 兼容：不误触发 runtime_override 拒绝。
                 "runtime_override": {"system_prompt": {"mode": "append", "text": "persona"}},
             },

@@ -431,6 +431,8 @@ class SubagentTaskRegistry:
         self._run_ids: Dict[str, str] = {}
         self._parent_by_child: Dict[str, str] = {}
         self._parent_run_by_child: Dict[str, str] = {}
+        self._closing: Dict[str, concurrent.futures.Future] = {}
+        self._admitted: Dict[str, Set[str]] = {}
         # Chat runs live on per-session worker event loops while Web API
         # cancellation runs on the ASGI loop.  The registry is therefore
         # cross-thread state and must not use a loop-bound asyncio.Lock.
@@ -455,7 +457,31 @@ class SubagentTaskRegistry:
             current = str(self._parent_run_by_child.get(child_id) or "").strip()
         return current or str(fallback or "").strip()
 
-    async def reserve(
+    def active_run_id(self, child_id: str) -> str:
+        with self._lock:
+            return self._run_ids.get(child_id, "") if self.is_running(child_id) else ""
+
+    def seal(self, child_id: str, run_id: str, *, terminal: bool = False) -> bool:
+        """Linearize the final inbox check with parent writes, before publishing a final."""
+        from agent_loop import _steer_fence_registration_lock, list_session_steers
+
+        with _steer_fence_registration_lock(child_id):
+            if not self.owns(child_id, run_id) or run_id in self._closing:
+                return True
+            admitted = self._admitted.get(run_id)
+            if admitted and not terminal:
+                pending = list_session_steers(child_id)["items"]
+                admitted.intersection_update(row["id"] for row in pending)
+                if any(row["id"] in admitted and row.get("target_run_id") == run_id
+                       and row["state"] in {"queued", "interrupting"} for row in pending):
+                    return False
+            self._closing[run_id] = concurrent.futures.Future()
+            return True
+
+    async def reserve(self, child_id: str, run_id: str, *, parent_session_id: str = "") -> bool:
+        return self.try_reserve(child_id, run_id, parent_session_id=parent_session_id)
+
+    def try_reserve(
         self,
         child_id: str,
         run_id: str,
@@ -463,7 +489,11 @@ class SubagentTaskRegistry:
         parent_session_id: str = "",
     ) -> bool:
         """Atomically reserve the single execution slot for a subagent."""
-        with self._lock:
+        from agent_loop import _steer_fence_registration_lock, has_registered_run
+        from session_lifecycle import is_run_active, is_session_deleted
+        with _steer_fence_registration_lock(child_id), self._lock:
+            if has_registered_run(child_id) or is_run_active(child_id) or is_session_deleted(child_id):
+                return False
             current_run_id = self._run_ids.get(child_id)
             current_task = self._tasks.get(child_id)
             if current_run_id and (current_task is None or not current_task.done()):
@@ -500,16 +530,7 @@ class SubagentTaskRegistry:
                 self._tasks[child_id] = task
 
             def _release_finished(done_task: asyncio.Task) -> None:
-                with self._lock:
-                    if (
-                        self._run_ids.get(child_id) == run_id
-                        and self._tasks.get(child_id) is done_task
-                    ):
-                        self._tasks.pop(child_id, None)
-                        self._run_ids.pop(child_id, None)
-                        self._parent_by_child.pop(child_id, None)
-                        self._parent_run_by_child.pop(child_id, None)
-                self._notify_activity_changed(child_id)
+                self._release(child_id, run_id)
                 try:
                     done_task.result()
                 except asyncio.CancelledError:
@@ -560,13 +581,28 @@ class SubagentTaskRegistry:
         return True
 
     async def unregister(self, child_id: str, run_id: str) -> bool:
-        with self._lock:
+        return self._release(child_id, run_id)
+
+    def _release(self, child_id: str, run_id: str) -> bool:
+        from agent_loop import _steer_fence_registration_lock, transition_session_steer
+
+        with _steer_fence_registration_lock(child_id), self._lock:
             if run_id and self._run_ids.get(child_id) != run_id:
                 return False
+            closed = self._closing.pop(run_id, None)
+            admitted = self._admitted.pop(run_id, ())
             self._tasks.pop(child_id, None)
             self._run_ids.pop(child_id, None)
             self._parent_by_child.pop(child_id, None)
             self._parent_run_by_child.pop(child_id, None)
+        if closed is not None:
+            closed.set_result(None)
+        for item_id in admitted:
+            try:
+                transition_session_steer(child_id, item_id, {"queued", "interrupting", "claimed", "deferred"},
+                                         "cancelled", error="target run ended before delivery")
+            except OSError:
+                logger.warning("could not close pending subagent message", exc_info=True)
         self._notify_activity_changed(child_id)
         return True
 
@@ -591,27 +627,22 @@ class SubagentTaskRegistry:
             return self._run_ids.get(child_id) == run_id
 
     async def cancel(self, child_id: str) -> bool:
-        with self._lock:
-            t = self._tasks.get(child_id)
-            run_id = self._run_ids.get(child_id, "")
-        if t is None and run_id:
-            # A reservation exists while startup persists the first turn.
-            # Interrupt it even before an asyncio Task has been attached.
+        from agent_loop import _steer_fence_registration_lock
+        with _steer_fence_registration_lock(child_id):
+            with self._lock:
+                t = self._tasks.get(child_id)
+                run_id = self._run_ids.get(child_id, "")
+            if not run_id or (t and t.done()):
+                return False
+            self.seal(child_id, run_id, terminal=True)
             try:
                 session_manager.request_interrupt(child_id)
             except OSError:
-                logger.warning("could not persist pending subagent interrupt: %s", child_id,
-                               exc_info=True)
-            finally:
-                await self.unregister(child_id, run_id)
-            return True
-        if t is None or t.done():
-            return False
-        try:
-            session_manager.request_interrupt(child_id)
-        except OSError:
-            logger.warning("could not persist subagent interrupt: %s", child_id,
-                           exc_info=True)
+                logger.warning("could not persist subagent interrupt: %s", child_id, exc_info=True)
+            if t is None:
+                # Startup still owns a reservation but has no asyncio task yet.
+                self._release(child_id, run_id)
+                return True
         current_loop = asyncio.get_running_loop()
         task_loop = t.get_loop()
         if task_loop is current_loop:
@@ -643,6 +674,7 @@ class SubagentTaskRegistry:
                 await asyncio.wait_for(settled.wait(), timeout=8.0)
             except asyncio.TimeoutError:
                 logger.warning("subagent task cancel timeout: %s", child_id)
+                return False
             except RuntimeError:
                 # The owner loop stopped between the liveness check and the
                 # thread-safe callback.  Best effort is sufficient here.
@@ -942,6 +974,8 @@ def _patch_subagent_run_lifecycle(
     status: str,
     run_id: str = "",
     error: str = "",
+    actor: Optional[dict] = None,
+    parent_run_id: str = "",
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
     patch: Dict[str, Any] = {
@@ -954,6 +988,10 @@ def _patch_subagent_run_lifecycle(
     if run_id:
         patch["subagent_run_id"] = str(run_id)
     if status == "running":
+        if actor:
+            patch["subagent_run_actor"] = actor
+            patch["subagent_parent_run_id"] = parent_run_id
+            patch["subagent_run_manual"] = False
         patch["subagent_run_started_at"] = now
         patch["subagent_run_finished_at"] = ""
         patch["subagent_error"] = ""
@@ -2113,6 +2151,99 @@ def _register_best_of_worktree(
     manifest.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+async def _admit_followup(child_id, parent_id, parent_actor, parent_run_id, next_run, args):
+    """Return a tool reply, or reserve this child and return its initial-turn receipt."""
+    import agent_loop as loop
+    from session_lifecycle import is_run_active, is_session_deleted
+    from session_permissions import turn_identity
+
+    steer = args["action"] == "steer"
+    mode = str(args.get("steer_mode") or ("interrupt" if steer else "append")).strip().lower()
+    if mode not in {"interrupt", "append"}:
+        return "Error: invalid steer mode.", ""
+    prompt = str(args["prompt"]).strip()
+    key = str(args.get("client_id") or "").strip()
+    if key:
+        scope = json.dumps([parent_id, turn_identity(parent_actor), key]).encode()
+        key = "parent:" + hashlib.sha256(scope).hexdigest()
+    closing_run = ""
+    registry = subagent_registry
+    while True:
+        with loop._steer_fence_registration_lock(child_id):
+            if (is_session_deleted(child_id)
+                    or session_manager.validate_subagent_resume(parent_id, child_id) != child_id
+                    or not same_subagent_actor(get_turn_actor(parent_id), parent_actor)):
+                return "Error: follow-up identity changed. Message not delivered.", ""
+            denied = _check_subagent_reuse_identity(parent_id, child_id)
+            if denied:
+                return denied, ""
+            active = registry.active_run_id(child_id)
+            if key:
+                previous = loop.get_session_steer(child_id, client_id=key).get("item")
+                if previous:
+                    if previous["content"] != prompt:
+                        return "Error: conflicting follow-up client_id. Message not delivered.", ""
+                    status = previous["state"]
+                    if status != "consumed" and (not active or previous.get("target_run_id") != active
+                                                 or status in {"failed", "cancelled"}):
+                        return f"Error: previous follow-up {status}. No redelivery.", ""
+                    return f"Duplicate follow-up for {child_id} ({status}). No redelivery.", ""
+            if is_run_active(child_id) or loop.has_registered_run(child_id):
+                return "Error: manual run owns this child. Message not delivered.", ""
+            if active and closing_run and active != closing_run:
+                return "Error: child run changed. Message not delivered.", ""
+            if (steer or active or closing_run) and session_manager.is_interrupt_requested(child_id):
+                return "Error: subagent stopped. Message not delivered.", ""
+            if not active:
+                meta = session_manager._load_metadata(child_id) or {}
+                if (steer or closing_run) and (
+                    meta.get("subagent_run_status") != "completed"
+                    or not meta.get("subagent_run_id") or meta.get("subagent_error") or meta.get("archived")
+                    or meta.get("subagent_run_error") or meta.get("subagent_ok") is False
+                    or meta.get("subagent_run_manual")
+                    or (closing_run and meta["subagent_run_id"] != closing_run)
+                ):
+                    return "Error: no successful completed run to continue. Message not delivered.", ""
+                if not registry.try_reserve(child_id, next_run, parent_session_id=parent_id):
+                    return _busy_subagent_result(child_id), ""
+                registry.set_parent_run(child_id, parent_run_id)
+                if not key:
+                    return "", ""
+            closed = registry._closing.get(active)
+            if closed is not None:
+                closing_run = active
+            else:
+                try:
+                    queued = loop.enqueue_session_steer(
+                        child_id, prompt, client_id=key, source_run_id=parent_run_id,
+                        target_run_id=active or next_run, mode=mode, source="parent_agent",
+                    )
+                    if not queued.get("ok") or queued.get("deduplicated"):
+                        if not active:
+                            registry._release(child_id, next_run)
+                        return "Error: follow-up not admitted or already queued.", ""
+                    item_id = queued["item"]["id"]
+                    registry._admitted.setdefault(active or next_run, set()).add(item_id)
+                except BaseException:
+                    if not active:
+                        registry._release(child_id, next_run)
+                    raise
+                if not active:
+                    return "", item_id
+                registry.set_parent_run(child_id, parent_run_id)
+                aborted = mode == "interrupt" and loop.abort_session_steer_run(
+                    child_id, reason="parent_steer", expected_run_id=active,
+                )
+                return (f"Queued steer for running subagent {child_id}: "
+                        f"id={item_id}, mode={mode}, interrupted_current_step={aborted}."), ""
+        # Only a sealed run can reach here. Yield to its terminal writes, never
+        # hold the registration lock across an await or wait for model work.
+        try:
+            await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(closed)), timeout=2)
+        except asyncio.TimeoutError:
+            return "Error: child still finalizing. Message not delivered.", ""
+
+
 async def _execute_subagent_run(
     *,
     child_id: str,
@@ -2129,6 +2260,7 @@ async def _execute_subagent_run(
     image_paths: Optional[List[str]] = None,
     pre_reserved_run_id: str = "",
     parent_actor: Optional[dict] = None,
+    followup: Optional[dict] = None,
 ) -> str:
     """单次 subagent react_node 执行（可前台或后台）。"""
     from attachments import get_attachment_store
@@ -2146,6 +2278,14 @@ async def _execute_subagent_run(
     parent_control_active = _sc_config._active.get()
     parent_principal = _sc_config._principal_context.get()
     subagent_run_id = pre_reserved_run_id or uuid.uuid4().hex
+    receipt = ""
+    if followup:
+        reply, receipt = await _admit_followup(
+            child_id, parent_session_id, parent_actor, parent_run_id, subagent_run_id, followup,
+        )
+        if reply:
+            return reply
+        pre_reserved_run_id = subagent_run_id
     acquired = (
         subagent_registry.owns(child_id, subagent_run_id)
         if pre_reserved_run_id and hasattr(subagent_registry, "owns")
@@ -2153,7 +2293,7 @@ async def _execute_subagent_run(
             child_id, subagent_run_id, parent_session_id=parent_session_id,
         )
     )
-    if acquired and parent_run_id and hasattr(subagent_registry, "set_parent_run"):
+    if acquired and not followup and parent_run_id and hasattr(subagent_registry, "set_parent_run"):
         subagent_registry.set_parent_run(child_id, str(parent_run_id).strip())
     if not acquired:
         if pre_reserved_run_id:
@@ -2163,7 +2303,6 @@ async def _execute_subagent_run(
                 run_id=pre_reserved_run_id,
             )
         return _busy_subagent_result(child_id)
-    session_manager.clear_interrupt(child_id)
 
     state: Dict[str, Any] = {}
     files_touched: Set[str] = set()
@@ -2531,6 +2670,8 @@ async def _execute_subagent_run(
         return result_text
 
     try:
+        if not followup or followup["action"] != "steer":
+            session_manager.clear_interrupt(child_id)
         admitted = await admit_content_async(
             [{"type": "text", "text": user_text},
              *[{"type": "image", "attachment": ref} for ref in image_attachments or []],
@@ -2538,6 +2679,9 @@ async def _execute_subagent_run(
             AdmissionContext(get_attachment_store()), scan_paths=True,
             scan_remote=True, strict=True,
         )
+        if followup and (not subagent_registry.owns(child_id, subagent_run_id)
+                         or session_manager.is_interrupt_requested(child_id)):
+            raise RuntimeError("follow-up interrupted before delivery")
         image_attachments = [block["attachment"] for block in walk_images(admitted)]
         prev_work, prev_llm, key_context = _load_subagent_run_histories(child_id)
         user_message = UserMessage(
@@ -2567,15 +2711,21 @@ async def _execute_subagent_run(
             child_id, subagent_run_id, user_message, user_text,
             image_attachments or [], new_work, new_llm, key_context,
         )
+        if receipt:
+            from agent_loop import transition_session_steer
+            if not transition_session_steer(child_id, receipt, {"queued"}, "consumed")["ok"]:
+                raise RuntimeError("follow-up receipt changed during startup")
         session_manager.upsert_subagent_task(
             parent_session_id, child_id,
             {"agent_id": child_id, "run_id": subagent_run_id,
              "parent_session_id": parent_session_id, "description": description,
+             "subagent_run_actor": parent_actor, "subagent_parent_run_id": parent_run_id, "subagent_run_manual": False,
              "subagent_type": subagent_type, "status": "running",
              "background": bool(run_in_background), "resumed": bool(resumed),
              "started_at": datetime.now(timezone.utc).isoformat()},
         )
-        _patch_subagent_run_lifecycle(child_id, status="running", run_id=subagent_run_id)
+        _patch_subagent_run_lifecycle(child_id, status="running", run_id=subagent_run_id,
+                                      actor=parent_actor, parent_run_id=parent_run_id)
     except BaseException as exc:
         await subagent_registry.unregister(child_id, subagent_run_id)
         if isinstance(exc, asyncio.CancelledError):
@@ -2589,9 +2739,7 @@ async def _execute_subagent_run(
         return await _fail_before_execution("execution was interrupted before start")
 
     async def _run_core(*, background: bool = False, emit_start: bool = True) -> str:
-        from agent_loop import react_node
-
-        session_manager.clear_interrupt(child_id)
+        from agent_loop import _continue_with_queued_turn, react_node
 
         if parent_emit and emit_start:
             await emit_parent({
@@ -2612,7 +2760,19 @@ async def _execute_subagent_run(
             )
         try:
             state_out = await react_node(state, emit=child_emit)
+            # A parent may have enqueued after the last ReAct inbox poll.
+            # Drain only a healthy run and seal before emitting the final.
+            while (hasattr(subagent_registry, "seal")
+                   and not subagent_registry.seal(child_id, subagent_run_id)):
+                final = str(state_out.get("final_response") or "").strip()
+                if (not final or _is_subagent_user_interrupt_final(final)
+                        or not await _continue_with_queued_turn(state_out, child_emit, subagent_followup=True)):
+                    subagent_registry.seal(child_id, subagent_run_id, terminal=True)
+                    break
+                state_out = await react_node(state_out, emit=child_emit)
         except asyncio.CancelledError:
+            if hasattr(subagent_registry, "seal"):
+                subagent_registry.seal(child_id, subagent_run_id, terminal=True)
             state["_subagent_finalize_started_perf"] = time.perf_counter()
             interrupted_text = "Subagent interrupted."
             session_manager.patch_subagent_metadata(
@@ -2639,6 +2799,8 @@ async def _execute_subagent_run(
                 })
             raise
         except Exception as e:
+            if hasattr(subagent_registry, "seal"):
+                subagent_registry.seal(child_id, subagent_run_id, terminal=True)
             state["_subagent_finalize_started_perf"] = time.perf_counter()
             logger.exception("subagent react_node 失败: %s", e)
             session_manager.patch_subagent_metadata(
@@ -2937,46 +3099,9 @@ async def _run_single_subagent(
                 child_id,
                 wt_action,
             )
-        if action == "steer":
-            child_id = session_manager.validate_subagent_resume(
-                parent_session_id, resume_for_action
-            )
-            if not child_id:
-                return (
-                    f"Error: cannot steer subagent {resume_for_action!r}; "
-                    "it does not exist or belongs to another session."
-                )
-            _steer_err = _check_subagent_reuse_identity(parent_session_id, child_id)
-            if _steer_err:
-                return _steer_err
-            if not _running_checker(child_id):
-                return (
-                    f"Error: subagent {child_id} is not running; use "
-                    "action=resume for a follow-up after completion."
-                )
-            from agent_loop import abort_session_steer_run, enqueue_session_steer
-
-            steer_mode = str(tool_args.get("steer_mode") or "interrupt").strip().lower()
-            queued = enqueue_session_steer(
-                child_id,
-                str(tool_args.get("prompt") or ""),
-                client_id=str(tool_args.get("client_id") or ""),
-                source_run_id=str(parent_run_id or ""),
-                mode=steer_mode,
-                source="parent_agent",
-            )
-            if not queued.get("ok"):
-                return f"Error: could not steer subagent: {queued.get('error')}"
-            if parent_run_id and hasattr(subagent_registry, "set_parent_run"):
-                subagent_registry.set_parent_run(child_id, str(parent_run_id))
-            aborted = False
-            if steer_mode == "interrupt" and not queued.get("deduplicated"):
-                aborted = abort_session_steer_run(child_id, reason="parent_steer")
-            item = queued.get("item") if isinstance(queued.get("item"), dict) else {}
-            return (
-                f"Queued steer for running subagent {child_id}: "
-                f"id={item.get('id')}, mode={steer_mode}, interrupted_current_step={aborted}."
-            )
+        if action == "steer" and (resume_for_action.lower() == "self" or tool_args.get("interrupt")
+                                  or tool_args.get("file_attachments")):
+            return "Error: steer requires an existing child and a text follow-up."
         if action == "interrupt":
             child_id = session_manager.validate_subagent_resume(parent_session_id, resume_for_action)
             if not child_id:
@@ -2985,9 +3110,9 @@ async def _run_single_subagent(
             if _int_err:
                 return _int_err
             if subagent_registry.is_running(child_id):
-                await subagent_registry.cancel(child_id)
-                session_manager.request_interrupt(child_id)
-                return f"Subagent {child_id} interrupted."
+                if await subagent_registry.cancel(child_id):
+                    return f"Subagent {child_id} interrupted."
+                return f"Error: unable to confirm cancellation for subagent {child_id}."
             return f"Subagent {child_id} is not running."
 
     check_status = bool(tool_args.get("check_status"))
@@ -3113,12 +3238,12 @@ async def _run_single_subagent(
         )
         subagent_type = str(original_meta.get("subagent_type") or subagent_type)
         readonly_strict = bool(original_meta.get("readonly_strict", readonly_strict))
-        if _running_checker(child_id):
+        if _running_checker(child_id) and (interrupt or action not in {"resume", "steer"} or file_attachments):
             if interrupt and subagent_registry.is_running(child_id):
-                await subagent_registry.cancel(child_id)
+                if not await subagent_registry.cancel(child_id):
+                    return _busy_subagent_result(child_id)
             else:
                 return _busy_subagent_result(child_id)
-            session_manager.clear_interrupt(child_id)
     else:
         child_id = session_manager.create_subagent_session(
             parent_session_id,
@@ -3325,6 +3450,8 @@ async def _run_single_subagent(
             parent_run_id=parent_run_id,
             parent_change_review_turn_id=parent_change_review_turn_id,
             pre_reserved_run_id=startup_run_id,
+            **({"followup": {**tool_args, "action": action}}
+               if resumed and action in {"resume", "steer"} and not interrupt and not file_attachments else {}),
             **({"image_attachments": image_refs} if image_refs else {}),
             **({"image_paths": image_paths} if image_paths else {}),
         )
@@ -3588,6 +3715,8 @@ def _subagent_access_error(actor: dict, child_id: str, meta: dict) -> str:
                 "请直接发起新的只读子任务（系统将自动以 explore 模式执行）。"
             )
     creator = meta.get("subagent_actor")
+    if "subagent_run_actor" in meta and not same_subagent_actor(actor, meta["subagent_run_actor"]):
+        return "Error: 当前身份与子代理最近执行者不一致或无法验证执行者。"
     live = get_turn_actor(child_id, default="")
     if live.get("level") and not same_subagent_actor(actor, live):
         return "Error: 当前身份与运行中的子代理身份不一致。"
@@ -3647,6 +3776,8 @@ async def run_subagent_task(
     parent_runtime_config: Optional[Dict[str, Any]] = None,
 ) -> str:
     """task 工具入口。"""
+    if not subagent_actor_snapshot(get_turn_actor(parent_session_id)):
+        return "Error: 当前轮次身份不完整，无法验证子代理权限。"
     stype = str(tool_args.get("subagent_type") or "generalPurpose").strip()
     if (stype == "best-of-n-runner"
             and str(tool_args.get("action") or "start").strip().lower() == "start"

@@ -202,6 +202,12 @@ def test_parent_subagent_steer_and_model_switch_handover_are_not_tagged(monkeypa
     class _SubagentSessionManager:
         sessions_dir = tmp_path
 
+        def get_session_subagent_depth(self, sid):
+            return 0 if sid == "parent" else 1
+
+        def is_interrupt_requested(self, child):
+            return False
+
         def validate_subagent_resume(self, parent, child):
             return child if parent == "parent" else None
 
@@ -222,7 +228,10 @@ def test_parent_subagent_steer_and_model_switch_handover_are_not_tagged(monkeypa
             pass
 
     monkeypatch.setattr(agent_subagent, "session_manager", _SubagentSessionManager())
-    monkeypatch.setattr(agent_subagent.subagent_registry, "is_running", lambda child: True)
+    registry = agent_subagent.SubagentTaskRegistry()
+    monkeypatch.setattr(agent_subagent, "subagent_registry", registry)
+    assert registry.try_reserve("child-parent-steer", "run-child-1", parent_session_id="parent")
+    assert registry.try_reserve("child-handover", "run-child-2", parent_session_id="parent")
     monkeypatch.setattr(agent_loop, "abort_session_steer_run", lambda *args, **kwargs: True)
     monkeypatch.setattr(
         agent_subagent,
@@ -249,6 +258,8 @@ def test_parent_subagent_steer_and_model_switch_handover_are_not_tagged(monkeypa
     assert "Queued steer for running subagent child-parent-steer" in parent_steer_res
     listed_parent = agent_loop.list_session_steers("child-parent-steer")["items"]
     assert listed_parent[-1]["source"] == "parent_agent"
+    assert listed_parent[-1]["target_run_id"] == "run-child-1"
+    assert not agent_loop._claim_session_steers("child-parent-steer", "other-run")
 
     state_parent = {
         "session_id": "child-parent-steer",

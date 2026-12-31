@@ -127,6 +127,11 @@ class ControlStore:
         now = time.time()
         row = db.execute("SELECT * FROM operations WHERE principal=? AND idem=?", (principal, idem)).fetchone()
         if row:
+            if method.startswith("automation.") or params.get("_automation_id"):
+                from session_permissions import same_schedule_origin
+                original = json.loads(row["request"]).get("_principal") or {}
+                if not same_schedule_origin(principal, original, params.get("_principal") or {}):
+                    raise ControlError("idempotency_conflict", "Key belongs to another identity", status=409)
             if row["digest"] != fingerprint:
                 raise ControlError("idempotency_conflict", "Key already belongs to different arguments", status=409)
             return self.operation(row), True

@@ -22,39 +22,38 @@ def test_tool_workspace_override_is_context_local(tmp_path):
     assert agent_tools.active_tool_work_dir() == agent_tools.WORK_DIR.resolve()
 
 
-def test_task_steer_reuses_durable_session_inbox(monkeypatch):
+def test_task_steer_reuses_durable_session_inbox(monkeypatch, tmp_path):
+    import agent_harness
     import agent_loop
     import agent_subagent
 
-    class _SessionManager:
-        def validate_subagent_resume(self, parent, child):
-            return child if parent == "parent" else None
-
-        def _load_metadata(self, child):
-            return {"subagent_actor": {"level": "owner"}}
-
-    monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
-    monkeypatch.setattr(agent_subagent.subagent_registry, "is_running", lambda child: True)
-    monkeypatch.setattr(
-        agent_loop,
-        "enqueue_session_steer",
-        lambda *args, **kwargs: {"ok": True, "item": {"id": "steer-1"}},
-    )
+    manager = agent_harness.SessionManager(tmp_path, tmp_path / "sessions.json")
+    monkeypatch.setattr(agent_subagent, "session_manager", manager)
+    monkeypatch.setattr(agent_loop, "session_manager", manager)
+    registry = agent_subagent.SubagentTaskRegistry()
+    monkeypatch.setattr(agent_subagent, "subagent_registry", registry)
+    parent = manager.get_or_create_session()[0]
+    child = manager.create_subagent_session(parent, "test", "generalPurpose", 1)
+    assert asyncio.run(registry.reserve(child, "run-1", parent_session_id=parent))
     monkeypatch.setattr(agent_loop, "abort_session_steer_run", lambda *args, **kwargs: True)
 
     result = asyncio.run(
         agent_subagent._run_single_subagent(
             tool_args={
                 "action": "steer",
-                "resume": "child",
+                "resume": child,
                 "prompt": "Use the narrower implementation.",
                 "steer_mode": "interrupt",
             },
-            parent_session_id="parent",
+            parent_session_id=parent,
         )
     )
-    assert "steer-1" in result
+    item, = agent_loop.list_session_steers(child)["items"]
+    assert item["id"] in result and item["content"] == "Use the narrower implementation."
+    assert item["target_run_id"] == "run-1" and agent_loop._has_session_steers(child, modes={"interrupt"})
     assert "interrupted_current_step=True" in result
+    asyncio.run(registry.unregister(child, "run-1"))
+    assert agent_loop.get_session_steer(child, item["id"])["item"]["state"] == "cancelled"
 
 
 def test_reconcile_marks_persisted_running_task_orphaned(tmp_path, monkeypatch):

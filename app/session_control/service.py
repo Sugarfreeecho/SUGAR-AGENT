@@ -123,6 +123,7 @@ class SessionControlService:
             if not task or task.get("deleted"):
                 raise ControlError("authorization_revoked", "Automation was deleted", status=403)
             origin = Principal(**task["_principal"])
+            self._check_schedule_actor(principal, task)
             self.authorize(origin, method, {"session_id": sid} if sid else {})
             if sid:
                 check_session(Principal(task["owner"], policy=task["policy"]), sid, self.manager)
@@ -352,8 +353,27 @@ class SessionControlService:
         subject = str((params or {}).get("_subject") or inherited.get("subject") or principal.id or "")
         label = str((params or {}).get("_label") or inherited.get("label") or principal.name or "")
         fields = {"level": level, "subject": subject, "channel": channel, "label": label}
-        sender = str(inherited.get("sender") or (params or {}).get("_sender") or "")
+        # A delegated principal is a complete snapshot. Never patch a missing
+        # sender from a later request (or a different member of the same chat).
+        sender = inherited.get("sender") if inherited else (params or {}).get("_sender")
+        if not inherited and getattr(principal, "credential_kind", "") == "feishu" and principal.id.startswith("feishu:"):
+            if not principal.id.removeprefix("feishu:").strip() or (sender and sender != principal.id):
+                raise ControlError("forbidden", "Invalid Feishu sender identity", status=403)
+            sender = principal.id
+        account = inherited.get("account") if inherited else (params or {}).get("_account")
+        if account:
+            if not isinstance(account, str) or not account.strip():
+                raise ControlError("forbidden", "Invalid account identity", status=403)
+            fields["account"] = account
+        if inherited and (
+            (channel, subject) != (inherited.get("channel", ""), inherited.get("subject", ""))
+            or any((params or {}).get("_" + key) and params["_" + key] != inherited.get(key)
+                   for key in ("sender", "account"))
+        ):
+            raise ControlError("forbidden", "Delegated identity cannot be changed", status=403)
         if sender:
+            if not isinstance(sender, str) or not sender.strip():
+                raise ControlError("forbidden", "Invalid sender identity", status=403)
             fields["sender"] = sender
         return fields
 
@@ -522,7 +542,15 @@ class SessionControlService:
             policy["scope"] = "workspace"
             policy["workspace"] = workspace_key(session_work_root(meta))
             policy["workspaces"] = []
-        return dataclasses.replace(principal, policy=policy, actor=fields)
+        # DevicePrincipal adapters supply their registered source on the
+        # request, rather than in source_ancestors. Retain its revocation epoch
+        # when this turn delegates to a child, a grant or a scheduled task.
+        ancestors = list(principal.source_ancestors)
+        source = params.get("_source")
+        if (getattr(principal, "credential_kind", "") in {"plugin", "feishu"} and source
+                and source.get("epoch") is not None and source not in ancestors):
+            ancestors.append(copy.deepcopy(source))
+        return dataclasses.replace(principal, policy=policy, actor=fields, source_ancestors=ancestors)
 
     async def _read(self, principal, method, p):
         sid = p.get("session_id", "")
@@ -602,6 +630,7 @@ class SessionControlService:
                     raise ControlError("not_found", "Execution not found", status=404)
                 if not principal.admin and op["principal"] != principal.id:
                     raise ControlError("forbidden", "Execution belongs to another caller", status=403)
+                self._check_schedule_operation(principal, op)
                 if op["session_id"]:
                     check_session(principal, op["session_id"], self.manager)
                 return op
@@ -624,6 +653,9 @@ class SessionControlService:
                 if p.get("id") and row["request"].get("_automation_id") != p["id"]:
                     continue
                 try:
+                    if not principal.admin:
+                        self._check_schedule_actor(principal, {"_principal": row["request"].get("_principal"),
+                                                               "owner": row["principal"]})
                     if row["session_id"]:
                         check_session(principal, row["session_id"], self.manager)
                 except ControlError:
@@ -672,11 +704,27 @@ class SessionControlService:
             value["endpoint"] = "/api/automation/v1/hooks/" + row["id"]
         return value
 
+    @staticmethod
+    def _check_schedule_actor(principal, row):
+        from session_permissions import same_schedule_origin
+
+        caller = {"id": principal.id, "actor": principal.actor, "source_ancestors": principal.source_ancestors}
+        if not same_schedule_origin(row.get("owner"), row.get("_principal") or {}, caller):
+            raise ControlError("scope_denied", "Scheduled task identity cannot be verified", status=403)
+
+    def _check_schedule_operation(self, principal, op):
+        if principal.admin:
+            return
+        request = op["request"]
+        if request.get("_automation_id") or op["method"].startswith("automation."):
+            self._check_schedule_actor(principal, {"_principal": request.get("_principal"), "owner": op["principal"]})
+
     def _check_automation_scope(self, principal, row):
         if principal.admin:
             return
+        self._check_schedule_actor(principal, row)
         for delegated in principal.delegated_policies:
-            self._check_automation_scope(Principal("delegation", policy=delegated), row)
+            self._check_automation_scope(dataclasses.replace(principal, policy=delegated, delegated_policies=[]), row)
         scope = principal.policy.get("scope", "workspace")
         target = row.get("target") or {}
         if scope in {"workspace", "workspaces"}:
@@ -1100,6 +1148,7 @@ class SessionControlService:
                 raise ControlError("not_found", "Execution not found", status=404)
             if not principal.admin and target["principal"] != principal.id:
                 raise ControlError("forbidden", "Execution belongs to another caller", status=403)
+            self._check_schedule_operation(principal, target)
             if target["session_id"]:
                 check_session(principal, target["session_id"], self.manager)
             if target["status"] == "queued":
