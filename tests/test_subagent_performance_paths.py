@@ -74,7 +74,7 @@ def child_runtime(tmp_path, monkeypatch):
     obs.configure(root)
     monkeypatch.setattr(child, "session_manager", manager)
     monkeypatch.setattr(child, "subagent_registry", child.SubagentTaskRegistry())
-    monkeypatch.setattr(child, "_load_subagent_run_histories", lambda _: ([], [], ""))
+    monkeypatch.setattr(child, "_load_subagent_run_histories", lambda _, actor: ([], [], ""))
     monkeypatch.setattr(child, "_commit_subagent_initial_turn", lambda *args: None)
     monkeypatch.setattr(child, "_persist_subagent_run_state", lambda *args: None)
     monkeypatch.setattr(child.todo_manager, "sync_session_from_key_context", lambda *args: None)

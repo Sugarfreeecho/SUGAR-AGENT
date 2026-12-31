@@ -6010,7 +6010,11 @@ class SessionManager:
                 mp = child_path / "metadata.json"
                 if mp.is_file():
                     try:
-                        raw = _parse_metadata_json_raw(mp.read_text(encoding="utf-8"))
+                        if metadata_only:
+                            from agent_subagent_directory import read_entry
+                            raw = read_entry(mp)
+                        else:
+                            raw = _parse_metadata_json_raw(mp.read_text(encoding="utf-8"))
                         if isinstance(raw, dict):
                             meta = raw
                     except Exception:
@@ -6142,14 +6146,23 @@ class SessionManager:
         walk(root_id, self._get_session_path(root_id))
         return out
 
-    def patch_subagent_metadata(self, child_session_id: str, patch: Dict[str, Any]) -> None:
+    def patch_subagent_metadata(self, child_session_id: str, patch: Dict[str, Any], *,
+                                expected_run: str = "") -> None:
         """合并更新 subagent metadata 字段。"""
         cid = self._normalize_session_id(child_session_id)
         with self._session_metadata_lock(cid):
             meta = self._load_metadata_unlocked(cid)
             if not isinstance(meta, dict):
                 meta = {}
-            meta.update({k: v for k, v in (patch or {}).items() if v is not None})
+            if expected_run and (meta.get("subagent_run_id") != expected_run
+                                 or meta.get("subagent_run_status") != "running"):
+                return
+            changes = {k: v for k, v in (patch or {}).items() if v is not None}
+            if "subagent_resources" in changes:
+                from agent_subagent_directory import merge_resources
+                changes["subagent_resources"] = merge_resources(meta.get("subagent_resources"),
+                                                               changes["subagent_resources"])
+            meta.update(changes)
             meta["updated_at"] = _utc_now_iso()
             self._save_metadata_unlocked(cid, meta)
 
@@ -7856,6 +7869,7 @@ class SessionManager:
             inherited_root = session_work_root_raw(parent_metadata, metadata_loader=self._load_metadata)
             # Pin the default root too: the parent can switch after creation.
             metadata["work_dir"] = str(Path(inherited_root or WORK_DIR).resolve())
+            metadata["subagent_project"] = Path(metadata["work_dir"]).name
             parent_prompt_language = parent_metadata.get("prompt_language")
             if parent_prompt_language:
                 metadata["prompt_language"] = normalize_prompt_language(parent_prompt_language)
@@ -10321,6 +10335,8 @@ def _message_to_dict(msg):
             d["additional_kwargs"] = dict(ak)
         return d
     elif isinstance(msg, SystemMessage):
+        if msg.subagent_scope:
+            return {"type": "system", "content": msg.content, "metadata": {"subagent_scope": msg.subagent_scope}}
         # 检查是否为真正的系统提示（环境信息、规则等）
         # 真正的系统提示通常不包含特定前缀
         content = msg.content
@@ -10371,7 +10387,7 @@ def _dict_to_message(d):
             msg.additional_kwargs = d["additional_kwargs"]
         return msg
     elif msg_type == "system":
-        return SystemMessage(content=content)
+        return SystemMessage(content=content, subagent_scope=(d.get("metadata") or {}).get("subagent_scope", ""))
     elif msg_type == "tool":
         return ToolMessage(content=content, tool_call_id=d.get("tool_call_id", ""))
     else:

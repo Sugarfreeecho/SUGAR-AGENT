@@ -632,7 +632,7 @@ def test_subagent_inherits_parent_turn_actor_and_clears_on_exit(tmp_path, monkey
 
     fake_mgr = _FakeSubagentManager(tmp_path)
     monkeypatch.setattr(sub, "session_manager", fake_mgr)
-    monkeypatch.setattr(sub, "_load_subagent_run_histories", lambda _cid: ([], [], ""))
+    monkeypatch.setattr(sub, "_load_subagent_run_histories", lambda _cid, actor: ([], [], ""))
     monkeypatch.setattr(sub, "_commit_subagent_initial_turn", lambda *_a, **_kw: None)
     monkeypatch.setattr(sub, "_patch_subagent_run_lifecycle", lambda *_a, **_kw: None)
     monkeypatch.setattr(sub, "_persist_subagent_run_state", lambda *_a, **_kw: None)

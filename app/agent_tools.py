@@ -89,6 +89,19 @@ from security.egress_guard import shell_has_full_access, shell_uses_strict_read
 from proc_flags import NEW_PROCESS_GROUP, hidden_flags
 
 
+_native_writes: ContextVar[Optional[list]] = ContextVar("native_file_effects", default=None)
+
+
+@contextmanager
+def capture_native_writes():
+    paths = []
+    token = _native_writes.set(paths)
+    try:
+        yield paths
+    finally:
+        _native_writes.reset(token)
+
+
 def active_tool_work_dir() -> Path:
     """Return the workspace root for the current tool execution context."""
 
@@ -3058,6 +3071,9 @@ def write_file(
             scratch_lease = owner.hold()
             outp = owner.temporary_path(raw or AGENT_DEFAULT_WRITE_FILENAME)
         _atomic_write_text(outp, body, encoding='utf-8')
+        writes = _native_writes.get()
+        if not temporary and writes is not None:
+            writes.append(str(outp))
         suffix = " (temporary; runtime-owned scratch, removed after execution)" if temporary else ""
         return f"Successfully wrote file: {_format_path_for_tool_output(outp)}{suffix}"
     except Exception as e:
@@ -3752,6 +3768,9 @@ def apply_patch(patch: str) -> str:
         total_deleted = 0
         for operation, path in zip(operations, ordered_paths):
             added, deleted = line_changes[path]
+            writes = _native_writes.get()
+            if writes is not None and planned[path] is not None and (added or deleted):
+                writes.append(str(path))
             total_added += added
             total_deleted += deleted
             details.append(f"- {operation['kind']} {operation['path']} (+{added} -{deleted})")
@@ -4461,6 +4480,11 @@ def task(
     reason: str = "",
     include_terminal: bool = False,
     worktree_action: str = "status",
+    goal: str = "",
+    query: str = "",
+    page: int = 1,
+    page_size: int = 10,
+    resources: Optional[List[str]] = None,
 ) -> str:
     """占位：实际逻辑在 agent_loop.react_node 中拦截 task 后执行。"""
     _ = (
@@ -4481,6 +4505,7 @@ def task(
         reason,
         include_terminal,
         worktree_action,
+        goal, query, page, page_size, resources,
     )
     raise RuntimeError("task is handled in agent_loop.react_node, not via tools_dict invocation.")
 
@@ -4868,6 +4893,7 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         "task",
         "Delegate a bounded task with a self-contained handoff (objective, paths, constraints, acceptance). "
         "Reuse an existing subagent for related work with resume, whether running or idle. "
+        "Use a known ID directly or find one with status. "
         "Start a new child for independent work. Foreground returns the result. Background returns an ID "
         "and automatically delivers a completion notification. Continue other work or finish this turn. "
         "The parent verifies evidence and synthesizes the answer. Modes, media and worktree details: "
@@ -4897,12 +4923,16 @@ OPENAI_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "worktree: inspect, diff, retain, merge, or discard a managed task worktree."
                 ),
             },
-            "description": {
-                "type": "string",
-                "description": (
-                    "start: specific 3–7 word title describing the task, so it is easy to find and reuse later."
-                ),
-            },
+            "description": {"type": "string", "description": "start: a short stable task title."},
+            "goal": {"type": "string", "maxLength": 100,
+                     "description": "start: stable objective across steps. Put current instructions in prompt."},
+            "query": {"type": "string", "maxLength": 160,
+                      "description": "status without ID: search goal, work, progress, results, project or resource paths."},
+            "page": {"type": "integer", "minimum": 1, "description": "status directory page, starting at 1."},
+            "page_size": {"type": "integer", "minimum": 1, "maximum": 20,
+                          "description": "status directory entries per page, default 10."},
+            "resources": {"type": "array", "items": {"type": "string"}, "maxItems": 12,
+                          "description": "start/resume: important workspace reference files for lookup. Access is checked separately."},
             "prompt": {
                 "type": "string",
                 "description": (

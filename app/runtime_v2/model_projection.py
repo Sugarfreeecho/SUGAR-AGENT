@@ -310,7 +310,10 @@ class RuntimeModelProjection:
                     "tool_call_id": str(payload.get("tool_call_id") or ""),
                 })
             elif role == "system":
-                out.append({"type": "system", "content": content})
+                item = {"type": "system", "content": content}
+                if (payload.get("metadata") or {}).get("subagent_scope"):
+                    item["metadata"] = {"subagent_scope": payload["metadata"]["subagent_scope"]}
+                out.append(item)
         return out
 
     def has_model_messages(self, session_id: str) -> bool:

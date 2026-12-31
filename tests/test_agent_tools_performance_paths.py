@@ -443,6 +443,8 @@ def test_task_schema_uses_action_discriminator():
     assert props["subagent_type"]["default"] == "generalPurpose"
     assert "One direct-child ID" in props["resume"]["description"]
     assert "omit the ID for all descendants" in props["resume"]["description"]
+    assert {"goal", "query", "page", "page_size", "resources"} <= props.keys()
+    assert props["page_size"]["maximum"] == 20 and props["resources"]["maxItems"] == 12
     assert "Best-of-n attempts have individual child IDs" in props["resume"]["description"]
     assert "check_status" not in props
     assert "collect_result" not in props

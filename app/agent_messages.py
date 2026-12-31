@@ -45,10 +45,11 @@ class UserMessage:
 class SystemMessage:
     """系统提示或内部状态行（多轮中可能映射为带前缀的 user，由 agent_loop 决定）。"""
 
-    __slots__ = ("content",)
+    __slots__ = ("content", "subagent_scope")
 
-    def __init__(self, content: str = ""):
+    def __init__(self, content: str = "", *, subagent_scope: str = ""):
         self.content = content
+        self.subagent_scope = subagent_scope
 
 
 class AssistantMessage:

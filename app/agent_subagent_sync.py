@@ -28,6 +28,7 @@ async def publish_to_ancestors(manager, session_id: str, event: dict) -> None:
 
 
 async def start_manual_subagent_run(manager, state: dict) -> None:
+    from agent_subagent_directory import summary
     sid = str(state.get("session_id") or "")
     load_metadata = getattr(manager, "_load_metadata", None)
     meta = load_metadata(sid) if callable(load_metadata) else {}
@@ -53,6 +54,7 @@ async def start_manual_subagent_run(manager, state: dict) -> None:
     now = datetime.now(timezone.utc).isoformat()
     manager.patch_subagent_metadata(sid, {
         "subagent_run_actor": actor, "subagent_run_manual": True, "subagent_parent_run_id": "",
+        "subagent_work": summary(state.get("user_input")), "subagent_progress": "", "subagent_result_summary": "",
         "subagent_run_id": run_id, "subagent_run_status": "running",
         "subagent_run_started_at": now, "subagent_run_finished_at": "",
         "subagent_run_heartbeat_at": now, "subagent_run_error": "",
@@ -70,6 +72,7 @@ async def start_manual_subagent_run(manager, state: dict) -> None:
 
 
 async def finish_manual_subagent_run(manager, state: dict, terminal_event: dict) -> None:
+    from agent_subagent_directory import summary, deliverables
     child = state.get("_manual_subagent")
     if not child or state.get("_manual_subagent_finished"):
         return
@@ -94,10 +97,13 @@ async def finish_manual_subagent_run(manager, state: dict, terminal_event: dict)
     body = result or f"Error: {error}"
     now = datetime.now(timezone.utc).isoformat()
     output_file = manager.write_subagent_output(sid, body)
+    meta = manager._load_metadata(sid)
     manager.patch_subagent_metadata(sid, {
         "subagent_run_status": status, "subagent_run_finished_at": now,
         "subagent_run_error": error, "subagent_ok": status == "completed",
         "subagent_error": error, "result_preview": body[:1200],
+        "subagent_result_summary": summary(result or error),
+        "subagent_resources": deliverables(meta.get("subagent_work_dir") or meta.get("work_dir"), result),
     })
     parent = child["parent_session_id"]
     manager.upsert_subagent_task(parent, sid, {

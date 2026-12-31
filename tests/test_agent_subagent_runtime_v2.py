@@ -16,7 +16,7 @@ def test_task_action_status_routes_without_starting_subagent(monkeypatch):
     monkeypatch.setattr(
         agent_subagent,
         "_format_subagent_status_report",
-        lambda parent, resume: f"status:{parent}:{resume}",
+        lambda parent, resume, *, actor: f"status:{parent}:{resume}",
     )
 
     result = asyncio.run(
@@ -869,7 +869,7 @@ def test_same_subagent_cannot_enter_two_foreground_model_runs(monkeypatch, tmp_p
 
     monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
     monkeypatch.setattr(agent_subagent, "subagent_registry", agent_subagent.SubagentTaskRegistry())
-    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id: ([], [], ""))
+    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id, actor: ([], [], ""))
     monkeypatch.setattr(agent_subagent, "_persist_subagent_run_state", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_subagent, "cleanup_git_worktree_for_session", lambda *args, **kwargs: None)
@@ -951,7 +951,7 @@ def test_background_start_failure_terminalizes_persisted_run(monkeypatch, tmp_pa
         registry = _Registry()
         monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
         monkeypatch.setattr(agent_subagent, "subagent_registry", registry)
-        monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id: ([], [], ""))
+        monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id, actor: ([], [], ""))
         monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *args, **kwargs: None)
 
         result = asyncio.run(
@@ -1038,7 +1038,7 @@ def test_foreground_attach_failure_terminalizes_persisted_run(monkeypatch, tmp_p
     registry = _Registry()
     monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
     monkeypatch.setattr(agent_subagent, "subagent_registry", registry)
-    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id: ([], [], ""))
+    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id, actor: ([], [], ""))
     monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *args, **kwargs: None)
 
     result = asyncio.run(
@@ -1100,7 +1100,7 @@ def test_subagent_react_exception_is_visible_in_child_history(monkeypatch, tmp_p
 
     monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
     monkeypatch.setattr(agent_subagent, "subagent_registry", agent_subagent.SubagentTaskRegistry())
-    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id: ([], [], ""))
+    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id, actor: ([], [], ""))
     monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_subagent, "cleanup_git_worktree_for_session", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_loop, "react_node", fake_react_node)
@@ -1158,7 +1158,7 @@ def test_subagent_initial_turn_failure_releases_reservation_and_terminalizes(mon
 
     monkeypatch.setattr(agent_subagent, "session_manager", Manager())
     monkeypatch.setattr(agent_subagent, "subagent_registry", agent_subagent.SubagentTaskRegistry())
-    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda _sid: ([], [], ""))
+    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda _sid, actor: ([], [], ""))
     monkeypatch.setattr(agent_subagent, "_commit_subagent_initial_turn", fail_turn)
     monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *_args: None)
 
@@ -1235,7 +1235,7 @@ def test_subagent_events_wake_the_child_page_stream(monkeypatch, tmp_path):
 
     monkeypatch.setattr(agent_subagent, "session_manager", Manager())
     monkeypatch.setattr(agent_subagent, "subagent_registry", agent_subagent.SubagentTaskRegistry())
-    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda _sid: ([], [], ""))
+    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda _sid, actor: ([], [], ""))
     monkeypatch.setattr(agent_subagent, "_commit_subagent_initial_turn", lambda *_args: None)
     monkeypatch.setattr(agent_subagent, "_persist_subagent_run_state", lambda *_args: None)
     monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *_args: None)
@@ -1303,7 +1303,7 @@ def test_deleting_foreground_subagent_does_not_cancel_parent_task(monkeypatch, t
 
     monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
     monkeypatch.setattr(agent_subagent, "subagent_registry", agent_subagent.SubagentTaskRegistry())
-    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id: ([], [], ""))
+    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id, actor: ([], [], ""))
     monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_subagent, "cleanup_git_worktree_for_session", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_loop, "react_node", fake_react_node)
@@ -1375,7 +1375,7 @@ def test_cancelling_parent_still_cancels_foreground_subagent(monkeypatch, tmp_pa
 
     monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
     monkeypatch.setattr(agent_subagent, "subagent_registry", agent_subagent.SubagentTaskRegistry())
-    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id: ([], [], ""))
+    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id, actor: ([], [], ""))
     monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_subagent, "cleanup_git_worktree_for_session", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_loop, "react_node", fake_react_node)
@@ -1505,7 +1505,7 @@ def test_real_off_loop_task_chain_keeps_background_subagent_alive(monkeypatch, t
     monkeypatch.setattr(agent_subagent, "session_manager", _SessionManager())
     monkeypatch.setattr(agent_subagent, "subagent_registry", agent_subagent.SubagentTaskRegistry())
     monkeypatch.setattr(agent_subagent, "_run_single_subagent", run_single_through_real_entrypoint)
-    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id: ([], [], ""))
+    monkeypatch.setattr(agent_subagent, "_load_subagent_run_histories", lambda child_id, actor: ([], [], ""))
     monkeypatch.setattr(agent_subagent, "_persist_subagent_run_state", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_subagent.todo_manager, "sync_session_from_key_context", lambda *args, **kwargs: None)
     monkeypatch.setattr(agent_subagent, "cleanup_git_worktree_for_session", lambda *args, **kwargs: None)

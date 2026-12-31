@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import model_profiles
+import agent_subagent_directory as task_directory
 from proc_flags import hidden_flags
 from run_ownership import current_process_identity
 from agent_harness import (
@@ -208,7 +209,7 @@ def _runtime_v2_primary() -> bool:
         return True
 
 
-def _load_subagent_run_histories(child_id: str) -> tuple[List[Any], List[Any], str]:
+def _load_subagent_run_histories(child_id: str, actor=None) -> tuple[List[Any], List[Any], str]:
     if _runtime_v2_primary():
         from runtime_v2 import RuntimeModelProjection
 
@@ -216,13 +217,13 @@ def _load_subagent_run_histories(child_id: str) -> tuple[List[Any], List[Any], s
             session_manager.sessions_dir,
             path_resolver=getattr(session_manager, "_resolve_session_path", None),
         ).read_run_bootstrap(child_id)
-        prev_llm = [_dict_to_message(m) for m in bootstrap["messages"] if isinstance(m, dict)]
+        prev_llm = [_dict_to_message(m) for m in task_directory.visible_history(bootstrap["messages"], child_id, actor)]
         return [], prev_llm, bootstrap["context_summary"]
 
     _, _, work_dicts, llm_dicts, key_context, _meta = session_manager.get_or_create_session(child_id)
     return (
-        [_dict_to_message(m) for m in work_dicts],
-        [_dict_to_message(m) for m in llm_dicts],
+        [_dict_to_message(m) for m in task_directory.visible_history(work_dicts, child_id, actor)],
+        [_dict_to_message(m) for m in task_directory.visible_history(llm_dicts, child_id, actor)],
         key_context,
     )
 
@@ -976,6 +977,7 @@ def _patch_subagent_run_lifecycle(
     error: str = "",
     actor: Optional[dict] = None,
     parent_run_id: str = "",
+    details: Optional[dict] = None,
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
     patch: Dict[str, Any] = {
@@ -1002,6 +1004,8 @@ def _patch_subagent_run_lifecycle(
         patch["subagent_run_error"] = str(error)[:4000]
     elif status in {"running", "completed"}:
         patch["subagent_run_error"] = ""
+    if details:
+        patch.update(details)
     session_manager.patch_subagent_metadata(child_id, patch)
 
 
@@ -1400,8 +1404,9 @@ def _running_checker(child_id: str) -> bool:
     return subagent_registry.is_running(child_id) or is_run_active(child_id)
 
 
-def _visible_child_metadata(parent_session_id: str, *, direct: bool = False) -> List[dict]:
-    actor = get_turn_actor(parent_session_id)
+def _visible_child_metadata(parent_session_id: str, *, direct: bool = False, actor=None) -> List[dict]:
+    if actor is None:
+        actor = get_turn_actor(parent_session_id)
     return session_manager.list_subagents_flat(
         parent_session_id, metadata_only=True,
         visible=lambda cid, meta: (
@@ -1411,54 +1416,30 @@ def _visible_child_metadata(parent_session_id: str, *, direct: bool = False) -> 
     )
 
 
-def format_subagent_directory(parent_session_id: str) -> str:
-    """A bounded, actor-scoped snapshot for delegation and context rebuilds."""
-    from agent_subagent_progress import brief
+def format_subagent_directory(parent_session_id: str, *, actor=None) -> str:
+    """Bounded, actor-scoped candidates. Detailed lookup uses status with query/page."""
+    from agent_subagent_directory import directory
 
-    try:
-        entries = []
-        for child in _visible_child_metadata(parent_session_id, direct=True):
-            cid, meta = child["id"], child["meta"]
-            if meta.get("archived") or meta.get("best_of_run_id"):
-                continue
-            running = _running_checker(cid)
-            status = str(meta.get("subagent_run_status") or "")
-            if not running and status in {"running", "orphaned", "unknown"}:
-                continue
-            label = "运行中 · resume" if running else {
-                "failed": "上次失败 · resume", "interrupted": "已中断 · resume",
-            }.get(status, "空闲 · resume")
-            desc = brief(meta.get("subagent_description") or meta.get("name"), 80)
-            kind = "readonly" if meta.get("readonly_strict") else meta.get("subagent_type")
-            entries.append((running, str(meta.get("updated_at") or ""),
-                            f"- {cid} · {kind or 'generalPurpose'} · {label} · {desc}"))
-        if entries:
-            rows = sorted(entries, reverse=True)[:10]
-            return "当前可复用的子代理（ID · 类型 · 状态与建议操作 · 任务）\n" + "\n".join(r[2] for r in rows)
-    except Exception:
-        logger.warning("Could not build subagent directory for %s", parent_session_id, exc_info=True)
-    return ""
+    return directory(_visible_child_metadata(parent_session_id, direct=True, actor=actor),
+                     parent_session_id, _running_checker, candidates=True)
 
 
-def _format_subagent_status_report(parent_session_id: str, resume_raw: str = "") -> str:
+def _format_subagent_status_report(parent_session_id: str, resume_raw: str = "", *,
+                                   query="", page=1, page_size=10, actor=None) -> str:
     """A read-only snapshot. Notifications have their own claim/ack lifecycle."""
+    from agent_subagent_directory import directory
     from agent_subagent_progress import brief, read_progress
     from agent_subagent_results import TERMINAL_SUBAGENT_STATUSES
 
+    if actor is None:
+        actor = get_turn_actor(parent_session_id)
     if not resume_raw:
-        children = _visible_child_metadata(parent_session_id)
-        if not children:
-            return "当前会话下没有 subagent。"
-        lines = [f"Subagent 状态（共 {len(children)} 个）"]
-        for child in children:
-            cid, meta = child["id"], child["meta"]
-            desc = brief(meta.get("subagent_description") or meta.get("name"), 160)
-            status = "running" if _running_checker(cid) else meta.get("subagent_run_status") or "idle"
-            lines.append(f"- {cid} · {meta.get('subagent_type') or 'generalPurpose'} · {status} · {desc}")
-        lines.append("用 status 和直属子代理 ID 查看进度或结果，用 resume 和补充要求继续任务。")
-        return "\n".join(lines)
+        report = directory(_visible_child_metadata(parent_session_id, actor=actor), parent_session_id,
+                           _running_checker, query=query, page=page, page_size=page_size)
+        if not report:
+            return "没有匹配的子代理。" if query else "当前会话下没有 subagent。"
+        return report + "\n用 status 和直属子代理 ID 查看进度或结果，用 resume 和补充要求继续任务。"
 
-    actor = get_turn_actor(parent_session_id)
     cid = session_manager.validate_subagent_resume(parent_session_id, resume_raw)
     if not cid:
         return f"Error: 无法查询 subagent {resume_raw!r}（不存在或不属于当前会话）。"
@@ -2116,6 +2097,14 @@ async def _admit_followup(child_id, parent_id, parent_actor, parent_run_id, next
                 if not active:
                     return "", item_id
                 registry.set_parent_run(child_id, parent_run_id)
+                try:
+                    session_manager.patch_subagent_metadata(child_id, {
+                        "subagent_work": task_directory.summary(prompt),
+                        "subagent_resources": task_directory.resources(
+                            _task_workspace(child_id), args.get("resources"), "reference"),
+                    }, expected_run=active)
+                except Exception:
+                    logger.warning("Failed to update task summary after admitting follow-up", exc_info=True)
                 return (f"Queued follow-up for running subagent {child_id} (id={item_id}). "
                         "已追加要求，完成后系统会自动通知。"), ""
         # Only a sealed run can reach here. Yield to its terminal writes, never
@@ -2143,6 +2132,7 @@ async def _execute_subagent_run(
     pre_reserved_run_id: str = "",
     parent_actor: Optional[dict] = None,
     followup: Optional[dict] = None,
+    assignment: Optional[dict] = None,
 ) -> str:
     """单次 subagent react_node 执行（可前台或后台）。"""
     from attachments import get_attachment_store
@@ -2191,6 +2181,7 @@ async def _execute_subagent_run(
     run_terminalized = False
     run_outcome = "failed"
     delivery_lock = asyncio.Lock()
+    next_progress_write = 0.0
 
     async def emit_parent(event: Dict[str, Any]) -> None:
         if not parent_emit:
@@ -2272,6 +2263,7 @@ async def _execute_subagent_run(
 
     @local_operation("event_delivery", slow_ms=200)
     async def deliver_child_events(*, events, state, session_id, run_id, event):
+        nonlocal next_progress_write
         async with delivery_lock:
             # execution_metrics.start_run registers this exact child/run with
             # the process-wide 15s heartbeat pump. Status readers prefer that
@@ -2279,6 +2271,17 @@ async def _execute_subagent_run(
             # duplicated it and made every delivery wait on unrelated file IO.
             # Metadata still commits at start and terminal ownership boundaries.
             rows = [prepare_child_event(row) for row in events]
+            if time.monotonic() >= next_progress_write:
+                latest = next((e.get("content") for e in reversed(rows)
+                               if e.get("type") == "llm_response" and not e.get("_subagent_forward")), "")
+                note = task_directory.summary(latest)
+                if note:
+                    next_progress_write = time.monotonic() + 5
+                    try:
+                        await asyncio.to_thread(session_manager.patch_subagent_metadata, child_id,
+                                                {"subagent_progress": note}, expected_run=subagent_run_id)
+                    except Exception:
+                        logger.warning("Could not update subagent progress", exc_info=True)
             from runtime_v2 import runtime_v2_primary, runtime_v2_strict
             combined = getattr(session_manager, "commit_execution_ui_events", None)
             if (len(rows) > 1 and runtime_v2_primary() and runtime_v2_strict() and callable(combined)
@@ -2416,6 +2419,7 @@ async def _execute_subagent_run(
         error: str = "",
         output_file: str = "",
         write_pending: bool = True,
+        final_text: str = "",
     ) -> None:
         nonlocal run_terminalized, run_outcome
         body = (result or "").strip()
@@ -2442,6 +2446,8 @@ async def _execute_subagent_run(
             status=status,
             run_id=subagent_run_id,
             error=err,
+            details={"subagent_result_summary": task_directory.summary(final_text or err),
+                     "subagent_resources": task_directory.deliverables(_task_workspace(child_id), final_text)},
         )
         run_terminalized = True
         run_outcome = status
@@ -2565,7 +2571,7 @@ async def _execute_subagent_run(
                          or session_manager.is_interrupt_requested(child_id)):
             raise RuntimeError("follow-up interrupted before delivery")
         image_attachments = [block["attachment"] for block in walk_images(admitted)]
-        prev_work, prev_llm, key_context = _load_subagent_run_histories(child_id)
+        prev_work, prev_llm, key_context = _load_subagent_run_histories(child_id, parent_actor)
         user_message = UserMessage(
             content=admitted if admitted != [{"type": "text", "text": user_text}] else user_text
         )
@@ -2606,8 +2612,15 @@ async def _execute_subagent_run(
              "background": bool(run_in_background), "resumed": bool(resumed),
              "started_at": datetime.now(timezone.utc).isoformat()},
         )
+        source = assignment or followup or {}
+        details = {"subagent_work": task_directory.summary(source.get("prompt") or description),
+                   "subagent_progress": "", "subagent_result_summary": "",
+                   "subagent_resources": task_directory.resources(
+                       _task_workspace(child_id), source.get("resources"), "reference")}
+        if not resumed:
+            details["subagent_goal"] = task_directory.summary(source.get("goal") or description, 100)
         _patch_subagent_run_lifecycle(child_id, status="running", run_id=subagent_run_id,
-                                      actor=parent_actor, parent_run_id=parent_run_id)
+                                      actor=parent_actor, parent_run_id=parent_run_id, details=details)
     except BaseException as exc:
         await subagent_registry.unregister(child_id, subagent_run_id)
         if isinstance(exc, asyncio.CancelledError):
@@ -2742,6 +2755,7 @@ async def _execute_subagent_run(
         _append_parent_pending_result(
             status=pending_status,
             result=result_text,
+            final_text=final_response,
             error=subagent_error,
             output_file=output_file,
             write_pending=background,
@@ -2967,9 +2981,19 @@ async def _run_single_subagent(
                 f"{phase}. The subagent ID, history, and worktree were preserved."
             )
         if action == "status":
-            report = await asyncio.to_thread(_format_subagent_status_report, parent_session_id, resume_for_action)
+            options = {k: tool_args[k] for k in ("query", "page", "page_size") if k in tool_args}
+            if (not isinstance(options.get("query", ""), str) or len(options.get("query", "")) > 160
+                    or type(options.get("page", 1)) is not int or options.get("page", 1) < 1
+                    or type(options.get("page_size", 10)) is not int or not 1 <= options.get("page_size", 10) <= 20):
+                return "Error: status expects query up to 160 characters, page >= 1 and page_size 1..20."
+            if resume_for_action and options:
+                return "Error: use query and pagination with status without a child ID."
+            report = await asyncio.to_thread(_format_subagent_status_report, parent_session_id, resume_for_action,
+                                             actor=parent_actor, **options)
             if not same_subagent_actor(parent_actor, get_turn_actor(parent_session_id)):
                 return "Error: 当前会话身份已变化。"
+            if not resume_for_action:
+                task_directory.consulted(parent_session_id, parent_actor, parent_run_id, mark=True)
             return report
         if action == "worktree":
             wt_action = str(tool_args.get("worktree_action") or "status")
@@ -3082,6 +3106,18 @@ async def _run_single_subagent(
 
     resumed = False
     child_id: Optional[str] = None
+    if ("resources" in tool_args and (not isinstance(tool_args["resources"], list)
+            or len(tool_args["resources"]) > 12 or any(not isinstance(p, str) for p in tool_args["resources"]))):
+        return "Error: resources expects up to 12 reference paths."
+    if (not resume_raw and not best_of_run_id and parent_run_id
+            and not task_directory.consulted(parent_session_id, parent_actor, parent_run_id)):
+        candidates = await asyncio.to_thread(format_subagent_directory, parent_session_id, actor=parent_actor)
+        if not same_subagent_actor(parent_actor, get_turn_actor(parent_session_id)):
+            return "Error: 当前会话身份已变化。"
+        if candidates:
+            task_directory.consulted(parent_session_id, parent_actor, parent_run_id, mark=True)
+            return (candidates + "\n本次尚未创建子代理。同一目标用 resume，独立工作再次用 start，"
+                    "更多任务用 status 配合 query 或 page 查看。")
 
     if resume_raw.lower() == "self":
         if not prompt:
@@ -3319,6 +3355,7 @@ async def _run_single_subagent(
             parent_run_id=parent_run_id,
             parent_change_review_turn_id=parent_change_review_turn_id,
             pre_reserved_run_id=startup_run_id,
+            assignment=tool_args,
             **({"followup": tool_args} if resumed else {}),
             **({"image_attachments": image_refs} if image_refs else {}),
             **({"image_paths": image_paths} if image_paths else {}),

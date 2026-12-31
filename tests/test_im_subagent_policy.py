@@ -366,7 +366,7 @@ def test_background_subagent_approval_events_forward_to_parent_bus(monkeypatch):
         monkeypatch.setattr(sub, "react_node", fake_react, raising=False)
         import agent_loop
         monkeypatch.setattr(agent_loop, "react_node", fake_react)
-        monkeypatch.setattr(sub, "_load_subagent_run_histories", lambda cid: ([], [], ""))
+        monkeypatch.setattr(sub, "_load_subagent_run_histories", lambda cid, actor: ([], [], ""))
         monkeypatch.setattr(sub, "_persist_subagent_run_state", lambda cid, st: None)
         monkeypatch.setattr(sub, "persist_execution_event", lambda *a, **kw: asyncio.sleep(0, result=a[2]))
         monkeypatch.setattr(sub.session_manager, "clear_interrupt", lambda sid: None)
