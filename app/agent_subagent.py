@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import model_profiles
 import agent_subagent_directory as task_directory
+from agent_subagent_schedule import BindingError, scheduled_goal
 from proc_flags import hidden_flags
 from run_ownership import current_process_identity
 from agent_harness import (
@@ -2022,7 +2023,8 @@ def _register_best_of_worktree(
     manifest.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-async def _admit_followup(child_id, parent_id, parent_actor, parent_run_id, next_run, args):
+async def _admit_followup(child_id, parent_id, parent_actor, parent_run_id, next_run, args, *,
+                          new_occurrence=False):
     """Return a tool reply, or reserve this child and return its initial-turn receipt."""
     import agent_loop as loop
     from session_lifecycle import is_run_active, is_session_deleted
@@ -2045,6 +2047,8 @@ async def _admit_followup(child_id, parent_id, parent_actor, parent_run_id, next
             if denied:
                 return denied, ""
             active = registry.active_run_id(child_id)
+            if active and new_occurrence:
+                return "Error: 上期任务仍在运行，本期未追加到旧轮次。", ""
             if key:
                 previous = loop.get_session_steer(child_id, client_id=key).get("item")
                 if previous:
@@ -2133,6 +2137,7 @@ async def _execute_subagent_run(
     parent_actor: Optional[dict] = None,
     followup: Optional[dict] = None,
     assignment: Optional[dict] = None,
+    schedule=None,
 ) -> str:
     """单次 subagent react_node 执行（可前台或后台）。"""
     from attachments import get_attachment_store
@@ -2154,6 +2159,7 @@ async def _execute_subagent_run(
     if followup:
         reply, receipt = await _admit_followup(
             child_id, parent_session_id, parent_actor, parent_run_id, subagent_run_id, followup,
+            new_occurrence=bool(schedule and not schedule.followup),
         )
         if reply:
             return reply
@@ -2558,6 +2564,8 @@ async def _execute_subagent_run(
         return result_text
 
     try:
+        if schedule:
+            schedule.bind(child_id, subagent_run_id)
         if not followup:
             session_manager.clear_interrupt(child_id)
         admitted = await admit_content_async(
@@ -3109,6 +3117,25 @@ async def _run_single_subagent(
     if ("resources" in tool_args and (not isinstance(tool_args["resources"], list)
             or len(tool_args["resources"]) > 12 or any(not isinstance(p, str) for p in tool_args["resources"]))):
         return "Error: resources expects up to 12 reference paths."
+    if "goal" in tool_args and (not isinstance(tool_args["goal"], str) or len(tool_args["goal"]) > 100):
+        return "Error: goal expects a stable task title up to 100 characters."
+    schedule = None
+    if not best_of_run_id and resume_raw.lower() != "self":
+        try:
+            schedule = scheduled_goal(parent_session_id, parent_run_id, session_manager, parent_actor,
+                                      tool_args, _task_workspace, profile_choices)
+            if schedule:
+                duplicate = schedule.route(_running_checker, _check_subagent_reuse_identity,
+                                           profile=model_profile_id, kind=subagent_type,
+                                           readonly=readonly_strict, isolation=isolation)
+                if duplicate:
+                    return duplicate
+                if schedule.child:
+                    resume_raw = schedule.child
+                    if not schedule.followup:
+                        tool_args = {**tool_args, "client_id": "occurrence:" + schedule.receipt_id}
+        except BindingError as exc:
+            return f"Error: {exc}。"
     if (not resume_raw and not best_of_run_id and parent_run_id
             and not task_directory.consulted(parent_session_id, parent_actor, parent_run_id)):
         candidates = await asyncio.to_thread(format_subagent_directory, parent_session_id, actor=parent_actor)
@@ -3119,6 +3146,11 @@ async def _run_single_subagent(
             return (candidates + "\n本次尚未创建子代理。同一目标用 resume，独立工作再次用 start，"
                     "更多任务用 status 配合 query 或 page 查看。")
 
+    if schedule and not schedule.child:
+        try:
+            schedule.claim()
+        except BindingError as exc:
+            return f"Error: {exc}。"
     if resume_raw.lower() == "self":
         if not prompt:
             return "Error: resume=self 需要提供 prompt 作为 fork 后的新任务。"
@@ -3356,6 +3388,7 @@ async def _run_single_subagent(
             parent_change_review_turn_id=parent_change_review_turn_id,
             pre_reserved_run_id=startup_run_id,
             assignment=tool_args,
+            schedule=schedule,
             **({"followup": tool_args} if resumed else {}),
             **({"image_attachments": image_refs} if image_refs else {}),
             **({"image_paths": image_paths} if image_paths else {}),

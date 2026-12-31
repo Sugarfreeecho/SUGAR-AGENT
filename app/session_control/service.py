@@ -1809,6 +1809,9 @@ class SessionControlService:
             with runtime_scope(sid, cfg, authority, turn_principal):
                 from contextlib import ExitStack
                 with ExitStack() as scopes:
+                    if p.get("_automation_id") and op["method"] == "session.send":
+                        from agent_subagent_schedule import scheduled_delivery
+                        scopes.enter_context(scheduled_delivery(self.store, op, turn_principal, cfg))
                     if p.get("_run_scope_context"):
                         from agent_loop import set_run_tool_scope, clear_run_tool_scope
                         scope = set_run_tool_scope(sid, run_id=op["run_id"], context=p["_run_scope_context"])
