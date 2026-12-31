@@ -62,8 +62,8 @@ class Endpoint:
                 if json.loads(body)["stream"] is not True:
                     raise ValueError("expected a streamed response")
                 sid = re.search(rb"req-[0-9]+", body)[0].decode()
+                self.responses[sid] += 1
                 if self.reads:
-                    self.responses[sid] += 1
                     if self.responses[sid] == 2:
                         replies = [row for row in json.loads(body)["messages"] if row["role"] == "tool"]
                         if len(replies) != len(self.reads[sid]) or {
@@ -325,9 +325,11 @@ async def pipeline(endpoint, candidate, args):
                 await asyncio.sleep(.02)
             await asyncio.sleep(.2)
             if received() != n or endpoint.active.streaming != n:
+                # Releasing held sockets drains queued requests and changes both counters.
+                observed = (received(), endpoint.active.streaming, n)
                 endpoint.hold.set()
                 await asyncio.gather(*(f for f, _ in runs.values()))
-                raise AssertionError((received(), endpoint.active.streaming, n))
+                raise AssertionError(observed)
             thread_groups.update(re.sub(r"[-_]\d+.*", "", th.name) for th in threading.enumerate())
             endpoint.hold.set()
             await asyncio.gather(*(f for f, _ in runs.values()))
@@ -377,8 +379,10 @@ async def pipeline(endpoint, candidate, args):
             stop_probes.set()
             await asyncio.gather(*probes)
             elapsed_cpu = time.process_time() - cpu
+            if not calls and endpoint.responses != Counter({f"req-{i}": 1 for i in range(n)}):
+                raise AssertionError(("unexpected request counts", endpoint.responses))
             print(json.dumps(dict(entry=args.entry, n=n, persisted=len(runs), im=len(operations),
-                                  completed_tools=calls*n, requests=sum(endpoint.responses.values()) or n,
+                                  completed_tools=calls*n, requests=sum(endpoint.responses.values()),
                                   peak_rss_mib=round(guard.peak / 2**20, 2),
                                   cpu_ms_per_tool=round(elapsed_cpu * 1000 / (calls*n), 3) if calls else None,
                                   simultaneous_first_deltas=received(), worker_max_lag_ms=loop_lag,
