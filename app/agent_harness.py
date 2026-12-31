@@ -904,7 +904,7 @@ def apply_final_dedup_to_messages(
     final_text: str,
 ) -> Tuple[List[Any], bool]:
     """
-    对正文与终稿 `final_text` 相同、且无 tool_calls 的若干 AssistantMessage 去重，保留一条并标
+    对本轮正文与终稿 `final_text` 相同、且无 tool_calls 的若干 AssistantMessage 去重，保留一条并标
     is_final、取消 is_assistant_response（落盘为 type=assistant，统一 OpenAI 标准）。
     若列表中无匹配条，返回 (原列表, True)，由调用方再 append 终稿；否则 (新列表, False)。
     """
@@ -918,34 +918,28 @@ def apply_final_dedup_to_messages(
             and not (getattr(m, "tool_calls", None) or None)
             and str(m.content or "").strip() == ft
         )
-    match_idx = [i for i, m in enumerate(mlist) if _plain_match(m)]
+    # The same short answer can be valid for many different tasks and actors.
+    match_idx = []
+    for i in range(len(mlist) - 1, -1, -1):
+        msg = mlist[i]
+        if isinstance(msg, UserMessage):
+            break
+        if isinstance(msg, AssistantMessage) and msg.metadata.get("is_final"):
+            if not match_idx and _plain_match(msg):
+                return mlist, False
+            break
+        if _plain_match(msg):
+            match_idx.append(i)
+    match_idx.reverse()
     if not match_idx:
         return mlist, True
-    keep: Optional[int] = None
-    for i in match_idx:
-        md = getattr(mlist[i], "metadata", None) or {}
-        if md.get("is_assistant_response") and not md.get("is_final"):
-            keep = i
-            break
-    if keep is None:
-        for i in match_idx:
-            if not (getattr(mlist[i], "metadata", None) or {}).get("is_final"):
-                keep = i
-                break
-    if keep is None:
-        keep = match_idx[-1]
-    out: List[Any] = []
-    for i, m in enumerate(mlist):
-        if i == keep:
-            old_md = dict(getattr(m, "metadata", None) or {})
-            old_md["is_final"] = True
-            old_md["is_assistant_response"] = False
-            out.append(m.model_copy(update={"metadata": old_md}))
-        elif i in match_idx and i != keep:
-            continue
-        else:
-            out.append(m)
-    return out, False
+    keep = next((i for i in match_idx if mlist[i].metadata.get("is_assistant_response")), match_idx[0])
+    metadata = {**mlist[keep].metadata, "is_final": True, "is_assistant_response": False}
+    mlist[keep] = mlist[keep].model_copy(update={"metadata": metadata})
+    for i in reversed(match_idx):
+        if i != keep:
+            del mlist[i]
+    return mlist, False
 
 
 # ==================== 截断函数 ====================

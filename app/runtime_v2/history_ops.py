@@ -5,7 +5,7 @@ import logging
 import shutil
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from .event_log import SessionEventLog
 from .event_schema import RuntimeEvent
@@ -259,6 +259,8 @@ class RuntimeHistoryOps:
                     "type": "context_summary_committed",
                     "payload": {
                         "summary": summary_text,
+                        **({"subagent_scope": summary["subagent_scope"]}
+                           if isinstance(summary, dict) and summary.get("subagent_scope") else {}),
                         "source_seq": (
                             summary.get("source_seq")
                             if isinstance(summary, dict)
@@ -526,8 +528,11 @@ class RuntimeHistoryOps:
             "reason": reason,
         })
 
-    def commit_context_summary(self, session_id: str, summary: str, source_seq: Optional[int] = None) -> RuntimeEvent:
+    def commit_context_summary(self, session_id: str, summary: str, source_seq: Optional[int] = None,
+                               *, subagent_scope: str = "") -> RuntimeEvent:
         payload = {"summary": summary}
+        if subagent_scope:
+            payload["subagent_scope"] = subagent_scope
         if source_seq is not None:
             payload["source_seq"] = int(source_seq)
         return self._append_and_snapshot(session_id, "context_summary_committed", payload)
@@ -1023,29 +1028,28 @@ class RuntimeHistoryOps:
             rows = list(snapshot.get("raw_model_messages") or [])
             normalized_content = str(content or "").strip()
             matching = []
-            for index, row in enumerate(rows):
-                if not isinstance(row, dict) or str(row.get("role") or "") != "assistant":
+            # Never promote or drop another turn's matching text. In particular
+            # these raw rows can include answers hidden from the current actor.
+            for index in range(len(rows) - 1, -1, -1):
+                row = rows[index]
+                if not isinstance(row, dict):
+                    continue
+                if row.get("role") == "user" or (run_id and row.get("run_id") and row["run_id"] != run_id):
+                    break
+                if row.get("role") != "assistant":
                     continue
                 row_payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+                if (row_payload.get("metadata") or {}).get("is_final"):
+                    break
                 if row_payload.get("tool_calls"):
                     continue
                 if str(row_payload.get("content") or "").strip() == normalized_content:
                     matching.append(index)
+            matching.reverse()
             if matching:
-                keep_index = None
-                for index in matching:
-                    metadata = dict((rows[index].get("payload") or {}).get("metadata") or {})
-                    if metadata.get("is_assistant_response") and not metadata.get("is_final"):
-                        keep_index = index
-                        break
-                if keep_index is None:
-                    for index in matching:
-                        metadata = dict((rows[index].get("payload") or {}).get("metadata") or {})
-                        if not metadata.get("is_final"):
-                            keep_index = index
-                            break
-                if keep_index is None:
-                    keep_index = matching[-1]
+                keep_index = next((i for i in matching
+                                   if (rows[i]["payload"].get("metadata") or {}).get("is_assistant_response")),
+                                  matching[0])
                 payload["model_finalize"] = {
                     "mode": "promote",
                     "keep_index": int(keep_index),
@@ -1073,6 +1077,8 @@ class RuntimeHistoryOps:
         *,
         summary: Optional[str] = None,
         allow_full_replace: bool = True,
+        subagent_scope: str = "",
+        history_view: Optional[Callable[[list[dict]], Iterable[tuple[int, dict]]]] = None,
     ) -> Optional[RuntimeEvent]:
         """Persist the smallest safe delta from the projected model history.
 
@@ -1092,6 +1098,19 @@ class RuntimeHistoryOps:
             current = self._model_message_dicts_from_snapshot(snapshot)
             if current == target:
                 return None
+            if history_view is not None:
+                # This run saw a restricted view. Diff inside that view, then
+                # translate the edit back to the original snapshot positions.
+                indexed = list(history_view(current))
+                visible = [item for _, item in indexed]
+                if visible == target:
+                    return None
+                head, tail = self._common_head_tail(visible, target)
+                start = indexed[head][0] if head < len(indexed) else len(current)
+                end = indexed[-tail][0] if tail else len(current)
+                editable = {i for i, _ in indexed[head:len(indexed) - tail]}
+                protected = [current[i] for i in range(start, end) if i not in editable]
+                target = current[:start] + protected + target[head:len(target) - tail] + current[end:]
 
             event_type = ""
             payload: dict = {"reason": str(reason or "")}
@@ -1127,7 +1146,13 @@ class RuntimeHistoryOps:
             if summary is not None and event_type in {
                 "model_tail_truncated", "model_prefix_compacted", "model_history_replaced"
             }:
-                payload["summary"] = str(summary)
+                prior = snapshot.get("context", {}).get("summary")
+                prior_scope = prior.get("subagent_scope") if isinstance(prior, dict) else ""
+                if summary or not prior_scope or prior_scope == subagent_scope:
+                    payload["summary"] = str(summary)
+                    scope = subagent_scope or (prior_scope if prior_scope and prior.get("summary") == summary else "")
+                    if scope:
+                        payload["subagent_scope"] = scope
             event = self.event_log._append_unlocked(session_id, event_type, payload=payload)
             snapshot = self.projector.project_incremental(snapshot, event)
             self.snapshots.stamp_event_log(session_id, snapshot, self.event_log.event_path(session_id))
@@ -1486,7 +1511,10 @@ class RuntimeHistoryOps:
                 "tool_call_id": str(payload.get("tool_call_id") or ""),
             }
         if role == "system":
-            return {"type": "system", "content": content}
+            item = {"type": "system", "content": content}
+            if (payload.get("metadata") or {}).get("subagent_scope"):
+                item["metadata"] = {"subagent_scope": payload["metadata"]["subagent_scope"]}
+            return item
         return {}
 
     @classmethod

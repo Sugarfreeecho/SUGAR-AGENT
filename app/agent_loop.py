@@ -161,7 +161,7 @@ import cpu_pressure
 import execution_metrics
 from runtime_observability import capture_workspace_state, diff_workspace_states
 from agent_subagent_events import should_persist_ui_event, persist_execution_event
-from agent_subagent_directory import actor_scope, has_task_call, visible_history
+from agent_subagent_directory import actor_scope, has_task_call, history_options, local_owner, visible_history
 from workflow_extensions import activate_bundled_workflow_callbacks, session_workflows
 from workspace_media_snapshots import snapshot_workspace_images
 
@@ -883,6 +883,7 @@ def _blocked_tool_result(
     paused: bool = False,
     identity_denial: Dict[str, Any] | None = None,
     session_id: str = "",
+    run_id: str = "",
 ) -> Dict[str, Any]:
     status = "paused" if paused else "blocked"
     message = f"Hook {status} `{tool_name}`: {reason}"
@@ -893,10 +894,15 @@ def _blocked_tool_result(
             llm_message = custom_guidance
             if session_id and identity_denial.get("rule") == "im.main_session.delegate_to_subagent":
                 from agent_subagent import format_subagent_directory
+                from agent_subagent_directory import consulted
+                from session_permissions import get_turn_actor, same_subagent_actor
 
-                directory = format_subagent_directory(session_id)
-                if directory:
-                    llm_message += "\n\n" + directory
+                actor = get_turn_actor(session_id)
+                if not consulted(session_id, actor, run_id):
+                    directory = format_subagent_directory(session_id, actor=actor)
+                    if directory and same_subagent_actor(actor, get_turn_actor(session_id)):
+                        llm_message += "\n\n" + directory
+                        consulted(session_id, actor, run_id, mark=True)
         else:
             # 身份档位只作用于本轮。给模型的话必须中性，否则拒绝记录会留在
             # 上下文里，让后续更高权限的轮次误以为该工具永久不可用。
@@ -2413,10 +2419,13 @@ def _load_runtime_v2_run_bootstrap(session_id: str) -> Dict[str, Any]:
     """Load the V2 context summary and model history from one projection."""
     from runtime_v2 import RuntimeModelProjection
 
-    return RuntimeModelProjection(
+    bootstrap = RuntimeModelProjection(
         session_manager.sessions_dir,
         path_resolver=getattr(session_manager, "_resolve_session_path", None),
     ).read_run_bootstrap(session_id)
+    if bootstrap.get("subagent_scope") and bootstrap["subagent_scope"] != actor_scope(session_id):
+        return {**bootstrap, "context_summary": ""}
+    return bootstrap
 
 
 def _llm_request_context(session_id: str) -> LLMRequestContext:
@@ -2448,7 +2457,7 @@ def _llm_request_context(session_id: str) -> LLMRequestContext:
         tag = checkpoint.pop("subagent_scope", None)
         from session_permissions import get_turn_actor
         current = get_turn_actor(sid)
-        legacy_local = tag is None and current.get("level") == "owner" and not current.get("channel")
+        legacy_local = tag is None and local_owner(current)
         values["responses_compaction"] = checkpoint if legacy_local or (tag and tag == actor_scope(sid)) else {}
     return LLMRequestContext.from_value(values)
 
@@ -2515,6 +2524,8 @@ def _load_runtime_v2_context_summary(session_id: str) -> str:
     context = snapshot.get("context") if isinstance(snapshot, dict) else {}
     summary = context.get("summary") if isinstance(context, dict) else {}
     if isinstance(summary, dict):
+        if summary.get("subagent_scope") and summary["subagent_scope"] != actor_scope(session_id):
+            return ""
         return str(summary.get("summary") or "")
     return ""
 
@@ -3252,6 +3263,8 @@ def _runtime_v2_replace_model_history(state: State, messages: List[Any], reason:
             [_message_to_dict(m) for m in list(messages or [])],
             reason=reason,
             summary=str(state.get("key_context") or ""),
+            **({"subagent_scope": state["_subagent_summary_scope"]} if state.get("_subagent_summary_scope") else {}),
+            **history_options(state),
         )
         logger.info(
             "runtime_v2_write_timing session=%s op=reconcile_model_history event=%s reason=%s messages=%s ms=%s",
@@ -3308,7 +3321,14 @@ def _runtime_v2_commit_context_summary(state: State) -> None:
         if isinstance(current, dict) and str(current.get("summary") or "") == summary:
             _RUNTIME_V2_COMMITTED_SUMMARY[sid] = summary
             return
-        _runtime_v2_react_history_ops().commit_context_summary(sid, summary)
+        current_scope = current.get("subagent_scope") if isinstance(current, dict) else ""
+        if not summary and current_scope and current_scope != actor_scope(sid):
+            # A foreign snapshot was hidden at admission. An unchanged blank view
+            # is not an instruction to erase another actor's durable summary.
+            return
+        scope = state.get("_subagent_summary_scope") or (actor_scope(sid) if current_scope else "")
+        _runtime_v2_react_history_ops().commit_context_summary(
+            sid, summary, **({"subagent_scope": scope} if scope else {}))
         _RUNTIME_V2_COMMITTED_SUMMARY[sid] = summary
     except Exception as exc:
         logger.warning("Runtime V2 context summary commit failed for %s: %s", sid, exc)
@@ -4082,6 +4102,7 @@ def _refresh_subagent_directory(
     if directory:
         # messages_for_openai_turns emits runtime notes in place, outside instructions.
         note = SystemMessage(content=marker + directory, subagent_scope=actor_scope(state["session_id"]))
+        state["_subagent_summary_scope"] = note.subagent_scope
         messages.append(note)
         if native_request is not None:
             # A native checkpoint references the exact prior request prefix.
@@ -5628,7 +5649,8 @@ async def _consume_steer_messages(
             raise
         deduplicated_commit = bool(state.pop("_last_user_turn_was_deduplicated", False))
         if deduplicated_commit and _runtime_v2_is_primary():
-            llm_history = [_dict_to_message(m) for m in visible_history(_load_runtime_v2_model_history_dicts(sid), sid)]
+            llm_history = [_dict_to_message(m) for m in visible_history(
+                _load_runtime_v2_model_history_dicts(sid), sid, state=state)]
             work_messages = list(llm_history)
         else:
             work_messages.append(msg)
@@ -6838,6 +6860,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
             try:
                 note = SystemMessage(content="[后台子代理更新]\n" + "\n".join(pending_notes),
                                      subagent_scope=actor_scope(state["session_id"]))
+                state["_subagent_summary_scope"] = note.subagent_scope
                 llm_history.append(note)
                 work_messages.append(note)
                 state["llm_history"] = llm_history
@@ -7894,6 +7917,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     return _blocked_tool_result(
                         tool_name, tool_args, tool_id, sec_decision.reason,
                         identity_denial=id_denial, session_id=state["session_id"],
+                        run_id=str(state.get("_runtime_v2_run_id") or ""),
                     )
                 state["_identity_denial_streak"] = 0
                 # Reconstruct/freeze the conversation only for an actual
@@ -10997,6 +11021,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                 _ai_kw["tool_calls"] = tool_calls_list
                 if has_task_call(tool_calls_list):
                     _ai_kw["metadata"]["subagent_scope"] = actor_scope(state["session_id"])
+                    state["_subagent_summary_scope"] = _ai_kw["metadata"]["subagent_scope"]
             if (response_text or "").strip() or tool_calls_list:
                 interim_msg = AssistantMessage(**_ai_kw)
                 llm_history.append(interim_msg)
@@ -11061,6 +11086,7 @@ async def _react_node_once(state: State, emit: Optional[Callable[[Dict[str, Any]
                     directory = format_subagent_directory(state["session_id"])
                     if directory:
                         # Keep parallel tool results adjacent to their assistant call.
+                        state["_subagent_summary_scope"] = actor_scope(state["session_id"])
                         tool_msg_llm.content = f"{tool_msg_llm.content}\n\n{directory}"
                     _persist_state_with_model_replace(
                         state, llm_history, "manual_context_manage"
@@ -13006,7 +13032,8 @@ async def astream_events(
 
     _t_pre = time.perf_counter()
     prev_work_messages = [_dict_to_message(m) for m in visible_history(work_messages_dicts, session_id)]
-    prev_llm_history = [_dict_to_message(m) for m in visible_history(llm_history_dicts, session_id)]
+    history_state = {}
+    prev_llm_history = [_dict_to_message(m) for m in visible_history(llm_history_dicts, session_id, state=history_state)]
     _pre_api_timing_mark(pre_run_timings, "decode_histories", _t_pre)
     init_timings["history"] = _timing_ms(_t_history)
     _t_pre = time.perf_counter()
@@ -13042,6 +13069,7 @@ async def astream_events(
         new_work_messages.append(workflow_note)
         new_llm_history.append(workflow_note)
     state: State = {
+        **history_state,
         "dialogue": derive_dialogue_from_assistant_history(new_llm_history),
         "work_messages": new_work_messages,
         "llm_history": new_llm_history,
@@ -13232,7 +13260,7 @@ async def astream_events(
             # The original commit survived, but its inbox acknowledgement
             # did not. Drop the speculative second copy built at startup.
             history = await asyncio.to_thread(_load_runtime_v2_model_history_dicts, session_id)
-            restored = [_dict_to_message(message) for message in visible_history(history, session_id)]
+            restored = [_dict_to_message(message) for message in visible_history(history, session_id, state=state)]
             state["llm_history"] = restored + new_llm_history[len(prev_llm_history) + 1:]
             state["work_messages"] = restored + new_work_messages[len(prev_work_messages) + 1:]
             state["dialogue"] = derive_dialogue_from_assistant_history(state["llm_history"])
@@ -13437,7 +13465,8 @@ async def astream_events_continuation(
 
     _t_pre = time.perf_counter()
     prev_work_messages = [_dict_to_message(m) for m in visible_history(work_messages_dicts, session_id)]
-    prev_llm_history = [_dict_to_message(m) for m in visible_history(llm_history_dicts, session_id)]
+    history_state = {}
+    prev_llm_history = [_dict_to_message(m) for m in visible_history(llm_history_dicts, session_id, state=history_state)]
     _pre_api_timing_mark(pre_run_timings, "decode_histories", _t_pre)
     prior_work_messages_for_judge = list(prev_work_messages)
 
@@ -13465,6 +13494,7 @@ async def astream_events_continuation(
     runtime_v2_run_id = str(run_id or "").strip() or str(uuid.uuid4())
 
     state: State = {
+        **history_state,
         "dialogue": derive_dialogue_from_assistant_history(prev_llm_history),
         "work_messages": prev_work_messages,
         "llm_history": prev_llm_history,

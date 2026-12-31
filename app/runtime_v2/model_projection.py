@@ -84,6 +84,8 @@ class RuntimeModelProjection:
         summary = context.get("summary") if isinstance(context, dict) else {}
         return {
             "messages": messages,
+            **({"subagent_scope": summary["subagent_scope"]}
+               if isinstance(summary, dict) and summary.get("subagent_scope") else {}),
             "context_summary": (
                 str(summary.get("summary") or "")
                 if isinstance(summary, dict)

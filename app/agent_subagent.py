@@ -219,7 +219,10 @@ def _load_subagent_run_histories(child_id: str, actor=None) -> tuple[List[Any], 
             path_resolver=getattr(session_manager, "_resolve_session_path", None),
         ).read_run_bootstrap(child_id)
         prev_llm = [_dict_to_message(m) for m in task_directory.visible_history(bootstrap["messages"], child_id, actor)]
-        return [], prev_llm, bootstrap["context_summary"]
+        summary = bootstrap["context_summary"]
+        if bootstrap.get("subagent_scope") and bootstrap["subagent_scope"] != task_directory.actor_scope(child_id, actor):
+            summary = ""
+        return [], prev_llm, summary
 
     _, _, work_dicts, llm_dicts, key_context, _meta = session_manager.get_or_create_session(child_id)
     return (
@@ -243,9 +246,10 @@ def _persist_subagent_run_state(child_id: str, state_out: Dict[str, Any]) -> Non
             path_resolver=getattr(session_manager, "_resolve_session_path", None),
             transaction_timeout_seconds=runtime_v2_react_transaction_timeout_seconds(),
         )
-        ops.reconcile_model_history(child_id, llm_history, reason="subagent_run_finished")
+        ops.reconcile_model_history(child_id, llm_history, reason="subagent_run_finished",
+                                    **task_directory.history_options(state_out))
         if key_context.strip():
-            ops.commit_context_summary(child_id, key_context)
+            ops.commit_context_summary(child_id, key_context, subagent_scope=task_directory.actor_scope(child_id))
         return
     work_messages = [_message_to_dict(m) for m in state_out.get("work_messages", [])]
     llm_history = [_message_to_dict(m) for m in state_out.get("llm_history", [])]
@@ -2585,7 +2589,12 @@ async def _execute_subagent_run(
         )
         new_work = prev_work + [user_message]
         new_llm = prev_llm + [user_message]
+        # A fork can carry a filtered parent prefix. Use the admitted actor
+        # throughout the child run, including its last write after teardown.
+        scope = task_directory.actor_scope(child_id, parent_actor)
         state = {
+            "_subagent_history_view": (scope, task_directory.local_owner(parent_actor)),
+            "_subagent_summary_scope": scope,
             "dialogue": derive_dialogue_from_assistant_history(new_llm),
             "work_messages": new_work,
             "llm_history": new_llm,
@@ -3660,7 +3669,7 @@ def _subagent_access_error(actor: dict, child_id: str, meta: dict) -> str:
         return "Error: 当前身份与运行中的子代理身份不一致。"
     if not same_subagent_actor(actor, creator):
         # Only the local owner may handle children created before identity binding.
-        if "subagent_actor" in meta or level != "owner":
+        if "subagent_actor" in meta or not task_directory.local_owner(actor):
             return "Error: 当前身份与子代理创建者不一致或无法验证创建者。"
     return ""
 

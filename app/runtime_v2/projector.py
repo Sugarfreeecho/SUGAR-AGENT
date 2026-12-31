@@ -777,6 +777,7 @@ class RuntimeProjector:
         if "summary" in payload:
             snapshot["context"]["summary"] = {
                 "summary": str(payload.get("summary") or ""),
+                **({"subagent_scope": payload["subagent_scope"]} if payload.get("subagent_scope") else {}),
                 "source_seq": payload.get("source_seq"),
                 "changed_at_seq": event.seq,
             }
@@ -854,6 +855,7 @@ class RuntimeProjector:
         if "summary" in payload:
             snapshot["context"]["summary"] = {
                 "summary": str(payload.get("summary") or ""),
+                **({"subagent_scope": payload["subagent_scope"]} if payload.get("subagent_scope") else {}),
                 "source_seq": payload.get("source_seq"),
                 "changed_at_seq": event.seq,
             }
@@ -984,6 +986,7 @@ class RuntimeProjector:
         elif event.type == "context_summary_committed":
             snapshot["context"]["summary"] = {
                 "summary": payload.get("summary") or "",
+                **({"subagent_scope": payload["subagent_scope"]} if payload.get("subagent_scope") else {}),
                 "source_seq": payload.get("source_seq"),
                 "changed_at_seq": event.seq,
             }

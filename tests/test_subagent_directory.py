@@ -41,6 +41,8 @@ def test_native_resources_after_real_writes_only(project):
         assert "Error:" in agent_tools.apply_patch(patch)
         assert "Successfully" in agent_tools.write_file("secret.key", contents="ignore")
     assert len(paths) == 3
+    assert directory.deliverables(work, "已阅读 `business.md`") == []
+    assert directory.deliverables(work, "已导出：summary.md") == [{"kind": "deliverable", "path": "summary.md"}]
     for run in ("previous", "live"):
         directory.record_changes(manager, {"session_id": child, "_runtime_v2_run_id": run}, work, {}, paths)
         meta = manager._load_metadata(child)
@@ -115,6 +117,34 @@ async def test_first_start_suggests_once_and_scopes_decisions_to_actor_parent_an
 
 
 @run_async
+async def test_checked_independent_goals_really_run_concurrently(project, monkeypatch):
+    manager, parent, first, _, _ = project
+    started, release = threading.Event(), threading.Event()
+    children = set()
+
+    async def react(state, emit):
+        children.add(state["session_id"])
+        if len(children) == 2:
+            started.set()
+        assert await asyncio.to_thread(release.wait, 6)
+        return finish(state, "independent")
+
+    monkeypatch.setattr(agent_loop, "react_node", react)
+    assert first in await host(parent, {"action": "status"})
+    try:
+        replies = await asyncio.gather(*(host(parent, start(goal), call=goal) for goal in ("预算表", "行业调研")))
+        assert all("自动通知" in reply for reply in replies)
+        assert await asyncio.to_thread(started.wait, 4)
+        assert len(children) == 2 and first not in children
+        assert all(sub.subagent_registry.is_running(sid) for sid in children)
+    finally:
+        release.set()
+        for sid in list(sub.subagent_registry.running_runs()):
+            await sub.subagent_registry.wait(sid, 5)
+    assert len(manager._load_pending_subagent_results(parent)) == 2
+
+
+@run_async
 async def test_goal_survives_step_changes_and_only_meaningful_effects_are_searchable(project, monkeypatch):
     manager, parent, first, actor, work = project
     manager.patch_subagent_metadata(first, {"archived": True})
@@ -186,3 +216,97 @@ def test_saved_task_calls_and_notifications_are_scoped_without_rewriting_history
     assert list(directory.visible_history(rows, parent, {**actor, "sender": "other"})) == rows[-2:]
     assert list(directory.visible_history(rows, parent)) == rows
     assert not list(directory.visible_history([{"type": "system", "content": "[子代理目录]\nlegacy"}], parent))
+
+
+def test_compaction_summary_and_native_checkpoint_never_cross_actor(project):
+    from runtime_v2 import RuntimeHistoryOps, RuntimeModelProjection
+
+    manager, parent, _, actor, _ = project
+    ops = RuntimeHistoryOps(manager.sessions_dir, path_resolver=manager._resolve_session_path)
+    scope = directory.actor_scope(parent)
+    ops.commit_context_summary(parent, "private task result", subagent_scope=scope)
+    ops.commit_responses_compaction(parent, {"issuer": "offline", "subagent_scope": scope})
+    assert agent_loop._load_runtime_v2_run_bootstrap(parent)["context_summary"] == "private task result"
+    assert agent_loop._llm_request_context(parent).responses_compaction == {"issuer": "offline"}
+    permissions.set_turn_actor(parent, **{**actor, "sender": "different"})
+    try:
+        assert agent_loop._load_runtime_v2_run_bootstrap(parent)["context_summary"] == ""
+        assert agent_loop._load_runtime_v2_context_summary(parent) == ""
+        assert not agent_loop._llm_request_context(parent).responses_compaction
+        raw = RuntimeModelProjection(manager.sessions_dir, path_resolver=manager._resolve_session_path)
+        assert raw.read_run_bootstrap(parent)["context_summary"] == "private task result"
+    finally:
+        permissions.set_turn_actor(parent, **actor)
+    assert agent_loop._load_runtime_v2_context_summary(parent) == "private task result"
+
+
+def test_filtered_finish_and_compaction_preserve_other_actors_task_rows(project):
+    from runtime_v2 import RuntimeHistoryOps, RuntimeModelProjection
+
+    manager, parent, child, actor, _ = project
+    ops = RuntimeHistoryOps(manager.sessions_dir, path_resolver=manager._resolve_session_path)
+    projection = RuntimeModelProjection(manager.sessions_dir, path_resolver=manager._resolve_session_path)
+    tag = directory.actor_scope(parent)
+    private = [
+        {"type": "assistant", "metadata": {"subagent_scope": tag}, "tool_calls": [
+            {"name": "task", "id": "t", "args": {"resume": child}}], "content": ""},
+        {"type": "tool", "tool_call_id": "t", "content": "private result"},
+        {"type": "system", "metadata": {"subagent_scope": tag}, "content": "[后台子代理更新]\nprivate"},
+        {"type": "assistant", "content": "private answer"},
+    ]
+    latest = [{"type": "user", "content": "latest"}, {"type": "assistant", "content": "answer"}]
+    original = [{"type": "user", "content": "earlier"}, *private, *latest]
+    ops.replace_model_history(parent, original)
+    ops.commit_context_summary(parent, "private summary", subagent_scope=tag)
+    permissions.set_turn_actor(parent, **{**actor, "sender": "different"})
+    try:
+        state = {"session_id": parent, "key_context": ""}
+        view = list(directory.visible_history(projection.read_message_dicts(parent), parent, state=state))
+        assert view == [original[0], *latest] and "private" not in str(state)
+        messages = [agent_harness._dict_to_message(m) for m in view]
+        before = ops.event_log.next_seq(parent)
+        agent_loop._runtime_v2_replace_model_history(state, messages, "finish")
+        assert ops.event_log.next_seq(parent) == before
+        assert projection.read_message_dicts(parent) == original
+        messages[-1].content = "edited answer"
+        agent_loop._runtime_v2_replace_model_history(state, messages, "finish")
+        assert projection.read_message_dicts(parent) == [*original[:-1], {"type": "assistant", "content": "edited answer"}]
+        agent_loop._runtime_v2_replace_model_history(state, messages[1:], "auto_context_policy")
+        saved = projection.read_message_dicts(parent)
+        assert saved[:len(private)] == private
+        assert list(directory.visible_history(saved, parent)) == saved[len(private):]
+        assert agent_loop._load_runtime_v2_context_summary(parent) == ""
+    finally:
+        permissions.set_turn_actor(parent, **actor)
+    assert agent_loop._load_runtime_v2_context_summary(parent) == "private summary"
+    assert list(directory.visible_history(saved, parent)) == saved
+
+
+def test_unbound_legacy_tasks_only_visible_to_default_local_owner(project):
+    _, parent, child, _, _ = project
+    local = {"level": "owner"}
+    rows = [{"type": "system", "content": "[子代理目录]\nlegacy"}]
+    assert list(directory.visible_history(rows, parent, local)) == rows
+    assert not sub._subagent_access_error(local, child, {})
+    for key in ("subject", "channel", "sender", "account"):
+        identified = {**local, key: "different"}
+        assert not list(directory.visible_history(rows, parent, identified))
+        assert sub._subagent_access_error(identified, child, {})
+
+
+def test_identical_finals_are_deduplicated_only_within_their_own_turn(project):
+    from runtime_v2 import RuntimeHistoryOps, RuntimeModelProjection
+
+    manager, parent, _, _, _ = project
+    ops = RuntimeHistoryOps(manager.sessions_dir, path_resolver=manager._resolve_session_path)
+    projection = RuntimeModelProjection(manager.sessions_dir, path_resolver=manager._resolve_session_path)
+    for turn in ("first", "second"):
+        ops.commit_user_turn(parent, turn, run_id=turn)
+        for _ in range(2):
+            ops.append_model_message(parent, "assistant", "完成", metadata={"is_assistant_response": True}, run_id=turn)
+        messages = [agent_harness._dict_to_message(row) for row in projection.read_message_dicts(parent)]
+        finalized, needs_final = agent_harness.apply_final_dedup_to_messages(messages, "完成")
+        assert not needs_final
+        ops.commit_assistant_final(parent, "完成", operation_id="final-" + turn, run_id=turn)
+        assert [agent_harness._message_to_dict(m) for m in finalized] == projection.read_message_dicts(parent)
+    assert [row["content"] for row in projection.read_message_dicts(parent)] == ["first", "完成", "second", "完成"]

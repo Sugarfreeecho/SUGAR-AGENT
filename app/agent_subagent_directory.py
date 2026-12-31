@@ -75,9 +75,14 @@ def merge_resources(old, new):
 
 
 def deliverables(root, response):
-    # Markdown links and explicitly delimited output paths in the final answer.
-    paths = re.findall(r"\]\(<?([^<>\n)]+)>?\)|[\x60]([^\x60\n]+)[\x60]", str(response or "")[:16000])
-    return resources(root, [a or b for a, b in paths], "deliverable")
+    # Links in the final answer and named outputs, not every inline source citation.
+    text = str(response or "")[:16000]
+    paths = re.findall(r"\]\(<?([^<>\n)]+)>?\)", text)
+    for line in text.splitlines():
+        if re.search(r"交付|生成|保存|写入|导出|产物|附件|可下载|deliverable|generated|saved|exported|output", line, re.I):
+            paths.extend(re.findall(r"[\x60\"“]([^\x60\"”]+)[\x60\"”]", line))
+            paths.extend(re.findall(r"(?:^|[\s:：])([^\s\x60\"<>()[\]，。:：]+[.]\w{1,10})(?=$|[\s，。])", line))
+    return resources(root, paths, "deliverable")
 
 
 def record_changes(manager, state, root, result, written=()):
@@ -214,14 +219,30 @@ def has_task_call(calls):
     return False
 
 
-def visible_history(rows, session_id, actor=None):
-    """Filter as history is decoded. Do not mutate stored messages or break tool pairs."""
+def local_owner(actor):
+    return turn_identity(actor) == ("owner", "", "", "", "")
+
+
+def visible_history(rows, session_id, actor=None, *, state=None):
+    """Only the run's visibility settings, never hidden messages, travel with the run."""
     actor = get_turn_actor(session_id) if actor is None else actor
     scope = actor_scope(session_id, actor)
-    local = bool(scope and actor.get("level") == "owner" and not actor.get("channel"))
+    for _, row in _visible_rows(rows, scope, local_owner(actor), state):
+        yield row
+
+
+def history_options(state):
+    view = state.get("_subagent_history_view")
+    if view is None:
+        return {}
+    return {"history_view": lambda rows: _visible_rows(rows, *view)}
+
+
+def _visible_rows(rows, scope, local, state=None):
+    """Yield source positions too, so reconciliation can keep omitted rows intact."""
     hidden = False
     allowed_calls = set()
-    for row in rows:
+    for index, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         kind = row.get("type")
@@ -235,17 +256,21 @@ def visible_history(rows, session_id, actor=None):
             allowed_calls.update(c.get("id") for c in row["tool_calls"] if isinstance(c, dict) and c.get("id"))
         if kind == "tool" and row.get("tool_call_id") in allowed_calls:
             tag = scope
-        if kind == "system" and tag and tag == scope:
+        if kind in {"assistant", "system"} and tag and tag == scope:
             hidden = False
         if tag is not None or has_task_call(row.get("tool_calls")) or (
                 kind in {"tool", "system"} and isinstance(content, str) and (
                     content.startswith(("[后台子代理更新]", "[子代理目录]", "Subagent 状态（"))
                     or "当前可复用的子代理（" in content)):
             if (not scope or tag != scope) and not (tag is None and local):
+                if state is not None:
+                    state["_subagent_history_view"] = (scope, local)
                 if kind == "tool" and not hidden:
-                    yield {"type": "tool", "tool_call_id": row.get("tool_call_id", ""),
-                           "content": "使用 status 查询当前身份的任务。"}
+                    yield index, {"type": "tool", "tool_call_id": row.get("tool_call_id", ""),
+                                  "content": "使用 status 查询当前身份的任务。"}
                 hidden = True
                 continue
+            if state is not None:
+                state["_subagent_summary_scope"] = scope
         if not hidden:
-            yield row
+            yield index, row

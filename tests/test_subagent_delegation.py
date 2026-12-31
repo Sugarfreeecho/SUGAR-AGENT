@@ -58,6 +58,7 @@ def test_actor_scoped_directory_in_im_feedback_and_compaction(family, monkeypatc
     monkeypatch.setattr(manager, "_load_ui_events_for_active_runtime", Mock(side_effect=AssertionError))
     denied = _identity_tool_decision(parent, "apply_patch", SecurityDecision(DecisionOutcome.ALLOW, "", "r", "digest"))
     result = _blocked_tool_result("apply_patch", {}, "call", denied.reason, session_id=parent,
+                                  run_id="im-run",
                                   identity_denial=denied.constraints["identity_denial"])
     hint = result["tool_detail_llm"]
     assert child in hint and "修复登录页面" in hint and "空闲 · resume" in hint
@@ -66,6 +67,11 @@ def test_actor_scoped_directory_in_im_feedback_and_compaction(family, monkeypatc
     assert foreign not in hint and "其他用户任务" not in hint and nested not in hint
     assert child not in result["tool_detail_log"] and child not in result["tool_detail_ui"]
     assert "collect" not in hint
+    from agent_subagent_directory import consulted
+    assert consulted(parent, actor, "im-run") and not consulted(parent, actor, "another")
+    again = _blocked_tool_result("apply_patch", {}, "call2", denied.reason, session_id=parent,
+                                 run_id="im-run", identity_denial=denied.constraints["identity_denial"])
+    assert child not in again["tool_detail_llm"] and 'action="status"' in again["tool_detail_llm"]
     state = {"session_id": parent, "_prompt_turn_cache": {"source_count": 1}}
     messages = [UserMessage("需求")]
     _refresh_subagent_directory(state, messages)
